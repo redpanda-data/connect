@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -33,10 +34,16 @@ import (
 )
 
 const (
-	bedepFieldModel     = "model"
-	bedepFieldText      = "text"
-	bedepFieldInputType = "input_type"
+	bedepFieldModel      = "model"
+	bedepFieldText       = "text"
+	bedepFieldInputType  = "input_type"
+	bedepFieldDimensions = "dimensions"
+
+	// Match the model ID on its own or following a profile prefix or ARN path.
+	titanV2ModelPattern = `(^|[./])amazon[.]titan-embed-text-v2:0$`
 )
+
+var titanV2Model = regexp.MustCompile(titanV2ModelPattern)
 
 func init() {
 	service.MustRegisterProcessor("aws_bedrock_embeddings", newBedrockEmbeddingsConfigSpec(), newBedrockEmbeddingsProcessor)
@@ -65,6 +72,13 @@ For more information, see the https://docs.aws.amazon.com/bedrock/latest/usergui
 		}).
 			Description("Specifies the type of input passed to the model. Required by Cohere embedding models; ignored by Amazon Titan models.").Version("4.97.0").
 			Optional()).
+		Field(service.NewIntField(bedepFieldDimensions).
+			Description("The number of dimensions in each output embedding. Only Titan Text Embeddings V2 (`amazon.titan-embed-text-v2:0`) supports this field. Choose `256`, `512`, or `1024`. If omitted, the model defaults to `1024`.").
+			ShortDescription("The number of dimensions in each Titan Text Embeddings V2 output vector.").
+			Examples(512).
+			LintRule(`root = if ![256, 512, 1024].contains(this) { [ "`+bedepFieldDimensions+` must be one of 256, 512 or 1024" ] }`).
+			Optional()).
+		LintRule(`root = if this.exists("`+bedepFieldDimensions+`") && !this.`+bedepFieldModel+`.or("").re_match("`+titanV2ModelPattern+`") { [ "`+bedepFieldDimensions+` is only supported when `+bedepFieldModel+` targets Titan Text Embeddings V2" ] }`).
 		Example(
 			"Store embedding vectors in Clickhouse",
 			"Compute embeddings for some generated data and store it within https://clickhouse.com/[Clickhouse^]",
@@ -124,6 +138,21 @@ func newBedrockEmbeddingsProcessor(conf *service.ParsedConfig, _ *service.Resour
 	if isCohereModel(model) && p.inputType == "" {
 		return nil, fmt.Errorf("%s is required when %s targets a Cohere embedding model", bedepFieldInputType, bedepFieldModel)
 	}
+	if conf.Contains(bedepFieldDimensions) {
+		dims, err := conf.FieldInt(bedepFieldDimensions)
+		if err != nil {
+			return nil, err
+		}
+		if dims != 256 && dims != 512 && dims != 1024 {
+			return nil, fmt.Errorf("invalid %s: %d, must be one of 256, 512 or 1024", bedepFieldDimensions, dims)
+		}
+		// Only Titan Text Embeddings V2 accepts a dimensions parameter, so
+		// fail at config parse rather than per message at runtime.
+		if !titanV2Model.MatchString(model) {
+			return nil, fmt.Errorf("%s is only supported when %s targets Titan Text Embeddings V2", bedepFieldDimensions, bedepFieldModel)
+		}
+		p.dimensions = &dims
+	}
 	return p, nil
 }
 
@@ -131,8 +160,9 @@ type bedrockEmbeddingsProcessor struct {
 	client *bedrockruntime.Client
 	model  string
 
-	text      *service.InterpolatedString
-	inputType string
+	text       *service.InterpolatedString
+	inputType  string
+	dimensions *int
 }
 
 // isCohereModel reports whether the model ID targets a Cohere embedding model
@@ -143,7 +173,7 @@ func isCohereModel(model string) bool {
 	return strings.Contains(model, "cohere")
 }
 
-func buildEmbeddingsRequest(model, text, inputType string) ([]byte, error) {
+func buildEmbeddingsRequest(model, text, inputType string, dimensions *int) ([]byte, error) {
 	if isCohereModel(model) {
 		req := map[string]any{
 			"texts":           []string{text},
@@ -154,7 +184,11 @@ func buildEmbeddingsRequest(model, text, inputType string) ([]byte, error) {
 		}
 		return json.Marshal(req)
 	}
-	return json.Marshal(map[string]any{"inputText": text})
+	req := map[string]any{"inputText": text}
+	if dimensions != nil {
+		req["dimensions"] = *dimensions
+	}
+	return json.Marshal(req)
 }
 
 func parseEmbeddingsResponse(model string, body []byte) ([]float64, error) {
@@ -220,7 +254,7 @@ func (b *bedrockEmbeddingsProcessor) Process(ctx context.Context, msg *service.M
 	if err != nil {
 		return nil, err
 	}
-	payloadBytes, err := buildEmbeddingsRequest(b.model, prompt, b.inputType)
+	payloadBytes, err := buildEmbeddingsRequest(b.model, prompt, b.inputType, b.dimensions)
 	if err != nil {
 		return nil, err
 	}

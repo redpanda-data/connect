@@ -16,6 +16,7 @@ package bedrock
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,17 +27,31 @@ import (
 
 func TestBuildEmbeddingsRequest(t *testing.T) {
 	tests := []struct {
-		name      string
-		model     string
-		text      string
-		inputType string
-		want      map[string]any
+		name       string
+		model      string
+		text       string
+		inputType  string
+		dimensions *int
+		want       map[string]any
 	}{
 		{
 			name:  "titan request uses inputText",
 			model: "amazon.titan-embed-text-v2:0",
 			text:  "hello world",
 			want:  map[string]any{"inputText": "hello world"},
+		},
+		{
+			name:  "titan v2 omits dimensions by default",
+			model: "amazon.titan-embed-text-v2:0",
+			text:  "hello world",
+			want:  map[string]any{"inputText": "hello world"},
+		},
+		{
+			name:       "titan v2 request includes dimensions when set",
+			model:      "amazon.titan-embed-text-v2:0",
+			text:       "hello world",
+			dimensions: new(512),
+			want:       map[string]any{"inputText": "hello world", "dimensions": float64(512)},
 		},
 		{
 			name:  "titan ignores input_type",
@@ -77,10 +92,22 @@ func TestBuildEmbeddingsRequest(t *testing.T) {
 				"embedding_types": []any{"float"},
 			},
 		},
+		{
+			name:       "cohere ignores dimensions",
+			model:      "cohere.embed-english-v3",
+			text:       "hello world",
+			inputType:  "search_document",
+			dimensions: new(512),
+			want: map[string]any{
+				"texts":           []any{"hello world"},
+				"input_type":      "search_document",
+				"embedding_types": []any{"float"},
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := buildEmbeddingsRequest(tc.model, tc.text, tc.inputType)
+			got, err := buildEmbeddingsRequest(tc.model, tc.text, tc.inputType, tc.dimensions)
 			require.NoError(t, err)
 			var asMap map[string]any
 			require.NoError(t, json.Unmarshal(got, &asMap))
@@ -184,4 +211,49 @@ credentials: {id: test, secret: test}
 model: amazon.titan-embed-text-v1
 `))
 	})
+}
+
+func TestBedrockEmbeddingsDimensions(t *testing.T) {
+	const (
+		invalidSize  = "256, 512 or 1024"
+		invalidModel = "only supported when model targets Titan Text Embeddings V2"
+	)
+	tests := []struct {
+		name        string
+		config      string
+		want        *int
+		errContains string
+	}{
+		{"default", "model: amazon.titan-embed-text-v2:0", nil, ""},
+		{"small", "model: amazon.titan-embed-text-v2:0\ndimensions: 256", new(256), ""},
+		{"regional profile", "model: us.amazon.titan-embed-text-v2:0\ndimensions: 512", new(512), ""},
+		{"foundation model ARN", "model: arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0\ndimensions: 512", new(512), ""},
+		{"explicit default", "model: amazon.titan-embed-text-v2:0\ndimensions: 1024", new(1024), ""},
+		{"invalid size", "model: amazon.titan-embed-text-v2:0\ndimensions: 100", nil, invalidSize},
+		{"zero", "model: amazon.titan-embed-text-v2:0\ndimensions: 0", nil, invalidSize},
+		{"titan v1", "model: amazon.titan-embed-text-v1\ndimensions: 512", nil, invalidModel},
+		{"similar model ID", "model: amazon.titan-embed-text-v20:0\ndimensions: 512", nil, invalidModel},
+		{"cohere", "model: cohere.embed-english-v3\ninput_type: search_document\ndimensions: 512", nil, invalidModel},
+	}
+
+	env := service.NewEnvironment()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Check the same configuration through both linting and processor construction.
+			yaml := "aws_bedrock_embeddings:\n  " + strings.ReplaceAll(tc.config, "\n", "\n  ")
+			lintErr := env.NewStreamBuilder().AddProcessorYAML(yaml)
+
+			conf, err := newBedrockEmbeddingsConfigSpec().ParseYAML("region: us-east-1\ncredentials: {id: test, secret: test}\n"+tc.config, nil)
+			require.NoError(t, err)
+			proc, err := newBedrockEmbeddingsProcessor(conf, service.MockResources())
+			if tc.errContains != "" {
+				assert.ErrorContains(t, lintErr, tc.errContains)
+				assert.ErrorContains(t, err, tc.errContains)
+				return
+			}
+			require.NoError(t, lintErr)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, proc.(*bedrockEmbeddingsProcessor).dimensions)
+		})
+	}
 }
