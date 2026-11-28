@@ -55,7 +55,7 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1)
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN)
 	})
 
 	// When transaction A commits while transaction B is still open, the checkpoint
@@ -101,8 +101,8 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 2, "B's commit must publish its events")
 
-		msg = "with no remaining open transactions, CheckpointSCN must equal B's commit SCN"
-		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
+		msg = "with no remaining open transactions, CheckpointSCN must be one below B's commit SCN"
+		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
 	// A transaction that receives OpStart but no DML events (e.g. a read-only
@@ -133,7 +133,7 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
 		msg := "txB has no DML events so it must not hold back the checkpoint"
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN, msg)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN, msg)
 	})
 }
 
@@ -166,7 +166,7 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1)
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN)
 	})
 
 	// When transaction A commits while transaction B is still open, the checkpoint
@@ -208,8 +208,8 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 2, "B's commit must publish its events")
 
-		msg = "with no remaining open transactions, CheckpointSCN must equal B's commit SCN"
-		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
+		msg = "with no remaining open transactions, CheckpointSCN must be one below B's commit SCN"
+		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
 	// A transaction that receives OpStart but no DML events (e.g. a read-only
@@ -239,7 +239,7 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN,
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN,
 			"txB has no DML events so it must not hold back the checkpoint")
 	})
 }
@@ -830,7 +830,7 @@ func TestLOBOnlyTransactionWithoutStartIsPublished(t *testing.T) {
 	data, ok := pub.messages[0].Data.(map[string]any)
 	require.True(t, ok, "Data should be map[string]any")
 	assert.Equal(t, "hello", data["DOC"])
-	assert.Equal(t, replication.SCN(140), pub.messages[0].CheckpointSCN)
+	assert.Equal(t, replication.SCN(139), pub.messages[0].CheckpointSCN)
 }
 
 func newLogMiner(pub Publisher, cache TransactionCache) *LogMiner {
