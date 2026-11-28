@@ -1,0 +1,213 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
+
+package logminer
+
+import (
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
+)
+
+func ckptMiner() *LogMiner {
+	cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+	return newLogMiner(&publisherStub{}, cache)
+}
+
+func ckptsOf(pub *publisherStub) []replication.SCN {
+	out := make([]replication.SCN, 0, len(pub.messages))
+	for _, m := range pub.messages {
+		out = append(out, m.CheckpointSCN)
+	}
+	return out
+}
+
+// TestPerRowCheckpointAtCommit checks that the last published row gets commit
+// SCN - 1, capped below other open transactions, and that earlier rows also
+// stay below their own transaction's start.
+func TestPerRowCheckpointAtCommit(t *testing.T) {
+	tests := []struct {
+		name string
+		// others are the start SCNs of transactions still open at the commit.
+		others []uint64
+		rows   int
+		want   []replication.SCN
+	}{
+		{
+			name: "single row transaction",
+			rows: 1,
+			want: []replication.SCN{499},
+		},
+		{
+			name: "multi row, no other transaction",
+			rows: 3,
+			want: []replication.SCN{99, 99, 499},
+		},
+		{
+			name:   "other transaction started before this one",
+			others: []uint64{50},
+			rows:   3,
+			want:   []replication.SCN{49, 49, 49},
+		},
+		{
+			name:   "other transaction started between start and commit",
+			others: []uint64{200},
+			rows:   3,
+			want:   []replication.SCN{99, 99, 199},
+		},
+		{
+			name:   "several others, lowest wins",
+			others: []uint64{300, 200},
+			rows:   2,
+			want:   []replication.SCN{99, 199},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			lm := ckptMiner()
+			pub := lm.publisher.(*publisherStub)
+			ctx := t.Context()
+
+			for i, start := range test.others {
+				id := sqlredo.TransactionID(fmt.Sprintf("other%d", i))
+				require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(start, sqlredo.OpStart, id)))
+				require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(start+1, id, "o")))
+			}
+			require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(100, sqlredo.OpStart, "A")))
+			for i := range test.rows {
+				require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(uint64(101+i), "A", fmt.Sprintf("a%d", i))))
+			}
+			require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
+
+			require.Equal(t, test.want, ckptsOf(pub))
+			for _, m := range pub.messages {
+				assert.Equal(t, replication.SCN(500), m.SCN, "scn metadata stays the commit SCN")
+			}
+		})
+	}
+}
+
+// TestPerRowCheckpointWithLOBRows checks that the final checkpoint is on the
+// last published row when LOB handling suppresses or synthesizes rows.
+func TestPerRowCheckpointWithLOBRows(t *testing.T) {
+	newLOBMiner := func() (*LogMiner, *publisherStub) {
+		lm := ckptMiner()
+		lm.cfg.LOBEnabled = true
+		lm.lobColTypes = map[string]string{"TESTDB.T.DESC": "CLOB", "TESTDB.T.DOC": "CLOB"}
+		return lm, lm.publisher.(*publisherStub)
+	}
+
+	t.Run("trailing suppressed LOB-only update", func(t *testing.T) {
+		lm, pub := newLOBMiner()
+		ctx := t.Context()
+		require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(100, sqlredo.OpStart, "A")))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(101, "A", "1")))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(102, "A", "2")))
+		require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{
+			SCN:           103,
+			Operation:     sqlredo.OpUpdate,
+			TransactionID: "A",
+			SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+			TableName:     sql.NullString{String: "T", Valid: true},
+			SQLRedo:       sql.NullString{String: `update "TESTDB"."T" set "DESC" = 'row2 desc' where "ID" = '2'`, Valid: true},
+		}))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
+
+		require.Len(t, pub.messages, 2, "the trailing LOB-only UPDATE must be merged and suppressed")
+		assert.Equal(t, "row2 desc", pub.messages[1].Data.(map[string]any)["DESC"])
+		assert.Equal(t, []replication.SCN{99, 499}, ckptsOf(pub))
+	})
+
+	t.Run("trailing synthesized LOB update", func(t *testing.T) {
+		lm, pub := newLOBMiner()
+		ctx := t.Context()
+		require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(100, sqlredo.OpStart, "A")))
+		// The INSERT is on another table, so the LOB write becomes a
+		// synthesized UPDATE at COMMIT.
+		other := ckptInsert(101, "A", "1")
+		other.TableName = sql.NullString{String: "U", Valid: true}
+		other.SQLRedo = sql.NullString{String: `insert into "TESTDB"."U" ("ID") values ('1')`, Valid: true}
+		require.NoError(t, lm.processRedoEvent(ctx, other))
+		require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{
+			SCN:           110,
+			Operation:     sqlredo.OpSelectLobLocator,
+			TransactionID: "A",
+			SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+			TableName:     sql.NullString{String: "T", Valid: true},
+			SQLRedo:       sql.NullString{String: `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`, Valid: true},
+		}))
+		require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{
+			SCN:           111,
+			Operation:     sqlredo.OpLobWrite,
+			TransactionID: "A",
+			SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+			TableName:     sql.NullString{String: "T", Valid: true},
+			SQLRedo:       sql.NullString{String: " buf_c := 'hello';\n  dbms_lob.write(loc_c, 5, 1, buf_c);", Valid: true},
+		}))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
+
+		require.Len(t, pub.messages, 2, "INSERT plus the synthesized LOB UPDATE")
+		last := pub.messages[1].Data.(map[string]any)
+		assert.Equal(t, "hello", last["DOC"], "the synthesized UPDATE must be the last row")
+		assert.Equal(t, []replication.SCN{99, 499}, ckptsOf(pub))
+	})
+}
+
+// TestPerRowCheckpointRestartAtEveryBatchBoundary acks the first k rows of a
+// transaction, for every k, and restarts from row k's checkpoint. No row may
+// be lost. Duplicates are allowed.
+func TestPerRowCheckpointRestartAtEveryBatchBoundary(t *testing.T) {
+	events := []*sqlredo.RedoEvent{
+		ckptCtl(100, sqlredo.OpStart, "A"),
+		ckptInsert(101, "A", "a1"),
+		ckptInsert(102, "A", "a2"),
+		ckptInsert(103, "A", "a3"),
+		ckptCtl(500, sqlredo.OpCommit, "A"),
+	}
+	idsOf := func(msgs []*replication.MessageEvent) []string {
+		var ids []string
+		for _, m := range msgs {
+			ids = append(ids, fmt.Sprint(m.Data.(map[string]any)["ID"]))
+		}
+		return ids
+	}
+
+	run1 := ckptMiner()
+	for _, ev := range events {
+		require.NoError(t, run1.processRedoEvent(t.Context(), ev))
+	}
+	all := run1.publisher.(*publisherStub).messages
+	require.Len(t, all, 3)
+
+	for acked := 0; acked <= len(all); acked++ {
+		t.Run(fmt.Sprintf("acked_prefix_%d", acked), func(t *testing.T) {
+			checkpoint := uint64(0)
+			if acked > 0 {
+				checkpoint = uint64(all[acked-1].CheckpointSCN)
+			}
+			lm2 := ckptMiner()
+			for _, ev := range events {
+				if ev.SCN > checkpoint {
+					require.NoError(t, lm2.processRedoEvent(t.Context(), ev))
+				}
+			}
+			got := append(idsOf(all[:acked]), idsOf(lm2.publisher.(*publisherStub).messages)...)
+			for _, id := range []string{"a1", "a2", "a3"} {
+				require.Contains(t, got, id, "row %s lost after acking %d rows (durable checkpoint %d)", id, acked, checkpoint)
+			}
+		})
+	}
+}
