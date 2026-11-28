@@ -984,9 +984,13 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			}
 		}
 		if txn != nil && !discarded {
-			// If other transactions are still open, we must not advance the
-			// checkpoint past their start SCN - 1.
-			safeCheckpointSCN := capBelowOpenTxn(redoEvent.SCN, lm.lowWatermarkSCN(redoEvent.TransactionID))
+			// The checkpoint stays below the commit SCN, which other rows can
+			// share, and below the start of every open transaction.
+			beforeCommitSCN := redoEvent.SCN
+			if beforeCommitSCN > 0 {
+				beforeCommitSCN--
+			}
+			safeCheckpointSCN := capBelowOpenTxn(beforeCommitSCN, lm.lowWatermarkSCN(redoEvent.TransactionID))
 
 			if lm.cfg.LOBEnabled {
 				// Replay deferred LOB_WRITEs (BASICFILE DISABLE STORAGE IN ROW) before
@@ -1948,10 +1952,9 @@ type txnEventFields struct {
 	// checkpointSCN is the SCN to checkpoint after the events of this
 	// transaction are acked. It is the checkpoint_scn metadata.
 	//
-	// It is scn when no other transaction is open. Otherwise it is one below the
-	// start SCN of the oldest open transaction, so a restart reads that
-	// transaction again. TransactionCache.LowWatermarkSCN tells which open
-	// transactions count.
+	// It is scn - 1, as other rows can share the commit SCN. It is also capped
+	// below the start of the oldest open transaction (see
+	// TransactionCache.LowWatermarkSCN).
 	checkpointSCN replication.SCN
 
 	// commitTimestamp is the time of the COMMIT redo row
