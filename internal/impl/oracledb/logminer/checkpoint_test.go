@@ -22,19 +22,6 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
 )
 
-func ckptMiner() *LogMiner {
-	cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
-	return newLogMiner(&publisherStub{}, cache)
-}
-
-func ckptsOf(pub *publisherStub) []replication.SCN {
-	out := make([]replication.SCN, 0, len(pub.messages))
-	for _, m := range pub.messages {
-		out = append(out, m.CheckpointSCN)
-	}
-	return out
-}
-
 // TestPerRowCheckpointAtCommit checks that the last published row gets commit
 // SCN - 1, capped below other open transactions, and that earlier rows also
 // stay below their own transaction's start.
@@ -177,14 +164,6 @@ func TestPerRowCheckpointRestartAtEveryBatchBoundary(t *testing.T) {
 		ckptInsert(103, "A", "a3"),
 		ckptCtl(500, sqlredo.OpCommit, "A"),
 	}
-	idsOf := func(msgs []*replication.MessageEvent) []string {
-		var ids []string
-		for _, m := range msgs {
-			ids = append(ids, fmt.Sprint(m.Data.(map[string]any)["ID"]))
-		}
-		return ids
-	}
-
 	run1 := ckptMiner()
 	for _, ev := range events {
 		require.NoError(t, run1.processRedoEvent(t.Context(), ev))
@@ -204,10 +183,99 @@ func TestPerRowCheckpointRestartAtEveryBatchBoundary(t *testing.T) {
 					require.NoError(t, lm2.processRedoEvent(t.Context(), ev))
 				}
 			}
-			got := append(idsOf(all[:acked]), idsOf(lm2.publisher.(*publisherStub).messages)...)
+			got := append(ckptIDsOf(all[:acked]), ckptIDsOf(lm2.publisher.(*publisherStub).messages)...)
 			for _, id := range []string{"a1", "a2", "a3"} {
 				require.Contains(t, got, id, "row %s lost after acking %d rows (durable checkpoint %d)", id, acked, checkpoint)
 			}
 		})
 	}
+}
+
+// TestCheckpointAtSharedCommitSCNDoesNotLoseNextTransaction checks that a
+// restart after A is acked still reads transaction B, whose rows share A's
+// commit SCN and follow A's COMMIT.
+func TestCheckpointAtSharedCommitSCNDoesNotLoseNextTransaction(t *testing.T) {
+	aEvents := []*sqlredo.RedoEvent{
+		ckptCtl(100, sqlredo.OpStart, "A"),
+		ckptInsert(105, "A", "a1"),
+		ckptCtl(110, sqlredo.OpCommit, "A"),
+	}
+
+	tests := []struct {
+		name    string
+		bEvents []*sqlredo.RedoEvent
+		wantIDs []string // B's rows that must be published across both runs
+	}{
+		{
+			name: "two row transaction",
+			bEvents: []*sqlredo.RedoEvent{
+				ckptCtl(110, sqlredo.OpStart, "B"),
+				ckptInsert(110, "B", "b1"),
+				ckptInsert(120, "B", "b2"),
+				ckptCtl(130, sqlredo.OpCommit, "B"),
+			},
+			wantIDs: []string{"b1", "b2"},
+		},
+		{
+			name: "single row transaction at the shared SCN",
+			bEvents: []*sqlredo.RedoEvent{
+				ckptCtl(110, sqlredo.OpStart, "B"),
+				ckptInsert(110, "B", "b1"),
+				ckptCtl(130, sqlredo.OpCommit, "B"),
+			},
+			wantIDs: []string{"b1"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Run 1: mine up to A's COMMIT, then crash before B's events.
+			lm1 := ckptMiner()
+			pub1 := lm1.publisher.(*publisherStub)
+			for _, ev := range aEvents {
+				require.NoError(t, lm1.processRedoEvent(t.Context(), ev))
+			}
+			require.Len(t, pub1.messages, 1)
+			checkpoint := uint64(pub1.messages[0].CheckpointSCN)
+			// A is acked, so this checkpoint is durable.
+
+			// Run 2: a fresh miner gets the rows above the checkpoint, as
+			// logMinerRangeClause would return them.
+			lm2 := ckptMiner()
+			pub2 := lm2.publisher.(*publisherStub)
+			for _, ev := range test.bEvents {
+				if ev.SCN > checkpoint {
+					require.NoError(t, lm2.processRedoEvent(t.Context(), ev))
+				}
+			}
+
+			got := append(ckptIDsOf(pub1.messages), ckptIDsOf(pub2.messages)...)
+			for _, id := range test.wantIDs {
+				require.Contains(t, got, id, "row %s of transaction B was never published (checkpoint %d skipped its START/DML at the shared SCN)", id, checkpoint)
+			}
+		})
+	}
+}
+
+func ckptMiner() *LogMiner {
+	cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+	return newLogMiner(&publisherStub{}, cache)
+}
+
+func ckptsOf(pub *publisherStub) []replication.SCN {
+	out := make([]replication.SCN, 0, len(pub.messages))
+	for _, m := range pub.messages {
+		out = append(out, m.CheckpointSCN)
+	}
+	return out
+}
+
+func ckptIDsOf(msgs []*replication.MessageEvent) []string {
+	var ids []string
+	for _, m := range msgs {
+		if d, ok := m.Data.(map[string]any); ok {
+			ids = append(ids, fmt.Sprint(d["ID"]))
+		}
+	}
+	return ids
 }
