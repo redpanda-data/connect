@@ -878,13 +878,15 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		//
 		// Form B — dbms_lob.trim(loc_b, N)
 		//   Emitted when a SELECT_LOB_LOCATOR has already established the active key.
-		//   No schema/table/column info is present. The accumulator is left untouched
-		//   regardless of N — see the inline comment below for the rationale.
+		//   No schema/table/column info is present. The value held so far is cut to N
+		//   and later LOB_WRITEs are laid on top:
+		//     - Full rewrite: LOB_WRITEs, then LOB_TRIM(new length) drops the old tail.
+		//     - BASICFILE clear then write: LOB_TRIM(0), then LOB_WRITEs.
+		//     - DBMS_LOB.TRIM(l, N): shortens the value.
+		//     - Patch or append: no LOB_TRIM, so the rest of the value is kept.
 		//
-		//   When N>0 and no fragments have been accumulated, a warning is emitted because
-		//   Oracle intends to keep the first N bytes/chars of the pre-existing LOB, which
-		//   we do not hold. In the common SecureFile full-rewrite path LOB_WRITE(s) precede
-		//   LOB_TRIM and the assembled length equals N, so no data is lost in practice.
+		//   N>0 with no fragment held at or before N cannot be applied, because the
+		//   value Oracle trims is not held. A warning is logged.
 		if redoEvent.SQLRedo.Valid && redoEvent.SQLRedo.String != "" {
 			if info, err := sqlredo.ParseSelectLobLocator(redoEvent.SQLRedo.String); err == nil {
 				// Form A: establish (or reset) the accumulator for this LOB column.
@@ -908,32 +910,26 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				return nil
 			}
 		}
-		// Form B: LOB_TRIM carries no schema/table/column info — the active key was
-		// already established by SELECT_LOB_LOCATOR. Oracle may emit LOB_TRIM before
-		// LOB_WRITE (BASICFILE "clear then write") or after (SecureFile "write then
-		// finalize"). In both cases the accumulator should be left untouched:
-		//   - Before LOB_WRITE: accumulator is empty anyway, so there is nothing to clear.
-		//   - After LOB_WRITE:  fragments are already accumulated; clearing them would
-		//     destroy the data before commit.
+		// Form B: the active key was established by SELECT_LOB_LOCATOR.
 		state, exists := lm.lobStates[redoEvent.TransactionID]
 		if !exists || state.ActiveKey == nil {
 			return nil
 		}
-		if redoEvent.SQLRedo.Valid && redoEvent.SQLRedo.String != "" {
-			if trimLen, err := sqlredo.ParseLobTrim(redoEvent.SQLRedo.String); err == nil && trimLen > 0 {
-				// Warn only for the blatant case: N>0 with no fragments at all, meaning
-				// the existing LOB prefix is preserved but we have nothing to emit.
-				// Two adjacent cases (N < total written bytes, or N > total written bytes
-				// with M>0) also produce an assembled value that does not exactly match N,
-				// but Assemble() is not truncated to N here. This is an intentional
-				// tradeoff: SecureFile full-rewrite UPDATEs (the common path) always write
-				// all bytes then trim to the exact final length, so assembled==N in
-				// practice. Partial-update patterns are not supported by this path.
-				if acc := state.Accumulators[*state.ActiveKey]; acc != nil && len(acc.Fragments) == 0 {
-					lm.log.Warnf("LOB_TRIM to non-zero length %d with no prior LOB_WRITE (scn=%d, txn=%s): assembled value may be incomplete", trimLen, redoEvent.SCN, redoEvent.TransactionID)
-				}
-			}
+		if !redoEvent.SQLRedo.Valid || redoEvent.SQLRedo.String == "" {
+			return nil
 		}
+		trimLen, err := sqlredo.ParseLobTrim(redoEvent.SQLRedo.String)
+		if err != nil {
+			return nil
+		}
+		acc := state.Accumulators[*state.ActiveKey]
+		if acc == nil {
+			return nil
+		}
+		if !acc.TrimTo(trimLen) {
+			lm.log.Warnf("LOB_TRIM to non-zero length %d with no LOB_WRITE held for its first %[1]d bytes/chars (scn=%d, txn=%s): assembled value may be incomplete", trimLen, redoEvent.SCN, redoEvent.TransactionID)
+		}
+		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
 	case sqlredo.OpLobWrite:
 		if !lm.cfg.LOBEnabled {
@@ -966,6 +962,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			return nil
 		}
 		acc.AddFragment(writeInfo.Offset, writeInfo.Data)
+		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
 	case sqlredo.OpCommit:
 		// Flush all buffered events for given transaction ID
@@ -1066,7 +1063,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 					if _, hasInsert := insertTables[dmlEvent.Schema+"."+dmlEvent.Table]; !hasInsert {
 						continue
 					}
-					mergedIntoInsert[dmlEvent] = sqlredo.MergeInlineLOBValues(dmlEvent.Data, dmlEvent.Schema, dmlEvent.Table, dmlEvent.OldValues, txn.Events, lm.log)
+					// Drop inline values that a later out-of-row write replaced.
+					inlineData := dmlEvent.Data
+					if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
+						inlineData = sqlredo.DropSupersededInlineLOBs(state, dmlEvent)
+					}
+					mergedIntoInsert[dmlEvent] = sqlredo.MergeFinalInlineLOBValues(inlineData, dmlEvent.Schema, dmlEvent.Table, dmlEvent.OldValues, txn.Events, lm.log)
 				}
 			}
 
