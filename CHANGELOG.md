@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.3 - 2026-11-29
+
+### Fixed
+
+- oracledb_cdc: Convert LogMiner timestamps using the database host's UTC offset  ([@josephwoodward](https://github.com/josephwoodward), [#5293](https://github.com/redpanda-data/connect/pull/5293))
+
 ## 4.115.2 - 2026-11-23
 
 ### Fixed
