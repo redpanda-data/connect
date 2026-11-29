@@ -42,6 +42,10 @@ type ConnectCacheResource struct {
 	// and is easier to apply to all caches than making them cache specific (given users can
 	// configure in-memory cache as part of a cache_resource).
 	startSCNs map[sqlredo.TransactionID]uint64
+	// eventless tracks the start SCN of each transaction started in this
+	// process that has no events yet, for EventlessTransactions. Entries are
+	// removed on the first event, commit, rollback or discard.
+	eventless map[sqlredo.TransactionID]uint64
 }
 
 // NewConnectCacheResource creates a ConnectCacheResource backed by the named
@@ -54,6 +58,7 @@ func NewConnectCacheResource(resources *service.Resources, cfg TransactionCacheC
 		maxEvents:          cfg.MaxEvents,
 		discarded:          make(map[sqlredo.TransactionID]struct{}),
 		startSCNs:          make(map[sqlredo.TransactionID]uint64),
+		eventless:          make(map[sqlredo.TransactionID]uint64),
 		log:                log,
 		transactionsMetric: metrics.NewGauge("oracledb_cdc_transactions_active"),
 		eventsMetric:       metrics.NewGauge("oracledb_cdc_transactions_events_inflight"),
@@ -95,6 +100,7 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	if setErr != nil {
 		return fmt.Errorf("storing transaction metadata %s: %w", txnID, setErr)
 	}
+	c.eventless[txnID] = scn
 	c.transactionsMetric.Incr(1)
 	return nil
 }
@@ -144,6 +150,7 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 
 	m.EventCount++
 	c.eventsMetric.Incr(1)
+	delete(c.eventless, txnID)
 
 	if c.maxEvents > 0 && m.EventCount > c.maxEvents {
 		c.log.Warnf("Transaction %s exceeded max event buffer of %d events, discarding", txnID, c.maxEvents)
@@ -222,6 +229,7 @@ func (c *ConnectCacheResource) GetTransaction(ctx context.Context, txnID sqlredo
 func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	delete(c.discarded, txnID)
 	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
 
 	var (
 		m   *serializedTransactionMetadata
@@ -244,6 +252,7 @@ func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlr
 func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	delete(c.discarded, txnID)
 	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
 
 	var (
 		meta *serializedTransactionMetadata
@@ -272,6 +281,20 @@ func (c *ConnectCacheResource) LowWatermarkSCN(excludeTxnID sqlredo.TransactionI
 		}
 	}
 	return lowestOpenSCN
+}
+
+// EventlessTransactions returns the transactions started by this process that
+// have no events and a start SCN above aboveSCN. Transactions that were open
+// before a restart are not tracked, as their START is before the resume
+// position.
+func (c *ConnectCacheResource) EventlessTransactions(aboveSCN uint64) map[sqlredo.TransactionID]uint64 {
+	res := make(map[sqlredo.TransactionID]uint64)
+	for id, scn := range c.eventless {
+		if scn > aboveSCN {
+			res[id] = scn
+		}
+	}
+	return res
 }
 
 // IncludeInLowWatermark starts tracking the start SCN of an open transaction

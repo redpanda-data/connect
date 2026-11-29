@@ -532,6 +532,25 @@ type fakeConn struct {
 	contentRows func() driver.Rows
 	// contentCalls records every V$LOGMNR_CONTENTS query with its bound args.
 	contentCalls []contentCall
+	// scnSeq, when non-empty, supplies successive CURRENT_SCN results; the
+	// last value repeats once it is exhausted. currentSCN is used otherwise.
+	scnSeq []uint64
+	// scnReads counts CURRENT_SCN queries answered.
+	scnReads int
+	// execCalls records every executed statement with its bound args.
+	execCalls []contentCall
+	// logRangeCalls records the bound args of every log file range query.
+	logRangeCalls [][]any
+	// logFilesFn, when set, supplies the log files of each range query given
+	// the number of CURRENT_SCN reads answered so far, instead of logFiles.
+	logFilesFn func(scnReads int) []*LogFile
+	// filterLogRange makes range queries return only the files overlapping the
+	// bound range, as the real query does.
+	filterLogRange bool
+	// maxRedoBytes answers SELECT MAX(BYTES) FROM V$LOG, and openThreads
+	// answers the open redo thread query (redo_volume window strategy).
+	maxRedoBytes uint64
+	openThreads  []int
 }
 
 type contentCall struct {
@@ -638,7 +657,12 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 	}
 	switch {
 	case strings.Contains(query, "CURRENT_SCN"):
-		row := &fakeSCNRow{scn: c.currentSCN}
+		scn := c.currentSCN
+		if len(c.scnSeq) > 0 {
+			scn = c.scnSeq[min(c.scnReads, len(c.scnSeq)-1)]
+		}
+		c.scnReads++
+		row := &fakeSCNRow{scn: scn}
 		if strings.Contains(query, "TIMEZONE_HOUR") {
 			row.offsetSecs = &c.dbOffsetSecs
 		}
@@ -652,15 +676,49 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 			return c.contentRows(), nil
 		}
 		return &fakeContentRows{}, nil
+	case strings.Contains(query, "MAX(BYTES)"):
+		return &fakeIntRows{col: "MAX(BYTES)", vals: []int64{int64(c.maxRedoBytes)}}, nil
+	case strings.Contains(query, "V$THREAD"):
+		vals := make([]int64, len(c.openThreads))
+		for i, th := range c.openThreads {
+			vals[i] = int64(th)
+		}
+		return &fakeIntRows{col: "THREAD#", vals: vals}, nil
 	default:
-		return &fakeRows{files: c.logFiles}, nil
+		files := c.logFiles
+		if c.logFilesFn != nil {
+			files = c.logFilesFn(c.scnReads)
+		}
+		if strings.Contains(query, "V$LOGFILE") {
+			var call []any
+			for _, a := range args {
+				call = append(call, a.Value)
+			}
+			c.logRangeCalls = append(c.logRangeCalls, call)
+			if c.filterLogRange && len(call) == 2 {
+				lo, hi := uint64(call[0].(int64)), uint64(call[1].(int64))
+				var in []*LogFile
+				for _, f := range files {
+					if (f.Status == logStatusCurrent || f.NextSCN >= lo) && f.FirstSCN <= hi {
+						in = append(in, f)
+					}
+				}
+				files = in
+			}
+		}
+		return &fakeRows{files: files}, nil
 	}
 }
 
-func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.execs = append(c.execs, query)
+	call := contentCall{query: query}
+	for _, a := range args {
+		call.args = append(call.args, a.Value)
+	}
+	c.execCalls = append(c.execCalls, call)
 	return driver.ResultNoRows, nil
 }
 
@@ -728,6 +786,26 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	dest[5] = int64(f.Thread)
 	dest[6] = f.Status
 	dest[7] = int64(f.SizeBytes)
+	r.idx++
+	return nil
+}
+
+// fakeIntRows implements driver.Rows over a single integer column.
+type fakeIntRows struct {
+	col  string
+	vals []int64
+	idx  int
+}
+
+func (r *fakeIntRows) Columns() []string { return []string{r.col} }
+
+func (*fakeIntRows) Close() error { return nil }
+
+func (r *fakeIntRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	dest[0] = r.vals[r.idx]
 	r.idx++
 	return nil
 }

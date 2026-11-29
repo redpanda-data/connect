@@ -102,10 +102,10 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
-	// A transaction that receives OpStart but no DML events (e.g. a read-only
-	// or DDL transaction on an unsubscribed table) must not hold back the
-	// checkpoint watermark — it has nothing to replay on restart.
-	t.Run("open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+	// A transaction that receives OpStart but no DML events holds the
+	// checkpoint below its START while it is within startOnlyReplaySCNs of the
+	// mined position, because LogMiner may have withheld its first row.
+	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
 		pub := &publisherStub{}
 		lm := newLogMiner(pub, cache)
@@ -129,8 +129,38 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
-		msg := "txB has no DML events so it must not hold back the checkpoint"
-		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN, msg)
+		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
+			"txB started within startOnlyReplaySCNs of the mined position, so LogMiner may have withheld its first row")
+	})
+
+	// An eventless transaction that started more than startOnlyReplaySCNs below
+	// the mined position is no longer a start-only candidate, so it does not
+	// hold the checkpoint back (the original expectation of this test).
+	t.Run("old open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+		cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+		pub := &publisherStub{}
+		lm := newLogMiner(pub, cache)
+
+		const (
+			txAStart  = uint64(900)
+			txBStart  = uint64(910)
+			txACommit = uint64(1000)
+		)
+		lm.currentSCN = txBStart + startOnlyReplaySCNs
+
+		require.NoError(t, cache.StartTransaction(t.Context(), "txA", txAStart))
+		require.NoError(t, cache.AddEvent(t.Context(), "txA", txAStart, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
+		require.NoError(t, cache.StartTransaction(t.Context(), "txB", txBStart))
+
+		err := lm.processRedoEvent(t.Context(), &sqlredo.RedoEvent{
+			SCN:           txACommit,
+			Operation:     sqlredo.OpCommit,
+			TransactionID: "txA",
+		})
+		require.NoError(t, err)
+		require.Len(t, pub.messages, 1)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN,
+			"txB has no DML events and is beyond the start-only range so it must not hold back the checkpoint")
 	})
 }
 
@@ -209,10 +239,10 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
-	// A transaction that receives OpStart but no DML events (e.g. a read-only
-	// or DDL transaction on an unsubscribed table) must not hold back the
-	// checkpoint watermark — it has nothing to replay on restart.
-	t.Run("open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+	// A transaction that receives OpStart but no DML events holds the
+	// checkpoint below its START while it is within startOnlyReplaySCNs of the
+	// mined position, because LogMiner may have withheld its first row.
+	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := newCacheResource(t)
 		pub := &publisherStub{}
 		lm := newLogMiner(pub, cache)
@@ -236,8 +266,37 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
+		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
+			"txB started within startOnlyReplaySCNs of the mined position, so LogMiner may have withheld its first row")
+	})
+
+	// See the in-memory variant: beyond the start-only range an eventless
+	// transaction does not hold the checkpoint back.
+	t.Run("old open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+		cache := newCacheResource(t)
+		pub := &publisherStub{}
+		lm := newLogMiner(pub, cache)
+
+		const (
+			txAStart  = uint64(900)
+			txBStart  = uint64(910)
+			txACommit = uint64(1000)
+		)
+		lm.currentSCN = txBStart + startOnlyReplaySCNs
+
+		require.NoError(t, cache.StartTransaction(t.Context(), "txA", txAStart))
+		require.NoError(t, cache.AddEvent(t.Context(), "txA", txAStart, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
+		require.NoError(t, cache.StartTransaction(t.Context(), "txB", txBStart))
+
+		err := lm.processRedoEvent(t.Context(), &sqlredo.RedoEvent{
+			SCN:           txACommit,
+			Operation:     sqlredo.OpCommit,
+			TransactionID: "txA",
+		})
+		require.NoError(t, err)
+		require.Len(t, pub.messages, 1)
 		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN,
-			"txB has no DML events so it must not hold back the checkpoint")
+			"txB has no DML events and is beyond the start-only range so it must not hold back the checkpoint")
 	})
 }
 
