@@ -176,6 +176,8 @@ func TestPlanLOBReplay(t *testing.T) {
 	t.Run("no LOB state", func(t *testing.T) {
 		lm, _, cache := newLOBReplayMiner(t)
 		require.NoError(t, cache.StartTransaction(ctx, "plain", 10))
+		// It has events, so it is not a start-only candidate.
+		require.NoError(t, cache.AddEvent(ctx, "plain", 10, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
 		replay, err := lm.planLOBReplay(ctx)
 		require.NoError(t, err)
 		assert.Nil(t, replay)
@@ -190,6 +192,7 @@ func TestPlanLOBReplay(t *testing.T) {
 		for id, scn := range map[sqlredo.TransactionID]uint64{"withState": 30, "pendingOnly": 20, "plain": 5} {
 			require.NoError(t, cache.StartTransaction(ctx, id, scn))
 		}
+		require.NoError(t, cache.AddEvent(ctx, "plain", 5, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
 		require.NoError(t, lm.processRedoEvent(ctx, lobEv(31, "withState", sqlredo.OpSelectLobLocator, locator)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(32, "withState", "abc", 1)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(21, "pendingOnly", "xyz", 1)))
