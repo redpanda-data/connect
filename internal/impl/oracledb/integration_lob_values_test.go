@@ -1,0 +1,606 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
+
+package oracledb_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
+
+	oracledbtest "github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
+)
+
+// lvClob returns a deterministic CLOB of exactly n bytes, prefixed with tag so
+// a wrong value is recognisable. A negative n means SQL NULL.
+func lvClob(tag string, n int) *string {
+	if n < 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(tag + "|")
+	for i := 0; sb.Len() < n; i++ {
+		sb.WriteByte("abcdefghijklmnopqrstuvwxyz0123456789"[(i*7+len(tag))%36])
+	}
+	s := sb.String()[:n]
+	return &s
+}
+
+// lvBlob returns a deterministic BLOB of n bytes that includes zero and high
+// bytes. A negative n means SQL NULL.
+func lvBlob(seed, n int) []byte {
+	if n < 0 {
+		return nil
+	}
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(seed*31 + i*7 + i/251)
+	}
+	return b
+}
+
+// lvStep is one statement of a scenario transaction: an INSERT or a LOB-only
+// UPDATE of row id, writing clob (nil = NULL).
+type lvStep struct {
+	insert bool
+	id     int64
+	clob   *string
+	// tagOnly updates the non-LOB column TAG of row id instead of the CLOB.
+	tagOnly bool
+	// sql is a raw statement or PL/SQL block run instead of the INSERT or
+	// UPDATE, with $T replaced by the table name and :1 bound to id. clob is
+	// then the value the row must hold afterwards (pointer to "" = EMPTY_CLOB()).
+	sql string
+}
+
+// lvLocate opens a locator on the CLOB of the row :1 for a PL/SQL block that
+// patches it in place. lvPatch builds such a block.
+const lvLocate = `DECLARE l CLOB; BEGIN SELECT clobcol INTO l FROM $T WHERE id = :1 FOR UPDATE; `
+
+func lvPatch(stmt string) string { return lvLocate + stmt + ` END;` }
+
+// lvScenario is a list of transactions. The expected final value of every id
+// is the clob of the last step writing it.
+type lvScenario struct {
+	name string
+	txns [][]lvStep
+}
+
+func lvScenarios() []lvScenario {
+	var (
+		big30   = *lvClob("p30", 20000)
+		big32   = *lvClob("p32", 30000)
+		big33   = *lvClob("p33", 20000)
+		big35   = *lvClob("p35", 20000)
+		big36   = *lvClob("p36", 20000)
+		big37   = *lvClob("p37", 20000)
+		small31 = *lvClob("p31", 300)
+		patch   = lvPatch(`DBMS_LOB.WRITE(l, 2, 1, 'XX');`)
+	)
+	return []lvScenario{
+		// Same txn: rewrite to a longer LOB.
+		{"control insert large then update longer", [][]lvStep{{{insert: true, id: 2, clob: lvClob("c2a", 9000)}, {insert: false, id: 2, clob: lvClob("c2b", 30000)}}}},
+		// Same txn: small inline value then large out-of-row value.
+		{"insert small then update large", [][]lvStep{{{insert: true, id: 10, clob: lvClob("s10a", 437)}, {insert: false, id: 10, clob: lvClob("s10b", 22591)}}}},
+		// Same txn: NULL then large.
+		{"insert null then update large", [][]lvStep{{{insert: true, id: 11, clob: nil}, {insert: false, id: 11, clob: lvClob("s11b", 3990)}}}},
+		// Same txn: large then SHORTER large.
+		{"insert large then update shorter large", [][]lvStep{{{insert: true, id: 12, clob: lvClob("s12a", 39845)}, {insert: false, id: 12, clob: lvClob("s12b", 3998)}}}},
+		// Interleaved updates of two rows' LOBs in one transaction.
+		{"two rows interleaved updates", [][]lvStep{{
+			{insert: true, id: 16, clob: lvClob("s16a", 12000)},
+			{insert: true, id: 17, clob: lvClob("s17a", 15000)},
+			{insert: false, id: 16, clob: lvClob("s16b", 5000)},
+			{insert: false, id: 17, clob: lvClob("s17b", 6000)},
+		}}},
+		// Transactions that insert a new row B and rewrite the CLOB of a committed row A:
+		// B large.
+		{"txn inserts large B and rewrites committed A", [][]lvStep{
+			{{insert: true, id: 20, clob: lvClob("a20", 20000)}},
+			{{insert: true, id: 21, clob: lvClob("b21", 25000)}, {insert: false, id: 20, clob: lvClob("a20n", 30000)}},
+		}},
+		// B NULL.
+		{"txn inserts null B and rewrites committed A", [][]lvStep{
+			{{insert: true, id: 22, clob: lvClob("a22", 20000)}},
+			{{insert: true, id: 23, clob: nil}, {insert: false, id: 22, clob: lvClob("a22n", 30000)}},
+		}},
+		// B small inline.
+		{"txn inserts small B and rewrites committed A", [][]lvStep{
+			{{insert: true, id: 24, clob: lvClob("a24", 20000)}},
+			{{insert: true, id: 25, clob: lvClob("b25", 500)}, {insert: false, id: 24, clob: lvClob("a24n", 30000)}},
+		}},
+		// Rewrite the CLOBs of two committed rows, no insert.
+		{"txn rewrites two committed rows", [][]lvStep{
+			{{insert: true, id: 26, clob: lvClob("a26", 20000)}, {insert: true, id: 27, clob: lvClob("a27", 21000)}},
+			{{insert: false, id: 26, clob: lvClob("a26n", 30000)}, {insert: false, id: 27, clob: lvClob("a27n", 32000)}},
+		}},
+		// Update a non-LOB column of B and rewrite the CLOB of a different committed row A.
+		{"txn updates tag of B and rewrites committed A", [][]lvStep{
+			{{insert: true, id: 28, clob: lvClob("a28", 20000)}, {insert: true, id: 29, clob: lvClob("b29", 22000)}},
+			{{insert: false, id: 29, tagOnly: true}, {insert: false, id: 28, clob: lvClob("a28n", 30000)}},
+		}},
+
+		// A patch at offset 1 of a value written earlier in the transaction
+		// replaces its first two characters and keeps the rest.
+		{"insert large then patch at offset 1", [][]lvStep{{{insert: true, id: 30, clob: &big30}, {id: 30, sql: patch, clob: new("XX" + big30[2:])}}}},
+		{"insert small then patch at offset 1", [][]lvStep{{{insert: true, id: 31, clob: &small31}, {id: 31, sql: patch, clob: new("XX" + small31[2:])}}}},
+		{"committed row update large then patch at offset 1", [][]lvStep{
+			{{insert: true, id: 32, clob: lvClob("p32a", 9000)}},
+			{{insert: false, id: 32, clob: &big32}, {id: 32, sql: patch, clob: new("XX" + big32[2:])}},
+		}},
+		// A write at a later offset or past the end keeps the earlier value.
+		{"insert large then patch at offset 11", [][]lvStep{{{insert: true, id: 33, clob: &big33}, {id: 33, sql: lvPatch(`DBMS_LOB.WRITE(l, 2, 11, 'XX');`), clob: new(big33[:10] + "XX" + big33[12:])}}}},
+		{"insert large then writeappend", [][]lvStep{{{insert: true, id: 34, clob: lvClob("p34", 20000)}, {id: 34, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p34", 20000) + "ZZZZZ")}}}},
+		// A later inline, NULL or empty value, or a trim, replaces an earlier
+		// out-of-row value.
+		{"insert large then update small", [][]lvStep{{{insert: true, id: 35, clob: &big35}, {insert: false, id: 35, clob: lvClob("p35b", 300)}}}},
+		{"committed row update large then small", [][]lvStep{
+			{{insert: true, id: 36, clob: lvClob("p36a", 9000)}},
+			{{insert: false, id: 36, clob: &big36}, {insert: false, id: 36, clob: lvClob("p36b", 300)}},
+		}},
+		{"committed row update large then null", [][]lvStep{
+			{{insert: true, id: 37, clob: lvClob("p37a", 9000)}},
+			{{insert: false, id: 37, clob: &big37}, {insert: false, id: 37, clob: nil}},
+		}},
+		// A shorter large value over a large one. Oracle writes the chunks in no
+		// fixed order, so the first is often not the one at offset 1.
+		{"insert large then update half as long", [][]lvStep{{{insert: true, id: 43, clob: lvClob("p43a", 12000)}, {insert: false, id: 43, clob: lvClob("p43b", 6000)}}}},
+		// EMPTY_CLOB() leaves a CLOB of length 0, so the expected value is ""
+		// and not NULL.
+		{"control insert empty_clob", [][]lvStep{{{id: 38, sql: `INSERT INTO $T (id, tag, clobcol) VALUES (:1, 't', EMPTY_CLOB())`, clob: new("")}}}},
+		{"insert large then update empty_clob", [][]lvStep{{{insert: true, id: 39, clob: lvClob("p39", 20000)}, {id: 39, sql: `UPDATE $T SET clobcol = EMPTY_CLOB() WHERE id = :1`, clob: new("")}}}},
+		{"insert large then trim", [][]lvStep{{{insert: true, id: 40, clob: lvClob("p40", 20000)}, {id: 40, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p40", 20000))[:100])}}}},
+		// Large to NULL, and large to small to large.
+		{"insert large then update null", [][]lvStep{{{insert: true, id: 41, clob: lvClob("p41", 20000)}, {insert: false, id: 41, clob: nil}}}},
+		{"insert large then small then large", [][]lvStep{{
+			{insert: true, id: 42, clob: lvClob("p42a", 20000)},
+			{insert: false, id: 42, clob: lvClob("p42b", 300)},
+			{insert: false, id: 42, clob: lvClob("p42c", 9000)},
+		}}},
+
+		// The CLOB is written out of row, then set inline or to NULL, and another
+		// column of the row is updated. The update of the other column must not
+		// bring the large value back.
+		{"committed row update large then small then tag", [][]lvStep{
+			{{insert: true, id: 50, clob: lvClob("p50a", 9000)}},
+			{{insert: false, id: 50, clob: lvClob("p50b", 20000)}, {insert: false, id: 50, clob: lvClob("p50c", 300)}, {insert: false, id: 50, tagOnly: true}},
+		}},
+		{"committed row update large then tag then small", [][]lvStep{
+			{{insert: true, id: 51, clob: lvClob("p51a", 9000)}},
+			{{insert: false, id: 51, clob: lvClob("p51b", 20000)}, {insert: false, id: 51, tagOnly: true}, {insert: false, id: 51, clob: lvClob("p51c", 300)}},
+		}},
+		{"insert large then small then tag", [][]lvStep{{
+			{insert: true, id: 52, clob: lvClob("p52a", 20000)}, {insert: false, id: 52, clob: lvClob("p52b", 300)}, {insert: false, id: 52, tagOnly: true},
+		}}},
+		{"committed row update large then null then tag", [][]lvStep{
+			{{insert: true, id: 53, clob: lvClob("p53a", 9000)}},
+			{{insert: false, id: 53, clob: lvClob("p53b", 20000)}, {insert: false, id: 53, clob: nil}, {insert: false, id: 53, tagOnly: true}},
+		}},
+	}
+}
+
+type lvEvent struct {
+	op      string
+	clob    *string
+	hasClob bool // the message carried a CLOBCOL key (UPDATEs of other columns do not)
+}
+
+// lvVariant is a CLOB storage variant of the test table.
+type lvVariant struct {
+	name string
+	// table is the name of the test table, unique per variant on the shared database.
+	table string
+	// ddl is appended to the CREATE TABLE statement.
+	ddl string
+}
+
+// runLOBValuesScenarios runs the LOB scenarios with lob_enabled: true and the
+// redo_volume window strategy, for both storage variants. The LOB in the last
+// message delivered for each id must equal what the database holds. Each
+// variant has its own table and checkpoint table, so it can share the database
+// of the other LOB tests.
+//
+// The test covers how the LogMiner reader reassembles LOB values from redo and
+// matches them to their rows. The scenarios describe what the application
+// writes, not how the changes are captured.
+func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB) {
+	variants := []lvVariant{
+		{"securefile", "LOBVALUES_SECUREFILE", ""},
+		{"basicfile out of row", "LOBVALUES_BASICFILE", " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)"},
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			runLOBValuesVariant(t, connStr, db, v)
+		})
+	}
+	// The same storage variants for a BLOB column.
+	for _, v := range variants {
+		bv := lvVariant{name: "blob " + v.name, table: strings.Replace(v.table, "LOBVALUES_", "LOBVALUES_BLOB_", 1), ddl: strings.Replace(v.ddl, "LOB(clobcol)", "LOB(blobcol)", 1)}
+		if bv.ddl == "" {
+			bv.ddl = " LOB(blobcol) STORE AS SECUREFILE"
+		}
+		t.Run(bv.name, func(t *testing.T) {
+			runBLOBValuesVariant(t, connStr, db, bv)
+		})
+	}
+}
+
+// lvBlobStep is one statement of a BLOB scenario transaction. A step with sql
+// runs that statement or block, with $T replaced by the table name and :1 bound
+// to id. The expected value of the BLOB afterwards (nil = NULL) is blob.
+type lvBlobStep struct {
+	insert bool
+	id     int64
+	blob   []byte
+	sql    string
+}
+
+type lvBlobScenario struct {
+	name string
+	txn  []lvBlobStep
+}
+
+func lvBlobScenarios() []lvBlobScenario {
+	var (
+		big1 = lvBlob(1, 20000)
+		big3 = lvBlob(3, 20000)
+		big4 = lvBlob(4, 20000)
+		big5 = lvBlob(5, 20000)
+		big6 = lvBlob(6, 20000)
+		big7 = lvBlob(7, 20000)
+		loc  = `DECLARE l BLOB; BEGIN SELECT blobcol INTO l FROM $T WHERE id = :1 FOR UPDATE; `
+	)
+	return []lvBlobScenario{
+		{"insert large then update shorter", []lvBlobStep{{insert: true, id: 1, blob: big1}, {id: 1, blob: lvBlob(2, 5000)}}},
+		{"insert large then trim", []lvBlobStep{{insert: true, id: 3, blob: big3}, {id: 3, sql: loc + `DBMS_LOB.TRIM(l, 100); END;`, blob: big3[:100]}}},
+		{"insert large then patch at offset 1", []lvBlobStep{{insert: true, id: 4, blob: big4}, {id: 4, sql: loc + `DBMS_LOB.WRITE(l, 2, 1, HEXTORAW('FFFE')); END;`, blob: append([]byte{0xff, 0xfe}, big4[2:]...)}}},
+		{"insert large then writeappend", []lvBlobStep{{insert: true, id: 5, blob: big5}, {id: 5, sql: loc + `DBMS_LOB.WRITEAPPEND(l, 3, HEXTORAW('0A0B0C')); END;`, blob: append(bytes.Clone(big5), 0x0a, 0x0b, 0x0c)}}},
+		{"insert large then update empty_blob", []lvBlobStep{{insert: true, id: 6, blob: big6}, {id: 6, sql: `UPDATE $T SET blobcol = EMPTY_BLOB() WHERE id = :1`, blob: []byte{}}}},
+		{"insert large then update null", []lvBlobStep{{insert: true, id: 7, blob: big7}, {id: 7, blob: nil}}},
+	}
+}
+
+// runBLOBValuesVariant runs the BLOB scenarios, each in its own transaction,
+// and checks that the BLOB in the last message delivered for each id equals
+// what the database holds.
+func runBLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, v lvVariant) {
+	ctx := t.Context()
+	full := db.Schema + "." + v.table
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
+		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), blobcol BLOB)"+v.ddl))
+
+	type delivery struct {
+		blob []byte // nil = NULL
+	}
+	var (
+		mu     sync.Mutex
+		events = map[int64][]delivery{}
+	)
+	consume := func(_ context.Context, mb service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range mb {
+			b, err := msg.AsBytes()
+			if !assert.NoError(t, err) {
+				continue
+			}
+			var row map[string]any
+			if !assert.NoError(t, json.Unmarshal(b, &row)) {
+				continue
+			}
+			var id int64 = -1
+			var d delivery
+			for k, val := range row {
+				switch strings.ToUpper(k) {
+				case "ID":
+					switch n := val.(type) {
+					case float64:
+						id = int64(n)
+					case string:
+						id, _ = strconv.ParseInt(n, 10, 64)
+					}
+				case "BLOBCOL":
+					if str, ok := val.(string); ok {
+						raw, err := base64.StdEncoding.DecodeString(str)
+						assert.NoError(t, err)
+						d.blob = append([]byte{}, raw...)
+					}
+				}
+			}
+			events[id] = append(events[id], d)
+		}
+		return nil
+	}
+
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + v.table + `
+  snapshot_mode: none
+  logminer:
+    lob_enabled: true
+    window_strategy: redo_volume
+    min_scn_window_size: 0
+    backoff_interval: 200ms
+    mining_interval: 200ms
+  include: ["` + full + `"]
+  batching:
+    count: 10
+    period: 200ms`
+	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
+	t.Cleanup(func() { _ = stream.StopWithin(10 * time.Second) })
+
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	want := map[int64][]byte{}
+	for _, sc := range lvBlobScenarios() {
+		tx, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		for _, st := range sc.txn {
+			switch {
+			case st.sql != "":
+				_, err = tx.ExecContext(ctx, strings.ReplaceAll(st.sql, "$T", full), st.id)
+			case st.insert:
+				_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, blobcol) VALUES (:1, :2, :3)", st.id, "t", st.blob)
+			default:
+				_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET blobcol = :1 WHERE id = :2", st.blob, st.id)
+			}
+			require.NoError(t, err)
+			want[st.id] = st.blob
+		}
+		require.NoError(t, tx.Commit())
+	}
+
+	// Check the expected values against the database.
+	for id, w := range want {
+		var held []byte
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT blobcol FROM "+full+" WHERE id = :1", id).Scan(&held), "id %d", id)
+		if w == nil {
+			assert.Nilf(t, held, "id %d: the database holds a BLOB where the test expects NULL", id)
+		} else {
+			assert.Truef(t, bytes.Equal(w, held), "id %d: the database holds %d bytes, the test expects %d", id, len(held), len(w))
+		}
+	}
+
+	last := func(id int64) ([]byte, bool) {
+		if evs := events[id]; len(evs) > 0 {
+			return evs[len(evs)-1].blob, true
+		}
+		return nil, false
+	}
+	same := func(w, g []byte) bool { return (w == nil) == (g == nil) && bytes.Equal(w, g) }
+	converged := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for id, w := range want {
+			if g, seen := last(id); !seen || !same(w, g) {
+				return false
+			}
+		}
+		return true
+	}
+	if assert.Eventually(t, converged, 90*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
+		time.Sleep(3 * time.Second)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, sc := range lvBlobScenarios() {
+		t.Run(sc.name, func(t *testing.T) {
+			id := sc.txn[0].id
+			require.NotEmpty(t, events[id], "id %d never delivered", id)
+			g, _ := last(id)
+			w := want[id]
+			if !same(w, g) {
+				assert.Failf(t, "wrong BLOB value", "id %d (%d events): want nil=%v len=%d, got nil=%v len=%d", id, len(events[id]), w == nil, len(w), g == nil, len(g))
+			}
+		})
+	}
+}
+
+func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, v lvVariant) {
+	ctx := t.Context()
+	full := db.Schema + "." + v.table
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
+		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB)"+v.ddl))
+
+	var (
+		mu     sync.Mutex
+		events = map[int64][]lvEvent{}
+	)
+	consume := func(_ context.Context, mb service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range mb {
+			b, err := msg.AsBytes()
+			if !assert.NoError(t, err) {
+				continue
+			}
+			var row map[string]any
+			if !assert.NoError(t, json.Unmarshal(b, &row)) {
+				continue
+			}
+			var id int64 = -1
+			var clob *string
+			var hasClob bool
+			var tag string
+			for k, val := range row {
+				switch strings.ToUpper(k) {
+				case "TAG":
+					tag, _ = val.(string)
+				case "ID":
+					switch n := val.(type) {
+					case float64:
+						id = int64(n)
+					case string:
+						id, _ = strconv.ParseInt(n, 10, 64)
+					}
+				case "CLOBCOL":
+					hasClob = true
+					if s, ok := val.(string); ok {
+						clob = &s
+					}
+				}
+			}
+			op, _ := msg.MetaGet("operation")
+			// The tag-only UPDATE (TAG "t2") does not touch the CLOB. Its
+			// CLOBCOL:null is the batcher's padding of absent columns.
+			if op == "update" && tag == "t2" && clob == nil {
+				hasClob = false
+			}
+			events[id] = append(events[id], lvEvent{op, clob, hasClob})
+		}
+		return nil
+	}
+
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + v.table + `
+  snapshot_mode: none
+  logminer:
+    lob_enabled: true
+    window_strategy: redo_volume
+    min_scn_window_size: 0
+    backoff_interval: 200ms
+    mining_interval: 200ms
+  include: ["` + full + `"]
+  batching:
+    count: 10
+    period: 200ms`
+	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
+	t.Cleanup(func() { _ = stream.StopWithin(10 * time.Second) })
+
+	// One connection, strictly sequential transactions.
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	want := map[int64]*string{}
+	for _, sc := range lvScenarios() {
+		for _, txn := range sc.txns {
+			tx, err := conn.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			for _, st := range txn {
+				var arg any
+				if st.clob != nil {
+					arg = *st.clob
+				}
+				switch {
+				case st.sql != "":
+					_, err = tx.ExecContext(ctx, strings.ReplaceAll(st.sql, "$T", full), st.id)
+				case st.tagOnly:
+					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET tag = :1 WHERE id = :2", "t2", st.id)
+				case st.insert:
+					_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, :2, :3)", st.id, "t", arg)
+				default:
+					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET clobcol = :1 WHERE id = :2", arg, st.id)
+				}
+				require.NoError(t, err)
+				if !st.tagOnly {
+					want[st.id] = st.clob
+				}
+			}
+			require.NoError(t, tx.Commit())
+		}
+	}
+
+	// Check the expected values against the database, so that a wrong
+	// expectation fails here and not as a wrong delivery.
+	for id, w := range want {
+		var length sql.NullInt64
+		var val sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT DBMS_LOB.GETLENGTH(clobcol), clobcol FROM "+full+" WHERE id = :1", id).Scan(&length, &val), "id %d", id)
+		var held *string
+		if length.Valid {
+			held = &val.String
+		}
+		assert.Emptyf(t, lvDiff(w, held), "id %d: the database holds a different CLOB than the test expects", id)
+	}
+
+	// Wait until the last CLOB event of every id has the expected value. On a
+	// timeout the per-scenario assertions below report what differs.
+	lastClob := func(id int64) (got *string, seen bool) {
+		for _, e := range events[id] {
+			if e.hasClob {
+				got, seen = e.clob, true
+			}
+		}
+		return got, seen
+	}
+	converged := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for id, w := range want {
+			if got, seen := lastClob(id); !seen || lvDiff(w, got) != "" {
+				return false
+			}
+		}
+		return true
+	}
+	if assert.Eventually(t, converged, 90*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
+		// Let a stray later event, which would make the last value wrong, arrive.
+		time.Sleep(3 * time.Second)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, sc := range lvScenarios() {
+		t.Run(sc.name, func(t *testing.T) {
+			for _, txn := range sc.txns {
+				for _, st := range txn {
+					evs := events[st.id]
+					require.NotEmpty(t, evs, "id %d never delivered", st.id)
+					got, _ := lastClob(st.id)
+					if d := lvDiff(want[st.id], got); d != "" {
+						assert.Failf(t, "wrong LOB value", "id %d (%d events): %s", st.id, len(evs), d)
+					}
+				}
+			}
+		})
+	}
+}
+
+// lvDiff describes how got differs from want, or returns "" when they are
+// equal. It reports lengths and the first differing index, not the values.
+func lvDiff(want, got *string) string {
+	switch {
+	case want == nil && got == nil:
+		return ""
+	case want == nil:
+		return fmt.Sprintf("want NULL, got len=%d head=%.20q", len(*got), *got)
+	case got == nil:
+		return fmt.Sprintf("want len=%d head=%.20q, got NULL", len(*want), *want)
+	case *want == *got:
+		return ""
+	}
+	w, g := *want, *got
+	i := 0
+	for i < len(w) && i < len(g) && w[i] == g[i] {
+		i++
+	}
+	tail := func(s string) string { return s[max(0, len(s)-20):] }
+	head := func(s string, from int) string { return s[min(from, len(s)):min(from+20, len(s))] }
+	return fmt.Sprintf("want len=%d, got len=%d, first difference at index %d: want [%q] got [%q]; want head=%.20q tail=%q; got head=%.20q tail=%q",
+		len(w), len(g), i, head(w, i), head(g, i), w, tail(w), g, tail(g))
+}

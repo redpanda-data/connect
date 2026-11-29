@@ -2937,6 +2937,10 @@ oracledb_cdc:
 			})
 		}
 	})
+
+	t.Run("LOB values", func(t *testing.T) {
+		runLOBValuesScenarios(t, connStr, db)
+	})
 }
 
 // TestIntegrationOracleDBCDCLOBUpdateSurvivesRestart verifies that a LOB update

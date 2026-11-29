@@ -10,6 +10,7 @@ package sqlredo
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -48,8 +50,9 @@ type LobFragment struct {
 	Data   []byte
 }
 
-// LobAccumulator collects LOB_WRITE fragments for a single LOB column value
-// and assembles them into the complete value on commit.
+// LobAccumulator collects the writes to one LOB column value in redo order
+// and assembles them on commit. A later fragment overwrites an earlier one at
+// the same offsets, and a LOB_TRIM cuts the value held so far (see TrimTo).
 type LobAccumulator struct {
 	Schema    string
 	Table     string
@@ -57,11 +60,154 @@ type LobAccumulator struct {
 	IsBinary  bool
 	PKValues  map[string]any
 	Fragments []LobFragment
+
+	// emptied is set by a trim to zero: the value is empty, not unknown.
+	emptied bool
+	// lastWriteRSID and lastWriteSSN are the redo position of the latest
+	// LOB_WRITE or LOB_TRIM.
+	lastWriteRSID string
+	lastWriteSSN  int64
 }
 
 // AddFragment appends a fragment.
 func (a *LobAccumulator) AddFragment(offset int64, data []byte) {
 	a.Fragments = append(a.Fragments, LobFragment{Offset: offset, Data: data})
+}
+
+// TrimTo applies a LOB_TRIM to length n: fragments that start beyond n are
+// dropped and a fragment that straddles n is cut. n is in fragment offset
+// units: bytes for a BLOB, characters for a CLOB or NCLOB, where a character
+// outside the Basic Multilingual Plane counts as two.
+//
+// A trim to zero makes the value empty. TrimTo reports false when n > 0 and no
+// fragment is held at or before n, because the value Oracle trims is not held.
+func (a *LobAccumulator) TrimTo(n int64) bool {
+	switch {
+	case n < 0:
+		return false
+	case n == 0:
+		a.Fragments, a.emptied = nil, true
+		return true
+	case len(a.Fragments) == 0:
+		return false
+	}
+	kept := a.Fragments[:0]
+	for _, f := range a.Fragments {
+		if !f.usableOffset() || f.Offset > n {
+			continue
+		}
+		f.Data = a.prefixUnits(f.Data, n-(f.Offset-1))
+		kept = append(kept, f)
+	}
+	clear(a.Fragments[len(kept):])
+	a.Fragments = kept
+	return len(kept) > 0
+}
+
+// prefixUnits returns the longest prefix of data that is at most units long,
+// without splitting a character.
+func (a *LobAccumulator) prefixUnits(data []byte, units int64) []byte {
+	if a.IsBinary {
+		return data[:min(int64(len(data)), units)]
+	}
+	var used int64
+	for i := 0; i < len(data); {
+		r, size := utf8.DecodeRune(data[i:])
+		width := int64(1)
+		if r >= supplementaryPlane {
+			width = 2
+		}
+		if used+width > units {
+			return data[:i]
+		}
+		used += width
+		i += size
+	}
+	return data
+}
+
+// supplementaryPlane is the first code point that UTF-16 encodes as a pair.
+const supplementaryPlane = 0x10000
+
+// SetLastWrite records the redo position of the latest write or trim.
+func (a *LobAccumulator) SetLastWrite(rsid string, ssn int64) {
+	a.lastWriteRSID, a.lastWriteSSN = strings.TrimSpace(rsid), ssn
+}
+
+// hasValue reports whether there is a value to deliver, including an empty
+// one after a trim to zero.
+func (a *LobAccumulator) hasValue() bool {
+	return len(a.Fragments) > 0 || a.emptied
+}
+
+// supersedes reports whether the accumulator's value replaces the one the
+// inline UPDATE ev sets for the same column: the last write in redo order
+// wins.
+func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
+	return a.hasValue() && a.writtenAtOrAfter(ev)
+}
+
+// DropSupersededInlineLOBs returns the data of the inline LOB-only UPDATE ev
+// without the columns that an out-of-row write to the same row supersedes. The
+// accumulator is looked up by key, then by a scan in case the UPDATE and the
+// locator format the PK differently.
+func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
+	if state == nil || len(state.Accumulators) == 0 {
+		return ev.Data
+	}
+	var (
+		kept     map[string]any
+		pkString string
+	)
+	if len(ev.OldValues) > 0 {
+		pkString = FormatPKString(ev.OldValues)
+	}
+	for col := range ev.Data {
+		var acc *LobAccumulator
+		// An empty key matches nothing, as in pkMatches.
+		if pkString != "" {
+			acc = state.Accumulators[LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString}]
+		}
+		if acc == nil {
+			acc = state.scanForInlineLOB(ev, col)
+		}
+		if acc == nil || !acc.supersedes(ev) {
+			continue
+		}
+		if kept == nil {
+			kept = maps.Clone(ev.Data)
+		}
+		delete(kept, col)
+	}
+	if kept == nil {
+		return ev.Data
+	}
+	return kept
+}
+
+// scanForInlineLOB returns the accumulator for column col of the row ev
+// updates, matched by PK values, or nil.
+func (s *TxnLOBState) scanForInlineLOB(ev *DMLEvent, col string) *LobAccumulator {
+	for _, acc := range s.Accumulators {
+		if acc.Column == col && acc.Schema == ev.Schema && acc.Table == ev.Table && acc.hasValue() && pkMatches(ev.OldValues, acc.PKValues) {
+			return acc
+		}
+	}
+	return nil
+}
+
+// writtenAtOrAfter reports whether the last write or trim came at or after ev
+// in redo order. RS_ID is fixed-width hex, so it compares as a string, and SSN
+// breaks ties. An unknown position on either side counts as true.
+func (a *LobAccumulator) writtenAtOrAfter(ev *DMLEvent) bool {
+	evRSID := strings.TrimSpace(ev.RSID)
+	if a.lastWriteRSID == "" || evRSID == "" {
+		return true
+	}
+	if c := strings.Compare(a.lastWriteRSID, evRSID); c != 0 {
+		return c > 0
+	}
+	return a.lastWriteSSN >= ev.SSN
 }
 
 // usableOffset reports whether the fragment's 1-based offset can be positioned
@@ -83,10 +229,18 @@ func (f LobFragment) usableOffset() bool {
 //   - CLOB → string (plain string, gaps space-filled)
 //   - NCLOB → string (plain string from LOB_WRITE string literal, gaps space-filled)
 //
-// Returns nil when no fragments have been added.
+// Returns nil when there are no fragments, or an empty value after a trim to
+// zero.
 func (a *LobAccumulator) Assemble() any {
 	if len(a.Fragments) == 0 {
-		return nil
+		switch {
+		case !a.emptied:
+			return nil
+		case a.IsBinary:
+			return []byte{}
+		default:
+			return ""
+		}
 	}
 
 	var totalLen int64
@@ -168,7 +322,17 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 
 	var unmerged []*LobAccumulator
 
-	for _, acc := range state.Accumulators {
+	// Sort the keys so the result does not depend on map iteration order.
+	keys := slices.SortedFunc(maps.Keys(state.Accumulators), func(a, b LobKey) int {
+		return cmp.Or(
+			strings.Compare(a.Schema, b.Schema),
+			strings.Compare(a.Table, b.Table),
+			strings.Compare(a.Column, b.Column),
+			strings.Compare(a.PKString, b.PKString),
+		)
+	})
+	for _, key := range keys {
+		acc := state.Accumulators[key]
 		assembled := acc.Assemble()
 		if assembled == nil {
 			logDebugf("LOB merge: skipping %s.%s.%s — no fragments accumulated", acc.Schema, acc.Table, acc.Column)
@@ -205,7 +369,14 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 		// DELETEs are skipped, so an earlier INSERT or UPDATE of the row can match.
 		// An UPDATE also matches on its post-image: the locator's WHERE reflects
 		// the row after earlier updates in the txn, not its pre-update OldValues.
-		var deleted bool
+		//
+		// An inline UPDATE of this column after the last LOB write holds the
+		// final value, so the assembled one is dropped. Otherwise it goes to the
+		// latest matching event.
+		var (
+			deleted bool
+			target  *DMLEvent
+		)
 		for _, ev := range slices.Backward(events) {
 			if ev.Schema != acc.Schema || ev.Table != acc.Table {
 				continue
@@ -219,10 +390,21 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 				deleted = true
 				continue
 			}
-			ev.Data[acc.Column] = assembled
+			if _, inline := ev.Data[acc.Column]; inline && ev.Operation == OpUpdate && !acc.supersedes(ev) {
+				// The inline value was set last, so it is final.
+				merged = true
+				target = nil
+				logDebugf("LOB merge: keeping inline %s.%s.%s (pks=%v), set after the last LOB write", acc.Schema, acc.Table, acc.Column, acc.PKValues)
+				break
+			}
+			if target == nil {
+				target = ev
+			}
+		}
+		if target != nil {
+			target.Data[acc.Column] = assembled
 			merged = true
 			logDebugf("LOB merge: set %s.%s.%s (pks=%v, fragments=%d)", acc.Schema, acc.Table, acc.Column, acc.PKValues, len(acc.Fragments))
-			break
 		}
 
 		if merged {
@@ -241,21 +423,23 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 		// for this table; if multiple exist, rows cannot be distinguished and the
 		// accumulator is left unmerged so the caller synthesizes a separate UPDATE.
 		// DELETEs count toward the ambiguity check but are never written to.
+		//
+		// An accumulator with PK values that matched nothing belongs to a row with
+		// no DML event in this transaction, such as a committed row whose CLOB is
+		// rewritten. It is left unmerged, not merged into another row's event.
 		var candidates []*DMLEvent
-		for i := range events {
-			ev := events[i]
-			if ev.Schema == acc.Schema && ev.Table == acc.Table {
-				candidates = append(candidates, ev)
+		if len(acc.PKValues) == 0 {
+			for _, ev := range events {
+				if ev.Schema == acc.Schema && ev.Table == acc.Table {
+					candidates = append(candidates, ev)
+				}
 			}
 		}
 		switch len(candidates) {
 		case 1:
 			if candidates[0].Operation == OpDelete {
-				if len(acc.PKValues) == 0 {
-					logDebugf("LOB merge: dropping %s.%s.%s — row deleted later in transaction (schema/table fallback)", acc.Schema, acc.Table, acc.Column)
-					continue
-				}
-				break // Pass 2 showed this DELETE is a different row.
+				logDebugf("LOB merge: dropping %s.%s.%s — row deleted later in transaction (schema/table fallback)", acc.Schema, acc.Table, acc.Column)
+				continue
 			}
 			candidates[0].Data[acc.Column] = assembled
 			merged = true
@@ -285,7 +469,21 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 // instead emitting a separate UPDATE whose SET clause carries the actual LOB data. The
 // caller must check the return value: a false result means the LOB-only UPDATE is still
 // the only place this row's LOB data lives, and must not be suppressed as "already merged".
+//
+// EMPTY_CLOB()/EMPTY_BLOB() placeholders are skipped: Oracle emits one in a LOB-init
+// UPDATE before it writes the real data out of row.
 func MergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger) bool {
+	return mergeInlineLOBValues(lobData, schema, table, pkValues, events, log, false)
+}
+
+// MergeFinalInlineLOBValues is MergeInlineLOBValues that also applies empty
+// placeholders. Filter lobData with DropSupersededInlineLOBs first, so that
+// any placeholder left is the final value.
+func MergeFinalInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger) bool {
+	return mergeInlineLOBValues(lobData, schema, table, pkValues, events, log, true)
+}
+
+func mergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger, applyEmpty bool) bool {
 	merged := false
 	for _, ev := range events {
 		if ev.Operation != OpInsert {
@@ -298,11 +496,7 @@ func MergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues
 			continue
 		}
 		for col, val := range lobData {
-			// Skip EMPTY_CLOB()/EMPTY_BLOB() placeholders. Oracle emits these in
-			// a LOB-init UPDATE before writing the real data via SELECT_LOB_LOCATOR
-			// + LOB_WRITE. The real value is already merged by MergeLOBsIntoDMLEvents;
-			// overwriting it here would clobber the assembled LOB_WRITE data.
-			if b, ok := val.([]byte); ok && len(b) == 0 {
+			if b, isBytes := val.([]byte); isBytes && len(b) == 0 && !applyEmpty {
 				continue
 			}
 			ev.Data[col] = val
