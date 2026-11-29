@@ -31,7 +31,9 @@ func TestPerRowCheckpointAtCommit(t *testing.T) {
 		// others are the start SCNs of transactions still open at the commit.
 		others []uint64
 		rows   int
-		want   []replication.SCN
+		// noStart omits the OpStart, so the first DML (SCN 101) is the start.
+		noStart bool
+		want    []replication.SCN
 	}{
 		{
 			name: "single row transaction",
@@ -61,27 +63,53 @@ func TestPerRowCheckpointAtCommit(t *testing.T) {
 			rows:   2,
 			want:   []replication.SCN{99, 199},
 		},
+		{
+			name:    "no start, first DML is the transaction start",
+			rows:    3,
+			noStart: true,
+			want:    []replication.SCN{100, 100, 499},
+		},
+		{
+			name:    "no start, other transaction started before the first DML",
+			others:  []uint64{50},
+			rows:    3,
+			noStart: true,
+			want:    []replication.SCN{49, 49, 49},
+		},
+		{
+			name:    "no start, other transaction started after the first DML",
+			others:  []uint64{200},
+			rows:    3,
+			noStart: true,
+			want:    []replication.SCN{100, 100, 199},
+		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			lm := ckptMiner()
-			pub := lm.publisher.(*publisherStub)
-			ctx := t.Context()
+	for _, cc := range ckptCaches() {
+		t.Run(cc.name, func(t *testing.T) {
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					lm := ckptMinerWith(cc.new(t))
+					pub := lm.publisher.(*publisherStub)
+					ctx := t.Context()
 
-			for i, start := range test.others {
-				id := sqlredo.TransactionID(fmt.Sprintf("other%d", i))
-				require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(start, sqlredo.OpStart, id)))
-				require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(start+1, id, "o")))
-			}
-			require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(100, sqlredo.OpStart, "A")))
-			for i := range test.rows {
-				require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(uint64(101+i), "A", fmt.Sprintf("a%d", i))))
-			}
-			require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
+					for i, start := range test.others {
+						id := sqlredo.TransactionID(fmt.Sprintf("other%d", i))
+						require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(start, sqlredo.OpStart, id)))
+						require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(start+1, id, "o")))
+					}
+					if !test.noStart {
+						require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(100, sqlredo.OpStart, "A")))
+					}
+					for i := range test.rows {
+						require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(uint64(101+i), "A", fmt.Sprintf("a%d", i))))
+					}
+					require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
 
-			require.Equal(t, test.want, ckptsOf(pub))
-			for _, m := range pub.messages {
-				assert.Equal(t, replication.SCN(500), m.SCN, "scn metadata stays the commit SCN")
+					require.Equal(t, test.want, ckptsOf(pub))
+					for _, m := range pub.messages {
+						assert.Equal(t, replication.SCN(500), m.SCN, "scn metadata stays the commit SCN")
+					}
+				})
 			}
 		})
 	}
@@ -95,6 +123,40 @@ func TestPerRowCheckpointWithLOBRows(t *testing.T) {
 		lm.cfg.LOBEnabled = true
 		lm.lobColTypes = map[string]string{"TESTDB.T.DESC": "CLOB", "TESTDB.T.DOC": "CLOB"}
 		return lm, lm.publisher.(*publisherStub)
+	}
+
+	// No OpStart, so the first LOB event (SCN 110) is the start.
+	for _, cc := range ckptCaches() {
+		t.Run("no start, first event is a LOB event/"+cc.name, func(t *testing.T) {
+			lm := ckptMinerWith(cc.new(t))
+			lm.cfg.LOBEnabled = true
+			lm.lobColTypes = map[string]string{"TESTDB.T.DOC": "CLOB"}
+			pub := lm.publisher.(*publisherStub)
+			ctx := t.Context()
+
+			require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{
+				SCN:           110,
+				Operation:     sqlredo.OpSelectLobLocator,
+				TransactionID: "A",
+				SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+				TableName:     sql.NullString{String: "T", Valid: true},
+				SQLRedo:       sql.NullString{String: `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`, Valid: true},
+			}))
+			require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{
+				SCN:           111,
+				Operation:     sqlredo.OpLobWrite,
+				TransactionID: "A",
+				SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+				TableName:     sql.NullString{String: "T", Valid: true},
+				SQLRedo:       sql.NullString{String: " buf_c := 'hello';\n  dbms_lob.write(loc_c, 5, 1, buf_c);", Valid: true},
+			}))
+			require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(120, "A", "1")))
+			require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(121, "A", "2")))
+			require.NoError(t, lm.processRedoEvent(ctx, ckptCtl(500, sqlredo.OpCommit, "A")))
+
+			require.Len(t, pub.messages, 3, "two INSERTs plus the synthesized LOB UPDATE")
+			assert.Equal(t, []replication.SCN{109, 109, 499}, ckptsOf(pub))
+		})
 	}
 
 	t.Run("trailing suppressed LOB-only update", func(t *testing.T) {
@@ -164,28 +226,35 @@ func TestPerRowCheckpointRestartAtEveryBatchBoundary(t *testing.T) {
 		ckptInsert(103, "A", "a3"),
 		ckptCtl(500, sqlredo.OpCommit, "A"),
 	}
-	run1 := ckptMiner()
-	for _, ev := range events {
-		require.NoError(t, run1.processRedoEvent(t.Context(), ev))
-	}
-	all := run1.publisher.(*publisherStub).messages
-	require.Len(t, all, 3)
-
-	for acked := 0; acked <= len(all); acked++ {
-		t.Run(fmt.Sprintf("acked_prefix_%d", acked), func(t *testing.T) {
-			checkpoint := uint64(0)
-			if acked > 0 {
-				checkpoint = uint64(all[acked-1].CheckpointSCN)
-			}
-			lm2 := ckptMiner()
+	for _, cc := range ckptCaches() {
+		t.Run(cc.name, func(t *testing.T) {
+			run1 := ckptMinerWith(cc.new(t))
 			for _, ev := range events {
-				if ev.SCN > checkpoint {
-					require.NoError(t, lm2.processRedoEvent(t.Context(), ev))
-				}
+				require.NoError(t, run1.processRedoEvent(t.Context(), ev))
 			}
-			got := append(ckptIDsOf(all[:acked]), ckptIDsOf(lm2.publisher.(*publisherStub).messages)...)
-			for _, id := range []string{"a1", "a2", "a3"} {
-				require.Contains(t, got, id, "row %s lost after acking %d rows (durable checkpoint %d)", id, acked, checkpoint)
+			all := run1.publisher.(*publisherStub).messages
+			require.Len(t, all, 3)
+			// Earlier rows use the cached transaction SCN.
+			require.Equal(t, []replication.SCN{99, 99, 499}, ckptsOf(run1.publisher.(*publisherStub)))
+
+			for acked := 0; acked <= len(all); acked++ {
+				t.Run(fmt.Sprintf("acked_prefix_%d", acked), func(t *testing.T) {
+					checkpoint := uint64(0)
+					if acked > 0 {
+						checkpoint = uint64(all[acked-1].CheckpointSCN)
+					}
+					// A restart begins with an empty cache.
+					lm2 := ckptMinerWith(cc.new(t))
+					for _, ev := range events {
+						if ev.SCN > checkpoint {
+							require.NoError(t, lm2.processRedoEvent(t.Context(), ev))
+						}
+					}
+					got := append(ckptIDsOf(all[:acked]), ckptIDsOf(lm2.publisher.(*publisherStub).messages)...)
+					for _, id := range []string{"a1", "a2", "a3"} {
+						require.Contains(t, got, id, "row %s lost after acking %d rows (durable checkpoint %d)", id, acked, checkpoint)
+					}
+				})
 			}
 		})
 	}
@@ -273,8 +342,36 @@ func ckptCtl(scn uint64, op sqlredo.Operation, txn sqlredo.TransactionID) *sqlre
 }
 
 func ckptMiner() *LogMiner {
-	cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+	return ckptMinerWith(newCkptInMemoryCache(nil))
+}
+
+func ckptMinerWith(cache TransactionCache) *LogMiner {
 	return newLogMiner(&publisherStub{}, cache)
+}
+
+func newCkptInMemoryCache(*testing.T) TransactionCache {
+	return NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+}
+
+func newCkptConnectCache(t *testing.T) TransactionCache {
+	t.Helper()
+	res := service.MockResources(service.MockResourcesOptAddCache("txn_cache"))
+	cfg := TransactionCacheConfig{CacheName: "txn_cache", CacheKey: "oracledb_cdc", MaxEvents: 0}
+	return NewConnectCacheResource(res, cfg, res.Metrics(), service.NewLoggerFromSlog(slog.Default()))
+}
+
+// ckptCaches returns a constructor of an empty cache per implementation.
+func ckptCaches() []struct {
+	name string
+	new  func(*testing.T) TransactionCache
+} {
+	return []struct {
+		name string
+		new  func(*testing.T) TransactionCache
+	}{
+		{"in_memory", newCkptInMemoryCache},
+		{"connect_cache_resource", newCkptConnectCache},
+	}
 }
 
 func ckptsOf(pub *publisherStub) []replication.SCN {
