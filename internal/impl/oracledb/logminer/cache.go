@@ -30,7 +30,15 @@ type TransactionCache interface {
 	// stays below it so a restart re-mines those transactions. Only transactions
 	// with DML events, or marked with IncludeInLowWatermark, count, so that
 	// transactions on unmonitored tables don't hold the checkpoint back.
+	// Recently started transactions without events are held back separately,
+	// see LogMiner.lowWatermarkSCN and EventlessTransactions.
 	LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64
+	// EventlessTransactions returns the open, non-discarded transactions that
+	// have no buffered DML events and whose start SCN is greater than aboveSCN,
+	// as a map of transaction ID to start SCN. The cost is proportional to the
+	// number of open transactions. LogMiner can withhold the first row of such a
+	// transaction, so the caller replays it and holds the checkpoint below it.
+	EventlessTransactions(aboveSCN uint64) map[sqlredo.TransactionID]uint64
 	// IncludeInLowWatermark makes LowWatermarkSCN count an open transaction
 	// without DML events, such as one with only LOB events. LogMiner may not
 	// rebuild LOB operations if mining starts after the transaction's START.
@@ -158,6 +166,18 @@ func (tc *InMemoryCache) LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uin
 		}
 	}
 	return lowestOpenSCN
+}
+
+// EventlessTransactions returns the open transactions with no events and a
+// start SCN above aboveSCN.
+func (tc *InMemoryCache) EventlessTransactions(aboveSCN uint64) map[sqlredo.TransactionID]uint64 {
+	res := make(map[sqlredo.TransactionID]uint64)
+	for id, txn := range tc.transactions {
+		if len(txn.Events) == 0 && txn.SCN > aboveSCN {
+			res[id] = txn.SCN
+		}
+	}
+	return res
 }
 
 // IncludeInLowWatermark marks an open transaction so that LowWatermarkSCN
