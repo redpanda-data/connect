@@ -834,7 +834,8 @@ type cachedSchema struct {
 // client this input builds - both the initial connection and the post-snapshot
 // credential refresh - so the two call sites cannot drift.
 func mongoClientBSONOptions(o *options.ClientOptions) {
-	o.SetBSONOptions(&options.BSONOptions{DefaultDocumentM: true})
+	bsonOpts := clientBSONOptions
+	o.SetBSONOptions(&bsonOpts)
 }
 
 func (m *mongoCDC) Connect(ctx context.Context) error {
@@ -1760,7 +1761,7 @@ func (m *mongoCDC) readSnapshotRange(
 func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) {
 	stream, err := m.openChangeStream(
 		ctx,
-		false,
+		"",
 		options.ChangeStream().
 			SetBatchSize(int32(0)).
 			SetMaxAwaitTime(0*time.Millisecond),
@@ -1813,7 +1814,7 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 // chunks are emitted from this goroutine, between change events, into the same
 // tracker, so acknowledgements resolve in stream order.
 func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, run *incSnapshotRun) error {
-	stream, err := m.openChangeStream(ctx, true, opts)
+	stream, err := m.openChangeStream(ctx, m.signalCollection, opts)
 	if err != nil {
 		// Tagged with errOpeningChangeStream so the recovery classifier can tell
 		// a rejected start position from a mid-stream failure. The sentinel's
@@ -1978,7 +1979,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	}
 	for next() {
 		var data bson.M
-		if err := stream.Decode(&data); err != nil {
+		if err := decodeChangeEvent(stream.Current(), &data); err != nil {
 			return fmt.Errorf("unable to decode document: %w", err)
 		}
 		opType, ok := data["operationType"].(string)

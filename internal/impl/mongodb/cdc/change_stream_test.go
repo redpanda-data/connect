@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -51,4 +52,17 @@ func TestChangeStreamFilterDoesNotAliasCollections(t *testing.T) {
 	filter := changeStreamFilter(collections, "")
 	collections[0] = "changed"
 	assert.Equal(t, []string{"orders"}, filter[0]["$match"].(bson.M)["ns.coll"].(bson.M)["$in"])
+}
+
+func TestDecodeChangeEventDecodesNestedDocumentsAsMaps(t *testing.T) {
+	// The event handling reads ns and fullDocument as bson.M.
+	event, err := bson.Marshal(bson.D{
+		{Key: "operationType", Value: "insert"},
+		{Key: "ns", Value: bson.D{{Key: "coll", Value: "orders"}}},
+	})
+	require.NoError(t, err)
+
+	var got bson.M
+	require.NoError(t, decodeChangeEvent(event, &got))
+	assert.Equal(t, bson.M{"coll": "orders"}, got["ns"])
 }

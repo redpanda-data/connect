@@ -9,6 +9,7 @@
 package cdc
 
 import (
+	"bytes"
 	"context"
 	"slices"
 
@@ -26,10 +27,9 @@ type changeStream interface {
 	// TryNext reports whether an event is available as Current. It returns
 	// false after an empty poll, when ResumeToken is the stream's position.
 	TryNext(ctx context.Context) bool
-	// Current is the event TryNext made available.
+	// Current is the event TryNext made available. Decode it with
+	// decodeChangeEvent.
 	Current() bson.Raw
-	// Decode unmarshals Current into v.
-	Decode(v any) error
 	// ResumeToken is the position to resume after: the current event's token,
 	// or the post-batch resume token once the batch is consumed.
 	ResumeToken() bson.Raw
@@ -75,16 +75,27 @@ func changeStreamFilter(collections []string, signalCollection string) []bson.M 
 }
 
 // openChangeStream opens the stream over the watched collections. With
-// signals set it also returns inserts into the signal collection, which only
-// the stream phase reads.
-func (m *mongoCDC) openChangeStream(ctx context.Context, signals bool, opts *options.ChangeStreamOptionsBuilder) (changeStream, error) {
-	signalCollection := ""
-	if signals {
-		signalCollection = m.signalCollection
-	}
+// signalCollection set it also returns inserts into that collection, which
+// only the stream phase reads.
+func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder) (changeStream, error) {
 	stream, err := m.db.Watch(ctx, changeStreamFilter(m.collections, signalCollection), opts)
 	if err != nil {
 		return nil, err
 	}
 	return driverChangeStream{stream}, nil
+}
+
+// clientBSONOptions is how every client of this input decodes documents:
+// nested documents as bson.M, which the event handling and the snapshot
+// reads rely on. decodeChangeEvent applies the same options to the events of
+// a stream, which may not come from a driver cursor.
+var clientBSONOptions = options.BSONOptions{DefaultDocumentM: true}
+
+// decodeChangeEvent unmarshals a change event into v with clientBSONOptions.
+func decodeChangeEvent(event bson.Raw, v any) error {
+	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(event)))
+	if clientBSONOptions.DefaultDocumentM {
+		dec.DefaultDocumentM()
+	}
+	return dec.Decode(v)
 }
