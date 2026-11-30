@@ -511,11 +511,16 @@ jobs:
               break
             fi
           done
+          # The operator changelog check requires Audience and UpgradeNote on
+          # every operator entry, including a reused one that predates them.
+          CUSTOM=$(printf 'custom:\n  Audience: public\n  UpgradeNote: %s' \
+            'Pipelines that set neither `spec.image` nor `connectController.image` restart on upgrade to pick up the new default Connect image.')
           if [ -n "$ENTRY" ]; then
             sed -Ei "s|resources to [0-9]+\.[0-9]+\.[0-9]+|resources to ${VERSION}|" "$ENTRY"
+            grep -q '^custom:' "$ENTRY" || printf '%s\n' "$CUSTOM" >> "$ENTRY"
           else
-            printf 'project: operator\nkind: Changed\nbody: Bumped the default Redpanda Connect image for `Pipeline` resources to %s.\ntime: %s\n' \
-              "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            printf 'project: operator\nkind: Changed\nbody: Bumped the default Redpanda Connect image for `Pipeline` resources to %s.\ntime: %s\n%s\n' \
+              "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CUSTOM" \
               > ".changes/unreleased/operator-Changed-$(date -u +%Y%m%d-%H%M%S).yaml"
           fi
 
