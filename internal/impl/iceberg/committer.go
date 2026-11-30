@@ -20,6 +20,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
@@ -290,6 +291,10 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 	// still proves the batch landed, so the retry returns success instead of
 	// re-adding the files and duplicating rows.
 	commitID := uuid.NewString()
+	// Save the metadata from before the first attempt, because a retry reloads
+	// c.table. dropAlreadyCommitted uses it to find the manifests that existed
+	// before this commit started.
+	startMeta := c.table.Metadata()
 	_, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error {
 		files := allFiles
 		if reloaded {
@@ -300,7 +305,7 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 			// sequence numbers for downstream readers. Drop any file the
 			// reloaded table already has; if all are present the previous
 			// attempt succeeded and AddDataFiles + Commit become a no-op.
-			remaining, err := c.dropAlreadyCommitted(ctx, allFiles)
+			remaining, err := c.dropAlreadyCommitted(ctx, allFiles, startMeta)
 			if err != nil {
 				return err
 			}
@@ -1025,50 +1030,30 @@ func (c *committer) learnProhibitedKeys(err error) (learned []string, fatalErr e
 // server-side but reported failure, the reloaded snapshot already contains those
 // files, and re-adding them with AddDataFiles' duplicate check disabled would
 // register the same path in two snapshots (the "conflicting sequence numbers"
-// corruption). The scan is O(current snapshot) but only runs on the rare retry
-// path, keeping the first-attempt hot path free of the duplicate scan.
-func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.DataFile) ([]iceberg.DataFile, error) {
-	snap := c.table.CurrentSnapshot()
-	if snap == nil {
-		return files, nil
-	}
-	fs, err := c.table.FS(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("resolving table filesystem for duplicate check: %w", err)
-	}
-	manifests, err := snap.Manifests(fs)
+// corruption). It runs only on the retry path, keeping the first-attempt hot
+// path free of the duplicate scan.
+//
+// startMeta is the table metadata from before the first attempt. The scan reads
+// only the manifests added since then (see manifestsAddedSince), so the retry
+// cost depends on the commits made since the start, not on the table size
+// (CON-650).
+func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.DataFile, startMeta table.Metadata) ([]iceberg.DataFile, error) {
+	manifests, fs, err := c.manifestsAddedSince(ctx, startMeta)
 	if err != nil {
 		return nil, fmt.Errorf("loading manifests for duplicate check: %w", err)
 	}
-
-	// Match against our candidate paths only, so the lookup set stays O(files)
-	// regardless of table size.
-	want := make(map[string]struct{}, len(files))
-	for _, f := range files {
-		want[f.FilePath()] = struct{}{}
-	}
-	committed := make(map[string]struct{}, len(files))
-	for _, m := range manifests {
-		if m.ManifestContent() != iceberg.ManifestContentData {
-			continue
-		}
-		for entry, err := range m.Entries(fs, true) {
-			if err != nil {
-				return nil, fmt.Errorf("reading manifest entries for duplicate check: %w", err)
-			}
-			path := entry.DataFile().FilePath()
-			if _, ok := want[path]; ok {
-				committed[path] = struct{}{}
-			}
-		}
-		if len(committed) == len(want) {
-			break // every candidate already present; no need to scan further.
-		}
+	if len(manifests) == 0 {
+		return files, nil
 	}
 
+	committed, err := committedPaths(manifests, fs, files)
+	if err != nil {
+		return nil, err
+	}
 	if len(committed) == 0 {
 		return files, nil
 	}
+
 	remaining := make([]iceberg.DataFile, 0, len(files)-len(committed))
 	for _, f := range files {
 		if _, ok := committed[f.FilePath()]; ok {
@@ -1078,6 +1063,69 @@ func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.Da
 		remaining = append(remaining, f)
 	}
 	return remaining, nil
+}
+
+func committedPaths(manifests []iceberg.ManifestFile, fs iceio.IO, files []iceberg.DataFile) (map[string]struct{}, error) {
+	// Match against our candidate paths only, so the lookup set stays O(files)
+	// regardless of table size.
+	want := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		want[f.FilePath()] = struct{}{}
+	}
+	committed := make(map[string]struct{}, len(files))
+	for _, m := range manifests {
+		for entry, err := range m.Entries(fs, true) {
+			if err != nil {
+				return nil, fmt.Errorf("reading manifest entries for duplicate check: %w", err)
+			}
+			path := entry.DataFile().FilePath()
+			if _, ok := want[path]; !ok {
+				continue
+			}
+			committed[path] = struct{}{}
+			if len(committed) == len(want) {
+				return committed, nil // every candidate is already present.
+			}
+		}
+	}
+	return committed, nil
+}
+
+// manifestsAddedSince returns the data manifests of the current snapshot of
+// c.table that no snapshot in start added, and the filesystem to read them
+// with. A file that a commit landed after start can only be in one of them.
+func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadata) ([]iceberg.ManifestFile, iceio.IO, error) {
+	// A merge or a manifest rewrite after start writes the moved entries to a
+	// new manifest, so the filter stays correct. The manifest list stores the
+	// added-snapshot ID on every format version. Build the set once, because
+	// SnapshotByID can rebuild its index on each call.
+	before := make(map[int64]struct{}, len(start.Snapshots()))
+	for _, s := range start.Snapshots() {
+		before[s.SnapshotID] = struct{}{}
+	}
+	snap := c.table.CurrentSnapshot()
+	if snap == nil {
+		return nil, nil, nil
+	}
+	if _, ok := before[snap.SnapshotID]; ok {
+		return nil, nil, nil // no commit since start.
+	}
+	fs, err := c.table.FS(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving table filesystem: %w", err)
+	}
+	all, err := snap.Manifests(fs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var added []iceberg.ManifestFile
+	for _, m := range all {
+		if _, ok := before[m.SnapshotID()]; ok || m.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		added = append(added, m)
+	}
+	return added, fs, nil
 }
 
 // committedSnapshotHasID reports whether any snapshot in c.table's current

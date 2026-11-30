@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -349,6 +350,140 @@ func TestCommitterRetriesUnknownStateWithoutLanding(t *testing.T) {
 
 	require.Equal(t, 1, countDataFileRefs(t, ctx, cat.snapshot(), path),
 		"a file that did not land before an unknown-state response must be committed once on retry")
+}
+
+// manifestCountingIO is a local filesystem that counts opens of manifest files.
+// Manifest lists (snap-*.avro) are not counted.
+type manifestCountingIO struct {
+	iceio.LocalFS
+	opens *atomic.Int64
+}
+
+func (f manifestCountingIO) Open(name string) (iceio.File, error) {
+	if strings.HasSuffix(name, ".avro") && !strings.Contains(name, "/snap-") {
+		f.opens.Add(1)
+	}
+	return f.LocalFS.Open(name)
+}
+
+// removeAllButCurrentSnapshot removes every snapshot of mem except the current
+// one, as an expiry by another writer does. It removes the snapshots by ID, not
+// by age. Transaction.ExpireSnapshots goes by age: a snapshot sometimes stayed,
+// and a test that used it was flaky.
+func removeAllButCurrentSnapshot(tb testing.TB, mem *memCatalog) {
+	tb.Helper()
+	current := mem.meta.CurrentSnapshot().SnapshotID
+	var expired []int64
+	for _, s := range mem.meta.Snapshots() {
+		if s.SnapshotID != current {
+			expired = append(expired, s.SnapshotID)
+		}
+	}
+	meta, err := table.UpdateTableMetadata(mem.meta, []table.Update{table.NewRemoveSnapshotsUpdate(expired, false)}, "")
+	require.NoError(tb, err)
+	mem.meta = meta
+}
+
+// TestCommitterRetryReadsOnlyManifestsAddedSinceStart covers an append that
+// loses one race to another writer (a clean 409) on a table with many
+// manifests. After the first attempt started, only the peer added a manifest,
+// so the retry must read at most that one manifest. A retry that reads every
+// manifest is slow on a large table: the peer commits again in that time, and
+// the retry loses again (CON-650).
+func TestCommitterRetryReadsOnlyManifestsAddedSinceStart(t *testing.T) {
+	ctx := t.Context()
+	tbl, mem := newTestTable(t)
+	seedTable(t, ctx, tbl, 50)
+
+	var opens atomic.Int64
+	fsF := func(context.Context) (iceio.IO, error) { return manifestCountingIO{opens: &opens}, nil }
+	// While our first attempt is in flight, a peer lands one append. Our
+	// attempt then gets a clean 409.
+	cat := &commitHookCatalog{
+		CatalogIO: &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitConflict}},
+		hook: func(call int) {
+			if call == 1 {
+				seedTable(t, ctx, mem.snapshot(), 1)
+			}
+		},
+	}
+	load := func(context.Context) (*table.Table, error) {
+		return table.New(mem.ident, mem.meta, mem.metadataLocation, fsF, cat), nil
+	}
+	start, _ := load(ctx)
+
+	c, err := NewCommitter(start, cat, CommitConfig{MaxRetries: 3}, load, service.MockResources().Logger())
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+
+	path := fmt.Sprintf("%s/data/mine-%s.parquet", mem.location, uuid.New())
+	df := synthDataFile(t, start.Spec(), path)
+	require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
+
+	assert.Equal(t, 2, cat.calls)
+	assert.LessOrEqual(t, opens.Load(), int64(1),
+		"a retry after a clean 409 must read only the manifests added since the first attempt began")
+	assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path))
+}
+
+// TestCommitterRetryDropsLandedFileWithoutToken covers an attempt that landed
+// but reported a 409. Then a peer appended and expired every older snapshot,
+// so the commit-id token is gone. Only the path check can now see that the
+// file is already in the table. The retry must not add the file a second time.
+// This must also hold on a format version 1 table (copy-on-write skips the
+// upgrade to version 2).
+func TestCommitterRetryDropsLandedFileWithoutToken(t *testing.T) {
+	tests := []struct {
+		name    string
+		newTbl  func(testing.TB) (*table.Table, *memCatalog)
+		version int
+	}{
+		{
+			name:    "format version 1",
+			newTbl:  newTestTableV1,
+			version: 1,
+		},
+		{
+			name:    "format version 2",
+			newTbl:  newTestTable,
+			version: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl, mem := tt.newTbl(t)
+			seedTable(t, ctx, tbl, 3)
+			// The first attempt lands but gets a 409.
+			cat := &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitLandThenFail}}
+			reloaded := false
+			reload := func(context.Context) (*table.Table, error) {
+				if !reloaded {
+					reloaded = true
+					// Before our reload, a peer appends and removes every older
+					// snapshot, so the snapshot with our commit-id token is gone.
+					seedTable(t, ctx, mem.snapshot(), 1)
+					removeAllButCurrentSnapshot(t, mem)
+				}
+				return cat.snapshot(), nil
+			}
+			c, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3, SkipFormatUpgrade: true},
+				reload, service.MockResources().Logger())
+			require.NoError(t, err)
+			t.Cleanup(c.Close)
+
+			path := fmt.Sprintf("%s/data/landed.parquet", mem.location)
+			df := synthDataFile(t, mem.snapshot().Spec(), path)
+			require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
+
+			assert.True(t, reloaded)
+			assert.Equal(t, tt.version, mem.meta.Version())
+			// The retry drops the landed file, so it has nothing left to commit.
+			assert.Equal(t, 1, cat.calls)
+			assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path),
+				"a file that landed on the failed attempt must not be re-added by the retry")
+		})
+	}
 }
 
 // TestStaleSchemaErrorOnAllEntryPoints (T-16) proves every commit entry point
