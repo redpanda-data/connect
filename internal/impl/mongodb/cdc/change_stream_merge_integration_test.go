@@ -95,7 +95,7 @@ func writeWithTransaction(t *testing.T, db *mongo.Database) {
 func watchDatabase(t *testing.T, db *mongo.Database) changeStream {
 	t.Helper()
 	m := &mongoCDC{db: db, collections: mergeITCollections}
-	cs, err := m.openChangeStream(t.Context(), "", options.ChangeStream().SetMaxAwaitTime(mergeITMaxAwaitTime))
+	cs, err := m.openChangeStream(t.Context(), "", options.ChangeStream().SetMaxAwaitTime(mergeITMaxAwaitTime), streamStart{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cs.Close(context.Background()) })
 	return cs
