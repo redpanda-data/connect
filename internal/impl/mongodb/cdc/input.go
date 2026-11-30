@@ -58,6 +58,7 @@ const (
 	fieldClientPassword         = "password"
 	fieldClientAppName          = "app_name"
 	fieldCollections            = "collections"
+	fieldStreamScope            = "stream_scope"
 	fieldStreamSnapshot         = "stream_snapshot"
 	fieldSnapshotParallelism    = "snapshot_parallelism"
 	fieldBucketSharding         = "snapshot_auto_bucket_sharding"
@@ -269,7 +270,9 @@ pipeline:
 
 == Scaling
 
-All configured collections are consumed through a single database-level change stream: the collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
+With the default `+"`stream_scope: database`"+`, all configured collections are consumed through a single database-level change stream: the collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
+
+With `+"`stream_scope: collection`"+`, each collection has its own change stream, and every one of them reads the whole oplog on the server, including the writes to collections that are not watched. Server CPU grows linearly with the number of collections: in a test on a single-node replica set at 2,000 writes per second, 16 collections used about 3 times the server CPU of one database-level stream, and 64 collections about 8 times. Catching up after downtime is slower in the same ratio. Change events also wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted, because the input orders the events of all collections and an idle collection reports its position only when its wait ends. Use this scope when the user cannot have privileges on the whole database, and keep the list of collections short.
 
 Size the oplog for consumer lag: a change stream resumes from a position in the oplog, so if this input falls behind, or is stopped, for longer than the oplog retains data, the resume position is lost and the stream is invalidated. Ensure the oplog window comfortably exceeds the longest expected lag or downtime under peak write load.
 
@@ -313,6 +316,15 @@ Schema metadata is discovered using a two-tier strategy:
 			mongodb.AWSIAMAuthField(awsSessionDurationSnapshotNote),
 			service.NewStringListField(fieldCollections).
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
+			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
+				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections. The user needs `find` and `changeStream` on all the non-system collections of the database.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+			}).
+				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same messages in the same order, and a pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
+				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
+				Default(streamScopeDatabase).
+				Version("4.121.0").
+				Advanced(),
 			service.NewStringField(fieldCheckpointKey).
 				Description("The key identifier used to store the stream's resume position in `checkpoint_cache`. If you have multiple `mongodb_cdc` inputs sharing the same cache, you can provide an alternative key.").
 				Default("mongodb_cdc_checkpoint"),
@@ -455,6 +467,11 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	if len(cdc.collections) == 0 {
 		return nil, errors.New("at least one collection must be specified")
 	}
+	var streamScope string
+	if streamScope, err = conf.FieldString(fieldStreamScope); err != nil {
+		return
+	}
+	cdc.collectionScope = streamScope == streamScopeCollection
 	var snapshotEnabled bool
 	if snapshotEnabled, err = conf.FieldBool(fieldStreamSnapshot); err != nil {
 		return
@@ -659,8 +676,12 @@ type mongoCDC struct {
 	client      *mongo.Client
 	db          *mongo.Database
 	collections []string
-	logger      *service.Logger
-	metrics     *service.Metrics
+	// collectionScope is stream_scope: collection. openChangeStream then
+	// merges one stream per collection instead of opening one on the
+	// database.
+	collectionScope bool
+	logger          *service.Logger
+	metrics         *service.Metrics
 
 	shutsig   *shutdown.Signaller
 	readChan  chan mongoBatch
@@ -830,12 +851,19 @@ type cachedSchema struct {
 	keys   []string // sorted top-level field names for key-set fingerprinting
 }
 
-// mongoClientBSONOptions configures BSON marshalling options applied to every
-// client this input builds - both the initial connection and the post-snapshot
-// credential refresh - so the two call sites cannot drift.
-func mongoClientBSONOptions(o *options.ClientOptions) {
+// clientOptions configures every client this input builds - both the initial
+// connection and the post-snapshot credential refresh - so the two call sites
+// cannot drift.
+func (m *mongoCDC) clientOptions(o *options.ClientOptions) {
 	bsonOpts := clientBSONOptions
 	o.SetBSONOptions(&bsonOpts)
+	if m.collectionScope && o.MaxPoolSize == nil {
+		// Each collection stream holds a pooled connection while it waits for
+		// changes, so the driver's default of 100 stalls the merge from about
+		// 90 collections on. A maxPoolSize in the URL wins.
+		need := uint64(len(m.collections) + 1 + m.snapshotParallelism + 10)
+		o.SetMaxPoolSize(max(need, 100))
+	}
 }
 
 func (m *mongoCDC) Connect(ctx context.Context) error {
@@ -871,7 +899,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		}
 	}
 	if m.client == nil {
-		client, db, err := m.cc.Connect(ctx, mongoClientBSONOptions)
+		client, db, err := m.cc.Connect(ctx, m.clientOptions)
 		if err != nil {
 			return fmt.Errorf("unable to connect to mongo: %w", err)
 		}
@@ -1053,6 +1081,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				opts = opts.SetShowExpandedEvents(true)
 			}
 		}
+		var from streamStart
 		if start != nil {
 			// This used to carry a TODO about the resume token being invalidated by a
 			// collection drop or rename. Measured against a mongo:7 replica set, that
@@ -1066,12 +1095,14 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			// event is filtered out by the ns.coll $match, so the cursor just closes
 			// and the next connection resumes from the last position, again
 			// successfully. See TestIntegrationMongoCDCCollectionDropAndRename.
-			opts = opts.SetResumeAfter(start)
+			// With stream_scope: collection, collectionChangeStream reopens a
+			// stream that a drop or rename invalidates.
+			from.after = start
 		} else {
 			// If there are no writes between snapshot and streaming, we want to skip the last
 			// document that will be read in the snapshot.
 			nextTS := nextTimestamp(ts)
-			opts = opts.SetStartAtOperationTime(&nextTS)
+			from.at = &nextTS
 		}
 		cp := checkpoint.NewCapped[streamPosition](int64(m.checkpointLimit))
 		if resumeToken == nil && !m.incremental {
@@ -1101,7 +1132,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				// session that may have already expired or be about to.
 				m.logger.Debugf("Snapshot complete, refreshing IAM credentials before streaming")
 				_ = m.client.Disconnect(ctx)
-				client, db, err := m.cc.Connect(ctx, mongoClientBSONOptions)
+				client, db, err := m.cc.Connect(ctx, m.clientOptions)
 				if err != nil {
 					select {
 					case m.errorChan <- fmt.Errorf("error refreshing MongoDB credentials after snapshot: %w", err):
@@ -1119,7 +1150,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				}
 			}
 		}
-		if err := m.readFromStream(ctx, tokenEpoch, cp, opts, incRun); err != nil {
+		if err := m.readFromStream(ctx, tokenEpoch, cp, opts, from, incRun); err != nil {
 			if isUnresumableTokenError(err) {
 				m.recoverFromUnresumablePosition(ctx, err)
 			}
@@ -1765,6 +1796,7 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 		options.ChangeStream().
 			SetBatchSize(int32(0)).
 			SetMaxAwaitTime(0*time.Millisecond),
+		streamStart{},
 	)
 	if err != nil {
 		return nil, err
@@ -1813,8 +1845,8 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 // run is the connection's incremental snapshot, nil when there is none. Its
 // chunks are emitted from this goroutine, between change events, into the same
 // tracker, so acknowledgements resolve in stream order.
-func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, run *incSnapshotRun) error {
-	stream, err := m.openChangeStream(ctx, m.signalCollection, opts)
+func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, from streamStart, run *incSnapshotRun) error {
+	stream, err := m.openChangeStream(ctx, m.signalCollection, opts, from)
 	if err != nil {
 		// Tagged with errOpeningChangeStream so the recovery classifier can tell
 		// a rejected start position from a mid-stream failure. The sentinel's
