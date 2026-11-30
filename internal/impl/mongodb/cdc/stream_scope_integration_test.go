@@ -213,3 +213,44 @@ mongodb_cdc:
 		map[string]any{"_id": json.Number("3"), "data": "c"},
 	}, h.output.Messages(t))
 }
+
+func TestIntegrationMongoCDCStreamScopeClosesStreamsOnStop(t *testing.T) {
+	t.Parallel()
+	h := newScopedHarness(t, "foo", "bar")
+	stream := streamAs(h, scopedAuth(h), `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  stream_scope: collection
+  checkpoint_cache: $CACHE
+  collections:
+    - foo
+    - bar
+`)
+	wait := stream.RunAsync(t)
+	time.Sleep(time.Second)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1})
+	waitForMessages(t, h, 1)
+	require.Positive(t, openCursors(t, h))
+	stream.Stop(t)
+	wait()
+
+	// Each collection stream polls its own server-side cursor. Once the input
+	// stops, none may be left.
+	require.Eventually(t, func() bool { return openCursors(t, h) == 0 }, 10*time.Second, 100*time.Millisecond)
+}
+
+// openCursors counts the cursors and the operations on them, such as an
+// awaiting getMore, in the harness database.
+func openCursors(t *testing.T, h *incrementalHarness) int {
+	t.Helper()
+	cursor, err := h.db.Client().Database("admin").Aggregate(t.Context(), []bson.M{
+		{"$currentOp": bson.M{"allUsers": true, "idleCursors": true}},
+		{"$match": bson.M{"ns": bson.M{"$regex": "^" + h.db.Name() + `\.`}}},
+	})
+	require.NoError(t, err)
+	var ops []bson.M
+	require.NoError(t, cursor.All(t.Context(), &ops))
+	return len(ops)
+}
