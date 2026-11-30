@@ -1853,6 +1853,15 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		// text is the message prefix this has always carried.
 		return fmt.Errorf("%w: %w", errOpeningChangeStream, err)
 	}
+	defer func() {
+		// A merged stream polls its collections until it is closed, and each
+		// stream holds a server-side cursor. ctx can already be done here.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := stream.Close(closeCtx); err != nil {
+			m.logger.Debugf("Unable to close the change stream: %v", err)
+		}
+	}()
 	if run != nil {
 		// After the stream opens, so nothing the first chunk read misses can
 		// predate the stream's start.

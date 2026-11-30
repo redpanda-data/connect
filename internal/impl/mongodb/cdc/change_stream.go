@@ -132,16 +132,22 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 	}
 
 	streams := make([]*collectionChangeStream, 0, len(m.collections)+1)
+	watcher := func(name string, pipeline []bson.M) *collectionChangeStream {
+		coll := m.db.Collection(name)
+		return &collectionChangeStream{watch: func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+			stream, err := coll.Watch(ctx, pipeline, opts, start)
+			if err != nil {
+				return nil, fmt.Errorf("collection %s: %w", name, err)
+			}
+			return driverChangeStream{stream}, nil
+		}}
+	}
 	for _, c := range m.collections {
-		streams = append(streams, &collectionChangeStream{coll: m.db.Collection(c), pipeline: []bson.M{}, opts: opts})
+		streams = append(streams, watcher(c, []bson.M{}))
 	}
 	if signalCollection != "" {
 		// Inserts only, for the reason given in changeStreamFilter.
-		streams = append(streams, &collectionChangeStream{
-			coll:     m.db.Collection(signalCollection),
-			pipeline: []bson.M{{"$match": bson.M{"operationType": "insert"}}},
-			opts:     opts,
-		})
+		streams = append(streams, watcher(signalCollection, []bson.M{{"$match": bson.M{"operationType": "insert"}}}))
 	}
 	// In parallel, as each open is a round trip to the server.
 	var g errgroup.Group
@@ -179,22 +185,24 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 // input reconnects to it.
 type collectionChangeStream struct {
 	changeStream
-	coll     *mongo.Collection
-	pipeline []bson.M
-	opts     *options.ChangeStreamOptionsBuilder
-	// lastEvent is the token of the last event TryNext returned. ResumeToken
-	// falls back to it while a reopened stream has no token yet: resuming
-	// after an invalidate token is not allowed.
+	// watch opens the collection's stream from start.
+	watch func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error)
+	// lastEvent is the token of the last event TryNext returned.
 	lastEvent bson.Raw
-	err       error
+	// invalidate is the token of the last invalidate event. The driver reports
+	// the startAfter token as the position of a reopened stream until it reads
+	// further, and resuming after an invalidate token is not allowed. So
+	// ResumeToken reports lastEvent, the drop or rename, instead of it.
+	invalidate bson.Raw
+	err        error
 }
 
 func (s *collectionChangeStream) open(ctx context.Context, start *options.ChangeStreamOptionsBuilder) error {
-	stream, err := s.coll.Watch(ctx, s.pipeline, s.opts, start)
+	stream, err := s.watch(ctx, start)
 	if err != nil {
-		return fmt.Errorf("collection %s: %w", s.coll.Name(), err)
+		return err
 	}
-	s.changeStream = driverChangeStream{stream}
+	s.changeStream = stream
 	return nil
 }
 
@@ -207,19 +215,20 @@ func (s *collectionChangeStream) TryNext(ctx context.Context) bool {
 		s.lastEvent = append(s.lastEvent[:0], token...)
 		return true
 	}
-	startAfter := options.ChangeStream().SetStartAfter(slices.Clone(token))
+	s.invalidate = slices.Clone(token)
 	_ = s.Close(ctx)
-	if err := s.open(ctx, startAfter); err != nil {
+	if err := s.open(ctx, options.ChangeStream().SetStartAfter(s.invalidate)); err != nil {
 		s.err = fmt.Errorf("reopening change stream after invalidate: %w", err)
 	}
 	return false
 }
 
 func (s *collectionChangeStream) ResumeToken() bson.Raw {
-	if token := s.changeStream.ResumeToken(); token != nil {
-		return token
+	token := s.changeStream.ResumeToken()
+	if s.lastEvent != nil && (token == nil || bytes.Equal(token, s.invalidate)) {
+		return s.lastEvent
 	}
-	return s.lastEvent
+	return token
 }
 
 func (s *collectionChangeStream) Err() error {
