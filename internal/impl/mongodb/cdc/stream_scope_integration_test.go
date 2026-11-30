@@ -1,0 +1,215 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/v4/blob/main/licenses/rcl.md
+
+package cdc
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// rootAuth is the YAML of the container's root credentials.
+const rootAuth = "username: mongoadmin\n  password: secret"
+
+// newScopedHarness is newIncrementalHarness with the collections created and
+// a user, scopedAuth(h), whose role is like the one in CON-662:
+// listCollections on the database, and find, changeStream and collStats on
+// each collection only.
+func newScopedHarness(t *testing.T, collections ...string) *incrementalHarness {
+	t.Helper()
+	h := newIncrementalHarness(t)
+	privileges := bson.A{bson.M{
+		"resource": bson.M{"db": h.db.Name(), "collection": ""},
+		"actions":  bson.A{"listCollections"},
+	}}
+	for _, c := range collections {
+		h.db.CreateCollection(t, c)
+		privileges = append(privileges, bson.M{
+			"resource": bson.M{"db": h.db.Name(), "collection": c},
+			"actions":  bson.A{"find", "changeStream", "collStats"},
+		})
+	}
+	admin := h.db.Client().Database("admin")
+	role := h.db.Name() + "_cdc"
+	dropUserAndRole := func(ctx context.Context) {
+		_ = admin.RunCommand(ctx, bson.D{{Key: "dropUser", Value: role}}).Err()
+		_ = admin.RunCommand(ctx, bson.D{{Key: "dropRole", Value: role}}).Err()
+	}
+	// A run with -count or an aborted run may have left them.
+	dropUserAndRole(t.Context())
+	t.Cleanup(func() { dropUserAndRole(context.Background()) })
+	require.NoError(t, admin.RunCommand(t.Context(), bson.D{
+		{Key: "createRole", Value: role},
+		{Key: "privileges", Value: privileges},
+		{Key: "roles", Value: bson.A{}},
+	}).Err())
+	require.NoError(t, admin.RunCommand(t.Context(), bson.D{
+		{Key: "createUser", Value: role},
+		{Key: "pwd", Value: "scoped"},
+		{Key: "roles", Value: bson.A{role}},
+	}).Err())
+	return h
+}
+
+// scopedAuth is the YAML of the credentials of the user newScopedHarness
+// created.
+func scopedAuth(h *incrementalHarness) string {
+	return "username: '" + h.db.Name() + "_cdc'\n  password: scoped"
+}
+
+// streamAs builds a pipeline from input with $AUTH replaced by auth.
+func streamAs(h *incrementalHarness, auth, input string) *streamHelper {
+	return h.stream(strings.ReplaceAll(input, "$AUTH", auth))
+}
+
+func waitForMessages(t *testing.T, h *incrementalHarness, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(h.output.Messages(t)) >= n }, 30*time.Second, 10*time.Millisecond)
+}
+
+func TestIntegrationMongoCDCStreamScopeCollection(t *testing.T) {
+	t.Parallel()
+	h := newScopedHarness(t, "foo", "bar", "signals")
+	h.db.CreateCollection(t, "other")
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "snapshot"})
+	stream := streamAs(h, scopedAuth(h), `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  stream_scope: collection
+  stream_snapshot: true
+  checkpoint_cache: $CACHE
+  json_marshal_mode: relaxed
+  signal_collection_name: signals
+  collections:
+    - foo
+    - bar
+`)
+	wait := stream.RunAsync(t)
+	waitForMessages(t, h, 1)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "a"})
+	h.db.InsertOne(t, "other", bson.M{"_id": 3, "data": "not watched"})
+	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "b"})
+	h.db.InsertOne(t, "foo", bson.M{"_id": 5, "data": "c"})
+	h.db.InsertOne(t, "signals", bson.M{"type": "log", "data": bson.M{"message": "hello"}})
+	waitForMessages(t, h, 5)
+	stream.Stop(t)
+	wait()
+
+	msgs := h.output.Messages(t)
+	require.Equal(t, []any{
+		map[string]any{"_id": json.Number("1"), "data": "snapshot"},
+		map[string]any{"_id": json.Number("2"), "data": "a"},
+		map[string]any{"_id": json.Number("4"), "data": "b"},
+		map[string]any{"_id": json.Number("5"), "data": "c"},
+	}, msgs[:4])
+	metas := h.output.Metadata(t)
+	var collections []string
+	for _, meta := range metas {
+		collections = append(collections, meta["collection"].(string))
+	}
+	require.Equal(t, []string{"foo", "foo", "bar", "foo", "signals"}, collections)
+}
+
+func TestIntegrationMongoCDCStreamScopeSwitchKeepsCheckpoint(t *testing.T) {
+	t.Parallel()
+	h := newScopedHarness(t, "foo", "bar")
+	const input = `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  checkpoint_cache: $CACHE
+  json_marshal_mode: relaxed
+  collections:
+    - foo
+    - bar
+`
+	database := streamAs(h, rootAuth, input)
+	wait := database.RunAsync(t)
+	time.Sleep(time.Second)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
+	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
+	waitForMessages(t, h, 2)
+	database.Stop(t)
+	wait()
+
+	// The stored token can be an event of bar. A collection-level stream on
+	// foo cannot resumeAfter it: the server reports code 280, which would reset
+	// the checkpoint.
+	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
+	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "d"})
+	collection := streamAs(h, scopedAuth(h)+"\n  stream_scope: collection", input)
+	wait = collection.RunAsync(t)
+	waitForMessages(t, h, 4)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 5, "data": "e"})
+	waitForMessages(t, h, 5)
+	// Let the idle merged stream store a post-batch position of a
+	// collection-level stream, which the database-level stream resumes next.
+	time.Sleep(2 * time.Second)
+	collection.Stop(t)
+	wait()
+
+	h.db.InsertOne(t, "bar", bson.M{"_id": 6, "data": "f"})
+	database = streamAs(h, rootAuth, input)
+	wait = database.RunAsync(t)
+	waitForMessages(t, h, 6)
+	database.Stop(t)
+	wait()
+
+	require.Equal(t, []any{
+		map[string]any{"_id": json.Number("1"), "data": "a"},
+		map[string]any{"_id": json.Number("2"), "data": "b"},
+		map[string]any{"_id": json.Number("3"), "data": "c"},
+		map[string]any{"_id": json.Number("4"), "data": "d"},
+		map[string]any{"_id": json.Number("5"), "data": "e"},
+		map[string]any{"_id": json.Number("6"), "data": "f"},
+	}, h.output.Messages(t))
+}
+
+func TestIntegrationMongoCDCStreamScopeCollectionDropAndRecreate(t *testing.T) {
+	t.Parallel()
+	h := newScopedHarness(t, "foo", "bar")
+	stream := streamAs(h, scopedAuth(h), `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  stream_scope: collection
+  checkpoint_cache: $CACHE
+  json_marshal_mode: relaxed
+  collections:
+    - foo
+    - bar
+`)
+	wait := stream.RunAsync(t)
+	time.Sleep(time.Second)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
+	waitForMessages(t, h, 1)
+	// A drop ends a collection-level stream with an invalidate event. The
+	// input must carry on, and see the collection again once it is created.
+	require.NoError(t, h.db.Collection("foo").Drop(t.Context()))
+	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
+	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
+	waitForMessages(t, h, 3)
+	stream.Stop(t)
+	wait()
+
+	require.Equal(t, []any{
+		map[string]any{"_id": json.Number("1"), "data": "a"},
+		map[string]any{"_id": json.Number("2"), "data": "b"},
+		map[string]any{"_id": json.Number("3"), "data": "c"},
+	}, h.output.Messages(t))
+}
