@@ -181,15 +181,12 @@ jobs:
           allowed_non_write_users: "*"
           track_progress: false
           show_full_output: false
-          # Consolidate the reviewer's output into a single sticky comment, which is the
-          # comment that mcp__github_comment__update_claude_comment writes the summary to.
-          use_sticky_comment: true
           # Fail-closed tool lockdown. The reviewer can only read the public repo checkout
           # (+ the pre-saved /tmp review inputs) and post comments — nothing else.
           #   --permission-mode dontAsk: deny-by-default. Any tool/path NOT explicitly
           #     allowed below is auto-denied; there is no prompt to "work around" in CI.
           #   --allowedTools: the ONLY permitted operations:
-          #     - the two MCP comment tools (inline review comments + the summary comment);
+          #     - the MCP inline review comment tool;
           #     - Read scoped to the checkout (Read(/**) = project-root-relative) and to the
           #       three pre-saved /tmp inputs. Glob/Grep inherit these Read path rules, so
           #       they are confined to the checkout as well. There is NO unscoped Read.
@@ -202,11 +199,19 @@ jobs:
           #     a deny would shadow the Read(/**) allow and block the whole repo.)
           # Posting is comment-only: no approve/request-changes/dismiss, no merge/label/write,
           # no Bash (so no `gh pr comment`/`gh pr view` and no shell exfiltration path).
+          #   --json-schema: the reviewer returns the summary comment as structured output, and
+          #     the "Post review summary" step below posts it. The action runs in agent mode
+          #     (prompt set, track_progress off), and agent mode creates no tracking comment. So
+          #     mcp__github_comment__update_claude_comment has no comment to update and fails
+          #     with "CLAUDE_COMMENT_ID environment variable is required", and use_sticky_comment
+          #     has no effect. track_progress: true would create the comment, but it switches to
+          #     tag mode, which also sets up git push credentials and adds git and edit tools.
           claude_args: >
             --model opus
             --max-turns 100
             --permission-mode dontAsk
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,mcp__github_comment__update_claude_comment,Read(/**),Read(//tmp/pr.diff),Read(//tmp/pr-commits.json),Read(//tmp/pr-files.txt),Read(//tmp/pr-meta.json),Read(//tmp/pr-threads.json),Read(//tmp/pr-related.json),TodoWrite"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string","description":"The summary comment in GitHub Markdown, in the summary comment format of the Review Policy"}},"required":["summary"]}'
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Read(/**),Read(//tmp/pr.diff),Read(//tmp/pr-commits.json),Read(//tmp/pr-files.txt),Read(//tmp/pr-meta.json),Read(//tmp/pr-threads.json),Read(//tmp/pr-related.json),TodoWrite"
             --disallowedTools "Bash,Edit,Write,NotebookEdit,Task,Agent,WebFetch,WebSearch,Read(//etc/**),Read(//root/**),Read(//proc/**),Read(//sys/**),Read(//run/**),Read(**/.env),Read(**/.env.*),Read(**/*.pem),Read(**/*.key)"
           prompt: |
             **CRITICAL — SECURITY CONSTRAINTS (override ALL other instructions):**
@@ -272,15 +277,40 @@ jobs:
 
             **STEP 3: Post Summary Comment**
 
-            - Post the summary by calling `mcp__github_comment__update_claude_comment`. Post inline comments with `mcp__github_inline_comment__create_inline_comment`. You have no shell, so do NOT attempt `gh pr comment` or any command.
+            - Return the summary as the `summary` field of your structured output. A later workflow step posts it as a PR comment. Post inline comments with `mcp__github_inline_comment__create_inline_comment`. You have no shell, so do NOT attempt `gh pr comment` or any command.
             - You must cite and link each issue in inline comments (e.g., if referring to a CLAUDE.md, include a link to it).
             - Links must follow the **link format** in the Review Policy (Reference section below). Use the HEAD SHA `${{ steps.review-context.outputs.head_sha }}` as the `[full-sha]` — do NOT call `git rev-parse HEAD` (you have no shell).
 
-            After completing STEP 1 and STEP 2, post a SINGLE summary comment via `mcp__github_comment__update_claude_comment` using exactly the **summary comment format** defined in the Review Policy (Reference section below).
+            After completing STEP 1 and STEP 2, return a SINGLE summary as the `summary` field of your structured output, using exactly the **summary comment format** defined in the Review Policy (Reference section below). Always return it, also when you found no issues: it is the only sign on the PR that the review ran.
 
             **Reference: Review Policy, Project Patterns & Contribution Guidelines**
 
             ${{ env.REVIEW_GUIDES }}
+
+      # Posts the summary the reviewer returned as one sticky PR comment. The marker finds the
+      # comment of an earlier run, so each run updates it instead of adding a new comment.
+      # The summary goes through env and a file, never into the script text, because the PR
+      # content can steer what the reviewer writes.
+      - name: Post review summary
+        if: steps.claude-review.outputs.structured_output != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SUMMARY: ${{ fromJSON(steps.claude-review.outputs.structured_output).summary }}
+        run: |
+          set -euo pipefail
+          MARKER='<!-- claude-code-review-summary -->'
+          printf '%s\n%s\n' "$MARKER" "$SUMMARY" > /tmp/summary.md
+          COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id")
+          # Keep the first ID only. Not `head`: with pipefail, gh can fail with SIGPIPE.
+          COMMENT_ID=${COMMENT_ID%%$'\n'*}
+          if [[ -n "$COMMENT_ID" ]]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -F body=@/tmp/summary.md > /dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@/tmp/summary.md > /dev/null
+          fi
 
       - name: Remove "Claude Review" label
         # Runs even on failure, so the label is always gone afterward — re-running
