@@ -2,10 +2,13 @@ package aws
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -51,4 +54,50 @@ tcp:
 	require.NoError(t, err)
 	_, err = GetSession(context.TODO(), pConf)
 	assert.NoError(t, err)
+}
+
+func TestGetSessionAppID(t *testing.T) {
+	spec := service.NewConfigSpec().Fields(config.SessionFields()...)
+
+	tests := []struct {
+		name  string
+		envID string
+		want  string
+	}{
+		{name: "default", want: sdkAppID},
+		{name: "env override", envID: "my-app", want: "my-app"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_SDK_UA_APP_ID", tt.envID)
+
+			var userAgent string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				userAgent = r.Header.Get("User-Agent")
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ListAllMyBucketsResult></ListAllMyBucketsResult>`))
+			}))
+			t.Cleanup(srv.Close)
+
+			pConf, err := spec.ParseYAML(`
+region: us-east-1
+endpoint: `+srv.URL+`
+credentials:
+  id: foo
+  secret: bar
+`, nil)
+			require.NoError(t, err)
+
+			conf, err := GetSession(t.Context(), pConf)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, conf.AppID)
+
+			client := s3.NewFromConfig(conf, func(o *s3.Options) {
+				o.UsePathStyle = true
+			})
+			_, err = client.ListBuckets(t.Context(), &s3.ListBucketsInput{})
+			require.NoError(t, err)
+			assert.Contains(t, userAgent, "app/"+tt.want)
+		})
+	}
 }
