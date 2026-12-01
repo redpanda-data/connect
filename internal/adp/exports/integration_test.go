@@ -326,7 +326,14 @@ func (e *testEnv) inputs(pipelineID, prefix string) map[string]string {
 func (e *testEnv) runPipelineUntil(t *testing.T, pipelineID, prefix string, done func() bool, linger time.Duration) (logs string, stopErr error) {
 	t.Helper()
 	stream, logBuf := buildStream(t, e.inputs(pipelineID, prefix))
+	return runStreamUntil(t, stream, logBuf, done, linger)
+}
 
+// runStreamUntil runs a built stream until done() (or a timeout), lingers for
+// linger, then stops it. Returns the stream's log output and the result of the
+// graceful stop.
+func runStreamUntil(t *testing.T, stream *service.Stream, logBuf *lockedBuffer, done func() bool, linger time.Duration) (logs string, stopErr error) {
+	t.Helper()
 	runCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	runErr := make(chan error, 1)

@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -336,11 +337,18 @@ func sampleHeap() (stop func() (live, inuse float64)) {
 // without downloading anything.
 func (e *testEnv) countRecordsInKeys(t testing.TB, prefix string) int {
 	t.Helper()
+	return e.countRecordsInKeysMatching(t, prefix, objectKeyRE)
+}
+
+// countRecordsInKeysMatching is countRecordsInKeys for a key scheme given as
+// a pattern with a "count" group.
+func (e *testEnv) countRecordsInKeysMatching(t testing.TB, prefix string, keyRE *regexp.Regexp) int {
+	t.Helper()
 	n := 0
 	for _, key := range e.listObjects(t, prefix) {
-		m := objectKeyRE.FindStringSubmatch(key)
+		m := keyRE.FindStringSubmatch(key)
 		require.NotNil(t, m, "object key %q does not match the config's key scheme", key)
-		c, err := strconv.Atoi(m[objectKeyRE.SubexpIndex("count")])
+		c, err := strconv.Atoi(m[keyRE.SubexpIndex("count")])
 		require.NoError(t, err)
 		n += c
 	}
