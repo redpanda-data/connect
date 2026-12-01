@@ -6,6 +6,9 @@ an S3 bucket. Records on the topic are schema-registry-framed protobuf
 The file is submitted unchanged to the Redpanda Cloud pipeline API, and the
 tests here run it against the real wire format.
 
+The trace export pipelines in this package are described in
+[TRACE_EXPORT.md](TRACE_EXPORT.md).
+
 Flow: `redpanda` input (SASL/SCRAM, TLS) → `schema_registry_decode`
 (protobuf, proto names, integer enums) → Bloblang (`time` to a number, OCSF
 class fix-ups) → batches of up to 2,000 events / 16 MiB / 60 s, split by

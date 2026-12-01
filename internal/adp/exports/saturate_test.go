@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,7 +102,7 @@ func TestSaturateAuditLogExport(t *testing.T) {
 	if os.Getenv("SATURATE") == "" {
 		t.Skip("set SATURATE=1 to run the saturation harness")
 	}
-	k := loadSaturateKnobs(t)
+	k := loadSaturateKnobs(t, "audit-log-export-saturate", 400000, 1600)
 	require.NoError(t, os.MkdirAll(k.out, 0o755))
 	t.Logf("output directory: %s", k.out)
 
@@ -111,7 +112,7 @@ func TestSaturateAuditLogExport(t *testing.T) {
 	require.NoError(t, err)
 	binary := k.binary
 	if binary == "" {
-		binary = buildCloudBinary(t, info.Info.Architecture, filepath.Join(k.out, "redpanda-connect-cloud"))
+		binary = buildLinuxBinary(t, info.Info.Architecture, "./cmd/redpanda-connect-cloud", filepath.Join(k.out, "redpanda-connect-cloud"))
 	}
 
 	env := startEnv(t)
@@ -129,9 +130,20 @@ func TestSaturateAuditLogExport(t *testing.T) {
 		inputs["secrets.AUDIT_LOG_EXPORT_BATCH_PERIOD"] = k.batchPeriod
 	}
 	confPath := filepath.Join(k.out, "connect.yaml")
-	require.NoError(t, os.WriteFile(confPath, saturateConfig(t, k), 0o644))
+	output := []string{"output", "reject_errored", "aws_s3"}
+	require.NoError(t, os.WriteFile(confPath, saturateConfig(t, k, exports.Config, append(slices.Clone(output), "batching", "byte_size"), append(slices.Clone(output), "max_in_flight")), 0o644))
 
-	r := &saturateRun{t: t, k: k, env: env, docker: docker, seed: seed, binary: binary, confPath: confPath, inputs: inputs, prefix: id}
+	r := &saturateRun{
+		t: t, k: k, env: env, docker: docker, binary: binary, confPath: confPath, inputs: inputs,
+		title: "Audit-log export saturation run",
+		unit:  "events",
+		total: k.events,
+		seedLine: fmt.Sprintf("%d events of ~%d bytes (%.0f MB) pre-loaded on %d partitions",
+			seed.events, seed.meanBytes, float64(seed.bytes)/1e6, k.partitions),
+		group:         "audit-log-export-" + id,
+		countExported: func() int { return env.countRecordsInKeys(t, id) },
+		exportedNote:  "In flight is the pipeline's `input_received` minus the events in S3: records read from the topic that are not yet in an object.",
+	}
 	r.openSamples()
 	defer r.samples.Flush()
 	r.run()
@@ -154,7 +166,10 @@ type saturateKnobs struct {
 	httpPort                int
 }
 
-func loadSaturateKnobs(t *testing.T) saturateKnobs {
+// loadSaturateKnobs reads the SATURATE_* variables. outDir names the default
+// output directory; events and eventBytes are the defaults for the backlog's
+// size and its mean record size.
+func loadSaturateKnobs(t *testing.T, outDir string, events, eventBytes int) saturateKnobs {
 	t.Helper()
 	str := func(name, def string) string {
 		if v, ok := os.LookupEnv("SATURATE_" + name); ok {
@@ -186,11 +201,11 @@ func loadSaturateKnobs(t *testing.T) saturateKnobs {
 	require.NoError(t, err, "SATURATE_CPUS")
 	out := str("OUT", "")
 	if out == "" {
-		out = filepath.Join(os.TempDir(), "audit-log-export-saturate", time.Now().Format("20060102T150405"))
+		out = filepath.Join(os.TempDir(), outDir, time.Now().Format("20060102T150405"))
 	}
 	return saturateKnobs{
-		events:          num("EVENTS", 400000),
-		eventBytes:      num("EVENT_BYTES", 1600),
+		events:          num("EVENTS", events),
+		eventBytes:      num("EVENT_BYTES", eventBytes),
 		partitions:      num("PARTITIONS", 3),
 		memory:          mem,
 		cpus:            cpus,
@@ -259,17 +274,17 @@ func parseK8sQuantity(s string) (int64, error) {
 	return n * mult, nil
 }
 
-// buildCloudBinary cross-compiles the cloud distribution from the working
-// tree for the Docker host's architecture.
-func buildCloudBinary(t *testing.T, dockerArch, out string) string {
+// buildLinuxBinary cross-compiles a main package of the working tree, given
+// relative to the module root, for the Docker host's architecture.
+func buildLinuxBinary(t *testing.T, dockerArch, pkg, out string) string {
 	t.Helper()
 	goarch := map[string]string{"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[dockerArch]
 	require.NotEmpty(t, goarch, "unknown docker architecture %q", dockerArch)
 	root, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}").Output()
 	require.NoError(t, err)
-	t.Logf("building redpanda-connect-cloud for linux/%s", goarch)
+	t.Logf("building %s for linux/%s", pkg, goarch)
 	start := time.Now()
-	cmd := exec.Command("go", "build", "-o", out, "./cmd/redpanda-connect-cloud")
+	cmd := exec.Command("go", "build", "-o", out, pkg)
 	cmd.Dir = strings.TrimSpace(string(root))
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+goarch, "CGO_ENABLED=0")
 	outb, err := cmd.CombinedOutput()
@@ -278,21 +293,23 @@ func buildCloudBinary(t *testing.T, dockerArch, out string) string {
 	return out
 }
 
-// saturateConfig is the shipped config with the harness's overrides applied
+// saturateConfig is a shipped config with the harness's overrides applied
 // and the observability the harness needs turned on: Go and process metrics
-// on the Prometheus endpoint and the pprof endpoints.
-func saturateConfig(t *testing.T, k saturateKnobs) []byte {
+// on the Prometheus endpoint and the pprof endpoints. batchBytes and
+// maxInFlight are the paths of the fields those two knobs set.
+func saturateConfig(t *testing.T, k saturateKnobs, config string, batchBytes, maxInFlight []string) []byte {
 	t.Helper()
 	var doc yaml.Node
-	require.NoError(t, yaml.Unmarshal([]byte(exports.Config), &doc))
+	require.NoError(t, yaml.Unmarshal([]byte(config), &doc))
 	root := doc.Content[0]
 	set := func(value string, path ...string) {
-		if value != "" {
+		// A knob with no path does not apply to this config.
+		if value != "" && len(path) > 0 {
 			setYAMLPath(t, root, value, path...)
 		}
 	}
-	set(k.batchBytes, "output", "reject_errored", "aws_s3", "batching", "byte_size")
-	set(k.maxInFlight, "output", "reject_errored", "aws_s3", "max_in_flight")
+	set(k.batchBytes, batchBytes...)
+	set(k.maxInFlight, maxInFlight...)
 	set(k.checkpointLimit, "input", "redpanda", "unordered_processing", "checkpoint_limit")
 	for _, kv := range k.set {
 		path, value, ok := strings.Cut(kv, "=")
@@ -483,11 +500,25 @@ type saturateRun struct {
 	k        saturateKnobs
 	env      *testEnv
 	docker   *testcontainers.DockerClient
-	seed     seedStats
 	binary   string
 	confPath string
 	inputs   map[string]string
-	prefix   string
+
+	// What differs between the configs the harness runs.
+	title    string // report heading
+	unit     string // what is counted as exported: "events", "spans"
+	total    int    // units the backlog holds
+	seedLine string // the backlog, for the report
+	group    string // the pipeline's consumer group
+	// countExported is how many units have reached the destination.
+	countExported func() int
+	// perRecord is how many units one topic record holds, for the in-flight
+	// estimate. Zero means one.
+	perRecord float64
+	// exportedNote explains the in-flight column in the report.
+	exportedNote string
+	// knobRows are extra rows for the report's knob table.
+	knobRows [][2]string
 
 	samples  *csv.Writer
 	sampleF  *os.File
@@ -529,6 +560,7 @@ type saturateSample struct {
 	inFlight  float64
 	s3Events  int
 	lag       int64
+	lagKnown  bool
 	alive     bool
 
 	// cumulative CFS counters since the container started
@@ -549,7 +581,7 @@ func (r *saturateRun) run() {
 	r.started = time.Now()
 	deadline := r.started.Add(r.k.duration)
 	for life := 0; life <= r.k.restarts; life++ {
-		if time.Now().After(deadline) || r.exported >= r.k.events {
+		if time.Now().After(deadline) {
 			break
 		}
 		l := r.runLife(life, deadline)
@@ -657,7 +689,10 @@ func (r *saturateRun) runLife(n int, deadline time.Time) saturateLife {
 			if state.OOMKilled || state.ExitCode == 137 {
 				life.reason = "OOM killed"
 			}
-		case s.s3Events >= r.k.events:
+		// The count alone is not enough: what a killed life had exported is
+		// exported again by the next, so the count can reach the total with
+		// records still unread. The group having no lag settles it.
+		case s.s3Events >= r.total && s.lagKnown && s.lag == 0:
 			life.reason = "drained"
 		case time.Now().After(deadline):
 			life.reason = "timeout"
@@ -671,8 +706,8 @@ func (r *saturateRun) runLife(n int, deadline time.Time) saturateLife {
 	if periods > 0 {
 		life.throttled = float64(thrPeriods) / float64(periods)
 	}
-	t.Logf("life %d: %s after %s; %d records in S3; peak memory %s (anon %s), peak heap in use %.0f MB, peak in flight %.0f, throttled %.0f%% of CPU periods",
-		n, life.reason, life.end.Sub(life.start).Round(time.Second), life.exportedAt, fmtBytes(life.peakUsage), fmtBytes(life.peakAnon), life.peakHeap/1e6, life.peakFlight, life.throttled*100)
+	t.Logf("life %d: %s after %s; %d %s exported; peak memory %s (anon %s), peak heap in use %.0f MB, peak in flight %.0f, throttled %.0f%% of CPU periods",
+		n, life.reason, life.end.Sub(life.start).Round(time.Second), life.exportedAt, r.unit, fmtBytes(life.peakUsage), fmtBytes(life.peakAnon), life.peakHeap/1e6, life.peakFlight, life.throttled*100)
 	return life
 }
 
@@ -687,7 +722,6 @@ func envMap(kv []string) map[string]string {
 
 // sample takes one reading of everything the harness watches.
 func (r *saturateRun) sample(ctx context.Context, ctr testcontainers.Container, prevCPU, prevSys *uint64) saturateSample {
-	t := r.t
 	s := saturateSample{at: time.Now()}
 
 	st, err := r.docker.ContainerStats(ctx, ctr.GetContainerID(), client.ContainerStatsOptions{})
@@ -724,13 +758,17 @@ func (r *saturateRun) sample(ctx context.Context, ctr testcontainers.Container, 
 	if s.alive {
 		r.scrapeMetrics(ctx, ctr, &s)
 	}
-	s.s3Events = r.env.countRecordsInKeys(t, r.prefix)
+	s.s3Events = r.countExported()
 	if s.received > 0 {
-		s.inFlight = s.received - float64(s.s3Events)
+		perRecord := r.perRecord
+		if perRecord == 0 {
+			perRecord = 1
+		}
+		s.inFlight = math.Max(0, s.received*perRecord-float64(s.s3Events))
 	}
-	if lags, err := kadm.NewClient(r.env.kafka).Lag(ctx, "audit-log-export-"+r.inputs["REDPANDA_PIPELINE_ID"]); err == nil {
-		if l, ok := lags["audit-log-export-"+r.inputs["REDPANDA_PIPELINE_ID"]]; ok && l.Error() == nil {
-			s.lag = l.Lag.Total()
+	if lags, err := kadm.NewClient(r.env.kafka).Lag(ctx, r.group); err == nil {
+		if l, ok := lags[r.group]; ok && l.Error() == nil {
+			s.lag, s.lagKnown = l.Lag.Total(), true
 		}
 	}
 	return s
@@ -846,10 +884,10 @@ func (r *saturateRun) report() {
 	elapsed := time.Since(r.started)
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	w("# Audit-log export saturation run")
+	w("# %s", r.title)
 	w("")
-	w("%s, %d events of ~%d bytes (%.0f MB) pre-loaded on %d partitions; pipeline run with memory %s, %g CPUs%s%s.",
-		r.started.Format(time.RFC3339), r.seed.events, r.seed.meanBytes, float64(r.seed.bytes)/1e6, k.partitions,
+	w("%s, %s; pipeline run with memory %s, %g CPUs%s%s.",
+		r.started.Format(time.RFC3339), r.seedLine,
 		fmtBytes(uint64(k.memory)), k.cpus, optStr(", GOMEMLIMIT=", k.gomemlimit), optStr(", GOGC=", k.gogc))
 	w("")
 	w("| knob | value |")
@@ -863,6 +901,9 @@ func (r *saturateRun) report() {
 		path, value, _ := strings.Cut(kv, "=")
 		w("| %s | %s |", path, value)
 	}
+	for _, row := range r.knobRows {
+		w("| %s | %s |", row[0], row[1])
+	}
 	w("| binary | %s |", r.binary)
 	w("")
 	w("## Result")
@@ -874,17 +915,17 @@ func (r *saturateRun) report() {
 		}
 	}
 	rate := float64(r.exported) / elapsed.Seconds()
-	w("%d of %d events exported in %s (%.0f events/s overall); %d container lives, %d OOM kills; peak memory %s.",
-		r.exported, k.events, elapsed.Round(time.Second), rate, len(r.lives), ooms, fmtBytes(r.peak.usage))
+	w("%d of %d %s exported in %s (%.0f %s/s overall); %d container lives, %d OOM kills; peak memory %s.",
+		r.exported, r.total, r.unit, elapsed.Round(time.Second), rate, r.unit, len(r.lives), ooms, fmtBytes(r.peak.usage))
 	w("")
-	w("| life | ran for | ended | events in S3 at end | peak memory | peak anon | peak Go heap in use | peak in flight | CPU throttled |")
+	w("| life | ran for | ended | %s exported at end | peak memory | peak anon | peak Go heap in use | peak in flight | CPU throttled |", r.unit)
 	w("|---|---|---|---|---|---|---|---|---|")
 	for _, l := range r.lives {
 		w("| %d | %s | %s | %d | %s | %s | %.0f MB | %.0f | %.0f%% |", l.n, l.end.Sub(l.start).Round(time.Second), l.reason, l.exportedAt,
 			fmtBytes(l.peakUsage), fmtBytes(l.peakAnon), l.peakHeap/1e6, l.peakFlight, l.throttled*100)
 	}
 	w("")
-	w("At peak memory (%s at t+%s): Go heap in use %.0f MB, heap allocated %.0f MB, Go sys %.0f MB, process RSS %.0f MB, %.0f records in flight (received %.0f), %d in S3, lag %d.",
+	w("At peak memory (%s at t+%s): Go heap in use %.0f MB, heap allocated %.0f MB, Go sys %.0f MB, process RSS %.0f MB, %.0f in flight (%.0f records received), %d exported, lag %d.",
 		fmtBytes(r.peak.usage), r.peak.at.Sub(r.started).Round(time.Second), r.peak.heapInuse/1e6, r.peak.heapAlloc/1e6, r.peak.goSys/1e6, r.peak.rss/1e6, r.peak.inFlight, r.peak.received, r.peak.s3Events, r.peak.lag)
 	w("")
 	w("Files: `samples.csv` (one row per %s), `connect-<life>.log`, heap profiles below.", k.sample)
@@ -895,11 +936,11 @@ func (r *saturateRun) report() {
 		}
 	}
 	w("")
-	w("Memory is the cgroup's usage, what the kernel compares with the limit; it includes page cache (`file`). `anon` is the process's own memory. In flight is the pipeline's `input_received` minus the events in S3: records read from the topic that are not yet in an object. Process RSS also counts pages of the binary mapped from the image, which the cgroup does not charge as anon.")
+	w("Memory is the cgroup's usage, what the kernel compares with the limit; it includes page cache (`file`). `anon` is the process's own memory. %s Process RSS also counts pages of the binary mapped from the image, which the cgroup does not charge as anon.", r.exportedNote)
 	path := filepath.Join(k.out, "report.md")
 	require.NoError(t, os.WriteFile(path, []byte(b.String()), 0o644))
-	t.Logf("%d of %d events exported in %s; %d lives, %d OOM kills; peak memory %s; report at %s",
-		r.exported, k.events, elapsed.Round(time.Second), len(r.lives), ooms, fmtBytes(r.peak.usage), path)
+	t.Logf("%d of %d %s exported in %s; %d lives, %d OOM kills; peak memory %s; report at %s",
+		r.exported, r.total, r.unit, elapsed.Round(time.Second), len(r.lives), ooms, fmtBytes(r.peak.usage), path)
 }
 
 func optStr(prefix, v string) string {

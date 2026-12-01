@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package exports holds the Redpanda Connect pipeline that exports an OCSF
-// audit log, read as schema-registry-framed protobuf from a Redpanda topic, to
-// an S3 bucket as gzipped NDJSON, together with the tests that pin its
-// behaviour. See README.md for the inputs the config expects
-// and the guarantees the tests cover.
+// Package exports holds Redpanda Connect pipelines that export data from
+// Redpanda topics, together with the tests that pin their behaviour:
+//
+//   - An OCSF audit log, read as schema-registry-framed protobuf, to an S3
+//     bucket as gzipped NDJSON. See README.md.
+//   - OpenTelemetry traces, read as schema-registry-framed OTLP export
+//     requests, to an OTLP/HTTP endpoint and to an S3 bucket as gzipped
+//     NDJSON. See TRACE_EXPORT.md.
 package exports
 
 import _ "embed"
@@ -28,3 +31,15 @@ import _ "embed"
 //
 //go:embed audit-log-export.yaml
 var Config string
+
+// TraceExportOTLPHTTPConfig is the pipeline configuration that exports traces
+// to an OTLP/HTTP endpoint, verbatim. Like Config it contains no templating.
+//
+//go:embed trace-export-otlp-http.yaml
+var TraceExportOTLPHTTPConfig string
+
+// TraceExportS3Config is the pipeline configuration that exports traces to an
+// S3 bucket, verbatim. Like Config it contains no templating.
+//
+//go:embed trace-export-s3.yaml
+var TraceExportS3Config string

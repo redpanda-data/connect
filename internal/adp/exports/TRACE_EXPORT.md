@@ -1,0 +1,201 @@
+# Trace export pipelines
+
+Two configs export OpenTelemetry traces from a pair of Redpanda topics, one
+written by a gateway and one by agents. Each record on either topic is one
+OTLP `ExportTraceServiceRequest`, as schema-registry-framed protobuf.
+
+| Config | Destination |
+|---|---|
+| `trace-export-otlp-http.yaml` | An OTLP/HTTP endpoint, as OTLP JSON. Set up for Langfuse. |
+| `trace-export-s3.yaml` | An S3 bucket, as gzipped NDJSON, one span per line. |
+
+Each file is submitted unchanged to the Redpanda Cloud pipeline API and runs
+as its own pipeline with its own consumer group, so one can lag or stall
+without affecting the other. The tests here run both against the real wire
+format.
+
+Flow: `redpanda` input (SASL/SCRAM, TLS) → `schema_registry_decode`
+(protobuf, proto names) → Bloblang and `unarchive` (one message per span,
+with its resource and scope copied onto it) → Bloblang (remove internal
+attributes and, in metadata mode, content) → batches of spans → `otlp_http`
+or `aws_s3`. The processors run inside a `try`, so a record that fails one
+step skips the rest and keeps that first error.
+
+## Inputs
+
+Variables Redpanda Cloud injects into every pipeline pod:
+`REDPANDA_BROKERS`, `REDPANDA_SCHEMA_REGISTRY_URL`, `REDPANDA_TLS_ENABLED`
+and `REDPANDA_PIPELINE_ID`. The consumer groups are
+`trace-export-http-<id>` and `trace-export-s3-<id>`.
+
+Secrets both configs read:
+
+| Secret | Default | Meaning |
+|---|---|---|
+| `TRACE_EXPORT_GATEWAY_TOPIC` | required | topic the gateway writes to |
+| `TRACE_EXPORT_AGENT_TOPIC` | required | topic agents write to |
+| `TRACE_EXPORT_KAFKA_USERNAME` | required | SCRAM user that can read both topics and their schemas |
+| `TRACE_EXPORT_KAFKA_PASSWORD` | required | |
+| `TRACE_EXPORT_CONTENT_MODE` | `full` | `metadata` removes prompts, responses, tool call arguments and results, and span events. Any other value fails every record |
+| `TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIX` | `redpanda.` | span and resource attributes with this prefix are removed |
+
+`trace-export-otlp-http.yaml`:
+
+| Secret | Default | Meaning |
+|---|---|---|
+| `TRACE_EXPORT_HTTP_ENDPOINT` | required | base URL; the output appends `/v1/traces` |
+| `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value |
+| `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
+| `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
+
+`trace-export-s3.yaml`:
+
+| Secret | Default | Meaning |
+|---|---|---|
+| `TRACE_EXPORT_S3_BUCKET` | required | |
+| `TRACE_EXPORT_S3_REGION` | required | |
+| `TRACE_EXPORT_S3_PREFIX` | `traces` | key prefix, no trailing slash |
+| `TRACE_EXPORT_AWS_ACCESS_KEY_ID`, `TRACE_EXPORT_AWS_SECRET_ACCESS_KEY` | empty | static credentials |
+| `TRACE_EXPORT_AWS_ROLE_ARN`, `TRACE_EXPORT_AWS_ROLE_EXTERNAL_ID` | empty | role to assume |
+| `TRACE_EXPORT_S3_OBJECT_ACL` | `bucket-owner-full-control` | |
+| `TRACE_EXPORT_S3_SSE`, `TRACE_EXPORT_S3_KMS_KEY_ID` | empty | server-side encryption |
+| `TRACE_EXPORT_S3_ENDPOINT`, `TRACE_EXPORT_S3_FORCE_PATH_STYLE` | empty, `false` | for S3-compatible stores |
+| `TRACE_EXPORT_S3_BATCH_COUNT` | `500` | most spans in one object |
+| `TRACE_EXPORT_S3_BATCH_PERIOD` | `60s` | longest wait before an object is written |
+
+## Behaviour
+
+Both:
+
+- A new pipeline reads both topics from the start, so it exports everything
+  the topics retain. Set `start_from_oldest: false` to start from now.
+- A record that fails a processing step exports none of its spans. It is
+  logged at ERROR with its topic, partition and offset and retried without
+  end, and nothing behind it on its partition is committed. That covers a
+  record that cannot be decoded, one that is not an export request, one
+  holding a span without a `trace_id` or `span_id`, and a write the
+  destination rejects. The retry is the `redpanda` input's, so a restart
+  exports the records behind it again. Delivery is at least once per span:
+  a record's spans can go out in different batches, and if one batch fails
+  the whole record is retried.
+- The input has no batching, and must not be given any. With input batching
+  a rejected record is not the one retried, and the pipeline commits past it.
+- A request with no spans exports nothing.
+- Internal attributes are removed from spans, resources, scopes, events and
+  links. Metadata mode also removes the content attributes and all span
+  events.
+- `unordered_processing` is on. Without it a batching output that is not
+  Kafka is limited to one small batch per partition per flush.
+
+`trace-export-otlp-http.yaml`:
+
+- The `otlp_http` output turns each batch of spans into one OTLP request. It
+  needs an enterprise license and cannot compress the request body. It has
+  no batching of its own, so it sits inside a `broker` output that has.
+- A request holds up to 500 spans or 1 MiB of spans, or whatever arrived in
+  5 s. A span larger than that goes in a request of its own.
+- It sends two headers: `Authorization` and `x-langfuse-ingestion-version: 4`.
+  A target that needs other headers needs the `headers` block edited.
+
+`trace-export-s3.yaml`:
+
+- Each line is the span's fields under their protobuf names, with ids as hex
+  and times as nanosecond strings, plus `resource`, `scope` and
+  `source_topic`.
+- Objects go under `<prefix>/year=YYYY/month=MM/day=DD/hour=HH/` in UTC, by
+  each span's end time. An object holds the spans of one topic and one hour.
+- Both topics share the prefix. A commented `path` line in the config shows
+  one prefix per topic.
+
+## Throughput and memory
+
+`BenchmarkTraceProcessors` runs a config's processors in-process, with no
+broker or destination. `BenchmarkIntegrationTraceExport` runs the whole
+config against Redpanda and a real destination. On an 11-core laptop, with
+the fixtures as they are (about 3.4 KB and 3 spans a record):
+
+| Benchmark | Config | Spans/s | Peak live heap |
+|---|---|---|---|
+| Processors, one core | S3 | 14,000 | 21 MB |
+| Processors, one core | OTLP/HTTP | 15,000 | 21 MB |
+| Processors, all cores | S3 | 46,000 | 160 MB |
+| Processors, all cores | OTLP/HTTP | 54,000 | 114 MB |
+| End to end, 20,000 records | S3 | 12,000 | 138 MB |
+| End to end, 20,000 records | OTLP/HTTP | 12,000 | 182 MB |
+
+Heap figures are for the whole test binary, so they are upper bounds. The
+OTLP/HTTP figure end to end includes the in-process target.
+
+```
+go test ./internal/adp/exports -run '^$' -bench '^BenchmarkTraceProcessors$' -benchtime 20000x
+go test ./internal/adp/exports -run '^BenchmarkIntegrationTraceExport$' -bench '^BenchmarkIntegrationTraceExport$' -benchtime 20000x
+```
+
+### Sizing for a 400 MB pod
+
+Measured on 0.1 CPU and 400 MB, draining 8,000 records of about 30 KB
+holding 24,762 spans, with no `GOMEMLIMIT`:
+
+| Pipeline | Peak memory | Throughput |
+|---|---|---|
+| S3 | 255 to 336 MiB over four runs | 185 spans/s |
+| OTLP/HTTP | 243 MiB in two runs | 215 to 265 spans/s |
+
+Neither was OOM killed. Setting `GOMEMLIMIT` to about `300MiB` on the pod is
+still worth doing for the S3 pipeline, whose peak varies run to run: most of
+what it holds at the peak is garbage the Go runtime has not collected yet.
+
+Memory also depends on how well the records compress. `fetch_max_bytes` is a
+compressed size, and what a fetch decompresses to is held on the heap.
+
+`TestSaturateTraceExport` produced these. It runs the cloud binary in a
+container with the pod's limits against a backlog, and records memory, CPU,
+the Go heap and progress every second:
+
+```
+SATURATE=1 SATURATE_TARGET=http go test ./internal/adp/exports -run '^TestSaturateTraceExport$' -v -timeout 2h
+```
+
+`checkpoint_limit` counts records, not bytes, and must stay above the batch
+count.
+
+## Tests
+
+- `TestTraceConfigsBuildWithRequiredInputsOnly`: each config lints and builds
+  with only its required inputs, for each S3 credential mechanism.
+- `TestTraceConfigsUseOnlyCloudComponents`: every component used is in the
+  Redpanda Cloud distribution.
+- `TestTraceProcessors`: each config's processors in-process, with an
+  in-memory schema registry, in full and metadata mode. Every fixture span
+  comes out as the fixtures say it should. Also: a span with nothing optional
+  on it, internal attributes on the scope, events and links, a span without
+  an id (its whole record fails), a mistyped content mode (every record
+  fails), a request with no spans, an undecodable
+  record between good ones (flagged with the decode error, left untouched)
+  and a record under another schema.
+- `TestIntegrationTraceExport`: both configs against Redpanda with SASL and
+  schema-registry basic auth, localstack S3 and an in-process OTLP/HTTP
+  target. It produces `testdata/traces` in the producers' wire format and
+  checks:
+  - every span reaches each destination exactly once, equal to what the
+    fixtures say it should be, with internal attributes removed;
+  - object keys follow the key scheme, under the default prefix when none is
+    given, and every span in an object is from the key's topic and hour;
+  - requests go to `<endpoint>/v1/traces` as uncompressed JSON with the two
+    headers;
+  - metadata mode removes the content attributes and events;
+  - with the target answering 503 to its first requests, every span still
+    arrives;
+  - a pipeline stopped and started again under the same id exports only what
+    is new;
+  - a record with a 4 MiB span, about the most the producers allow, goes
+    through both;
+  - with an undecodable record in a topic, neither destination receives it,
+    the good spans around it are still exported, and neither pipeline ever
+    commits past it.
+
+Run the integration test with `task test:integration -- exports`.
+
+## Not covered
+
+Role-based S3 auth, AWS S3 itself, `https` targets and any real OTLP service.
