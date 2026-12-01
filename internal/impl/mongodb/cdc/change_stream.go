@@ -115,9 +115,11 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 // Every stream starts at the operation time of from.after, and the merge
 // drops the events at or before from.after. A stream cannot resumeAfter
 // from.after itself: when the token is an event of another collection, the
-// server fails with ChangeStreamFatalError (280), which the input classifies
-// as an unresumable position. This also lets the input resume a position
-// stored with stream_scope: database.
+// stream never returns it, and the server fails with ChangeStreamFatalError
+// (280), which the input classifies as an unresumable position:
+// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/pipeline/document_source_change_stream_ensure_resume_token_present.cpp#L122-L126
+// This also lets the input resume a position stored with stream_scope:
+// database.
 func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (changeStream, error) {
 	start := options.ChangeStream()
 	switch {
