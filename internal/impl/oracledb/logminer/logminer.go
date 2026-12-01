@@ -37,9 +37,33 @@ var (
 	errCodeRedoLogHeaderMismatch = 1368
 )
 
-// currentSCNQuery returns the database's current SCN and its current UTC
-// offset in seconds, read from SYSTIMESTAMP.
-const currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60 FROM V$DATABASE`
+// currentSCNQuery returns the database's current SCN, its current UTC offset in
+// seconds (read from SYSTIMESTAMP) and the lowest LAST_REDO_CHANGE# over the
+// open redo threads. The last is the newest SCN each thread's log writer has
+// recorded in the online redo log, so a thread that lags holds the minimum
+// back. It is NULL when no thread is open.
+const currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
+
+const (
+	// errCodeTableOrViewMissing is ORA-00942, which Oracle also raises for a
+	// view the user is not allowed to see.
+	errCodeTableOrViewMissing = 942
+	// errCodeInsufficientPrivileges is ORA-01031.
+	errCodeInsufficientPrivileges = 1031
+
+	// capLogInterval limits how often the debug line for an active written-redo
+	// cap is logged.
+	capLogInterval = 30 * time.Second
+)
+
+// dbPosition is what currentSCNQuery returns.
+type dbPosition struct {
+	currentSCN uint64
+	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open redo threads.
+	// It is only meaningful when hasWrittenRedo is set.
+	writtenRedoSCN uint64
+	hasWrittenRedo bool
+}
 
 // Publisher is the ChangePublisher that LogMiner sends change events and
 // checkpoint requests to. The snapshot does not checkpoint the mined position,
@@ -104,6 +128,8 @@ type LogMiner struct {
 	// lastCheckpointRequest is when checkpointMinedPosition last called CheckpointWindow.
 	// Used for rate-limiting checkpoint requests.
 	lastCheckpointRequest time.Time
+	// lastCapLog is when the written-redo cap was last logged.
+	lastCapLog time.Time
 
 	publishLagMetric     *service.MetricTimer
 	timeToFirstRowMetric *service.MetricTimer
@@ -319,12 +345,17 @@ func (lm *LogMiner) endExpiredIdleSession(ctx context.Context, conn *sql.Conn) {
 // (currentSCN, queryEnd] and currentSCN advances to queryEnd. The LogMiner
 // session itself ends at sessionEnd >= queryEnd, so that LogMiner has read the
 // redo following every row it returns (see tipSettleDelay). caughtUp reports
-// that queryEnd reached the database's current SCN observed at the start of
-// the cycle.
+// that queryEnd reached the tip observed at the start of the cycle: the
+// database's current SCN, capped to the redo its log writer has written (see
+// cappedTip).
 func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp bool, err error) {
 	// Stored before the early returns below so idle cycles keep the UTC offset
 	// current.
-	dbCurrentSCN, err := lm.queryCurrentSCN(ctx, conn)
+	pos, err := lm.queryPosition(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	dbCurrentSCN, err := lm.cappedTip(pos)
 	if err != nil {
 		return false, err
 	}
@@ -483,30 +514,82 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 	lm.lobReplay = nil
 	lm.currentSCN = queryEnd
+	lm.txnCache.MarkWindowMined()
 	return queryEnd >= dbCurrentSCN, nil
 }
 
-// queryCurrentSCN reads the database's current SCN and stores its UTC offset,
-// which converts LogMiner timestamps.
-func (lm *LogMiner) queryCurrentSCN(ctx context.Context, conn *sql.Conn) (uint64, error) {
+// queryPosition reads the database's current SCN and the redo written so far,
+// and stores the database's UTC offset, which converts LogMiner timestamps.
+func (lm *LogMiner) queryPosition(ctx context.Context, conn *sql.Conn) (pos dbPosition, err error) {
 	if lm.currentSCNStmt == nil {
 		stmt, err := conn.PrepareContext(ctx, currentSCNQuery)
 		if err != nil {
-			return 0, fmt.Errorf("preparing current SCN query: %w", err)
+			return pos, wrapThreadViewError(fmt.Errorf("preparing current SCN query: %w", err))
 		}
 		lm.currentSCNStmt = stmt
 	}
 	var (
-		scn        uint64
 		offsetSecs int
+		written    sql.NullInt64
 	)
-	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&scn, &offsetSecs); err != nil {
-		return 0, fmt.Errorf("fetching current SCN and UTC offset: %w", err)
+	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&pos.currentSCN, &offsetSecs, &written); err != nil {
+		return pos, wrapThreadViewError(fmt.Errorf("fetching current SCN, UTC offset and written redo SCN: %w", err))
 	}
 	if lm.dbZone.setOffset(offsetSecs) {
 		lm.log.Infof("Database UTC offset is %s; LogMiner timestamps are converted from it", lm.dbZone)
 	}
-	return scn, nil
+	if written.Valid && written.Int64 > 0 {
+		pos.writtenRedoSCN, pos.hasWrittenRedo = uint64(written.Int64), true
+	}
+	return pos, nil
+}
+
+// queryCurrentSCN reads the database's current SCN only. It is for callers
+// that do not need the written-redo cap.
+func (lm *LogMiner) queryCurrentSCN(ctx context.Context, conn *sql.Conn) (uint64, error) {
+	pos, err := lm.queryPosition(ctx, conn)
+	return pos.currentSCN, err
+}
+
+// wrapThreadViewError names the grant to add when the user cannot read
+// V$THREAD, instead of leaving a bare ORA-00942.
+func wrapThreadViewError(err error) error {
+	var oraErr *goora.OracleError
+	if !errors.As(err, &oraErr) {
+		return err
+	}
+	if oraErr.ErrCode != errCodeTableOrViewMissing && oraErr.ErrCode != errCodeInsufficientPrivileges {
+		return err
+	}
+	return fmt.Errorf("%w\n\nThe connector reads V$THREAD to avoid mining past redo the log writer has not written yet, which would lose rows.\n"+
+		"Grant the Oracle user access to it: GRANT SELECT ON V_$THREAD TO <user> (or GRANT SELECT ANY DICTIONARY TO <user>)", err)
+}
+
+// cappedTip returns the highest SCN a window may query up to. Redo at or below
+// the database's CURRENT_SCN may not yet be written by the log writer, and
+// LogMiner does not return it. Advancing past it would lose those rows for
+// good, including the START of a transaction. The tip is therefore capped to
+// one below the lowest LAST_REDO_CHANGE# of the open threads (records at that
+// SCN may still be partly unwritten). Rows below the cap are not lost: they are
+// mined once the writer catches up.
+//
+// With no open thread or no LAST_REDO_CHANGE# the written redo is unknown, and
+// running uncapped is the data loss this prevents, so it is an error.
+func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
+	if !pos.hasWrittenRedo {
+		return 0, errors.New("V$THREAD reports no open redo thread with a LAST_REDO_CHANGE#, so the redo written by the log writer cannot be determined; refusing to mine up to CURRENT_SCN as it could skip unwritten redo")
+	}
+	// A value of 1 leaves nothing written below it, so the tip is 0 and the
+	// cycle is skipped.
+	safe := pos.writtenRedoSCN - 1
+	if safe >= pos.currentSCN {
+		return pos.currentSCN, nil
+	}
+	if now := time.Now(); now.Sub(lm.lastCapLog) >= capLogInterval {
+		lm.lastCapLog = now
+		lm.log.Debugf("Capping the mining tip to SCN %d: the database is at SCN %d but its redo is written only up to SCN %d (%d SCNs below the current SCN)", safe, pos.currentSCN, pos.writtenRedoSCN, pos.currentSCN-safe)
+	}
+	return safe, nil
 }
 
 // selectSessionEnd returns the SCN the LogMiner session ends at for a window
@@ -514,14 +597,16 @@ func (lm *LogMiner) queryCurrentSCN(ctx context.Context, conn *sql.Conn) (uint64
 // below the session end until it has read the redo that follows them, so the
 // session has to end past queryEnd.
 //
-// A window at the tip (queryEnd reached dbCurrentSCN) waits tipSettleDelay and
-// ends the session at the then current SCN. A capped window ends at
-// queryEnd+sessionHeadroom, bounded by dbCurrentSCN, without waiting. With both
-// knobs zero the session ends at queryEnd. It returns ctx.Err() if ctx ends
-// during the wait.
-func (lm *LogMiner) selectSessionEnd(ctx context.Context, conn *sql.Conn, queryEnd, dbCurrentSCN uint64) (uint64, error) {
-	if queryEnd < dbCurrentSCN {
-		return min(queryEnd+lm.sessionHeadroom, dbCurrentSCN), nil
+// A window at the tip (queryEnd reached tip, see cappedTip) waits
+// tipSettleDelay and ends the session at the then current SCN, which may be
+// past a tip lowered by the written-redo cap: the delay gives the log writer
+// time to catch up, and the contents query is still bounded by queryEnd. A
+// capped window ends at queryEnd+sessionHeadroom, bounded by tip, without
+// waiting. With both knobs zero the session ends at queryEnd. The session end
+// is never below queryEnd. It returns ctx.Err() if ctx ends during the wait.
+func (lm *LogMiner) selectSessionEnd(ctx context.Context, conn *sql.Conn, queryEnd, tip uint64) (uint64, error) {
+	if queryEnd < tip {
+		return min(queryEnd+lm.sessionHeadroom, tip), nil
 	}
 	if lm.tipSettleDelay <= 0 {
 		return queryEnd, nil

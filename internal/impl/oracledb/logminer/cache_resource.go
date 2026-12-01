@@ -46,6 +46,8 @@ type ConnectCacheResource struct {
 	// process that has no events yet, for EventlessTransactions. Entries are
 	// removed on the first event, commit, rollback or discard.
 	eventless map[sqlredo.TransactionID]uint64
+	// windowMined is set once a mining window has completed in this process.
+	windowMined bool
 }
 
 // NewConnectCacheResource creates a ConnectCacheResource backed by the named
@@ -105,6 +107,11 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	return nil
 }
 
+// MarkWindowMined records that a mining window has completed.
+func (c *ConnectCacheResource) MarkWindowMined() {
+	c.windowMined = true
+}
+
 // AddEvent writes a DML event to its own cache key and updates the transaction
 // metadata counter. Each call is O(1): one constant-size event key write plus
 // one constant-size metadata key update, regardless of how many events the
@@ -123,8 +130,8 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 	}
 
 	if m == nil {
-		// Expected after a restart (see InMemoryCache.AddEvent).
-		c.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
+		// Expected in the first window after a restart (see InMemoryCache.AddEvent).
+		logTransactionWithoutStart(c.log, c.windowMined, txnID, scn)
 		m = &serializedTransactionMetadata{ID: txnID, SCN: scn, EventCount: 0}
 		c.startSCNs[txnID] = scn
 		c.transactionsMetric.Incr(1)

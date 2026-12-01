@@ -532,6 +532,12 @@ type fakeConn struct {
 	contentRows func() driver.Rows
 	// contentCalls records every V$LOGMNR_CONTENTS query with its bound args.
 	contentCalls []contentCall
+	// writtenRedoSCN is the MIN(LAST_REDO_CHANGE#) answered with the current
+	// SCN; 0 means currentSCN+1, so the written-redo cap does not apply.
+	// writtenRedoNull answers NULL instead.
+	writtenRedoSCN  uint64
+	writtenRedoNull bool
+
 	// scnSeq, when non-empty, supplies successive CURRENT_SCN results; the
 	// last value repeats once it is exhausted. currentSCN is used otherwise.
 	scnSeq []uint64
@@ -665,6 +671,16 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 		row := &fakeSCNRow{scn: scn}
 		if strings.Contains(query, "TIMEZONE_HOUR") {
 			row.offsetSecs = &c.dbOffsetSecs
+		}
+		if strings.Contains(query, "LAST_REDO_CHANGE#") {
+			// By default all redo up to the current SCN is written, so the cap
+			// does not apply. Tests script writtenRedoSCN (or its NULL).
+			written := c.writtenRedoSCN
+			if written == 0 {
+				written = scn + 1
+			}
+			row.written = &written
+			row.writtenNull = c.writtenRedoNull
 		}
 		return row, nil
 	case strings.Contains(query, "V$LOGMNR_CONTENTS"):
@@ -815,10 +831,16 @@ func (r *fakeIntRows) Next(dest []driver.Value) error {
 type fakeSCNRow struct {
 	scn        uint64
 	offsetSecs *int64
-	done       bool
+	written    *uint64
+	// writtenNull answers the written column with NULL.
+	writtenNull bool
+	done        bool
 }
 
 func (r *fakeSCNRow) Columns() []string {
+	if r.written != nil {
+		return []string{"CURRENT_SCN", "OFFSET", "WRITTEN"}
+	}
 	if r.offsetSecs != nil {
 		return []string{"CURRENT_SCN", "OFFSET"}
 	}
@@ -834,6 +856,12 @@ func (r *fakeSCNRow) Next(dest []driver.Value) error {
 	dest[0] = int64(r.scn)
 	if r.offsetSecs != nil {
 		dest[1] = *r.offsetSecs
+	}
+	if r.written != nil {
+		dest[2] = int64(*r.written)
+		if r.writtenNull {
+			dest[2] = nil
+		}
 	}
 	r.done = true
 	return nil
