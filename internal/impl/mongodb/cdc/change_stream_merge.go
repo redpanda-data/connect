@@ -37,13 +37,9 @@ import (
 type mergedChangeStream struct {
 	subs  []changeStream
 	inbox mergeInbox
-	// credits[i] holds one value per update of sub-stream i in the merge:
-	// from its poll until TryNext applies it, or for an event that order
-	// keeps, until order returns it. Its capacity bounds the events a
-	// sub-stream buffers while another one holds the merge back, and the
-	// size of inbox. The sub-stream that holds the merge back has no update
-	// in the merge while TryNext waits, so it never waits for a credit.
-	credits []chan struct{}
+	// credits bounds the events the sub-streams buffer while one of them
+	// holds the merge back, and the size of inbox.
+	credits mergeCredits
 	order   *mergeOrder
 	// maxAwaitTime is how long TryNext waits for an event before it returns
 	// false, like one getMore of a single change stream.
@@ -57,6 +53,69 @@ type mergedChangeStream struct {
 	// then sends killCursors with the cancelled context, so the cursor stays
 	// on the server until it times out.
 	shutSig *shutdown.Signaller
+}
+
+// subStreamReserve is the number of credits that only one sub-stream can use.
+const subStreamReserve = 10
+
+// mergeCredits holds one credit per update in the merge: from its poll until
+// TryNext applies it, or for an event that order keeps, until order returns
+// it.
+//
+// All sub-streams share a pool of maxPending credits, so that a busy
+// collection can use all of it while the others are idle. With one budget
+// per sub-stream instead, the memory of the merge would grow with each
+// collection, and an even split would shrink the batches of a busy one.
+//
+// Each sub-stream also has a reserve that only it can use. The sub-stream
+// that holds the merge back has no update in the merge while TryNext waits:
+// its events are all released. So its reserve is free, and it can hand over
+// the update that moves the merge, also when the others hold the whole pool.
+// A pool without reserves would deadlock there.
+type mergeCredits struct {
+	pool chan struct{}
+	// reserve[i] holds the credits sub-stream i took from its reserve.
+	reserve []chan struct{}
+}
+
+func newMergeCredits(n, maxPending int) mergeCredits {
+	c := mergeCredits{
+		pool:    make(chan struct{}, maxPending),
+		reserve: make([]chan struct{}, n),
+	}
+	for i := range c.reserve {
+		c.reserve[i] = make(chan struct{}, min(subStreamReserve, maxPending))
+	}
+	return c
+}
+
+// acquire takes a credit for sub-stream i, from the pool if one is free, so
+// that the reserve stays free for when sub-stream i holds the merge back. It
+// returns false if stop closes first.
+func (c mergeCredits) acquire(i int, stop <-chan struct{}) bool {
+	select {
+	case c.pool <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case c.pool <- struct{}{}:
+	case c.reserve[i] <- struct{}{}:
+	case <-stop:
+		return false
+	}
+	return true
+}
+
+// release gives back a credit of sub-stream i, to its reserve first. The
+// credits are alike, so this keeps the count of each right, and it frees the
+// reserve first.
+func (c mergeCredits) release(i int) {
+	select {
+	case <-c.reserve[i]:
+	default:
+		<-c.pool
+	}
 }
 
 // mergeInbox is the queue from the poll goroutines to TryNext. It grows with
@@ -141,12 +200,9 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	m := &mergedChangeStream{
 		subs:         subs,
 		inbox:        mergeInbox{wake: make(chan struct{}, 1)},
-		credits:      make([]chan struct{}, len(subs)),
+		credits:      newMergeCredits(len(subs), maxPending),
 		order:        order,
 		maxAwaitTime: maxAwaitTime,
-	}
-	for i := range subs {
-		m.credits[i] = make(chan struct{}, maxPending)
 	}
 
 	m.shutSig = shutdown.NewSignaller()
@@ -191,9 +247,7 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 		default:
 			u = streamUpdate{sub: i, postBatch: slices.Clone(s.ResumeToken())}
 		}
-		select {
-		case m.credits[i] <- struct{}{}:
-		case <-m.shutSig.SoftStopChan():
+		if !m.credits.acquire(i, m.shutSig.SoftStopChan()) {
 			return
 		}
 		m.inbox.put(u)
@@ -262,7 +316,7 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 func (m *mergedChangeStream) next() bool {
 	sub, ok := m.order.next()
 	if ok {
-		<-m.credits[sub]
+		m.credits.release(sub)
 	}
 	return ok
 }
@@ -276,12 +330,12 @@ func (m *mergedChangeStream) apply(u streamUpdate) {
 		}
 		m.closed = true
 	case u.event == nil:
-		<-m.credits[u.sub]
+		m.credits.release(u.sub)
 		m.err = m.order.addEmptyPoll(u.sub, u.postBatch)
 	default:
 		dropped, err := m.order.addEvent(u.sub, u.event, u.postBatch)
 		if dropped {
-			<-m.credits[u.sub]
+			m.credits.release(u.sub)
 		}
 		m.err = err
 	}
