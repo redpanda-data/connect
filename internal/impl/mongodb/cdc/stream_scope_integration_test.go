@@ -23,9 +23,9 @@ import (
 const rootAuth = "username: mongoadmin\n  password: secret"
 
 // newScopedHarness is newIncrementalHarness with the collections created and
-// a user, scopedAuth(h), whose role is like the one in CON-662:
-// listCollections on the database, and find, changeStream and collStats on
-// each collection only.
+// a user, scopedAuth(h), with the privileges that the stream_scope docs give
+// for the collection scope: listCollections on the database, and find and
+// changeStream on each collection only.
 func newScopedHarness(t *testing.T, collections ...string) *incrementalHarness {
 	t.Helper()
 	h := newIncrementalHarness(t)
@@ -37,7 +37,7 @@ func newScopedHarness(t *testing.T, collections ...string) *incrementalHarness {
 		h.db.CreateCollection(t, c)
 		privileges = append(privileges, bson.M{
 			"resource": bson.M{"db": h.db.Name(), "collection": c},
-			"actions":  bson.A{"find", "changeStream", "collStats"},
+			"actions":  bson.A{"find", "changeStream"},
 		})
 	}
 	admin := h.db.Client().Database("admin")
@@ -215,6 +215,38 @@ mongodb_cdc:
 		map[string]any{"_id": json.Number("2"), "data": "b"},
 		map[string]any{"_id": json.Number("3"), "data": "c"},
 	}, h.output.Messages(t))
+}
+
+func TestIntegrationMongoCDCStreamScopeCollectionListedTwice(t *testing.T) {
+	t.Parallel()
+	h := newScopedHarness(t, "foo")
+	stream := streamAs(h, scopedAuth(h), `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  stream_scope: collection
+  checkpoint_cache: $CACHE
+  json_marshal_mode: relaxed
+  collections:
+    - foo
+    - foo
+`)
+	wait := stream.RunAsync(t)
+	time.Sleep(time.Second)
+	// A database-level stream returns each change once, whatever the list. A
+	// duplicate would come right after its original, as both have the same
+	// resume token.
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
+	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "b"})
+	waitForMessages(t, h, 2)
+	stream.Stop(t)
+	wait()
+
+	require.Equal(t, []any{
+		map[string]any{"_id": json.Number("1"), "data": "a"},
+		map[string]any{"_id": json.Number("2"), "data": "b"},
+	}, h.output.Messages(t)[:2])
 }
 
 func TestIntegrationMongoCDCStreamScopeClosesStreamsOnStop(t *testing.T) {

@@ -332,9 +332,9 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
 				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
-				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`, and `listCollections` on the database. A snapshot with `" + fieldSnapshotParallelism + "` above 1 also needs `collStats` and `splitVector` on the collections. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
 			}).
-				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same messages in the same order, and a pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
+				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same change events in the same order, though they can split them into different message batches, and a pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
 				Default(streamScopeDatabase).
 				Version("4.121.0").
@@ -481,6 +481,14 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	if len(cdc.collections) == 0 {
 		return nil, errors.New("at least one collection must be specified")
 	}
+	// Without duplicates, which would open a second stream on a collection
+	// in the collection scope, and snapshot it twice in both scopes.
+	seen := make(map[string]bool, len(cdc.collections))
+	cdc.collections = slices.DeleteFunc(cdc.collections, func(c string) bool {
+		dup := seen[c]
+		seen[c] = true
+		return dup
+	})
 	var streamScope string
 	if streamScope, err = conf.FieldString(fieldStreamScope); err != nil {
 		return
@@ -590,6 +598,20 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	}
 
 	return service.AutoRetryNacksBatchedToggled(conf, cdc)
+}
+
+// checkServerVersion returns an error if the server is too old for the input.
+func checkServerVersion(version *semver.Version, collectionScope bool) error {
+	if version.Major() < 4 {
+		return fmt.Errorf("`mongodc_cdc` requires MongoDB version 4 or higher - current version: %v", version.String())
+	}
+	// Servers before 4.0.7 send no post-batch resume token. A collection
+	// stream then shows no position until it returns an event, so an idle
+	// collection holds back the events of all the others.
+	if collectionScope && version.LessThan(semver.MustParse("4.0.7")) {
+		return fmt.Errorf("`%s: %s` requires MongoDB version 4.0.7 or higher - current version: %v", fieldStreamScope, streamScopeCollection, version.String())
+	}
+	return nil
 }
 
 // parseIncrementalSnapshot reads incremental_snapshot and the signal
@@ -938,8 +960,8 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("unable to parse mongodb version: %w", err)
 	}
-	if version.Major() < 4 {
-		return fmt.Errorf("`mongodc_cdc` requires MongoDB version 4 or higher - current version: %v", version.String())
+	if err := checkServerVersion(version, m.collectionScope); err != nil {
+		return err
 	}
 	resumeToken, err := m.checkpoint.Load(ctx)
 	if err != nil {
