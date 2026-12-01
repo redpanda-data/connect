@@ -10,6 +10,7 @@ package cdc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -63,4 +64,25 @@ func TestCollectionChangeStreamReopensAfterInvalidate(t *testing.T) {
 	reopened.poll("8200000014000000010004")
 	require.False(t, s.TryNext(ctx))
 	assert.Equal(t, "8200000014000000010004", s.ResumeToken().Lookup("_data").StringValue())
+}
+
+func TestCollectionChangeStreamErrorsNameTheCollection(t *testing.T) {
+	// The merge only knows its sub-streams by index, so the error must say
+	// which collection failed.
+	failing := newFakeStream(resumeToken(beforeAll))
+	failing.steps <- fakeStep{err: errors.New("connection reset")}
+	s := &collectionChangeStream{changeStream: failing, name: "orders"}
+
+	require.False(t, s.TryNext(t.Context()))
+	require.EqualError(t, s.Err(), "reading collection orders: connection reset")
+}
+
+func TestCollectionChangeStreamOpenErrorNamesTheCollection(t *testing.T) {
+	s := &collectionChangeStream{
+		name: "orders",
+		watch: func(context.Context, *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+			return nil, errors.New("unauthorized")
+		},
+	}
+	require.EqualError(t, s.open(t.Context(), options.ChangeStream()), "opening change stream on collection orders: unauthorized")
 }
