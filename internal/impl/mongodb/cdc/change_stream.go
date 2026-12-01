@@ -134,10 +134,10 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 	streams := make([]*collectionChangeStream, 0, len(m.collections)+1)
 	watcher := func(name string, pipeline []bson.M) *collectionChangeStream {
 		coll := m.db.Collection(name)
-		return &collectionChangeStream{watch: func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+		return &collectionChangeStream{name: name, watch: func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
 			stream, err := coll.Watch(ctx, pipeline, opts, start)
 			if err != nil {
-				return nil, fmt.Errorf("collection %s: %w", name, err)
+				return nil, err
 			}
 			return driverChangeStream{stream}, nil
 		}}
@@ -185,6 +185,9 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 // input reconnects to it.
 type collectionChangeStream struct {
 	changeStream
+	// name is the collection, for the errors. The merge only knows its
+	// sub-streams by index.
+	name string
 	// watch opens the collection's stream from start.
 	watch func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error)
 	// lastEvent is the token of the last event TryNext returned.
@@ -200,7 +203,7 @@ type collectionChangeStream struct {
 func (s *collectionChangeStream) open(ctx context.Context, start *options.ChangeStreamOptionsBuilder) error {
 	stream, err := s.watch(ctx, start)
 	if err != nil {
-		return err
+		return fmt.Errorf("opening change stream on collection %s: %w", s.name, err)
 	}
 	s.changeStream = stream
 	return nil
@@ -218,7 +221,7 @@ func (s *collectionChangeStream) TryNext(ctx context.Context) bool {
 	s.invalidate = slices.Clone(token)
 	_ = s.Close(ctx)
 	if err := s.open(ctx, options.ChangeStream().SetStartAfter(s.invalidate)); err != nil {
-		s.err = fmt.Errorf("reopening change stream after invalidate: %w", err)
+		s.err = fmt.Errorf("reopening after invalidate: %w", err)
 	}
 	return false
 }
@@ -235,7 +238,10 @@ func (s *collectionChangeStream) Err() error {
 	if s.err != nil {
 		return s.err
 	}
-	return s.changeStream.Err()
+	if err := s.changeStream.Err(); err != nil {
+		return fmt.Errorf("reading collection %s: %w", s.name, err)
+	}
+	return nil
 }
 
 // clientBSONOptions is how every client of this input decodes documents:
