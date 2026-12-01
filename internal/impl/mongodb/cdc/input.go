@@ -147,6 +147,20 @@ const (
 	// progress *within* the snapshot is the durable fix and is left as follow-up;
 	// until then the input stops loudly rather than churning quietly.
 	maxConsecutiveUnresumableRecoveries = 3
+
+	// changeStreamCloseMargin is how long closing a change stream may take on
+	// top of read_max_wait. A merged stream waits for its polls, which can
+	// each wait read_max_wait, and then kills the cursors. If the close times
+	// out first, the cursors stay on the server until they time out.
+	changeStreamCloseMargin = 5 * time.Second
+
+	// driverDefaultMaxPoolSize is the maxPoolSize of the driver when the URL
+	// does not set one.
+	driverDefaultMaxPoolSize = 100
+	// poolHeadroom is the pooled connections kept for the input's other
+	// commands, such as checkpoint and schema reads, in stream_scope:
+	// collection.
+	poolHeadroom = 10
 )
 
 // errOpeningChangeStream marks failures that came from opening the change
@@ -270,9 +284,9 @@ pipeline:
 
 == Scaling
 
-With the default `+"`stream_scope: database`"+`, all configured collections are consumed through a single database-level change stream: the collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
+With the default `+"`stream_scope: database`"+`, all configured collections are consumed through a single database-level change stream. The collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
 
-With `+"`stream_scope: collection`"+`, each collection has its own change stream, and every one of them reads the whole oplog on the server, including the writes to collections that are not watched. Server CPU grows linearly with the number of collections: in a test on a single-node replica set at 2,000 writes per second, 16 collections used about 3 times the server CPU of one database-level stream, and 64 collections about 8 times. Catching up after downtime is slower in the same ratio. Change events also wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted, because the input orders the events of all collections and an idle collection reports its position only when its wait ends. Use this scope when the user cannot have privileges on the whole database, and keep the list of collections short.
+With `+"`stream_scope: collection`"+`, each collection has its own change stream, and every one of them reads the whole oplog on the server, including the writes to collections that are not watched. Server CPU grows linearly with the number of collections. In a test on a single-node replica set at 2,000 writes per second, 16 collections used about 3 times the server CPU of one database-level stream, and 64 collections about 8 times. Catching up after downtime is slower in the same ratio. Change events also wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted. This is because the input orders the events of all collections, and an idle collection reports its position only when its wait ends. Use this scope when the user cannot have privileges on the whole database, and keep the list of collections short.
 
 Size the oplog for consumer lag: a change stream resumes from a position in the oplog, so if this input falls behind, or is stopped, for longer than the oplog retains data, the resume position is lost and the stream is invalidated. Ensure the oplog window comfortably exceeds the longest expected lag or downtime under peak write load.
 
@@ -317,7 +331,7 @@ Schema metadata is discovered using a two-tier strategy:
 			service.NewStringListField(fieldCollections).
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
-				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections. The user needs `find` and `changeStream` on all the non-system collections of the database.",
+				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
 				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
 			}).
 				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same messages in the same order, and a pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
@@ -859,10 +873,10 @@ func (m *mongoCDC) clientOptions(o *options.ClientOptions) {
 	o.SetBSONOptions(&bsonOpts)
 	if m.collectionScope && o.MaxPoolSize == nil {
 		// Each collection stream holds a pooled connection while it waits for
-		// changes, so the driver's default of 100 stalls the merge from about
-		// 90 collections on. A maxPoolSize in the URL wins.
-		need := uint64(len(m.collections) + 1 + m.snapshotParallelism + 10)
-		o.SetMaxPoolSize(max(need, 100))
+		// changes, so the driver's default stalls the merge from about 90
+		// collections on. A maxPoolSize in the URL wins.
+		need := uint64(len(m.collections) + 1 + m.snapshotParallelism + poolHeadroom)
+		o.SetMaxPoolSize(max(need, driverDefaultMaxPoolSize))
 	}
 }
 
@@ -1856,7 +1870,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	defer func() {
 		// A merged stream polls its collections until it is closed, and each
 		// stream holds a server-side cursor. ctx can already be done here.
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		closeCtx, cancel := context.WithTimeout(context.Background(), m.streamMaxWait+changeStreamCloseMargin)
 		defer cancel()
 		if err := stream.Close(closeCtx); err != nil {
 			m.logger.Debugf("Unable to close the change stream: %v", err)
