@@ -270,7 +270,7 @@ mongodb_cdc:
 	time.Sleep(time.Second)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1})
 	waitForMessages(t, h, 1)
-	n, err := openCursors(t.Context(), h)
+	n, err := openCursors(t.Context(), h.db.Database)
 	require.NoError(t, err)
 	require.Positive(t, n)
 	stream.Stop(t)
@@ -279,25 +279,7 @@ mongodb_cdc:
 	// Each collection stream polls its own server-side cursor. Once the input
 	// stops, none may be left.
 	require.Eventually(t, func() bool {
-		n, err := openCursors(t.Context(), h)
+		n, err := openCursors(t.Context(), h.db.Database)
 		return err == nil && n == 0
 	}, 10*time.Second, 100*time.Millisecond)
-}
-
-// openCursors counts the cursors and the operations on them, such as an
-// awaiting getMore, in the harness database. It returns the error instead of
-// failing the test, so that Eventually conditions can call it.
-func openCursors(ctx context.Context, h *incrementalHarness) (int, error) {
-	cursor, err := h.db.Client().Database("admin").Aggregate(ctx, []bson.M{
-		{"$currentOp": bson.M{"allUsers": true, "idleCursors": true}},
-		{"$match": bson.M{"ns": bson.M{"$regex": "^" + h.db.Name() + `\.`}}},
-	})
-	if err != nil {
-		return 0, err
-	}
-	var ops []bson.M
-	if err := cursor.All(ctx, &ops); err != nil {
-		return 0, err
-	}
-	return len(ops), nil
 }
