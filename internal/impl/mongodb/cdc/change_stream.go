@@ -161,7 +161,7 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 	err := g.Wait()
 	var merged *mergedChangeStream
 	if err == nil {
-		merged, err = newMergedChangeStream(subs, from.after, m.readBatchSize)
+		merged, err = newMergedChangeStream(subs, from.after, m.readBatchSize, m.streamMaxWait)
 	}
 	if err != nil {
 		for _, s := range streams {
