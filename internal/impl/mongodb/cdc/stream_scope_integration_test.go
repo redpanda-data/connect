@@ -75,7 +75,10 @@ func streamAs(h *incrementalHarness, auth, input string) *streamHelper {
 
 func waitForMessages(t *testing.T, h *incrementalHarness, n int) {
 	t.Helper()
-	require.Eventually(t, func() bool { return len(h.output.Messages(t)) >= n }, 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		msgs, err := h.output.messages()
+		return err == nil && len(msgs) >= n
+	}, 30*time.Second, 10*time.Millisecond)
 }
 
 func TestIntegrationMongoCDCStreamScopeCollection(t *testing.T) {
@@ -217,12 +220,15 @@ mongodb_cdc:
 func TestIntegrationMongoCDCStreamScopeClosesStreamsOnStop(t *testing.T) {
 	t.Parallel()
 	h := newScopedHarness(t, "foo", "bar")
+	// A poll can wait for read_max_wait, and the close must outlast it, also
+	// when it is longer than the usual close timeouts.
 	stream := streamAs(h, scopedAuth(h), `
 mongodb_cdc:
   url: '$URI'
   database: '$DATABASE'
   $AUTH
   stream_scope: collection
+  read_max_wait: 6s
   checkpoint_cache: $CACHE
   collections:
     - foo
@@ -232,25 +238,34 @@ mongodb_cdc:
 	time.Sleep(time.Second)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1})
 	waitForMessages(t, h, 1)
-	require.Positive(t, openCursors(t, h))
+	n, err := openCursors(t.Context(), h)
+	require.NoError(t, err)
+	require.Positive(t, n)
 	stream.Stop(t)
 	wait()
 
 	// Each collection stream polls its own server-side cursor. Once the input
 	// stops, none may be left.
-	require.Eventually(t, func() bool { return openCursors(t, h) == 0 }, 10*time.Second, 100*time.Millisecond)
+	require.Eventually(t, func() bool {
+		n, err := openCursors(t.Context(), h)
+		return err == nil && n == 0
+	}, 10*time.Second, 100*time.Millisecond)
 }
 
 // openCursors counts the cursors and the operations on them, such as an
-// awaiting getMore, in the harness database.
-func openCursors(t *testing.T, h *incrementalHarness) int {
-	t.Helper()
-	cursor, err := h.db.Client().Database("admin").Aggregate(t.Context(), []bson.M{
+// awaiting getMore, in the harness database. It returns the error instead of
+// failing the test, so that Eventually conditions can call it.
+func openCursors(ctx context.Context, h *incrementalHarness) (int, error) {
+	cursor, err := h.db.Client().Database("admin").Aggregate(ctx, []bson.M{
 		{"$currentOp": bson.M{"allUsers": true, "idleCursors": true}},
 		{"$match": bson.M{"ns": bson.M{"$regex": "^" + h.db.Name() + `\.`}}},
 	})
-	require.NoError(t, err)
+	if err != nil {
+		return 0, err
+	}
 	var ops []bson.M
-	require.NoError(t, cursor.All(t.Context(), &ops))
-	return len(ops)
+	if err := cursor.All(ctx, &ops); err != nil {
+		return 0, err
+	}
+	return len(ops), nil
 }
