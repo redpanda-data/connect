@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed as a Redpanda Enterprise file under the Redpanda Community
 // License (the "License"); you may not use this file except in compliance with
@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
 	"github.com/redpanda-data/connect/v4/internal/asyncroutine"
 	awsconfig "github.com/redpanda-data/connect/v4/internal/impl/aws/config"
@@ -108,7 +110,7 @@ The source database must have logical replication enabled, which means its ` + "
 
 This input reads changes through a logical replication slot, which it creates if the slot does not already exist. PostgreSQL retains the write-ahead log (WAL) that the slot still needs, so the input can resume from its last acknowledged position after a restart.
 
-When ` + "`" + fieldStreamSnapshot + "`" + ` is ` + "`true`" + ` and the replication slot does not exist yet, this input first reads a consistent snapshot of the tables listed in ` + "`" + fieldTables + "`" + `. It then streams the changes recorded in the write-ahead log (WAL) since that snapshot was taken. The input creates the replication slot only after every snapshot message is acknowledged, so if the pipeline restarts before then, the snapshot runs again from the start. After the slot exists, a restart resumes streaming from the last acknowledged position in the slot without taking another snapshot.
+When ` + "`" + fieldStreamSnapshot + "`" + ` is ` + "`true`" + ` and the replication slot does not exist yet, this input first reads a consistent snapshot of the tables listed in ` + "`" + fieldTables + "`" + `. It then streams the changes recorded in the write-ahead log (WAL) since that snapshot was taken. The input creates the replication slot only after every snapshot message is acknowledged. If the pipeline restarts before then, the snapshot runs again from the start. After the slot exists, a restart resumes streaming from the last acknowledged position in the slot without taking another snapshot.
 
 When ` + "`" + fieldStreamSnapshot + "`" + ` is ` + "`false`" + `, this input creates the replication slot and streams changes from the current end of the WAL. After a restart, it resumes from the last acknowledged position in the slot.
 
@@ -126,7 +128,7 @@ This input encodes each row as JSON, so each column value becomes the closest JS
 | Number
 
 | ` + "`DATE`" + `, ` + "`TIMESTAMP`" + `, ` + "`TIMESTAMPTZ`" + `
-| String in RFC 3339 format
+| String in RFC 3339 format, or ` + "`null`" + ` for the infinite values (see Infinite dates and timestamps below)
 
 | ` + "`BYTEA`" + `
 | Base64-encoded string
@@ -146,8 +148,14 @@ This input encodes each row as JSON, so each column value becomes the closest JS
 | ` + "`INET`" + `
 | String in CIDR notation, for example ` + "`\"192.168.1.1/32\"`" + `
 
+| ` + "`BIT`" + `, ` + "`BIT VARYING`" + `, and arrays of these
+| String in its PostgreSQL text form, for example ` + "`\"0101\"`" + ` or ` + "`\"{0101,1}\"`" + `
+
 | ` + "`POINT`" + `, ` + "`TSRANGE`" + `, ` + "`TSVECTOR`" + `
 | String in its PostgreSQL text form, for example ` + "`\"(45.5,-122.6)\"`" + `, ` + "`\"[2024-01-01 00:00:00,2024-12-31 00:00:00)\"`" + `, or ` + "`\"'brown':3 'fox':4\"`" + `
+
+| ` + "`INTERVAL`" + `, the other range types (for example ` + "`INT4RANGE`" + `, ` + "`NUMRANGE`" + `, ` + "`DATERANGE`" + `, or ` + "`TSTZRANGE`" + `), all multirange types, and arrays of ` + "`INTERVAL`" + ` or of a range type
+| String in its PostgreSQL text form, for example ` + "`\"1 day 02:03:04\"`" + ` or ` + "`\"[2026-01-02,infinity)\"`" + `. The infinite values stay as ` + "`infinity`" + ` and ` + "`-infinity`" + ` in the text
 |===
 
 == Metadata
@@ -162,7 +170,11 @@ This input adds the following metadata fields to each message:
 
 == Unserializable rows
 
-Some rows have decoded WAL data that cannot be marshalled to JSON, in practice non-finite floating point values such as NaN or Infinity. Such a row is published with its error set and a plain-text rendering of the row as the payload. This happens instead of stalling the stream or silently dropping the row. Such messages can be inspected with the ` + "`errored()`" + ` Bloblang function and routed with error-handling components (for example a ` + "`switch`" + ` output with ` + "`reject_errored`" + `, or a dead-letter queue). If not handled, they flow through the pipeline like any other message. The replication checkpoint advances past them normally once acknowledged.
+Some rows cannot be marshalled to JSON, in practice because they hold a non-finite floating point value such as NaN or Infinity. Such a row does not stall the stream or get silently dropped. Instead, it is published with its error set and a plain-text rendering of the row as the payload. You can inspect such messages with the ` + "`errored()`" + ` Bloblang function. You can route them with error-handling components, for example a ` + "`switch`" + ` output with ` + "`reject_errored`" + ` or a dead-letter queue. If not handled, they flow through the pipeline like any other message. The replication checkpoint advances past them normally once acknowledged.
+
+== Infinite dates and timestamps
+
+PostgreSQL accepts the special values ` + "`infinity`" + ` and ` + "`-infinity`" + ` in ` + "`date`" + `, ` + "`timestamp`" + ` and ` + "`timestamptz`" + ` columns, for example as an open-ended ` + "`valid_to`" + `. They have no timestamp representation, so both the snapshot and the stream deliver them as ` + "`null`" + `. A message does not show if a ` + "`null`" + ` value is a SQL ` + "`NULL`" + `, ` + "`infinity`" + `, or ` + "`-infinity`" + `.
 
 == Metrics
 
@@ -226,7 +238,7 @@ Starting with version 4.48.0, this input no longer adds the prefix ` + "`rs_`" +
 		Field(service.NewBoolField(fieldSelfManagePublication).
 			Description(`Whether this input creates and maintains the publication ` + "`pglog_stream_<slot_name>`" + `. When ` + "`true`" + `, on every connect the input creates the publication if it is missing. Otherwise it adds and drops tables until the publication lists exactly ` + "`" + fieldTables + "`" + ` (plus ` + "`" + fieldSignalTableName + "`" + `, if set). A publication created ` + "`FOR ALL TABLES`" + ` is left as is when ` + "`" + fieldTables + "`" + ` is empty. When ` + "`" + fieldTables + "`" + ` is set and the publication is ` + "`FOR ALL TABLES`" + ` or ` + "`FOR TABLES IN SCHEMA`" + `, the input fails to start rather than stream tables that are not in the list. The error gives the SQL statement that fixes the publication.
 
-Set this to ` + "`false`" + ` when the publication is owned outside the connector, for example by a DBA. The replication user then needs no ownership of the replicated tables, and the input never runs ` + "`CREATE PUBLICATION`" + ` or ` + "`ALTER PUBLICATION`" + `. Instead, on every connect it checks the publication. The publication must exist, publish inserts, updates and deletes (the default ` + "`publish`" + ` option), and include every table in ` + "`" + fieldTables + "`" + ` and the signal table, if ` + "`" + fieldSignalTableName + "`" + ` is set. Otherwise the input fails with an error naming whatever is missing. A partitioned table counts as included only when every one of its partitions is published, directly or through the partitioned table. This check requires PostgreSQL 12 or later. While the input runs, it repeats the table check every ` + "`" + fieldWalMonitorInterval + "`" + `. When a table has been removed from the publication, the input logs an error and reports the count in the ` + "`postgres_publication_missing_tables`" + ` metric. PostgreSQL does not capture a table's changes while it is out of the publication, so adding it back does not recover them. Request an incremental snapshot of the table to backfill them.
+Set this to ` + "`false`" + ` when the publication is owned outside the connector, for example by a DBA. The replication user then needs no ownership of the replicated tables, and the input never runs ` + "`CREATE PUBLICATION`" + ` or ` + "`ALTER PUBLICATION`" + `. Instead, on every connect it checks the publication. The publication must exist, publish inserts, updates and deletes (the default ` + "`publish`" + ` option), and include every table in ` + "`" + fieldTables + "`" + ` and the signal table, if ` + "`" + fieldSignalTableName + "`" + ` is set. Otherwise the input fails with an error naming whatever is missing. A partitioned table counts as included only when every one of its partitions is published, directly or through the partitioned table. Foreign table partitions are not required, since no publication can stream their changes. This check requires PostgreSQL 12 or later. While the input runs, it repeats the table check every ` + "`" + fieldWalMonitorInterval + "`" + `. When a table has been removed from the publication, the input logs an error and reports the count in the ` + "`postgres_publication_missing_tables`" + ` metric. PostgreSQL does not capture a table's changes while it is out of the publication, so adding it back does not recover them. Request an incremental snapshot of the table to backfill them.
 
 A table the publication streams with a row filter or a column list (PostgreSQL 15 or later) is logged as a warning at connect. Only the rows and columns it selects are streamed. An incremental snapshot is only accepted for a table the publication streams under the table's own name, with no row filter or column list. That excludes a partitioned table whose partitions are published without ` + "`publish_via_partition_root`" + `, and a partition published through its root with that option. Their changes stream under another name, so they cannot be deduplicated against the backfill. The check is repeated before each chunk, and a backfill whose table no longer qualifies fails.
 
@@ -242,10 +254,9 @@ With ` + "`false`" + `, the publication decides what is streamed. Every table it
 			Description("How often to report changes to the replication lag and write them to Redpanda Connect metrics. When <<" + fieldSelfManagePublication + ",`" + fieldSelfManagePublication + "`>> is `false`, this interval also sets how often the input checks that the publication still includes the required tables.").
 			Example("6s").
 			Default("3s")).
-		Field(service.NewIntField(fieldMaxParallelSnapshotTables).
-			Description("Specify the maximum number of tables that are processed in parallel when the initial snapshot of the source database is taken.").
-			ShortDescription("Number of tables to snapshot in parallel.").
-			Default(1)).
+		Field(replication.MaxParallelSnapshotTablesField("").
+			Description("Specify the maximum number of tables that are processed in parallel when the initial snapshot of the source database is taken.\n\nThe snapshot opens this many database connections when it starts and holds them until it finishes. Keep this below the database's max connections setting, allowing for the replication connection and the database's other clients.").
+			ShortDescription("Number of tables to snapshot in parallel.")).
 		Field(service.NewAnyField(fieldUnchangedToastValue).
 			Description("Specify the value to emit when unchanged TOAST values appear in the message stream. Unchanged values occur for data updates and deletes when `REPLICA IDENTITY` is not set to `FULL`.\n\nPrefer a distinctive sentinel over the `null` default. A `null` can't be told apart from a column that is genuinely null, so a consumer can't skip the field instead of overwriting a good value with it. This matters most alongside `" + fieldIncSnapshot + "`, where a backfilled row can be the only delivery that carries a large column's real value. See <<" + fieldSignalTableName + ",`" + fieldSignalTableName + "`>>.").Version("4.46.0").
 			ShortDescription("The value to emit when TOAST values are unchanged in the stream.").
@@ -369,7 +380,7 @@ set for the backfill and reverted afterwards. It takes a brief lock but rewrites
 		// incremental snapshot config
 		Field(service.NewObjectField(fieldIncSnapshot,
 			service.NewBoolField(fieldIncSnapshotEnabled).
-				Description("Backfills tables in chunks alongside replication, on request. Tables are not configured here: insert a `"+replication.SnapshotSignalType+"` row into `"+fieldSignalTableName+"` to ask for one, so a backfill can be started at any time without a config change. A signal table is therefore required. Unlike `"+fieldStreamSnapshot+"` this needs no up-front snapshot phase and does not delay replication. The two are mutually exclusive: both read the same rows, so enabling either alongside the other would deliver everything twice.\n\nProgress is driven by the replication stream: each streamed transaction releases a buffered chunk, and several more follow immediately if the database was idle during the read. Quiet tables therefore advance in bursts on each heartbeat, paced by `"+fieldIncSnapshotHeartbeatInterval+"`.\n\nA row can arrive twice, once from replication and once from the backfill: when a primary key reuses or fills a gap below the table's current maximum, or, whatever the key type, when a row is inserted after replication starts but before the snapshot reaches its table. Treat rows as idempotent upserts keyed by primary key, as is standard CDC practice.\n\nThe following primary keys are currently not supported and a signal naming such a table is rejected and logged rather than started: `bytea`, `interval`, `bit`, `bit varying`, and any range or multirange type. Every other key type is supported, composite keys included.").
+				Description("Backfills tables in chunks alongside replication, on request. Tables are not configured here: insert a `"+replication.SnapshotSignalType+"` row into `"+fieldSignalTableName+"` to ask for one, so a backfill can be started at any time without a config change. A signal table is therefore required. Unlike `"+fieldStreamSnapshot+"` this needs no up-front snapshot phase and does not delay replication. The two are mutually exclusive: both read the same rows, so enabling either alongside the other would deliver everything twice.\n\nProgress is driven by the replication stream: each streamed transaction releases a buffered chunk, and several more follow immediately if the database was idle during the read. Quiet tables therefore advance in bursts on each heartbeat, paced by `"+fieldIncSnapshotHeartbeatInterval+"`.\n\nA row can arrive twice, once from replication and once from the backfill. This happens when a primary key reuses or fills a gap below the table's current maximum. It also happens, whatever the key type, when a row is inserted after replication starts but before the snapshot reaches its table. Treat rows as idempotent upserts keyed by primary key, as is standard CDC practice.\n\n`bytea` and array primary keys are currently not supported, nor is a primary key whose type is a domain over `tsrange`. A signal naming such a table is rejected and logged rather than started.").
 				ShortDescription("Backfill signalled tables in chunks, alongside replication streaming.").
 				Default(incsnapshot.DefaultIncSnapshotEnabled),
 			service.NewIntField(fieldIncrementalSnapshotChunkSize).
@@ -571,7 +582,7 @@ func newPgStreamInputUnwrapped(conf *service.ParsedConfig, mgr *service.Resource
 		GetSSLPassword: func(context.Context) string { return "" },
 	})
 	if err != nil {
-		return nil, err
+		return nil, redact.Error(err, redact.Conns(dsn))
 	}
 
 	logger := mgr.Logger()
@@ -904,6 +915,9 @@ func (p *pgStreamInput) processStream(pgStream *pglogicalstream.Stream, batcher 
 					// messages today, but never forward it if that changes.
 					continue
 				}
+
+				msg.Data = withoutInfiniteTimes(msg.Data)
+				msg.BeforeData = withoutInfiniteTimes(msg.BeforeData)
 
 				var marshalErr error
 				if mb, marshalErr = json.Marshal(msg.Data); marshalErr != nil {
@@ -1382,4 +1396,30 @@ func (p *pgStreamInput) Close(ctx context.Context) error {
 	case <-p.stopSig.HasStoppedChan():
 	}
 	return nil
+}
+
+// withoutInfiniteTimes returns the row with each infinite date or timestamp
+// value set to nil, which is how the stream has always emitted them. The
+// decoders keep pglogicalstream.InfiniteTime until here so that the snapshot
+// keys stay exact. It copies the row only when it changes a value, because the
+// decoder may still hold the original map.
+func withoutInfiniteTimes(row any) any {
+	m, ok := row.(map[string]any)
+	if !ok {
+		return row
+	}
+	var out map[string]any
+	for k, v := range m {
+		if _, ok := v.(pglogicalstream.InfiniteTime); !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(m)
+		}
+		out[k] = nil
+	}
+	if out == nil {
+		return m
+	}
+	return out
 }
