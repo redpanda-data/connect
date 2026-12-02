@@ -1,0 +1,61 @@
+version: '3'
+
+# Shared by every benchmark suite. A suite includes this file with
+# `flatten: true` and implements bench:up, bench:load, bench:reset, bench:run
+# and bench:down. See cmd/tools/bench/README.md.
+
+vars:
+  BENCH_REPO: '{{.TASKFILE_DIR}}/..'
+  BENCH_TOOL: 'go -C {{.TASKFILE_DIR}}/.. run ./cmd/tools/bench'
+  IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
+  IDLE_SAMPLES: '{{.IDLE_SAMPLES | default "0"}}'
+
+tasks:
+  bench:start:
+    desc: Run the whole benchmark (up, load, reset, run), write result.json, and tear down. KEEP=1 skips the teardown.
+    cmds:
+      - task: bench:down
+      - '{{.BENCH_TOOL}} preflight --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - defer: {task: bench:teardown}
+      - task: bench:up
+      - task: bench:load
+      - task: bench:reset
+      - task: bench:run
+
+  bench:rerun:
+    desc: Reset and run again on a suite that is already up and loaded
+    cmds:
+      - '{{.BENCH_TOOL}} preflight --skip-ports --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - task: bench:reset
+      - task: bench:run
+
+  bench:teardown:
+    internal: true
+    status:
+      - '[ -n "{{.KEEP}}" ]'
+    cmds:
+      - task: bench:down
+
+  # Runs CMD, the pipeline of the suite, under the helper that captures its
+  # log and writes result.json.
+  bench:measure:
+    internal: true
+    requires:
+      vars: [CMD]
+    env:
+      BENCH_ROWS: '{{.ROWS}}'
+      BENCH_ROW_BYTES: '{{.ROW_BYTES}}'
+      BENCH_CORES: '{{.CORES}}'
+      BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT}}'
+    cmds:
+      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES}} -- {{.CMD}}'
+
+  # Runs Redpanda Connect on CONFIG, with the optional ARGS, under the helper.
+  bench:connect:
+    internal: true
+    requires:
+      vars: [CONFIG]
+    cmds:
+      - task: bench:measure
+        vars:
+          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}go run {{.BENCH_REPO}}/cmd/redpanda-connect run {{.ARGS}} {{.CONFIG}}'
