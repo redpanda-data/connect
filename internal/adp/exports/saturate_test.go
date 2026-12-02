@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -49,7 +50,7 @@ import (
 // TestSaturateAuditLogExport is the memory sizing harness for the config. It
 // reproduces the deployment the config runs in: the real cloud binary, in a
 // container with the pod's memory and CPU limits, started against a topic
-// that already holds a large backlog (start_from_oldest, so the pipeline
+// that already holds a large backlog (start_offset: earliest, so the pipeline
 // reads as fast as the limits allow). While the pipeline drains the backlog
 // the harness samples the container's cgroup memory and CPU, the pipeline's
 // own metrics (Go heap, GC, records in and out), the records that reached
@@ -375,17 +376,29 @@ func (e *testEnv) seedBacklog(t *testing.T, k saturateKnobs) seedStats {
 		// adds a few bytes, which a second pass corrects.
 		pad = k.eventBytes - baseTotal/len(fixtures)
 	}
-	records := make([]*kgo.Record, len(fixtures))
-	var total int64
-	for i, fx := range fixtures {
-		ev := fx.Event
-		if pad > 0 {
-			ev = padEvent(t, ev, pad)
-		}
-		records[i] = &kgo.Record{Topic: topic, Key: []byte(fx.Key), Value: encode(ev)}
-		total += int64(len(records[i].Value))
+	// Padded records each get their own filler, in enough variants that no
+	// produce batch (1 MB) holds the same record twice. A few records on
+	// repeat compress far better than real events, so a fetch of
+	// fetch_max_bytes would decompress to much more than it does in
+	// production.
+	variants := 1
+	if pad > 0 {
+		variants = paddedVariants
 	}
-	stats := seedStats{events: k.events, padBytes: pad, fixtureSet: len(fixtures), meanBytes: int(total) / len(fixtures)}
+	records := make([]*kgo.Record, 0, len(fixtures)*variants)
+	var total int64
+	for v := range variants {
+		for i, fx := range fixtures {
+			ev := fx.Event
+			if pad > 0 {
+				ev = padEvent(t, ev, pad, int64(v*len(fixtures)+i))
+			}
+			rec := &kgo.Record{Topic: topic, Key: []byte(fx.Key), Value: encode(ev)}
+			records = append(records, rec)
+			total += int64(len(rec.Value))
+		}
+	}
+	stats := seedStats{events: k.events, padBytes: pad, fixtureSet: len(fixtures), meanBytes: int(total) / len(records)}
 	t.Logf("fixtures: %d, mean encoded size %d bytes before padding, %d after (pad %d)", len(fixtures), baseTotal/len(fixtures), stats.meanBytes, pad)
 
 	producer, err := kgo.NewClient(e.kafkaOpts(kgo.RecordPartitioner(kgo.RoundRobinPartitioner()))...)
@@ -417,7 +430,7 @@ func (e *testEnv) seedBacklog(t *testing.T, k saturateKnobs) seedStats {
 // padEvent grows an event by about n encoded bytes with a JSON payload in
 // the class's data field: api.response.data for API activity, entity.data
 // for entity management.
-func padEvent(t *testing.T, event json.RawMessage, n int) json.RawMessage {
+func padEvent(t *testing.T, event json.RawMessage, n int, seed int64) json.RawMessage {
 	t.Helper()
 	var ev map[string]any
 	require.NoError(t, json.Unmarshal(event, &ev))
@@ -437,11 +450,30 @@ func padEvent(t *testing.T, event json.RawMessage, n int) json.RawMessage {
 	existing, _ := obj["data"].(string)
 	// The payload is a JSON object string, like a serialised request body.
 	// Proto framing costs a tag and a varint length per level, hence -8.
-	filler := strings.Repeat("x", max(0, n-len(existing)-len(`{"payload":""}`)-8))
+	filler := fillerText(max(0, n-len(existing)-len(`{"payload":""}`)-8), seed)
 	obj["data"] = fmt.Sprintf(`{"payload":"%s"}`, filler)
 	out, err := json.Marshal(ev)
 	require.NoError(t, err)
 	return out
+}
+
+// paddedVariants is how many differently padded copies of each fixture the
+// backlog cycles through.
+const paddedVariants = 256
+
+// fillerText returns n bytes of words picked at random from a small
+// vocabulary, the same for the same seed. It compresses like text, where one
+// repeated character would compress about a thousandfold.
+func fillerText(n int, seed int64) string {
+	words := strings.Fields("the of and to in is that for it as was with be by on not he this are or his from at which but have an had they you were their one all we can her has there been if more when will would who so no out up into than its time only could new them man some these then two first any like now my such make over our even most me state after also made many did must before back see through way where get much go well your know should down work year because come people just say each those take day good how long")
+	r := rand.New(rand.NewSource(seed))
+	var b strings.Builder
+	b.Grow(n + 16)
+	for b.Len() < n {
+		b.WriteString(words[r.Intn(len(words))])
+		b.WriteByte(' ')
+	}
+	return b.String()[:n]
 }
 
 // --- the run ----------------------------------------------------------------

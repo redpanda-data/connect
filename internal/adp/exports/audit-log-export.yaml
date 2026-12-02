@@ -4,7 +4,7 @@ input:
     seed_brokers: [ "${REDPANDA_BROKERS}" ]
     topics: [ "${secrets.AUDIT_LOG_EXPORT_TOPIC}" ]
     consumer_group: "audit-log-export-${REDPANDA_PIPELINE_ID}"
-    start_from_oldest: true
+    start_offset: earliest
     unordered_processing:
       enabled: true
       checkpoint_limit: 5000
@@ -20,52 +20,56 @@ input:
 
 pipeline:
   processors:
-    - label: decode_audit_event
-      schema_registry_decode:
-        url: "${REDPANDA_SCHEMA_REGISTRY_URL}"
-        basic_auth:
-          enabled: true
-          username: "${secrets.AUDIT_LOG_EXPORT_KAFKA_USERNAME}"
-          password: "${secrets.AUDIT_LOG_EXPORT_KAFKA_PASSWORD}"
-        protobuf:
-          use_proto_names: true
-          use_enum_numbers: true
+    # `try` stops at the first failing step, so the error logged below is the
+    # decode error and not a mapping error caused by it.
+    - try:
+        - label: decode_audit_event
+          schema_registry_decode:
+            url: "${REDPANDA_SCHEMA_REGISTRY_URL}"
+            basic_auth:
+              enabled: true
+              username: "${secrets.AUDIT_LOG_EXPORT_KAFKA_USERNAME}"
+              password: "${secrets.AUDIT_LOG_EXPORT_KAFKA_PASSWORD}"
+            protobuf:
+              use_proto_names: true
+              use_enum_numbers: true
 
-    - label: to_ocsf_json
-      mapping: |
-        root = this
-        if this.exists("time") { root.time = this.time.number() }
-        meta event_date = (this.time.or(0).number() / 1000).ts_format("2006/01/02", "UTC")
-        # The source schema is one message for two OCSF classes; attributes that
-        # OCSF 1.8 does not define for the event's class move under `unmapped`.
-        let profiles = this.metadata.profiles.or([])
-        if this.class_uid == 6003 {
-          if this.exists("entity") {
-            root.unmapped.entity = this.entity
-            root.entity = deleted()
-          }
-          if this.exists("entity_result") {
-            root.unmapped.entity_result = this.entity_result
-            root.entity_result = deleted()
-          }
-          if this.exists("trace") && !$profiles.contains("trace") {
-            root.metadata.profiles = $profiles.append("trace")
-          }
-        }
-        if this.class_uid == 3004 {
-          if this.exists("api") {
-            root.unmapped.api = this.api
-            root.api = deleted()
-          }
-          if this.exists("resources") {
-            root.unmapped.resources = this.resources
-            root.resources = deleted()
-          }
-          if this.exists("trace") {
-            root.unmapped.trace = this.trace
-            root.trace = deleted()
-          }
-        }
+        - label: to_ocsf_json
+          mapping: |
+            root = this
+            if this.exists("time") { root.time = this.time.number() }
+            # An event without `time` is filed under the date its record was produced.
+            meta event_date = (this.time.or(metadata("kafka_timestamp_ms")).number() / 1000).ts_format("2006/01/02", "UTC")
+            # The source schema is one message for two OCSF classes; attributes that
+            # OCSF 1.8 does not define for the event's class move under `unmapped`.
+            let profiles = this.metadata.profiles.or([])
+            if this.class_uid == 6003 {
+              if this.exists("entity") {
+                root.unmapped.entity = this.entity
+                root.entity = deleted()
+              }
+              if this.exists("entity_result") {
+                root.unmapped.entity_result = this.entity_result
+                root.entity_result = deleted()
+              }
+              if this.exists("trace") && !$profiles.contains("trace") {
+                root.metadata.profiles = $profiles.append("trace")
+              }
+            }
+            if this.class_uid == 3004 {
+              if this.exists("api") {
+                root.unmapped.api = this.api
+                root.api = deleted()
+              }
+              if this.exists("resources") {
+                root.unmapped.resources = this.resources
+                root.resources = deleted()
+              }
+              if this.exists("trace") {
+                root.unmapped.trace = this.trace
+                root.trace = deleted()
+              }
+            }
 
     # Do not replace this with `catch`: `catch` clears the error flag, so a
     # message that failed to decode would be exported instead of rejected.
@@ -106,6 +110,10 @@ output:
         byte_size: 16777216
         period: "${secrets.AUDIT_LOG_EXPORT_BATCH_PERIOD:60s}"
         processors:
+          # One object per event date: `archive` keeps only the first message's
+          # metadata, and a batch can span midnight UTC.
+          - group_by_value:
+              value: '${! meta("event_date") }'
           - mapping: 'meta batch_count = batch_size()'
           - archive:
               format: lines

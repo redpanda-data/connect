@@ -352,6 +352,14 @@ func (e *testEnv) countRecordsInKeys(t testing.TB, prefix string) int {
 // batching.processors.
 func configProcessors(t testing.TB) []string {
 	t.Helper()
+	pipeline, batching := configProcessorGroups(t)
+	return append(pipeline, batching...)
+}
+
+// configProcessorGroups returns the config's pipeline processors and the
+// output's batching processors, each as a YAML document.
+func configProcessorGroups(t testing.TB) (pipeline, batching []string) {
+	t.Helper()
 	var conf struct {
 		Pipeline struct {
 			Processors []yaml.Node `yaml:"processors"`
@@ -367,15 +375,17 @@ func configProcessors(t testing.TB) []string {
 		} `yaml:"output"`
 	}
 	require.NoError(t, yaml.Unmarshal([]byte(exports.Config), &conf))
-	nodes := append(conf.Pipeline.Processors, conf.Output.RejectErrored.S3.Batching.Processors...)
-	require.NotEmpty(t, nodes, "no processors found in the config")
-	out := make([]string, len(nodes))
-	for i, n := range nodes {
-		doc, err := yaml.Marshal(&n)
-		require.NoError(t, err)
-		out[i] = string(doc)
+	docs := func(nodes []yaml.Node) []string {
+		require.NotEmpty(t, nodes, "no processors found in the config")
+		out := make([]string, len(nodes))
+		for i, n := range nodes {
+			doc, err := yaml.Marshal(&n)
+			require.NoError(t, err)
+			out[i] = string(doc)
+		}
+		return out
 	}
-	return out
+	return docs(conf.Pipeline.Processors), docs(conf.Output.RejectErrored.S3.Batching.Processors)
 }
 
 // runMockSchemaRegistry serves one protobuf schema by id, which is all

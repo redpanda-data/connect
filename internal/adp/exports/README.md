@@ -8,8 +8,8 @@ tests here run it against the real wire format.
 
 Flow: `redpanda` input (SASL/SCRAM, TLS) → `schema_registry_decode`
 (protobuf, proto names, integer enums) → Bloblang (`time` to a number, OCSF
-class fix-ups) → batches of up to 2,000 events / 16 MiB / 60 s → NDJSON →
-gzip → `aws_s3`.
+class fix-ups) → batches of up to 2,000 events / 16 MiB / 60 s, split by
+event date → NDJSON → gzip → `aws_s3`.
 
 ## Inputs
 
@@ -121,13 +121,13 @@ A Redpanda Cloud compute unit is 0.1 CPU and 400 MB, and a pipeline that
 hits its memory limit is killed and restarts. Memory is set by three
 things, not by the event rate:
 
-- **The batch.** The output batcher holds a whole batch decoded until it
+- The output batcher holds a whole batch decoded until it
   flushes, about 20 KB of heap per event. At 0.1 CPU a 2,000-event batch
   fills in a few seconds when there is a backlog.
-- **Fetch buffers.** Fetched records sit decompressed until processed.
+- Fetched records sit decompressed until processed.
   `fetch_max_bytes` and `fetch_max_partition_bytes` are lowered from the
   50 MiB / 1 MiB defaults for this.
-- **Garbage.** Go collects when the heap doubles unless `GOMEMLIMIT` is set,
+- Go collects when the heap doubles unless `GOMEMLIMIT` is set,
   so the process needs about twice what it holds. Setting `GOMEMLIMIT` on
   the pipeline pod, around 75% of the memory limit, makes the collector work
   harder near the limit instead of the pod being killed. It is an
@@ -135,8 +135,8 @@ things, not by the event rate:
   pipeline, not in this file.
 
 `TestSaturateAuditLogExport` measures this: it runs the cloud binary in a
-container with the pod's limits against a large backlog (`start_from_oldest`
-reads it as fast as the CPU allows) and records memory, heap, events in
+container with the pod's limits against a large backlog (`start_offset:
+earliest` reads it as fast as the CPU allows) and records memory, heap, events in
 flight, export progress and OOM kills. Every knob is an environment
 variable; the doc comment in `saturate_test.go` lists them.
 
@@ -180,8 +180,10 @@ when a message is merged into a batch; once it lands, drop
 
 ## Behaviour
 
-- A record that fails to decode is logged at ERROR with
-  topic/partition/offset and rejected by `reject_errored`. The input retries
+- A record that fails to decode is logged at ERROR with the decode error
+  and its topic/partition/offset, and rejected by `reject_errored`. The
+  decode and the mapping sit in a `try`, so the mapping does not run on a
+  record that failed to decode and replace the error. The input retries
   it indefinitely and never commits past it. Records around it still export
   (and are written again after a restart, since the batch is never acked).
   Later records on that partition flow until `checkpoint_limit` (5k) are in
@@ -189,10 +191,13 @@ when a message is merged into a batch; once it lands, drop
   once a second while the record is there; clearing it means moving the
   group past the record. `catch` is not used because it clears the error
   flag and would export the bad record.
-- An event without `time` is exported without it, under the 1970-01-01
-  date, rather than stalling the pipeline.
+- A new pipeline reads the topic from the start (`start_offset: earliest`).
+- An object holds events of one UTC date, the date in its key. A batch that
+  spans midnight is written as one object per date.
+- An event without `time` is exported without it, under the date its Kafka
+  record was produced, rather than stalling the pipeline.
 - Object keys contain no wall-clock time:
-  `<prefix>/<yyyy/mm/dd of first event>/<topic>-p<partition>-o<offset>-n<count>-<xxhash64 of content>.ndjson.gz`,
+  `<prefix>/<yyyy/mm/dd of the events>/<topic>-p<partition>-o<offset>-n<count>-<xxhash64 of content>.ndjson.gz`,
   with the first record's partition and offset. Objects can hold records
   from several partitions, so treat the key as an opaque stable id, not a
   range. Re-writing the same batch lands on the same key, but a restart
@@ -214,6 +219,11 @@ Unit (`task test`):
   no template expressions.
 - `TestConfigUsesOnlyCloudComponents`: every component is in the cloud
   distribution per `internal/plugins/info.csv`.
+- `TestPipelineProcessors`: the processors run in-process against an
+  in-memory schema registry. The fixtures map to `testdata/expected.ndjson`,
+  an undecodable record keeps its decode error, an event without `time` is
+  filed under its record's date, and a batch spanning midnight becomes one
+  object per date.
 - `TestExpectedOutputIsValidOCSF`: the golden output is valid OCSF 1.8.
 - `TestOCSFValidatorCatchesKnownProblems`: the validator rejects the shapes
   the mapping fixes, so it can't silently stop checking.
@@ -224,10 +234,11 @@ registered, the fixtures in `testdata/events.jsonl` produced in the real
 wire format, and the config run in-process with the inputs above.
 
 - `export`: every record lands, deep-equal to `testdata/expected.ndjson`
-  and valid OCSF 1.8; keys follow the scheme; nothing logged at ERROR.
+  and valid OCSF 1.8; keys follow the scheme and every record is under its
+  own date; nothing logged at ERROR.
 - `poison`: one undecodable record, then a good one on the same partition,
   run as a new pipeline id. All good records land, the poison record is
-  logged with its offset, the group never commits past it on that partition
+  logged with the decode error and its offset, the group never commits past it on that partition
   and commits to the end on the others.
 
 Benchmarks and the saturation harness: see above. `testdata/README.md`

@@ -92,7 +92,7 @@ func TestConfigBuildsWithRequiredInputsOnly(t *testing.T) {
 func TestConfigUsesOnlyCloudComponents(t *testing.T) {
 	used := map[plugins.TypeName][]string{
 		plugins.TypeInput:     {"redpanda"},
-		plugins.TypeProcessor: {"schema_registry_decode", "mapping", "switch", "log", "archive", "compress"},
+		plugins.TypeProcessor: {"try", "schema_registry_decode", "mapping", "switch", "log", "group_by_value", "archive", "compress"},
 		plugins.TypeOutput:    {"reject_errored", "aws_s3"},
 	}
 	for typ, names := range used {
