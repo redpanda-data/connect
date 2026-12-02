@@ -289,11 +289,6 @@ func (m *mergedChangeStream) apply(u streamUpdate) {
 		m.closed = true
 	case u.event == nil:
 		<-m.credits[u.sub]
-		if u.token == nil {
-			// Servers before 4.0.7 send no post-batch resume token, so the
-			// poll does not move the position.
-			return
-		}
 		m.err = m.order.addEmptyPoll(u.sub, u.token)
 	default:
 		dropped, err := m.order.addEvent(u.sub, u.event, u.token)
