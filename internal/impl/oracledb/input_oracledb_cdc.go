@@ -109,7 +109,7 @@ This input adds the following metadata fields to each message:
 
 == Permissions
 
-The Connect user must be able to read ` + "`V$THREAD`" + ` (` + "`GRANT SELECT ON V_$THREAD TO <user>`" + `, or ` + "`GRANT SELECT ANY DICTIONARY TO <user>`" + `). The input uses it to avoid mining redo that the database has not yet written, which would lose rows.
+The Connect user must be able to read ` + "`V$THREAD`" + ` (` + "`GRANT SELECT ON V_$THREAD TO <user>`" + `, or ` + "`GRANT SELECT ANY DICTIONARY TO <user>`" + `). The grant is checked at start-up, except in ` + "`snapshot_only`" + ` mode.
 
 When using the default Oracle based cache, the Connect user requires permission to create tables and stored procedures, and the ` + "`rpcn`" + ` schema must already exist. Refer to ` + "`" + ociFieldCheckpointCacheTableName + "`" + ` for more information.
 
@@ -621,6 +621,17 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	if isCDB, err = o.detectContainerContext(ctx); err != nil {
 		return fmt.Errorf("detecting current container context: %w", err)
+	}
+
+	// Fail here, with the grant hint, rather than in the first mining cycle
+	// where the failure would loop through reconnects. Snapshot-only runs never
+	// mine, so they don't need the grant. o.db is the handle the miner uses,
+	// and it sits in the container the connection landed in (CDB$ROOT in CDB
+	// mode), as the mining query does.
+	if !o.cfg.SnapshotMode.IsSnapshotOnly() {
+		if err = logminer.CheckRedoThreadAccess(ctx, o.db); err != nil {
+			return fmt.Errorf("checking access to V$THREAD: %w", err)
+		}
 	}
 
 	// In CDB mode the auto-derived checkpoint table uses the common-user prefix C##RPCN.

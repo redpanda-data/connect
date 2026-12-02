@@ -537,6 +537,10 @@ type fakeConn struct {
 	// writtenRedoNull answers NULL instead.
 	writtenRedoSCN  uint64
 	writtenRedoNull bool
+	// threadAccessErr is returned for the V$THREAD access check query.
+	// threadAccessNoRows answers it with an empty result instead.
+	threadAccessErr    error
+	threadAccessNoRows bool
 }
 
 type contentCall struct {
@@ -656,6 +660,14 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 		c.contentCalls = append(c.contentCalls, call)
 	}
 	switch {
+	case query == redoThreadAccessQuery:
+		if c.threadAccessErr != nil {
+			return nil, c.threadAccessErr
+		}
+		if c.threadAccessNoRows {
+			return &singleIntRows{col: "1", done: true}, nil
+		}
+		return &singleIntRows{col: "1", val: 1}, nil
 	case strings.Contains(query, "CURRENT_SCN"):
 		row := &fakeSCNRow{scn: c.currentSCN}
 		if strings.Contains(query, "TIMEZONE_HOUR") {

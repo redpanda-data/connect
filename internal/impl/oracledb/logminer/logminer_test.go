@@ -1735,6 +1735,49 @@ func TestWrapThreadViewError(t *testing.T) {
 	})
 }
 
+func TestCheckRedoThreadAccess(t *testing.T) {
+	oraErr := func(code int) error {
+		return &goora.OracleError{ErrCode: code, ErrMsg: fmt.Sprintf("ORA-%05d: failed", code)}
+	}
+	tests := []struct {
+		name     string
+		err      error
+		noRows   bool
+		wantErr  bool
+		wantHint bool
+	}{
+		{name: "view readable with a row"},
+		{name: "view readable with no rows", noRows: true},
+		{name: "ORA-00942", err: oraErr(942), wantErr: true, wantHint: true},
+		{name: "ORA-01031", err: oraErr(1031), wantErr: true, wantHint: true},
+		{name: "other ORA code", err: oraErr(1555), wantErr: true},
+		{name: "non-Oracle error", err: errors.New("connection reset"), wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, fc := newFakeSQLDB(t, nil)
+			fc.threadAccessErr = test.err
+			fc.threadAccessNoRows = test.noRows
+
+			err := CheckRedoThreadAccess(t.Context(), db)
+			if !test.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.ErrorIs(t, err, test.err, "the original error stays reachable")
+			require.ErrorContains(t, err, "querying V$THREAD")
+			if test.wantHint {
+				var got *goora.OracleError
+				require.ErrorAs(t, err, &got, "the Oracle error stays reachable")
+				assert.ErrorContains(t, err, "GRANT SELECT ON V_$THREAD")
+			} else {
+				assert.NotContains(t, err.Error(), "GRANT SELECT")
+			}
+		})
+	}
+}
+
 type lockedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
