@@ -842,10 +842,20 @@ func (st *shardAckTracker) advanceFrontier(frontier string) {
 	st.frontier = frontier
 	st.frontierTime = st.seqTimes[frontier]
 	for seq := range st.seqTimes {
-		if seq <= frontier {
+		if seqLE(seq, frontier) {
 			delete(st.seqTimes, seq)
 		}
 	}
+}
+
+// seqLE reports whether the decimal sequence number a is at or below b. The
+// numbers can differ in length, so a string compare is not their order.
+func seqLE(a, b string) bool {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a <= b
 }
 
 // hasUnpersistedFrontier reports whether the shard has a contiguous acked
