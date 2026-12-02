@@ -106,7 +106,7 @@ func TestIntegrationAuditLogExport(t *testing.T) {
 	}
 
 	t.Run("export", func(t *testing.T) {
-		const prefix = "run1"
+		prefix := runPrefix("export")
 		logs, stopErr := env.runPipelineUntil(t, "pipeline-1", prefix, func() bool {
 			return env.countRecords(t, prefix) >= len(expected)
 		}, 0)
@@ -126,6 +126,9 @@ func TestIntegrationAuditLogExport(t *testing.T) {
 			}
 			assert.Equal(t, prefix+"/", m[objectKeyRE.SubexpIndex("prefix")], "object %q: prefix gets exactly one trailing slash", key)
 			assert.Equal(t, fmt.Sprint(len(records)), m[objectKeyRE.SubexpIndex("count")], "object %q: record count in key", key)
+			for _, rec := range records {
+				assert.Equal(t, eventDate(t, rec), m[objectKeyRE.SubexpIndex("date")], "object %q: record %s is filed under another date", key, recordUID(t, rec))
+			}
 			// The partition/offset in the key are the first record's.
 			first := uidToRecord[recordUID(t, records[0])]
 			if assert.NotNil(t, first, "object %q: first record has an unknown metadata.uid", key) {
@@ -159,7 +162,7 @@ func TestIntegrationAuditLogExport(t *testing.T) {
 		// everything from the start. New prefix so the objects are
 		// distinguishable from the first run's. Linger past commit_period
 		// (5s) so the offsets we check have actually been committed.
-		const prefix = "run2"
+		prefix := runPrefix("poison")
 		logs, stopErr := env.runPipelineUntil(t, "pipeline-2", prefix, func() bool {
 			return env.countRecords(t, prefix) >= len(expectedWithAfter)
 		}, 12*time.Second)
@@ -180,6 +183,7 @@ func TestIntegrationAuditLogExport(t *testing.T) {
 		assertSameRecords(t, expectedWithAfter, got)
 
 		assert.Contains(t, logs, "audit event could not be exported", "poison record not logged")
+		assert.Contains(t, logs, decodeErrorText, "poison record not logged with the decode error")
 		assert.Regexp(t, fmt.Sprintf(`kafka_offset="?%d"?`, poison.Offset), logs, "poison record not logged with its offset")
 
 		admin := kadm.NewClient(env.kafka)
@@ -206,6 +210,22 @@ func TestIntegrationAuditLogExport(t *testing.T) {
 			}
 		}
 	})
+}
+
+// runPrefix returns an S3 prefix no earlier run has used. Localstack is
+// shared by the package and outlives a test, so a fixed prefix would show a
+// second run (-count=2) the first run's objects.
+func runPrefix(name string) string {
+	return fmt.Sprintf("%s-%d", name, time.Now().UnixNano())
+}
+
+// eventDate is the UTC date of an exported record's time, as it appears in an
+// object key.
+func eventDate(t *testing.T, rec map[string]any) string {
+	t.Helper()
+	ms, ok := rec["time"].(float64)
+	require.True(t, ok, "record %s has no numeric time", recordUID(t, rec))
+	return time.UnixMilli(int64(ms)).UTC().Format("2006/01/02")
 }
 
 // --- environment --------------------------------------------------------------
