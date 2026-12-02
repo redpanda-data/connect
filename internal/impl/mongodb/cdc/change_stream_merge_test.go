@@ -1,0 +1,437 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/v4/blob/main/licenses/rcl.md
+
+package cdc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// fakeStep is one result of fakeStream.TryNext: an event, an empty poll that
+// moves the post-batch token, an error, or a server-side close.
+type fakeStep struct {
+	event bson.Raw
+	// token is the post-batch token of an empty poll, or of an event that
+	// ends its batch.
+	token  bson.Raw
+	err    error
+	closed bool
+}
+
+// fakeStream is a changeStream that returns the steps the test sends, and
+// blocks like an idle cursor when there are none.
+type fakeStream struct {
+	steps      chan fakeStep
+	current    bson.Raw
+	token      bson.Raw
+	err        error
+	closed     bool
+	closeCalls atomic.Int32
+	// closeDelay is how long Close takes, like a killCursors round trip.
+	closeDelay time.Duration
+	// waiting is 1 while TryNext blocks for a step.
+	waiting atomic.Int32
+}
+
+func newFakeStream(token bson.Raw) *fakeStream {
+	return &fakeStream{steps: make(chan fakeStep, 100), token: token}
+}
+
+func (f *fakeStream) TryNext(ctx context.Context) bool {
+	f.waiting.Store(1)
+	defer f.waiting.Store(0)
+	select {
+	case s := <-f.steps:
+		switch {
+		case s.event != nil:
+			f.current = s.event
+			f.token = s.event.Lookup("_id").Document()
+			if s.token != nil {
+				// Like the driver after the last event of a batch.
+				f.token = s.token
+			}
+			return true
+		case s.err != nil:
+			f.err = s.err
+		case s.closed:
+			f.closed = true
+		default:
+			f.token = s.token
+		}
+		return false
+	case <-ctx.Done():
+		f.err = ctx.Err()
+		return false
+	}
+}
+
+func (f *fakeStream) Current() bson.Raw       { return f.current }
+func (f *fakeStream) ResumeToken() bson.Raw   { return f.token }
+func (*fakeStream) RemainingBatchLength() int { return 0 }
+func (f *fakeStream) Err() error              { return f.err }
+func (f *fakeStream) Closed() bool            { return f.closed }
+func (f *fakeStream) Close(context.Context) error {
+	time.Sleep(f.closeDelay)
+	f.closeCalls.Add(1)
+	return nil
+}
+
+func (f *fakeStream) event(data, coll string) { f.steps <- fakeStep{event: changeEvent(data, coll)} }
+func (f *fakeStream) poll(data string)        { f.steps <- fakeStep{token: resumeToken(data)} }
+
+// lastEvent sends an event that ends its batch, with the post-batch token
+// postBatch.
+func (f *fakeStream) lastEvent(data, coll, postBatch string) {
+	f.steps <- fakeStep{event: changeEvent(data, coll), token: resumeToken(postBatch)}
+}
+
+// testMaxAwaitTime is how long TryNext waits for an event in most tests.
+const testMaxAwaitTime = 50 * time.Millisecond
+
+func newTestMerge(t *testing.T, start bson.Raw, maxPending int, subs ...*fakeStream) *mergedChangeStream {
+	t.Helper()
+	return newTestMergeAwait(t, testMaxAwaitTime, start, maxPending, subs...)
+}
+
+func newTestMergeAwait(t *testing.T, maxAwaitTime time.Duration, start bson.Raw, maxPending int, subs ...*fakeStream) *mergedChangeStream {
+	t.Helper()
+	streams := make([]changeStream, len(subs))
+	for i, s := range subs {
+		streams[i] = s
+	}
+	m, err := newMergedChangeStream(streams, start, maxPending, maxAwaitTime)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// The fakes block until a step or a cancel, like an idle getMore that
+		// never returns, so stop them at a deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
+	return m
+}
+
+// nextEvent calls TryNext until it returns an event, and returns the event's
+// _data.
+func nextEvent(t *testing.T, m *mergedChangeStream) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for !m.TryNext(ctx) {
+		require.NoError(t, m.Err())
+		require.False(t, m.Closed())
+	}
+	return m.Current().Lookup("_id", "_data").StringValue()
+}
+
+func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+
+	orders.event("820000000A000000012B0204", "orders")
+	orders.event("820000001E000000012B0204", "orders")
+	users.event("8200000014000000012B0204", "users")
+	orders.poll("8200000028000000010004")
+	users.poll("8200000028000000010004")
+
+	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
+	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
+	assert.Equal(t, "820000001E000000012B0204", nextEvent(t, m))
+}
+
+func TestMergedChangeStreamUsesPostBatchTokenOfLastEvent(t *testing.T) {
+	// The post-batch token after the last event of a batch shows how far the
+	// stream has read. If an idle stream's write was the last event, the other
+	// streams' events must not wait for its next getMore, which can take
+	// maxAwaitTime.
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+
+	orders.lastEvent("820000000A000000012B0204", "orders", "8200000064000000010004")
+	users.event("8200000014000000012B0204", "users")
+	users.poll("8200000064000000010004")
+
+	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
+	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
+}
+
+func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+
+	errBoom := errors.New("boom")
+	users.steps <- fakeStep{err: errBoom}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for m.Err() == nil {
+		require.False(t, m.TryNext(ctx))
+	}
+	assert.ErrorIs(t, m.Err(), errBoom)
+	assert.False(t, m.TryNext(ctx))
+}
+
+func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+
+	users.steps <- fakeStep{closed: true}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for !m.Closed() {
+		require.False(t, m.TryNext(ctx))
+		require.NoError(t, m.Err())
+	}
+}
+
+func TestMergedChangeStreamTryNextEndsWithContext(t *testing.T) {
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.False(t, m.TryNext(ctx))
+	assert.ErrorIs(t, m.Err(), context.Canceled)
+}
+
+func TestMergedChangeStreamBoundsEventsHeldBack(t *testing.T) {
+	// users holds the merge back at T=1, so orders events pile up. With room
+	// for 2, orders hands over 2, reads a 3rd and waits.
+	orders := newFakeStream(resumeToken("820000000100000001"))
+	users := newFakeStream(resumeToken("820000000100000001"))
+	m := newTestMerge(t, nil, 2, orders, users)
+
+	events := []string{
+		"820000000A000000012B0204",
+		"8200000014000000012B0204",
+		"820000001E000000012B0204",
+		"8200000028000000012B0204",
+		"8200000032000000012B0204",
+	}
+	for _, e := range events {
+		orders.event(e, "orders")
+	}
+	require.Eventually(t, func() bool { return len(orders.steps) == 2 }, 5*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return len(orders.steps) < 2 }, 50*time.Millisecond, time.Millisecond)
+
+	users.poll("8200000064000000010004")
+	orders.poll("8200000064000000010004")
+	for _, want := range events {
+		require.Equal(t, want, nextEvent(t, m))
+	}
+}
+
+func TestMergedChangeStreamReturnsEventsWithMaxPendingZero(t *testing.T) {
+	// read_batch_size sets maxPending, and nothing stops a user from setting
+	// it to 0.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 0, orders)
+
+	orders.event("820000000A000000012B0204", "orders")
+	orders.poll("8200000028000000010004")
+
+	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
+}
+
+func TestMergedChangeStreamCloseLetsPollsFinish(t *testing.T) {
+	// The driver sends killCursors with the context of a TryNext it
+	// interrupts, so a cancelled poll leaves its cursor on the server. Close
+	// waits for the current poll to return instead.
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+	require.Eventually(t, func() bool {
+		return orders.waiting.Load() == 1 && users.waiting.Load() == 1
+	}, 5*time.Second, time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- m.Close(t.Context()) }()
+	require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, time.Millisecond)
+
+	orders.poll("820000000A000000010004")
+	users.poll("820000000A000000010004")
+	require.NoError(t, <-closed)
+	assert.NoError(t, orders.Err())
+	assert.NoError(t, users.Err())
+	assert.Equal(t, int32(1), orders.closeCalls.Load())
+	assert.Equal(t, int32(1), users.closeCalls.Load())
+	// A second Close returns at once.
+	require.NoError(t, m.Close(t.Context()))
+}
+
+func TestMergedChangeStreamClosesSubStreamsTogether(t *testing.T) {
+	// Each close sends killCursors, a round trip. With hundreds of
+	// collections, closing them one after the other outlasts the close
+	// timeout, and the cursors left stay open on the server.
+	subs := make([]*fakeStream, 20)
+	for i := range subs {
+		subs[i] = newFakeStream(resumeToken(beforeAll))
+		subs[i].closeDelay = 50 * time.Millisecond
+	}
+	m := newTestMerge(t, nil, 10, subs...)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, m.Close(ctx))
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	for _, s := range subs {
+		assert.Equal(t, int32(1), s.closeCalls.Load())
+	}
+}
+
+func TestMergedChangeStreamCloseCancelsPollsAtDeadline(t *testing.T) {
+	// The fake's poll returns only when cancelled, so Close returns only if
+	// it cancels the poll at its deadline.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.NoError(t, m.Close(ctx))
+	assert.Equal(t, int32(1), orders.closeCalls.Load())
+}
+
+func TestMergedChangeStreamBatchesWaitingUpdates(t *testing.T) {
+	// Busy collections whose events alternate in time. Each event only proves
+	// the other stream past the one before it, so applying one update at a
+	// time would cut a batch after almost every event.
+	a := newFakeStream(resumeToken(beforeAll))
+	b := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 100, a, b)
+	for i := 1; i <= 40; i += 2 {
+		a.event(fmt.Sprintf("82%08X000000012B0204", i), "a")
+		b.event(fmt.Sprintf("82%08X000000012B0204", i+1), "b")
+	}
+	a.poll("8200000064000000010004")
+	b.poll("8200000064000000010004")
+	require.Eventually(t, func() bool { return inboxLen(m) == 42 }, 5*time.Second, time.Millisecond)
+
+	var sizes []int
+	n := 0
+	for range 40 {
+		nextEvent(t, m)
+		n++
+		if m.RemainingBatchLength() == 0 {
+			sizes = append(sizes, n)
+			n = 0
+		}
+	}
+	assert.Equal(t, []int{40}, sizes)
+}
+
+func TestMergedChangeStreamReportsIdleStreamsOncePerMaxAwaitTime(t *testing.T) {
+	// Each false return can store a checkpoint. Idle streams must make
+	// TryNext return false about once per maxAwaitTime, as one change stream
+	// does, not once for each poll that moves the merged position.
+	const maxAwaitTime = 300 * time.Millisecond
+	// Staggered positions, so that each poll moves the merged position.
+	subs := []*fakeStream{
+		newFakeStream(resumeToken("820000000100000001")),
+		newFakeStream(resumeToken("820000000200000001")),
+		newFakeStream(resumeToken("820000000300000001")),
+	}
+	m := newTestMergeAwait(t, maxAwaitTime, nil, 10, subs...)
+	subs[0].poll("820000000A00000001")
+	subs[1].poll("820000000B00000001")
+	subs[2].poll("820000000C00000001")
+
+	start := time.Now()
+	require.False(t, m.TryNext(t.Context()))
+	assert.GreaterOrEqual(t, time.Since(start), maxAwaitTime)
+	require.NoError(t, m.Err())
+	assert.Equal(t, "820000000A00000001", m.ResumeToken().Lookup("_data").StringValue())
+}
+
+func TestMergedChangeStreamReturnsFalseWhenNothingMoves(t *testing.T) {
+	// On a quiet database, the post-batch tokens of idle streams can stay the
+	// same. TryNext must still return false after maxAwaitTime, as one change
+	// stream does, so that the input can act on an idle round.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.False(t, m.TryNext(ctx))
+	require.NoError(t, m.Err())
+}
+
+func TestMergedChangeStreamReturnsCreditsOfDroppedEvents(t *testing.T) {
+	// A resumed stream returns the events at the start's cluster time again.
+	// Each dropped event must give its credit back, or the stream stops
+	// reading after maxPending of them.
+	orders := newFakeStream(resumeToken("820000000A00000001"))
+	m := newTestMerge(t, resumeToken("820000000A000000012B0A04"), 2, orders)
+	for _, data := range []string{
+		"820000000A000000012B0004",
+		"820000000A000000012B0204",
+		"820000000A000000012B0404",
+		"820000000A000000012B0604",
+		"820000000A000000012B0804",
+	} {
+		orders.event(data, "orders")
+	}
+	orders.event("8200000014000000012B0204", "orders")
+
+	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
+}
+
+func TestMergedChangeStreamAcceptsEmptyPollWithoutToken(t *testing.T) {
+	// Servers before 4.0.7 send no post-batch resume token. The database-level
+	// stream accepts that, so the merge must not end the stream on it.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders)
+	orders.steps <- fakeStep{}
+	orders.event("8200000014000000012B0204", "orders")
+
+	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
+}
+
+func TestNewMergedChangeStreamHoldsNoBufferWhenIdle(t *testing.T) {
+	// read_batch_size sets maxPending, and a database can have hundreds of
+	// collections. Memory that grows with both at open, before any event, can
+	// reach hundreds of MiB.
+	const maxPending = 1 << 20
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	newTestMerge(t, nil, maxPending,
+		newFakeStream(resumeToken("820000000100000001")),
+		newFakeStream(resumeToken("820000000100000001")),
+	)
+	runtime.ReadMemStats(&after)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestNewMergedChangeStreamRejectsNoStreams(t *testing.T) {
+	_, err := newMergedChangeStream(nil, nil, 10, testMaxAwaitTime)
+	require.Error(t, err)
+}
+
+// inboxLen is the number of updates that wait for TryNext.
+func inboxLen(m *mergedChangeStream) int { return m.inbox.len() }
+
+func (b *mergeInbox) len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.updates)
+}
