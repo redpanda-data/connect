@@ -112,6 +112,17 @@ Every run, wrapped or not, ended with status `ok`, logged its `total stats` line
 
 **Decision:** the wrapped median is 99.4% of the unwrapped one, inside the 5% the design allows, and within the spread of the unwrapped runs themselves (78,000 to 81,500). The wrap stays.
 
+**Default-size run** (`task bench:start SUITE=aws_dynamodb_cdc`, 450,000 items, all cores, wrapped), recorded in [`data/aws_dynamodb_cdc/2026-12-02-streams.json`](data/aws_dynamodb_cdc/2026-12-02-streams.json):
+
+| Metric | Value |
+|---|---|
+| Messages | 450,000 of 450,000 |
+| Median throughput | 120,254 msg/sec, 250 MB/sec |
+| Peak | 166,289 msg/sec |
+| Active window | 4 one-second samples |
+
+The window is only four samples, as it always was for this dataset, so read the number as "about 100,000 to 120,000 msg/sec", in line with the 2026-03 run. Use a larger `ROWS` to compare two builds.
+
 **Limits of this check:**
 - The windows are 12 samples, not the 20 the design asked for, because of the memory bound above. Five runs a side instead of three partly make up for it. The same comparison was repeated on the Postgres suite, which can hold a longer window (see `postgres.md`, same date).
 - At one core the pipeline reads about 80,000 msg/s, against about 100,000 msg/s unpinned. The numbers in this section are for the comparison only and are not the suite's throughput.
