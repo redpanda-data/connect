@@ -140,7 +140,10 @@ func gitInfo(root string) (version, sha string, dirty bool) {
 	if sha == "" {
 		return "", "", false
 	}
-	return git("describe", "--tags", "--always"), sha, git("status", "--porcelain", "--untracked-files=no") != ""
+	// Only release tags: the repository also tags its Go submodules
+	// (public/bundle/enterprise/v4.x.y), which can be the nearest tag.
+	version = git("describe", "--tags", "--match", "v[0-9]*", "--always")
+	return version, sha, git("status", "--porcelain", "--untracked-files=no") != ""
 }
 
 // applyEnviron fills the parts of a result that come from the environment

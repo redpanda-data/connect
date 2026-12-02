@@ -83,3 +83,36 @@ No case had an order regression.
 ```bash
 go test -run BenchmarkIntegrationDynamoDBCDCIncrementalSnapshot -bench BenchmarkIntegrationDynamoDBCDCIncrementalSnapshot -benchtime 1x -timeout 60m ./internal/impl/aws/dynamodb/
 ```
+
+## 2026-12-02: Suite contract, and how a run stops (CON-649)
+
+**What changed:** the suite now follows the benchmark suite contract (`cmd/tools/bench/README.md`). `task bench:start SUITE=aws_dynamodb_cdc` runs the whole benchmark and writes a `result.json`. To make the run stop by itself, the input of `benchmark_config.yaml` is wrapped in `read_until` with an idle timeout. Results from this date on are measured with that wrap.
+
+**Environment:**
+- Apple M4 Pro, 14 cores, macOS, Go 1.27.4
+- DynamoDB Local in Docker Desktop (14 CPUs, 7.75 GiB), in-memory mode
+
+**Does the wrap change the numbers?** The wrap adds one hand-off per batch, so it was measured against the unwrapped config before any suite was migrated.
+
+- Dataset: 900,000 items (3 tables x 300,000), loaded once. DynamoDB Local used 5.8 GiB of the 7.75 GiB available at that size, so the dataset could not be made larger.
+- The pipeline was pinned to one core (`CORES=1`), which makes Connect the limiting side and stretches the active window to 12 one-second samples.
+- Five runs of each config, alternating, each a `task bench:rerun` on the same loaded data. Wrapped runs stop by themselves; unwrapped runs are interrupted by the helper after five samples without a message.
+- The figure compared is `summary.median_msg_s` of each run.
+
+| Run | Wrapped (msg/s) | Unwrapped (msg/s) |
+|---|---|---|
+| 1 | 81,000 | 81,000 |
+| 2 | 80,000 | 78,000 |
+| 3 | 80,000 | 80,502 |
+| 4 | 80,000 | 79,500 |
+| 5 | 79,584 | 81,500 |
+| **Median** | **80,000** | **80,502** |
+
+Every run, wrapped or not, ended with status `ok`, logged its `total stats` line, and counted exactly 900,000 messages.
+
+**Decision:** the wrapped median is 99.4% of the unwrapped one, inside the 5% the design allows, and within the spread of the unwrapped runs themselves (78,000 to 81,500). The wrap stays.
+
+**Limits of this check:**
+- The windows are 12 samples, not the 20 the design asked for, because of the memory bound above. Five runs a side instead of three partly make up for it. The same comparison was repeated on the Postgres suite, which can hold a longer window (see `postgres.md`, same date).
+- At one core the pipeline reads about 80,000 msg/s, against about 100,000 msg/s unpinned. The numbers in this section are for the comparison only and are not the suite's throughput.
+
