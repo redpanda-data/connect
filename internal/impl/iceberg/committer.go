@@ -1092,13 +1092,23 @@ func committedPaths(manifests []iceberg.ManifestFile, fs iceio.IO, files []icebe
 }
 
 // manifestsAddedSince returns the data manifests of the current snapshot of
-// c.table that no snapshot in start added, and the filesystem to read them
+// c.table that commits after start added, and the filesystem to read them
 // with. A file that a commit landed after start can only be in one of them.
 func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadata) ([]iceberg.ManifestFile, iceio.IO, error) {
 	// A merge or a manifest rewrite after start writes the moved entries to a
-	// new manifest, so the filter stays correct. The manifest list stores the
-	// added-snapshot ID on every format version. Build the set once, because
-	// SnapshotByID can rebuild its index on each call.
+	// new manifest, so the filter stays correct.
+	//
+	// Two checks find the manifests that existed before start:
+	//   - The sequence number (format version 2 and later). Expiry does not
+	//     change it, so it also finds manifests whose adding snapshot is
+	//     expired. Expiry keeps those manifests in the manifest list, so
+	//     without this check a table with expiry gets close to a full scan.
+	//   - The added-snapshot ID, listed in start's metadata. Format version 1
+	//     has no sequence numbers (always 0), so only this check works there.
+	startSeq := start.LastSequenceNumber()
+	hasSeq := start.Version() >= 2
+	// Build the set once, because SnapshotByID can rebuild its index on each
+	// call.
 	before := make(map[int64]struct{}, len(start.Snapshots()))
 	for _, s := range start.Snapshots() {
 		before[s.SnapshotID] = struct{}{}
@@ -1120,7 +1130,13 @@ func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadat
 	}
 	var added []iceberg.ManifestFile
 	for _, m := range all {
-		if _, ok := before[m.SnapshotID()]; ok || m.ManifestContent() != iceberg.ManifestContentData {
+		if m.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		if hasSeq && m.SequenceNum() <= startSeq {
+			continue
+		}
+		if _, ok := before[m.SnapshotID()]; ok {
 			continue
 		}
 		added = append(added, m)

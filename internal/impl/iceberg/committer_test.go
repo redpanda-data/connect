@@ -390,40 +390,75 @@ func removeAllButCurrentSnapshot(tb testing.TB, mem *memCatalog) {
 // so the retry must read at most that one manifest. A retry that reads every
 // manifest is slow on a large table: the peer commits again in that time, and
 // the retry loses again (CON-650).
+//
+// Snapshot expiry removes old snapshots from the metadata but keeps the
+// manifests they added in the current manifest list. Those manifests also
+// existed before the first attempt, so the retry must not read them. This must
+// also hold on a format version 1 table, which has no sequence numbers.
 func TestCommitterRetryReadsOnlyManifestsAddedSinceStart(t *testing.T) {
-	ctx := t.Context()
-	tbl, mem := newTestTable(t)
-	seedTable(t, ctx, tbl, 50)
-
-	var opens atomic.Int64
-	fsF := func(context.Context) (iceio.IO, error) { return manifestCountingIO{opens: &opens}, nil }
-	// While our first attempt is in flight, a peer lands one append. Our
-	// attempt then gets a clean 409.
-	cat := &commitHookCatalog{
-		CatalogIO: &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitConflict}},
-		hook: func(call int) {
-			if call == 1 {
-				seedTable(t, ctx, mem.snapshot(), 1)
-			}
+	tests := []struct {
+		name        string
+		newTbl      func(testing.TB) (*table.Table, *memCatalog)
+		expireSeeds bool
+	}{
+		{
+			name:        "format version 1, all snapshots retained",
+			newTbl:      newTestTableV1,
+			expireSeeds: false,
+		},
+		{
+			name:        "format version 2, all snapshots retained",
+			newTbl:      newTestTable,
+			expireSeeds: false,
+		},
+		{
+			name:        "format version 2, seed snapshots expired",
+			newTbl:      newTestTable,
+			expireSeeds: true,
 		},
 	}
-	load := func(context.Context) (*table.Table, error) {
-		return table.New(mem.ident, mem.meta, mem.metadataLocation, fsF, cat), nil
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl, mem := tt.newTbl(t)
+			seedTable(t, ctx, tbl, 50)
+			if tt.expireSeeds {
+				removeAllButCurrentSnapshot(t, mem)
+			}
+
+			var opens atomic.Int64
+			fsF := func(context.Context) (iceio.IO, error) { return manifestCountingIO{opens: &opens}, nil }
+			// While our first attempt is in flight, a peer lands one append.
+			// Our attempt then gets a clean 409.
+			cat := &commitHookCatalog{
+				CatalogIO: &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitConflict}},
+				hook: func(call int) {
+					if call == 1 {
+						seedTable(t, ctx, mem.snapshot(), 1)
+					}
+				},
+			}
+			load := func(context.Context) (*table.Table, error) {
+				return table.New(mem.ident, mem.meta, mem.metadataLocation, fsF, cat), nil
+			}
+			start, _ := load(ctx)
+
+			// SkipFormatUpgrade keeps the version 1 table at version 1.
+			c, err := NewCommitter(start, cat, CommitConfig{MaxRetries: 3, SkipFormatUpgrade: true}, load, service.MockResources().Logger())
+			require.NoError(t, err)
+			t.Cleanup(c.Close)
+
+			path := fmt.Sprintf("%s/data/mine-%s.parquet", mem.location, uuid.New())
+			df := synthDataFile(t, start.Spec(), path)
+			require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
+
+			assert.Equal(t, 2, cat.calls)
+			assert.LessOrEqual(t, opens.Load(), int64(1),
+				"a retry after a clean 409 must read only the manifests added since the first attempt began")
+			assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path))
+			assert.Equal(t, tbl.Metadata().Version(), mem.meta.Version())
+		})
 	}
-	start, _ := load(ctx)
-
-	c, err := NewCommitter(start, cat, CommitConfig{MaxRetries: 3}, load, service.MockResources().Logger())
-	require.NoError(t, err)
-	t.Cleanup(c.Close)
-
-	path := fmt.Sprintf("%s/data/mine-%s.parquet", mem.location, uuid.New())
-	df := synthDataFile(t, start.Spec(), path)
-	require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
-
-	assert.Equal(t, 2, cat.calls)
-	assert.LessOrEqual(t, opens.Load(), int64(1),
-		"a retry after a clean 409 must read only the manifests added since the first attempt began")
-	assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path))
 }
 
 // TestCommitterRetryDropsLandedFileWithoutToken covers an attempt that landed
