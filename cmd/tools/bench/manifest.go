@@ -434,13 +434,23 @@ func includesShared(root, dir string, tf *taskfileDoc) bool {
 	return false
 }
 
-// realPath resolves symbolic links when the path exists, so that two
-// spellings of one file compare equal.
+// realPath resolves the symbolic links of a path, so that two spellings of
+// one location compare equal (/tmp and /private/tmp). The path need not
+// exist: its longest existing ancestor is resolved and the rest is kept.
 func realPath(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+	path = filepath.Clean(path)
+	rest := ""
+	for p := path; ; {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
 	}
-	return filepath.Clean(path)
 }
 
 // findSuite resolves a suite by its manifest name or its directory. A

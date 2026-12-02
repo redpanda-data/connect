@@ -45,6 +45,10 @@ func main() {
 		err = cmdDir(os.Args[2:], os.Stdout)
 	case "preflight":
 		err = cmdPreflight(os.Args[2:], os.Stdout)
+	case "measure":
+		err = cmdMeasure(os.Args[2:], os.Stdout, os.Stderr)
+	case "save":
+		err = cmdSave(os.Args[2:], os.Stdout)
 	case "parse":
 		err = cmdParse(os.Args[2:], os.Stdin, os.Stdout)
 	case "help", "-h", "--help":
@@ -66,6 +70,8 @@ func printUsage() {
 	log.Println("  check      Validate the suites that declare a bench.yaml manifest")
 	log.Println("  dir        Print the directory of a suite")
 	log.Println("  preflight  Check that a suite's prerequisites are present")
+	log.Println("  measure    Run a suite's pipeline and write its result as JSON")
+	log.Println("  save       Record the latest result of a suite under docs/benchmark-results/data")
 	log.Println("  parse      Read a Connect log on stdin and print its throughput as JSON")
 	log.Println("")
 	log.Println("Run 'bench <command> -h' for the flags of a command.")
