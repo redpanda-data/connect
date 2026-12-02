@@ -667,6 +667,12 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 			return c.contentRows(), nil
 		}
 		return &fakeContentRows{}, nil
+	case strings.Contains(query, "MAX(BYTES) FROM V$LOG"):
+		// redo_volume strategy: the largest online redo log size.
+		return &singleIntRows{col: "MAX(BYTES)", val: 100}, nil
+	case strings.Contains(query, "THREAD# FROM V$THREAD"):
+		// redo_volume strategy: the open redo threads.
+		return &singleIntRows{col: "THREAD#", val: 1}, nil
 	default:
 		return &fakeRows{files: c.logFiles}, nil
 	}
@@ -744,6 +750,25 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	dest[6] = f.Status
 	dest[7] = int64(f.SizeBytes)
 	r.idx++
+	return nil
+}
+
+// singleIntRows implements driver.Rows over one single-column int row.
+type singleIntRows struct {
+	col  string
+	val  int64
+	done bool
+}
+
+func (r *singleIntRows) Columns() []string { return []string{r.col} }
+func (*singleIntRows) Close() error        { return nil }
+
+func (r *singleIntRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	dest[0] = r.val
+	r.done = true
 	return nil
 }
 
