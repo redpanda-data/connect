@@ -61,7 +61,9 @@ Each run starts PostgreSQL 16 with `wal_level=logical`, creates the tables, load
 | `IDLE_TIMEOUT` | How long without a message ends the run (default `30s`). |
 | `KEEP` | `KEEP=1` leaves PostgreSQL up after the run. |
 
-The wide scenario at its default size is about 100 GB of table data. Give Docker that much disk, or pass a smaller `ROWS`.
+Both scenarios fit in about 6 GB of Docker disk at their default size. The wide rows are 91 GB of text, but the text repeats, so PostgreSQL stores the table compressed in about 1.2 GB. The snapshot still reads and emits all 91 GB, and with `BATCH=1000` a batch of wide rows is about 650 MB in memory.
+
+`task bench:list -- postgres_cdc` prints the scenarios with their sizes.
 
 ### Re-running
 
@@ -73,6 +75,8 @@ task bench:rerun SCENARIO=snapshot-narrow BATCH=5000
 task bench:rerun SCENARIO=snapshot-narrow CORES=4
 task bench:down
 ```
+
+Give `bench:rerun` the same `SCENARIO`, `ROWS` and `ROW_BYTES` as the run that loaded the data. They label the result: a rerun without them is labelled with the defaults, and the result then carries a warning that its message count does not match its rows.
 
 The first run after a load is slower than the ones that follow, because PostgreSQL has not cached the table yet. Compare runs taken after a first one.
 
@@ -90,15 +94,19 @@ task bench:down       # stop and remove the container, no leftover files
 
 `benchmark_config_incremental.yaml` holds the incremental-snapshot setup (`stream_snapshot` off, a signal table, a file cache for the checkpoint). It is outside the suite contract: it runs until interrupted and writes no result.
 
+These steps were not run when the suite was moved to the contract (2026-12-02); only the commands they expand to were checked.
+
 ```bash
 # terminal 1: start the connector (creates the replication slot)
 task bench:up
 task bench:run:cdc
 
-# terminal 2: insert data while the connector is running
-task bench:load APPEND=1
+# terminal 2: insert cart rows while the connector is running
+task bench:load APPEND=1 SCENARIO=snapshot-narrow
 task psql:signal:snapshot-execute:cart     # backfill cart incrementally
 ```
+
+`APPEND=1` skips the truncate. `SCENARIO` picks the table: `snapshot-narrow` loads `cart`, `snapshot-wide` loads `users`.
 
 ### Teardown
 

@@ -7,11 +7,11 @@ requires:
   tools: [docker, go, psql, pg_isready]
   env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
   ports: [5432]
-  notes: The wide scenario at its default size needs about 100 GB of Docker disk.
+  notes: Both scenarios fit in about 6 GB of Docker disk at their default size. The wide rows are 91 GB of text, which PostgreSQL stores compressed.
 scenarios:
-  - name: snapshot-narrow
-    description: Blocking snapshot of the cart table, 10M rows of about 520 B (about 6 GB in PostgreSQL)
-    max_duration: 15m
   - name: snapshot-wide
-    description: Blocking snapshot of the users table, 150k rows of about 650 KB of text (about 100 GB read by the snapshot)
+    description: Blocking snapshot of the users table, 150k rows of about 650 KB of text (91 GB read, about 1.2 GB on disk)
     max_duration: 30m
+  - name: snapshot-narrow
+    description: Blocking snapshot of the cart table, 10M rows of about 520 B (about 5.8 GB on disk)
+    max_duration: 15m

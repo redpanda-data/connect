@@ -163,7 +163,18 @@ BenchmarkStreamMessages-14    200000    2022 ns/op    574.61 MB/s    10224 B/op 
 | Peak | 593,000 msg/sec |
 | Active window | 24 one-second samples |
 
-**`snapshot-wide`** was run at 2,000 rows only (2,000 of 2,000 messages, status `ok`), as a check that the scenario works. Its default size is about 100 GB of table data, which was not loaded.
+**Default-size run of `snapshot-wide`** (150,000 rows of 650,000 characters of text, `batching.count: 1000`, all cores, first run after the load), recorded in [`data/postgres_cdc/2026-12-02-snapshot-wide.json`](data/postgres_cdc/2026-12-02-snapshot-wide.json):
+
+| Metric | Value |
+|---|---|
+| Messages | 150,000 of 150,000 |
+| Median throughput | 1,000 msg/sec, 650 MB/sec |
+| Mean throughput | 1,456 msg/sec, 947 MB/sec |
+| Peak | 3,000 msg/sec, 1,951 MB/sec |
+| Active window | 103 one-second samples |
+
+- Every sample is a whole number of batches: 1,000, 2,000 or 3,000 rows in a second, because a batch is 1,000 rows (650 MB). That is why the median is exactly 1,000. With batches this coarse the mean describes the run better than the median; a smaller `BATCH` gives a finer reading.
+- The `users` table holds 91 GB of text and takes 1.2 GB on disk. The text of each row repeats one short pattern, so PostgreSQL stores it compressed. The snapshot reads and emits the full 91 GB, but the disk it reads from is small: this scenario measures decompression and transfer, not disk I/O.
 
 **Does the wrap change the numbers?** The same comparison as on the DynamoDB suite (`dynamodb-cdc.md`, same date), here with a window of about 20 samples: the 10M-row `cart` table loaded once, then `task bench:rerun` alternating between the suite's config and a copy without the `read_until` layer, which the helper interrupts after five samples without a message. The figure is `summary.median_msg_s` of each run.
 

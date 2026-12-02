@@ -4,6 +4,7 @@ Every connector benchmark suite under `internal/impl` is run the same way, so th
 
 ```bash
 task bench:list                               # every suite, what it needs, its scenarios
+task bench:list -- postgres_cdc               # one suite: its scenarios with their sizes, its notes
 task bench:start SUITE=aws_dynamodb_cdc       # run a whole benchmark, writes result.json
 task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow ROWS=10000
 task bench:check                              # suites follow the contract
@@ -40,13 +41,15 @@ The suite writes the first five. All five exist in every suite, as a no-op when 
 
 `bench:start` tears the suite down even when a step fails or the run is interrupted. `KEEP=1` skips that teardown, to run again with `bench:rerun` or to look around.
 
+`SCENARIO`, `ROWS` and `ROW_BYTES` say what to load, and they also label the result. Give `bench:rerun`, or a `bench:run` started by hand, the same values as the load. A run that is given other values is labelled with those: the helper notices when a pipeline that drained its source did not count the rows it was labelled with, and adds a warning to the result.
+
 ### The shared include
 
 Each suite includes [`taskfiles/bench-suite.yml`](../../../taskfiles/bench-suite.yml) with `flatten: true`. It defines `bench:start` and `bench:rerun` once, and two internal tasks a suite's `bench:run` calls:
 
 | Task | Variables | Does |
 |---|---|---|
-| `bench:connect` | `CONFIG`, optional `ARGS` | Runs Redpanda Connect from this checkout on the config, under the helper. |
+| `bench:connect` | `CONFIG`, optional `ARGS` | Builds Redpanda Connect from this checkout into `target/bench/bin/`, then runs it on the config, under the helper. The build is not part of the measured run, and `CORES` limits the pipeline only. |
 | `bench:measure` | `CMD` | Runs any command that logs `benchmark` processor stats, under the helper. |
 
 A minimal suite Taskfile:
@@ -121,6 +124,8 @@ When no message has arrived for that long, Connect shuts down cleanly and the `b
 
 The helper also interrupts a run that outlasts the scenario's `max_duration` (ten minutes when the manifest does not say).
 
+A pipeline that cannot be wrapped can be stopped from outside instead: with `IDLE_SAMPLES=5` the helper interrupts it once it has seen messages and then five samples in a row without one. A suite sets either default, `IDLE_TIMEOUT` or `IDLE_SAMPLES`, as a top-level variable of its own Taskfile.
+
 Every pipeline has a [`benchmark` processor](https://docs.redpanda.com/redpanda-connect/components/processors/benchmark/) with `interval: 1s` and `count_bytes: true`. Its `rolling stats` lines are the samples and its `total stats` line, logged at shutdown, is the total. Either log format works.
 
 A scenario that must write while the pipeline reads (CDC streaming where the pipeline starts first) starts its writer from inside `bench:run`. The contract only asks that `bench:run` exits by itself and logs its stats.
@@ -191,7 +196,8 @@ The values above are an illustration of the shape, not a measurement.
 | `status` | `ok`: messages were measured. `no_samples`: the run logged no sample with messages. `failed`: the pipeline failed or the run was interrupted, see `error`. |
 | `stop_reason` | Why the run ended: `exited` (the pipeline stopped by itself), `idle`, `max_duration` or `interrupted`. |
 | `connect_version`, `build_sha`, `git_dirty` | The tree that was measured: `git describe`, the commit, and whether tracked files had uncommitted changes. |
-| `started_at`, `finished_at`, `duration_seconds` | The run of the pipeline only, without setup and teardown. It includes the time `go run` takes to build Connect and the idle timeout at the end. |
+| `warnings` | Present when an `ok` result may not mean what its labels say. Today there is one: the pipeline drained its source but `messages` is not `dataset.rows`, which happens when a run is given another `SCENARIO` or `ROWS` than the load. A result with a warning cannot be recorded. |
+| `started_at`, `finished_at`, `duration_seconds` | The run of the pipeline only, without setup, the build of Connect, and teardown. It includes the idle timeout at the end. |
 | `dataset` | The effective `ROWS` and `ROW_BYTES` of the run. Left out for a suite that has neither. |
 | `env` | `gomaxprocs` (from `CORES`, else `GOMAXPROCS`, else the CPU count) and `gomemlimit` when `GOMEMLIMIT` is set. |
 | `vars` | The suite's own knobs, from its `BENCH_VAR_*` exports, with `cores` and `idle_timeout`. |
@@ -231,7 +237,7 @@ The tasks above call these. They can be run directly with `go run ./cmd/tools/be
 
 | Command | Does |
 |---|---|
-| `list [--json]` | Lists every suite: the ones that follow the contract, the comparison suites, and the ones still to migrate with what they lack. |
+| `list [--json] [suite]` | Lists every suite: the ones that follow the contract, the comparison suites, and the ones still to migrate with what they lack. With a suite, prints its summary, what it needs, its notes, and each scenario with its description. |
 | `check` | Fails when a suite with a manifest does not follow the contract. |
 | `dir <suite>` | Prints the directory of a suite. |
 | `preflight [--scenario NAME] [--skip-ports] <suite-or-dir>` | Checks the suite, the scenario and the prerequisites. |

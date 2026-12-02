@@ -386,7 +386,7 @@ jq '{status, messages, median: .summary.median_msg_s, mb: .summary.median_mb_s}'
 ```
 
 - Check `status` first. `ok` means messages were measured, `no_samples` means the pipeline logged no stats (no `benchmark` processor, or no data), `failed` means the pipeline failed or was interrupted.
-- Check `messages` against the rows you loaded. A snapshot of 10M rows that counts 10M messages read everything.
+- Check `messages` against the rows you loaded. A snapshot of 10M rows that counts 10M messages read everything. When a suite says how many rows it loaded and the count differs, the result carries a `warnings` entry: the usual cause is a `bench:rerun` that was not given the `SCENARIO` and `ROWS` of the load.
 - Compare `summary.median_msg_s` between runs, not the peak, and not `total`, which averages over the idle timeout as well.
 - One run is not a comparison. On the Postgres suite, runs on the same data differ by about 10%, and the first run after a load is slower than the ones that follow. Take several.
 
@@ -446,7 +446,8 @@ The list of suites is not kept by hand any more. It is read from the tree:
 
 ```bash
 task bench:list                 # a table
-task bench:list -- --json       # the same as JSON, for a script or an agent
+task bench:list -- <suite>      # one suite: its scenarios with their sizes, what it needs, its notes
+task bench:list -- --json       # everything as JSON, for a script or an agent
 ```
 
 It shows, for every suite, its name, the connector it measures, its scenarios, what it needs and where it lives. Comparison suites and suites that do not follow the contract yet are listed after the table, the latter with what they lack. Each suite's manifest points to its results file in [`docs/benchmark-results/`](benchmark-results/).
