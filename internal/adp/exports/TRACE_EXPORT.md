@@ -36,6 +36,7 @@ Secrets both configs read:
 | `TRACE_EXPORT_AGENT_TOPIC` | required | topic agents write to |
 | `TRACE_EXPORT_KAFKA_USERNAME` | required | SCRAM user that can read both topics and their schemas |
 | `TRACE_EXPORT_KAFKA_PASSWORD` | required | |
+| `TRACE_EXPORT_START_OFFSET` | `earliest` | where a new pipeline starts: `earliest` exports everything the topics retain, `latest` only what arrives after it starts |
 | `TRACE_EXPORT_CONTENT_MODE` | `full` | `metadata` removes prompts, responses, tool call arguments and results, and span events. Any other value fails every record |
 | `TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES` | `redpanda.,aigw.` | attributes whose key starts with one of these, separated by commas, are removed. A lone `,` removes none: an empty value means the default |
 
@@ -70,7 +71,7 @@ Secrets both configs read:
 Both:
 
 - A new pipeline reads both topics from the start, so it exports everything
-  the topics retain. Set `start_from_oldest: false` to start from now.
+  the topics retain, unless `TRACE_EXPORT_START_OFFSET` is `latest`.
 - A record that fails a processing step exports none of its spans. It is
   logged at ERROR with its topic, partition and offset and retried without
   end, and nothing behind it on its partition is committed. That covers a
@@ -113,6 +114,10 @@ Both:
   `json`: it accepts a protobuf request but answers with a body the output
   cannot read as protobuf, so the request counts as failed and is sent
   again without end.
+- The output fails a batch that holds a span with a field it does not know.
+  Every field in `testdata/traces/rawtraces.proto` has a counterpart today.
+  A field added to the topics' schema would stall this pipeline for every
+  record that carries it.
 - The other secrets that reach a mapping (content mode, internal prefixes)
   are substituted into it as text, inside raw string literals. Treat them as
   configuration: do not put text from outside in them.
@@ -154,17 +159,21 @@ go test ./internal/adp/exports -run '^BenchmarkIntegrationTraceExport$' -bench '
 
 ### Sizing for a 400 MB pod
 
-Measured on 0.1 CPU and 400 MB, draining 8,000 records of about 30 KB
-holding 24,762 spans, with no `GOMEMLIMIT`:
+Measured on 0.1 CPU and 400 MB, draining a backlog, with no `GOMEMLIMIT`
+unless stated:
 
-| Pipeline | Peak memory | Throughput |
-|---|---|---|
-| S3 | 255 to 336 MiB over four runs | 185 spans/s |
-| OTLP/HTTP | 243 MiB in two runs | 215 to 265 spans/s |
+| Pipeline | Records | Peak memory | Throughput |
+|---|---|---|---|
+| S3 | 8,000 of 30 KB, 24,762 spans | 255 MiB | 185 spans/s |
+| OTLP/HTTP | 8,000 of 30 KB, 24,762 spans | 194 MiB | 185 spans/s |
+| S3 | 400 of 1 MB, 1,228 spans | 329 MiB | 13 spans/s |
+| OTLP/HTTP | 400 of 1 MB, 1,228 spans | 374 MiB | 16 spans/s |
+| OTLP/HTTP, `GOMEMLIMIT=300MiB` | 400 of 1 MB, 1,228 spans | 304 MiB | 16 spans/s |
 
-Neither was OOM killed. Setting `GOMEMLIMIT` to about `300MiB` on the pod is
-still worth doing for the S3 pipeline, whose peak varies run to run: most of
-what it holds at the peak is garbage the Go runtime has not collected yet.
+None was OOM killed. Set `GOMEMLIMIT` to about `300MiB` on the pod: with
+1 MB records the OTLP/HTTP pipeline otherwise peaks within 2% of the limit.
+Most of what it holds at the peak is garbage the Go runtime has not collected
+yet.
 
 Memory also depends on how well the records compress. `fetch_max_bytes` is a
 compressed size, and what a fetch decompresses to is held on the heap.
@@ -177,8 +186,7 @@ the Go heap and progress every second:
 SATURATE=1 SATURATE_TARGET=http go test ./internal/adp/exports -run '^TestSaturateTraceExport$' -v -timeout 2h
 ```
 
-`checkpoint_limit` counts records, not bytes, and must stay above the batch
-count.
+`checkpoint_limit` counts records, not bytes.
 
 ## Tests
 
@@ -218,6 +226,8 @@ count.
     arrives;
   - a pipeline stopped and started again under the same id exports only what
     is new;
+  - with the start offset set to `latest`, a new pipeline exports only what
+    is produced after it starts;
   - a record with a 4 MiB span, about the most the producers allow, goes
     through both;
   - with an undecodable record in a topic, neither destination receives it,
