@@ -36,6 +36,10 @@ type TransactionCache interface {
 	// rebuild LOB operations if mining starts after the transaction's START.
 	// It is idempotent and a no-op for missing or discarded transactions.
 	IncludeInLowWatermark(ctx context.Context, txnID sqlredo.TransactionID) error
+	// MarkWindowMined records that a mining window has completed since the
+	// reader started. AddEvent for a transaction without a cached START is
+	// expected during the first window after a restart, but not after it.
+	MarkWindowMined()
 }
 
 // Transaction buffers events until commit
@@ -59,6 +63,7 @@ type InMemoryCache struct {
 	transactionsMetric   *service.MetricGauge
 	eventsMetric         *service.MetricGauge
 	log                  *service.Logger
+	windowMined          bool
 }
 
 // NewInMemoryCache creates a new in-memory transaction cache with the specified logger.
@@ -116,7 +121,7 @@ func (tc *InMemoryCache) AddEvent(_ context.Context, txnID sqlredo.TransactionID
 		// After a restart, the checkpoint can be past the START of a
 		// transaction with no monitored events yet (LowWatermarkSCN skips
 		// it). All its monitored events are after the checkpoint.
-		tc.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
+		logTransactionWithoutStart(tc.log, tc.windowMined, txnID, scn)
 		t := &Transaction{
 			ID:     txnID,
 			SCN:    scn,
@@ -127,6 +132,23 @@ func (tc *InMemoryCache) AddEvent(_ context.Context, txnID sqlredo.TransactionID
 		tc.eventsMetric.Incr(1)
 	}
 	return nil
+}
+
+// MarkWindowMined records that a mining window has completed.
+func (tc *InMemoryCache) MarkWindowMined() {
+	tc.windowMined = true
+}
+
+// logTransactionWithoutStart reports an event whose transaction has no cached
+// START. That is expected in the first window after a restart. Later it means
+// the START was not returned by LogMiner, so earlier rows of the transaction
+// may have been missed.
+func logTransactionWithoutStart(log *service.Logger, windowMined bool, txnID sqlredo.TransactionID, scn uint64) {
+	if !windowMined {
+		log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
+		return
+	}
+	log.Warnf("Received a change for transaction %s at SCN %d without having seen its START after the connector had already mined a window. This can indicate that earlier rows of the transaction were not returned by LogMiner and were missed; it is not proof, as the transaction may also have started before the connector resumed", txnID, scn)
 }
 
 // GetTransaction retrieves the transaction with the given ID from the cache.
