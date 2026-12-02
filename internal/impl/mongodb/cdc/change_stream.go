@@ -148,8 +148,13 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 		streams = append(streams, watcher(c, []bson.M{}))
 	}
 	if signalCollection != "" {
-		// Inserts only, for the reason given in changeStreamFilter.
-		streams = append(streams, watcher(signalCollection, []bson.M{{"$match": bson.M{"operationType": "insert"}}}))
+		// Inserts, for the reason given in changeStreamFilter, and the events
+		// of a drop or rename, which carry no document image. A $match that
+		// drops the invalidate event closes the cursor, so the stream could
+		// not reopen after it, and each reconnect would read the drop again.
+		streams = append(streams, watcher(signalCollection, []bson.M{{"$match": bson.M{
+			"operationType": bson.M{"$in": bson.A{"insert", "drop", "rename", "invalidate"}},
+		}}}))
 	}
 	// In parallel, as each open is a round trip to the server.
 	var g errgroup.Group
