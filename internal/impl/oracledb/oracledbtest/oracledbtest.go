@@ -545,9 +545,16 @@ func SetupCDBTestWithPDB(t *testing.T) (string, *TestDB, string) {
 		require.NoError(t, err, q)
 	}
 	t.Cleanup(func() {
-		if err := dropUser(context.Background(), cfg.dbConn.ExecContext, `"C##RPCN"`); err != nil {
-			t.Errorf("dropping C##RPCN: %v", err)
+		// The drop failed once with ORA-28014 right after an XStream outbound
+		// server was dropped in CDB$ROOT, so give it a few attempts.
+		var err error
+		for range 5 {
+			if err = dropUser(context.Background(), cfg.dbConn.ExecContext, `"C##RPCN"`); err == nil {
+				return
+			}
+			time.Sleep(2 * time.Second)
 		}
+		t.Errorf("dropping C##RPCN: %v", err)
 	})
 
 	// PDB-local users do not require the C## prefix or _ORACLE_SCRIPT workaround.
@@ -679,6 +686,10 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	}
 	cfg.container = container
 
+	if err = raiseProcessLimit(ctx, container); err != nil {
+		return cfg, err
+	}
+
 	port, err := container.MappedPort(ctx, "1521/tcp")
 	if err != nil {
 		return cfg, err
@@ -690,7 +701,15 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 
 	// CDB$ROOT connection string — the connector uses this with pdb_name set.
 	cfg.connStr = fmt.Sprintf("oracle://system:YourPassword123@%s:%s/FREE", host, port.Port())
-	if cfg.dbConn, err = openDB(ctx, cfg.connStr); err != nil {
+	// After the restart in raiseProcessLimit, the listener takes a moment to
+	// learn the services again.
+	for deadline := time.Now().Add(time.Minute); ; {
+		if cfg.dbConn, err = openDB(ctx, cfg.connStr); err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
 		return cfg, err
 	}
 	if cfg.pdbConn, err = openDB(ctx, fmt.Sprintf("oracle://system:YourPassword123@%s:%s/FREEPDB1", host, port.Port())); err != nil {
@@ -702,6 +721,10 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 		"ALTER DATABASE ADD SUPPLEMENTAL LOG DATA",
 		// Enable minimal supplemental logging for primary keys at CDB level
 		"ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS",
+		// XStream: the database must allow logical replication, and the user
+		// that creates and attaches to outbound servers needs the capture role.
+		"ALTER SYSTEM SET enable_goldengate_replication=TRUE SCOPE=BOTH",
+		"GRANT XSTREAM_CAPTURE TO system CONTAINER=ALL",
 	} {
 		if _, err = cfg.dbConn.ExecContext(ctx, q); err != nil {
 			_ = cfg.pdbConn.Close()
@@ -710,6 +733,34 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 		}
 	}
 	return cfg, nil
+}
+
+// processLimit is the PROCESSES parameter of the shared container. Oracle Free
+// starts with 200, which the parallel tests exhaust (ORA-12516) once the
+// XStream tests add the capture and apply processes of their outbound servers.
+const processLimit = 1000
+
+// raiseProcessLimit sets PROCESSES to processLimit. It is a static parameter,
+// so this restarts the instance.
+func raiseProcessLimit(ctx context.Context, container testcontainers.Container) error {
+	script := fmt.Sprintf(`sqlplus -S / as sysdba <<'EOF'
+WHENEVER SQLERROR EXIT FAILURE
+ALTER SYSTEM SET processes=%d SCOPE=SPFILE;
+SHUTDOWN IMMEDIATE
+STARTUP
+WHENEVER SQLERROR CONTINUE
+ALTER PLUGGABLE DATABASE ALL OPEN;
+ALTER SYSTEM REGISTER;
+EOF`, processLimit)
+	code, reader, err := container.Exec(ctx, []string{"bash", "-c", script}, tcexec.WithUser("oracle"), tcexec.Multiplexed())
+	if err != nil {
+		return fmt.Errorf("raising the process limit: %w", err)
+	}
+	out, _ := io.ReadAll(reader)
+	if code != 0 {
+		return fmt.Errorf("raising the process limit: sqlplus exited with code %d: %s", code, out)
+	}
+	return nil
 }
 
 // The parallel tests share the connection pools of the shared container, so
