@@ -291,15 +291,22 @@ jobs:
       # comment of an earlier run, so each run updates it instead of adding a new comment.
       # The summary goes through env and a file, never into the script text, because the PR
       # content can steer what the reviewer writes.
+      # The action skips the review and sets no output when the PR changes this workflow file
+      # (its token exchange requires the file to match the default branch). So parse the output
+      # here, not with fromJSON() in env: fromJSON('') makes the step template invalid.
       - name: Post review summary
-        if: steps.claude-review.outputs.structured_output != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          SUMMARY: ${{ fromJSON(steps.claude-review.outputs.structured_output).summary }}
+          STRUCTURED_OUTPUT: ${{ steps.claude-review.outputs.structured_output }}
         run: |
           set -euo pipefail
+          SUMMARY=$(jq -r '.summary // empty' <<< "$STRUCTURED_OUTPUT")
+          if [[ -z "$SUMMARY" ]]; then
+            echo "The reviewer returned no summary (the review was skipped). Nothing to post."
+            exit 0
+          fi
           MARKER='<!-- claude-code-review-summary -->'
           printf '%s\n%s\n' "$MARKER" "$SUMMARY" > /tmp/summary.md
           COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
