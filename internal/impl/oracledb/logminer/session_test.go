@@ -611,6 +611,20 @@ func (c *fakeConn) closeCount(substr string) int {
 	return n
 }
 
+func (c *fakeConn) lastContentArgs(t *testing.T) []any {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.NotEmpty(t, c.contentCalls)
+	return c.contentCalls[len(c.contentCalls)-1].args
+}
+
+func (c *fakeConn) contentCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.contentCalls)
+}
+
 func (c *fakeConn) Prepare(query string) (driver.Stmt, error) {
 	c.mu.Lock()
 	c.prepares = append(c.prepares, query)
