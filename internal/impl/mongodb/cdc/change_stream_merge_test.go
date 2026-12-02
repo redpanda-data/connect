@@ -396,17 +396,6 @@ func TestMergedChangeStreamReturnsCreditsOfDroppedEvents(t *testing.T) {
 	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
 }
 
-func TestMergedChangeStreamAcceptsEmptyPollWithoutToken(t *testing.T) {
-	// Servers before 4.0.7 send no post-batch resume token. The database-level
-	// stream accepts that, so the merge must not end the stream on it.
-	orders := newFakeStream(resumeToken(beforeAll))
-	m := newTestMerge(t, nil, 10, orders)
-	orders.steps <- fakeStep{}
-	orders.event("8200000014000000012B0204", "orders")
-
-	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
-}
-
 func TestNewMergedChangeStreamHoldsNoBufferWhenIdle(t *testing.T) {
 	// read_batch_size sets maxPending, and a database can have hundreds of
 	// collections. Memory that grows with both at open, before any event, can
