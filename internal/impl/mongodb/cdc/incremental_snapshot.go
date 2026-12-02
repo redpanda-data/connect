@@ -82,6 +82,31 @@ func (w clusterTimeWatermark) Quiesced() bool {
 // which leads every change stream resume token's _data.
 const keyStringTimestampType = 0x82
 
+// resumeTokenKeyString returns the KeyString in a resume token's _data: a hex
+// string from 4.2 on, a binary value on 4.0.
+func resumeTokenKeyString(token bson.Raw) ([]byte, error) {
+	if token == nil {
+		return nil, errors.New("no resume token")
+	}
+	data, err := token.LookupErr("_data")
+	if err != nil {
+		return nil, fmt.Errorf("resume token has no _data: %w", err)
+	}
+	switch data.Type {
+	case bson.TypeString:
+		keyString, err := hex.DecodeString(data.StringValue())
+		if err != nil {
+			return nil, fmt.Errorf("decoding resume token _data: %w", err)
+		}
+		return keyString, nil
+	case bson.TypeBinary:
+		_, keyString := data.Binary()
+		return keyString, nil
+	default:
+		return nil, fmt.Errorf("unexpected resume token _data type %s", data.Type)
+	}
+}
+
 // resumeTokenTimestamp extracts the cluster time a resume token points at.
 //
 // The token is opaque by contract, but its _data has carried a KeyString
@@ -90,26 +115,10 @@ const keyStringTimestampType = 0x82
 // decodes it the same way. Only the post-batch token of an empty poll needs
 // this; change events carry their cluster time directly.
 func resumeTokenTimestamp(token bson.Raw) (bson.Timestamp, error) {
-	if token == nil {
-		return bson.Timestamp{}, errors.New("no resume token")
-	}
-	data, err := token.LookupErr("_data")
+	keyString, err := resumeTokenKeyString(token)
 	if err != nil {
-		return bson.Timestamp{}, fmt.Errorf("resume token has no _data: %w", err)
+		return bson.Timestamp{}, err
 	}
-
-	var keyString []byte
-	switch data.Type {
-	case bson.TypeString:
-		if keyString, err = hex.DecodeString(data.StringValue()); err != nil {
-			return bson.Timestamp{}, fmt.Errorf("decoding resume token _data: %w", err)
-		}
-	case bson.TypeBinary:
-		_, keyString = data.Binary()
-	default:
-		return bson.Timestamp{}, fmt.Errorf("unexpected resume token _data type %s", data.Type)
-	}
-
 	const timestampLen = 1 + 8
 	if len(keyString) < timestampLen || keyString[0] != keyStringTimestampType {
 		return bson.Timestamp{}, errors.New("resume token does not start with a cluster time")
