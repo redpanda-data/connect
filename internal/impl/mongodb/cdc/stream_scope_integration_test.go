@@ -217,6 +217,47 @@ mongodb_cdc:
 	}, h.output.Messages(t))
 }
 
+func TestIntegrationMongoCDCStreamScopeSignalCollectionDropped(t *testing.T) {
+	// The signal stream keeps only inserts. A drop of the signal collection
+	// must not stop the input, or make it read the same drop again on each
+	// reconnect.
+	t.Parallel()
+	h := newScopedHarness(t, "foo", "signals")
+	stream := streamAs(h, scopedAuth(h), `
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  $AUTH
+  stream_scope: collection
+  checkpoint_cache: $CACHE
+  json_marshal_mode: relaxed
+  signal_collection_name: signals
+  collections:
+    - foo
+`)
+	wait := stream.RunAsync(t)
+	time.Sleep(time.Second)
+	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
+	waitForMessages(t, h, 1)
+	require.NoError(t, h.db.Collection("signals").Drop(t.Context()))
+	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "b"})
+	h.db.InsertOne(t, "signals", bson.M{"type": "log", "data": bson.M{"message": "hello"}})
+	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
+	waitForMessages(t, h, 4)
+	stream.Stop(t)
+	wait()
+
+	require.Equal(t, []any{
+		map[string]any{"_id": json.Number("1"), "data": "a"},
+		map[string]any{"_id": json.Number("2"), "data": "b"},
+	}, h.output.Messages(t)[:2])
+	var collections []string
+	for _, meta := range h.output.Metadata(t) {
+		collections = append(collections, meta["collection"].(string))
+	}
+	require.Equal(t, []string{"foo", "foo", "signals", "foo"}, collections)
+}
+
 func TestIntegrationMongoCDCStreamScopeCollectionListedTwice(t *testing.T) {
 	t.Parallel()
 	h := newScopedHarness(t, "foo")
