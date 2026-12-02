@@ -22,6 +22,8 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/xstream"
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 func TestBuildConnectionURL(t *testing.T) {
@@ -773,5 +775,104 @@ logminer: {}
 		assert.Equal(t, 250*time.Millisecond, got.InitialInterval)
 		assert.Equal(t, 2*time.Second, got.MaxInterval)
 		assert.Equal(t, 30*time.Second, got.MaxElapsedTime)
+	})
+}
+
+func TestParseXStreamConfig(t *testing.T) {
+	const base = `connection_string: oracle://user:pass@host:1522/svc?prefetch_rows=10
+include:
+  - SCHEMA.TABLE
+`
+	t.Run("not set", func(t *testing.T) {
+		conf, err := oracleDBStreamConfigSpec.ParseYAML(base, nil)
+		require.NoError(t, err)
+		cfg, err := parseXStreamConfig(conf, "oracle://user:pass@host:1522/svc")
+		require.NoError(t, err)
+		assert.Nil(t, cfg)
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		conf, err := oracleDBStreamConfigSpec.ParseYAML(base+"xstream:\n  outbound_server_name: rpcn_xout\n", nil)
+		require.NoError(t, err)
+		cfg, err := parseXStreamConfig(conf, "oracle://user:pass@host:1522/svc?prefetch_rows=10")
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+		assert.Equal(t, "RPCN_XOUT", cfg.ServerName())
+		assert.False(t, cfg.CreateOutboundServer)
+		assert.True(t, cfg.LOBEnabled)
+		assert.Empty(t, cfg.ClientLibraryPath)
+		assert.Equal(t, xstream.Target{Username: "user", Password: "pass", ConnectString: "//host:1522/svc"}, cfg.Target)
+	})
+
+	t.Run("all fields", func(t *testing.T) {
+		conf, err := oracleDBStreamConfigSpec.ParseYAML(base+`xstream:
+  outbound_server_name: XOUT
+  create_outbound_server: true
+  client_library_path: /opt/oracle/libclntsh.so
+  lob_enabled: false
+`, nil)
+		require.NoError(t, err)
+		cfg, err := parseXStreamConfig(conf, "oracle://user:pass@host:1522/svc")
+		require.NoError(t, err)
+		assert.True(t, cfg.CreateOutboundServer)
+		assert.False(t, cfg.LOBEnabled)
+		assert.Equal(t, "/opt/oracle/libclntsh.so", cfg.ClientLibraryPath)
+	})
+
+	t.Run("invalid server name", func(t *testing.T) {
+		conf, err := oracleDBStreamConfigSpec.ParseYAML(base+"xstream:\n  outbound_server_name: \"bad name\"\n", nil)
+		require.NoError(t, err)
+		_, err = parseXStreamConfig(conf, "oracle://user:pass@host:1522/svc")
+		require.ErrorContains(t, err, "xstream.outbound_server_name")
+	})
+}
+
+func TestXStreamAndLogMinerAreMutuallyExclusive(t *testing.T) {
+	build := func(t *testing.T, yaml string) error {
+		t.Helper()
+		conf, err := oracleDBStreamConfigSpec.ParseYAML(yaml, nil)
+		require.NoError(t, err)
+		res := service.MockResources()
+		license.InjectTestService(res)
+		in, err := newOracleDBCDCInput(conf, res)
+		if in != nil {
+			require.NoError(t, in.Close(t.Context()))
+		}
+		return err
+	}
+
+	t.Run("xstream alone builds", func(t *testing.T) {
+		require.NoError(t, build(t, `connection_string: oracle://user:pass@host:1521/svc
+include: [ SCHEMA.TABLE ]
+xstream:
+  outbound_server_name: XOUT
+`))
+	})
+	t.Run("xstream with an untouched logminer block builds", func(t *testing.T) {
+		require.NoError(t, build(t, `connection_string: oracle://user:pass@host:1521/svc
+include: [ SCHEMA.TABLE ]
+logminer: {}
+xstream:
+  outbound_server_name: XOUT
+`))
+	})
+	t.Run("both fails to build", func(t *testing.T) {
+		err := build(t, `connection_string: oracle://user:pass@host:1521/svc
+include: [ SCHEMA.TABLE ]
+xstream:
+  outbound_server_name: XOUT
+logminer:
+  scn_window_size: 100
+`)
+		require.ErrorContains(t, err, "logminer and xstream cannot both be set")
+	})
+	t.Run("wallet is rejected with xstream", func(t *testing.T) {
+		err := build(t, `connection_string: oracle://user:pass@host:1521/svc
+include: [ SCHEMA.TABLE ]
+wallet_path: /opt/oracle/wallet
+xstream:
+  outbound_server_name: XOUT
+`)
+		require.ErrorContains(t, err, "wallet_path is not supported with xstream")
 	})
 }

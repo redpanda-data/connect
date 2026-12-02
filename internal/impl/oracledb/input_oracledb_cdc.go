@@ -30,6 +30,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/confx"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/xstream"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	cdcreplication "github.com/redpanda-data/connect/v4/internal/replication"
 	"github.com/redpanda-data/connect/v4/internal/sqlredact"
@@ -71,6 +72,12 @@ const (
 	ociFieldWindowStrategy       = "window_strategy"
 	ociFieldRedoVolumeMin        = "redo_volume_min"
 	ociFieldRedoVolumeGrowthMax  = "redo_volume_growth_max"
+
+	//-- xstream specific
+	ociFieldXStream                = "xstream"
+	ociFieldXSOutboundServerName   = "outbound_server_name"
+	ociFieldXSCreateOutboundServer = "create_outbound_server"
+	ociFieldXSClientLibraryPath    = "client_library_path"
 
 	//-- snapshot specific
 	ociFieldSnapshotFilters = "snapshot_filters"
@@ -256,7 +263,32 @@ This cache is designed for low-latency stores with cheap per-operation cost. Red
 			Example("20m").
 			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxSessionAge+` must be 0 or greater" ] }`).
 			Optional(),
-	).Description("LogMiner configuration settings."),
+	).Description("LogMiner configuration settings. LogMiner is the default way to read changes. It cannot be combined with `" + ociFieldXStream + "`."),
+	).
+	// xstream config
+	Field(service.NewObjectField(ociFieldXStream,
+		service.NewStringField(ociFieldXSOutboundServerName).
+			Description("The name of the XStream outbound server to attach to. Only one client can attach to an outbound server at a time, so each pipeline needs its own. The connection user must be the connect user of the outbound server.").
+			ShortDescription("The name of the XStream outbound server to attach to.").
+			Example("RPCN_XOUT").
+			LintRule(`root = if this == "" { [ "must not be empty" ] } else if this.length() > 30 { [ "must not exceed 30 characters" ] }`),
+		service.NewBoolField(ociFieldXSCreateOutboundServer).
+			Description("Whether to create the outbound server, for the tables matched by `"+ociFieldTablesInclude+"` and `"+ociFieldTablesExclude+"`, when it does not exist. This calls `DBMS_XSTREAM_ADM.CREATE_OUTBOUND`, so the connection user needs the `XSTREAM_CAPTURE` role. An outbound server that already exists is used as it is, even if it captures a different set of tables. The connector never drops the outbound server: drop it with `DBMS_XSTREAM_ADM.DROP_OUTBOUND` when the pipeline is retired, otherwise the database keeps the redo logs that the server still needs.").
+			ShortDescription("Create the outbound server for the included tables when it does not exist.").
+			Default(false),
+		service.NewStringField(ociFieldXSClientLibraryPath).
+			Description("The path of the Oracle client library (`libclntsh.so`), which XStream requires. When not set, the library is loaded from the system library search path (for example `LD_LIBRARY_PATH`). The first `oracledb_cdc` input that connects decides which library the process loads.").
+			ShortDescription("The path of the Oracle client library (libclntsh.so). Defaults to the system library search path.").
+			Example("/opt/oracle/instantclient_23_26/libclntsh.so").
+			Optional().
+			Advanced(),
+		service.NewBoolField(ociFieldLOBEnabled).
+			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values.").
+			ShortDescription("Include large object (CLOB, BLOB) columns in snapshot and change events. They are empty when disabled.").
+			Default(xstream.DefaultLOBEnabled),
+	).Description("XStream configuration settings. When set, the input reads changes from an XStream outbound server and not from LogMiner. It cannot be combined with `" + ociFieldLogMiner + "` settings.\n\nXStream requires the Oracle client library (Oracle Instant Client) on the host that runs Redpanda Connect, on Linux or macOS. The database must be in `ARCHIVELOG` mode with `enable_goldengate_replication` set to `TRUE`. In Oracle Database Enterprise Edition, XStream requires an Oracle GoldenGate license.\n\nThe Oracle client makes the XStream connection, and it does not use `" + ociFieldWalletPath + "`, `" + ociFieldSocketTimeout + "` or the query parameters of `" + ociFieldConnectionString + "`.\n\nThe outbound server sends each transaction after it commits, and the input holds the rows of one transaction in memory until its commit arrives, so memory use grows with the size of the largest transaction.\n\nMetadata differences from LogMiner: `rs_id`, `ssn` and `row_seq` are not set. `username` is only set when the capture process of the outbound server includes the `username` attribute, which the input requests when it creates the server. `source_ts_ms` and `commit_ts_ms` come from the source time of the row and of the commit that the outbound server reports.\n\nChanges made through `DBMS_LOB` (piecewise LOB writes, trims and erases) are not captured. LOB values that are written with `INSERT` and `UPDATE` statements are.").
+		Optional().
+		Version("4.121.0"),
 	).
 	Field(service.NewStringMapField(ociFieldSnapshotFilters).
 		Description(`A map of fully-qualified table names (for example ` + "`" + `SCHEMA.TABLE` + "`" + `) to SQL ` + "`" + `SELECT` + "`" + ` queries that override the default snapshot query for each table. Use this to filter or shape the rows captured during the initial snapshot.
@@ -330,8 +362,11 @@ type Config struct {
 }
 
 type oracleDBCDCInput struct {
-	cfg   Config
+	cfg Config
+	// lmCfg is nil when the input streams from XStream, and xsCfg is nil when
+	// it streams from LogMiner.
 	lmCfg *logminer.Config
+	xsCfg *xstream.Config
 	db    *sql.DB
 
 	res *service.Resources
@@ -378,6 +413,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		cpCache                      service.Cache
 		cpCacheTableName             string
 		lmCfg                        *logminer.Config
+		xsCfg                        *xstream.Config
 
 		logger = resources.Logger()
 	)
@@ -407,6 +443,17 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	}
 	if lmCfg, err = parseLogMinerConfig(conf); err != nil {
 		return nil, err
+	}
+	if xsCfg, err = parseXStreamConfig(conf, connectionString); err != nil {
+		return nil, err
+	}
+	if xsCfg != nil {
+		// The spec gives every logminer field a default, so the block always
+		// parses. It is in use only when a field differs from its default.
+		if lmCfg != nil && *lmCfg != *logminer.NewDefaultConfig() {
+			return nil, fmt.Errorf("%s and %s cannot both be set", ociFieldLogMiner, ociFieldXStream)
+		}
+		lmCfg = nil
 	}
 
 	// snapshot filters
@@ -461,7 +508,12 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		if pdbName != "" && cpCacheTableName == defaultCheckpointCache {
 			cpCacheTableName = "RPCN.CDC_CHECKPOINT_" + strings.ToUpper(pdbName)
 		}
-		lmCfg.PDBName = pdbName
+		if lmCfg != nil {
+			lmCfg.PDBName = pdbName
+		}
+		if xsCfg != nil {
+			xsCfg.PDBName = pdbName
+		}
 	}
 
 	// checkpointing
@@ -486,6 +538,9 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	overrides := make(map[string]string)
 	if err := parseWalletConfig(conf, overrides); err != nil {
 		return nil, fmt.Errorf("parsing oracle wallet config: %w", err)
+	}
+	if xsCfg != nil && len(overrides) > 0 {
+		return nil, fmt.Errorf("%s is not supported with %s: the Oracle client makes the XStream connection, so configure the wallet in its sqlnet.ora", ociFieldWalletPath, ociFieldXStream)
 	}
 	if err := parseSocketTimeoutConfig(conf, overrides, logger); err != nil {
 		return nil, fmt.Errorf("parsing oracle %q config: %w", ociFieldSocketTimeout, err)
@@ -518,6 +573,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 			},
 		},
 		lmCfg:           lmCfg,
+		xsCfg:           xsCfg,
 		res:             resources,
 		log:             logger,
 		metrics:         resources.Metrics(),
@@ -735,7 +791,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	// no cached SCN means we're not recovering from a restart
 	if !o.cfg.SnapshotMode.IsSnapshotNone() && cachedSCN == replication.InvalidSCN {
-		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
+		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lobEnabled(), pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
 			return fmt.Errorf("creating database snapshotter: %w", err)
 		}
 		defer func() {
@@ -747,14 +803,28 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		o.log.Infof("Snapshotting disabled, skipping...")
 	}
 
-	if o.lmCfg != nil {
+	switch {
+	case o.xsCfg != nil:
+		reader := xstream.NewReader(o.db, userTables, publisher, o.xsCfg, o.persistedSCN, o.log)
+		// Before the snapshot SCN or the start SCN is read: a new outbound
+		// server only captures changes made after its creation.
+		if err = reader.EnsureOutboundServer(ctx); err != nil {
+			return err
+		}
+		if cachedSCN != replication.InvalidSCN {
+			if err = reader.CheckResumable(ctx, cachedSCN); err != nil {
+				return err
+			}
+		}
+		streaming = reader
+	case o.lmCfg != nil:
 		var txnCache logminer.TransactionCache
 		if o.lmCfg.TransactionCacheConfig.CacheName != "" {
 			txnCache = logminer.NewConnectCacheResource(o.res, o.lmCfg.TransactionCacheConfig, o.metrics, o.log)
 		}
 		streaming = logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
-	} else {
-		return errors.New("logminer configuration required for streaming")
+	default:
+		return errors.New("logminer or xstream configuration required for streaming")
 	}
 
 	if cachedSCN == replication.InvalidSCN && snapshotter == nil {
@@ -836,7 +906,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		wg, _ := errgroup.WithContext(softCtx)
 		wg.Go(func() error {
 			if err := streaming.ReadChanges(softCtx, startSCN); err != nil {
-				return fmt.Errorf("streaming from logminer: %w", err)
+				return fmt.Errorf("streaming from %s: %w", o.streamSource(), err)
 			}
 			return nil
 		})
@@ -849,6 +919,30 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	}()
 
 	return nil
+}
+
+// lobEnabled reports whether LOB column values are captured.
+func (o *oracleDBCDCInput) lobEnabled() bool {
+	if o.xsCfg != nil {
+		return o.xsCfg.LOBEnabled
+	}
+	return o.lmCfg.LOBEnabled
+}
+
+// streamSource names what the input streams changes from.
+func (o *oracleDBCDCInput) streamSource() string {
+	if o.xsCfg != nil {
+		return ociFieldXStream
+	}
+	return ociFieldLogMiner
+}
+
+// persistedSCN returns the SCN of the last durable checkpoint of this run, or
+// InvalidSCN before the first one.
+func (o *oracleDBCDCInput) persistedSCN() replication.SCN {
+	o.persistMu.Lock()
+	defer o.persistMu.Unlock()
+	return o.lastPersistedSCN
 }
 
 func (o *oracleDBCDCInput) getCachedSCN(ctx context.Context) (replication.SCN, error) {
@@ -1183,6 +1277,40 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 		}
 	}
 
+	return cfg, nil
+}
+
+// parseXStreamConfig returns the XStream configuration, or nil when the
+// xstream block is not set. connStr is the connection string as configured.
+func parseXStreamConfig(conf *service.ParsedConfig, connStr string) (*xstream.Config, error) {
+	if !conf.Contains(ociFieldXStream) {
+		return nil, nil
+	}
+	var (
+		xsConf = conf.Namespace(ociFieldXStream)
+		cfg    = &xstream.Config{}
+		err    error
+	)
+	if cfg.OutboundServerName, err = xsConf.FieldString(ociFieldXSOutboundServerName); err != nil {
+		return nil, err
+	}
+	if cfg.CreateOutboundServer, err = xsConf.FieldBool(ociFieldXSCreateOutboundServer); err != nil {
+		return nil, err
+	}
+	if xsConf.Contains(ociFieldXSClientLibraryPath) {
+		if cfg.ClientLibraryPath, err = xsConf.FieldString(ociFieldXSClientLibraryPath); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.LOBEnabled, err = xsConf.FieldBool(ociFieldLOBEnabled); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("%s.%w", ociFieldXStream, err)
+	}
+	if cfg.Target, err = xstream.ParseTarget(connStr); err != nil {
+		return nil, fmt.Errorf("%s: %w", ociFieldXStream, err)
+	}
 	return cfg, nil
 }
 

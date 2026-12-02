@@ -46,6 +46,10 @@ func TestIntegrationOracleDBCDCSnapshotAndStreaming(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSnapshotAndStreaming)
+}
+
+func testSnapshotAndStreaming(t *testing.T, mode oracledbtest.StreamMode) {
 	// multi-tenanted mode, allowing users access to logs across various PDBs
 	t.Run("CDB Mode", func(t *testing.T) {
 		// SetupCDBTestWithPDB starts Oracle Free, connects to CDB$ROOT for the
@@ -75,11 +79,11 @@ oracledb_cdc:
   pdb_name: ` + pdbName + `
   snapshot_mode: snapshot_and_stream
   max_parallel_snapshot_tables: 2
-  snapshot_max_batch_size: 10
+  snapshot_max_batch_size: 10` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + pdbDB.Schema + `.MTFOO", "` + pdbDB.Schema2 + `.MTBAR"]
   batching:
     count: 500`
@@ -146,11 +150,11 @@ oracledb_cdc:
   stream_snapshot: true
   max_parallel_snapshot_tables: 3
   snapshot_max_batch_size: 10
-  prefetch_rows: 2000
+  prefetch_rows: 2000` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]
   batching:
@@ -196,6 +200,10 @@ func TestIntegrationOracleDBCDCSnapshot(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSnapshot)
+}
+
+func testSnapshot(t *testing.T, mode oracledbtest.StreamMode) {
 	t.Run("range-based partitioned tables", func(t *testing.T) {
 		// Create tables
 		connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
@@ -231,11 +239,11 @@ oracledb_cdc:
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   snapshot_mode: snapshot_only
   snapshot_max_batch_size: 10
-  max_parallel_snapshot_tables: 3
+  max_parallel_snapshot_tables: 3` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR", "` + db.Schema + `.SMALL"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]`
 
@@ -246,10 +254,10 @@ oracledb_cdc:
 			oracledbtest.WaitForCount(t, batch.Count, want, time.Minute*5)
 
 			t.Log("Verifying every table was split into parallel chunks...")
-			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB2_F90071E9.BAR' split into 3 parallel chunks by interpolating its key range")
-			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.FOO' split into 3 parallel chunks by interpolating its key range")
-			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.FOO2' split into 3 parallel chunks by interpolating its key range")
-			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.SMALL'\"", "Expected the small table to be snapshotted with a full scan")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table '"+db.Schema2+".BAR' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table '"+db.Schema+".FOO' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table '"+db.Schema+".FOO2' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table '"+db.Schema+".SMALL'\"", "Expected the small table to be snapshotted with a full scan")
 
 			msgs := batch.Clone()
 			expectedSCN, _ := msgs[0].MetaGetMut("scn")
@@ -307,11 +315,11 @@ oracledb_cdc:
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   snapshot_mode: snapshot_only
   snapshot_max_batch_size: 10
-  max_parallel_snapshot_tables: 1
+  max_parallel_snapshot_tables: 1` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]`
 
@@ -362,6 +370,10 @@ func TestIntegrationOracleDBCDCSnapshotFilters(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSnapshotFilters)
+}
+
+func testSnapshotFilters(t *testing.T, mode oracledbtest.StreamMode) {
 	// Create tables
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	// Use explicit IDs, not an identity column. The filters below need IDs 1..1000 with no gaps, and an Oracle
@@ -391,10 +403,10 @@ oracledb_cdc:
     ` + strings.ToLower(db.Schema) + `.foo: "SELECT ID, NAME FROM ` + db.Schema + `.FOO WHERE ID > 500"
     ` + db.Schema + `.FOO2: "SELECT ID, NAME FROM ` + db.Schema + `.FOO2 WHERE ID > 500"
   snapshot_max_batch_size: 10
-  max_parallel_snapshot_tables: 3
+  max_parallel_snapshot_tables: 3` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]`
 
@@ -418,6 +430,10 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testResumesFromCheckpoint)
+}
+
+func testResumesFromCheckpoint(t *testing.T, mode oracledbtest.StreamMode) {
 	// Create table
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
@@ -428,11 +444,11 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  snapshot_mode: none
+  snapshot_mode: none` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO"]
   batching:
     count: 500`
@@ -753,6 +769,10 @@ func TestIntegrationOracleDBCDCSnapshotAckBarrier(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSnapshotAckBarrier)
+}
+
+func testSnapshotAckBarrier(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".ackbarrier", "CREATE TABLE "+db.Schema+".ackbarrier (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
 
@@ -769,11 +789,11 @@ func TestIntegrationOracleDBCDCSnapshotAckBarrier(t *testing.T) {
 oracledb_cdc:
   connection_string: %s
   checkpoint_cache_table_name: `+db.CheckpointTable()+`
-  snapshot_mode: snapshot_and_stream
+  snapshot_mode: snapshot_and_stream`+mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`)+`
   include: ["`+db.Schema+`.ACKBARRIER"]
   batching:
     count: %d
@@ -859,6 +879,11 @@ oracledb_cdc:
 func TestIntegrationOracleDBCDCStreaming(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	oracledbtest.ForEachStreamMode(t, testStreaming)
+}
+
+func testStreaming(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
 	var (
@@ -916,26 +941,29 @@ func TestIntegrationOracleDBCDCStreaming(t *testing.T) {
 			require.Truef(t, ok, "message %d missing 'username' metadata", i)
 			assert.Equalf(t, "SYSTEM", username, "message %d: expected username 'SYSTEM', got %q", i, username)
 
-			// assert rs_id, ssn and row_seq metadata: the triple must identify one row change
-			rsID, ok := msg.MetaGet("rs_id")
-			require.Truef(t, ok, "message %d missing 'rs_id' metadata", i)
-			assert.Regexpf(t, `(?i)^0x[0-9a-f]+\.[0-9a-f]+\.[0-9a-f]+$`, rsID, "message %d: rs_id %q not in thread.block.offset hex format", i, rsID)
-			ssn, ok := msg.MetaGet("ssn")
-			require.Truef(t, ok, "message %d missing 'ssn' metadata", i)
-			assert.Regexpf(t, `^\d+$`, ssn, "message %d: ssn %q is not a non-negative integer", i, ssn)
-			rowSeq, ok := msg.MetaGet("row_seq")
-			require.Truef(t, ok, "message %d missing 'row_seq' metadata", i)
-			assert.Regexpf(t, `^\d+$`, rowSeq, "message %d: row_seq %q is not a non-negative integer", i, rowSeq)
+			// rs_id, ssn and row_seq come from V$LOGMNR_CONTENTS, so only LogMiner sets them.
+			if !mode.IsXStream() {
+				// assert rs_id, ssn and row_seq metadata: the triple must identify one row change
+				rsID, ok := msg.MetaGet("rs_id")
+				require.Truef(t, ok, "message %d missing 'rs_id' metadata", i)
+				assert.Regexpf(t, `(?i)^0x[0-9a-f]+\.[0-9a-f]+\.[0-9a-f]+$`, rsID, "message %d: rs_id %q not in thread.block.offset hex format", i, rsID)
+				ssn, ok := msg.MetaGet("ssn")
+				require.Truef(t, ok, "message %d missing 'ssn' metadata", i)
+				assert.Regexpf(t, `^\d+$`, ssn, "message %d: ssn %q is not a non-negative integer", i, ssn)
+				rowSeq, ok := msg.MetaGet("row_seq")
+				require.Truef(t, ok, "message %d missing 'row_seq' metadata", i)
+				assert.Regexpf(t, `^\d+$`, rowSeq, "message %d: row_seq %q is not a non-negative integer", i, rowSeq)
+				// Oracle gives every row of an array DELETE redo record (up to 255 rows)
+				// the same (rs_id, ssn) with ssn=0. row_seq tells those rows apart, so
+				// the triple is unique for every operation. See the rs_id metadata docs.
+				triple := rsID + ":" + ssn + ":" + rowSeq
+				assert.NotContainsf(t, seenTriples, triple, "message %d: (rs_id, ssn, row_seq) %s already seen, triples must be unique", i, triple)
+				seenTriples[triple] = struct{}{}
+			}
 
 			scn, ok := msg.MetaGet("scn")
 			require.Truef(t, ok, "message %d missing 'scn' metadata", i)
 			scnByTxn[txID] = append(scnByTxn[txID], scn)
-			// Oracle gives every row of an array DELETE redo record (up to 255 rows)
-			// the same (rs_id, ssn) with ssn=0. row_seq tells those rows apart, so
-			// the triple is unique for every operation. See the rs_id metadata docs.
-			triple := rsID + ":" + ssn + ":" + rowSeq
-			assert.NotContainsf(t, seenTriples, triple, "message %d: (rs_id, ssn, row_seq) %s already seen, triples must be unique", i, triple)
-			seenTriples[triple] = struct{}{}
 		}
 
 		// Every row change in a transaction carries the commit SCN, which is why
@@ -1026,6 +1054,9 @@ oracledb_cdc:
 		})
 
 		t.Run("Session is forcibly ended after max_session_age", func(t *testing.T) {
+			if mode.IsXStream() {
+				t.Skip("max_session_age is a LogMiner setting")
+			}
 			require.Eventually(t, func() bool {
 				return strings.Contains(logBuf.String(), "exceeding max_session_age of 5s")
 			}, 30*time.Second, 4*time.Second,
@@ -1070,6 +1101,9 @@ oracledb_cdc:
 	})
 
 	t.Run("With cache_resource transaction buffer", func(t *testing.T) {
+		if mode.IsXStream() {
+			t.Skip("transaction_cache is a LogMiner setting")
+		}
 		msgChan := make(chan *service.Message, 1)
 
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
@@ -1080,12 +1114,12 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  snapshot_mode: none
+  snapshot_mode: none` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
     backoff_interval: 1s
-    transaction_cache: "foocache"
+    transaction_cache: "foocache"`) + `
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]
   batching:
@@ -1318,6 +1352,8 @@ func consumeWithUsername(t *testing.T, batch *oracledbtest.Batch, usernameByID m
 
 // TestIntegrationOracleDBCDCLOBWriteThenDeleteSameTxn is a regression test for
 // a nil map panic when one transaction writes a LOB on a row and deletes it.
+// It is LogMiner only: it asserts how LogMiner merges LOB writes into the row
+// events of a transaction.
 func TestIntegrationOracleDBCDCLOBWriteThenDeleteSameTxn(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -1408,6 +1444,10 @@ func TestIntegrationOracleDBCDCLargeObjectColumnsToggle(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testLargeObjectColumnsToggle)
+}
+
+func testLargeObjectColumnsToggle(t *testing.T, mode oracledbtest.StreamMode) {
 	findMsgByID := func(t *testing.T, msgs []string, id string) string {
 		t.Helper()
 		for _, m := range msgs {
@@ -1455,11 +1495,11 @@ func TestIntegrationOracleDBCDCLargeObjectColumnsToggle(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  snapshot_mode: snapshot_and_stream
+  snapshot_mode: snapshot_and_stream` + mode.Config(t, `
   logminer:
     lob_enabled: false
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBDISABLED"]`
 			stream = oracledbtest.StartPipelineWithLogLevel(t, cfg, "WARN", consumeWithUsername(t, &batch, usernameByID, hasUsernameByID, hasRSIDByID))
 		}
@@ -1516,7 +1556,8 @@ oracledb_cdc:
 			hasRSID := hasRSIDByID["51"]
 			batch.Unlock()
 			require.Truef(t, hasUser, "streaming message missing 'username' metadata")
-			require.Truef(t, hasRSID, "streaming message missing 'rs_id' metadata")
+			// rs_id comes from V$LOGMNR_CONTENTS, so only LogMiner sets it.
+			require.Equalf(t, !mode.IsXStream(), hasRSID, "streaming message 'rs_id' metadata presence")
 			assert.Equalf(t, "SYSTEM", username, "expected username 'SYSTEM', got %q", username)
 		}
 
@@ -1545,11 +1586,11 @@ oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
-  snapshot_mode: snapshot_and_stream
+  snapshot_mode: snapshot_and_stream` + mode.Config(t, `
   logminer:
     lob_enabled: true
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBENABLED"]`
 			stream = oracledbtest.StartPipeline(t, cfg, consumeWithUsername(t, &batch, usernameByID, hasUsernameByID, hasRSIDByID))
 		}
@@ -1606,7 +1647,8 @@ oracledb_cdc:
 			hasRSID := hasRSIDByID["51"]
 			batch.Unlock()
 			require.Truef(t, hasUser, "streaming message missing 'username' metadata")
-			require.Truef(t, hasRSID, "streaming message missing 'rs_id' metadata")
+			// rs_id comes from V$LOGMNR_CONTENTS, so only LogMiner sets it.
+			require.Equalf(t, !mode.IsXStream(), hasRSID, "streaming message 'rs_id' metadata presence")
 			assert.Equalf(t, "SYSTEM", username, "expected username 'SYSTEM', got %q", username)
 		}
 
@@ -1648,11 +1690,11 @@ oracledb_cdc:
   connection_string: %s
   checkpoint_cache_table_name: `+db.CheckpointTable()+`
   snapshot_mode: snapshot_and_stream
-  checkpoint_cache_key: %s
+  checkpoint_cache_key: %s`+mode.Config(t, `
   logminer:
     lob_enabled: %t
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`, oracledbtest.KeepCheckpointKey())+`
   include: ["%s"]`, streamFetchConnStr, strings.ReplaceAll(table, ".", "_"), lobEnabled, strings.ToUpper(table))
 		leg := oracledbtest.StartPipelineWithLogLevel(t, cfg, "WARN", batch.Consumer(t))
 		// Cleanup rather than a caller-side StopWithin: a require failure
@@ -1695,6 +1737,10 @@ func TestIntegrationOracleDBCDCSnapshotAndStreamingAllTypes(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSnapshotAndStreamingAllTypes)
+}
+
+func testSnapshotAndStreamingAllTypes(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	q := `
 	CREATE TABLE ` + db.Schema + `.all_data_types (
@@ -1815,12 +1861,12 @@ oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
-  snapshot_max_batch_size: 100
+  snapshot_max_batch_size: 100` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.ALL_DATA_TYPES"]`
 
 		stream = oracledbtest.StartPipelineWithLogLevel(t, cfg, "DEBUG", batch.Consumer(t))
@@ -1974,6 +2020,11 @@ oracledb_cdc:
 func TestIntegrationOracleDBCDCReplicateTableSchema(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	oracledbtest.ForEachStreamMode(t, testReplicateTableSchema)
+}
+
+func testReplicateTableSchema(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
 	t.Run("Snapshot Schema", func(t *testing.T) {
@@ -1989,11 +2040,11 @@ oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
-  snapshot_max_batch_size: 10
+  snapshot_max_batch_size: 10` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_SNAP"]`
 
 		stream := oracledbtest.StartPipelineWithLogLevel(t, cfg, "DEBUG", func(_ context.Context, mb service.MessageBatch) error {
@@ -2057,11 +2108,11 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_INS"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
@@ -2105,11 +2156,11 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_UPD"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
@@ -2157,11 +2208,11 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_DEL"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
@@ -2202,6 +2253,10 @@ func TestIntegrationOracleDBCDCSchemaConsistentAcrossPhases(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSchemaConsistentAcrossPhases)
+}
+
+func testSchemaConsistentAcrossPhases(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".schema_phases",
 		"CREATE TABLE "+db.Schema+".schema_phases (id NUMBER(10) PRIMARY KEY, val VARCHAR2(50))"))
@@ -2215,11 +2270,11 @@ oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
-  snapshot_max_batch_size: 10
+  snapshot_max_batch_size: 10` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_PHASES"]`
 
 	stream := oracledbtest.StartPipeline(t, cfg, batch.Consumer())
@@ -2256,6 +2311,10 @@ func TestIntegrationOracleDBCDCSchemaColumnAdded(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSchemaColumnAdded)
+}
+
+func testSchemaColumnAdded(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".schema_drift",
 		"CREATE TABLE "+db.Schema+".schema_drift (id NUMBER(10) PRIMARY KEY, name VARCHAR2(100))"))
@@ -2265,11 +2324,11 @@ func TestIntegrationOracleDBCDCSchemaColumnAdded(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_DRIFT"]`
 
 	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
@@ -2316,6 +2375,10 @@ func TestIntegrationOracleDBCDCMultiTableSchema(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testMultiTableSchema)
+}
+
+func testMultiTableSchema(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".schema_t1",
 		"CREATE TABLE "+db.Schema+".schema_t1 (id NUMBER(10) PRIMARY KEY, val VARCHAR2(50))"))
@@ -2327,11 +2390,11 @@ func TestIntegrationOracleDBCDCMultiTableSchema(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_T1", "` + db.Schema + `.SCHEMA_T2"]`
 
 	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
@@ -2376,6 +2439,10 @@ func TestIntegrationOracleDBCDCSchemaDataTypeConsistency(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testSchemaDataTypeConsistency)
+}
+
+func testSchemaDataTypeConsistency(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".schema_types",
 		`CREATE TABLE `+db.Schema+`.schema_types (
@@ -2417,11 +2484,11 @@ oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
-  snapshot_max_batch_size: 10
+  snapshot_max_batch_size: 10` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.SCHEMA_TYPES"]`
 
 	stream := oracledbtest.StartPipeline(t, cfg, batch.Consumer())
@@ -2527,6 +2594,10 @@ func TestIntegrationOracleDBCDCLOB(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testLOB)
+}
+
+func testLOB(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
 	t.Run("LOB_TRIM handling for SecureFile LOB updates", func(t *testing.T) {
@@ -2545,12 +2616,12 @@ func TestIntegrationOracleDBCDCLOB(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBTRIM"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, batch.Consumer(t))
@@ -2605,12 +2676,12 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBTRIMBASIC"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, batch.Consumer(t))
@@ -2662,12 +2733,12 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBTRIMBASICOOR"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, batch.Consumer(t))
@@ -2720,12 +2791,12 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBFILTER_INCLUDED"]`
 
 		stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, batch.Consumer(t))
@@ -2750,6 +2821,9 @@ oracledb_cdc:
 	})
 
 	t.Run("Preserves writes across window boundaries", func(t *testing.T) {
+		if mode.IsXStream() {
+			t.Skip("mining windows are a LogMiner concept")
+		}
 		const (
 			chunks    = 100
 			chunkSize = 500
@@ -2800,14 +2874,14 @@ oracledb_cdc:
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + include + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 1
     min_scn_window_size: 0
     max_scn_window_size: 1
     mining_interval: 10ms
-    backoff_interval: 100ms
+    backoff_interval: 100ms`) + `
   include: ["` + db.Schema + `.` + include + `"]`
 
 				var (
@@ -2869,6 +2943,10 @@ func TestIntegrationOracleDBCDCLOBUpdateSurvivesRestart(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
+	oracledbtest.ForEachStreamMode(t, testLOBUpdateSurvivesRestart)
+}
+
+func testLOBUpdateSurvivesRestart(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".lobresume",
 		"CREATE TABLE "+db.Schema+".lobresume (id NUMBER GENERATED ALWAYS AS IDENTITY (NOCACHE) PRIMARY KEY, clobcol CLOB)"))
@@ -2879,12 +2957,12 @@ func TestIntegrationOracleDBCDCLOBUpdateSurvivesRestart(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  stream_snapshot: false
+  stream_snapshot: false` + mode.Config(t, `
   logminer:
     lob_enabled: true
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.LOBRESUME", "` + db.Schema + `.LOBRESUME_OTHER"]`
 
 	var batch oracledbtest.MsgBatch
@@ -2948,6 +3026,11 @@ oracledb_cdc:
 func TestIntegrationOracleDBCDCNationalCharset(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	oracledbtest.ForEachStreamMode(t, testNationalCharset)
+}
+
+func testNationalCharset(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	ctx := t.Context()
 
@@ -2959,11 +3042,11 @@ func TestIntegrationOracleDBCDCNationalCharset(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  snapshot_mode: none
+  snapshot_mode: none` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.NATCHAR"]
   batching:
     count: 1`
@@ -3222,6 +3305,11 @@ oracledb_cdc:
 func TestIntegrationOracleDBCDCConvertsHostOffset(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	oracledbtest.ForEachStreamMode(t, testConvertsHostOffset)
+}
+
+func testConvertsHostOffset(t *testing.T, mode oracledbtest.StreamMode) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
 	t.Run("Converts LogMiner timestamps using the host offset", func(t *testing.T) {
@@ -3240,11 +3328,11 @@ func TestIntegrationOracleDBCDCConvertsHostOffset(t *testing.T) {
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
-  snapshot_mode: none
+  snapshot_mode: none` + mode.Config(t, `
   logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
-    backoff_interval: 1s
+    backoff_interval: 1s`) + `
   include: ["` + db.Schema + `.FOO"]
   batching:
     count: 1`
