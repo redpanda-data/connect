@@ -47,7 +47,10 @@ pipeline:
         # content on a mistyped "metadata" would be the wrong way to fail.
         - label: split_into_spans
           mapping: |
-            let content_mode = "${secrets.TRACE_EXPORT_CONTENT_MODE:full}"
+            # Secrets reach the mappings in """raw""" literals, so a quote or
+            # backslash in one is text. They are still configuration: three
+            # quotes in a row would end the literal.
+            let content_mode = """${secrets.TRACE_EXPORT_CONTENT_MODE:full}"""
             let spans = this.resource_spans.or([]).map_each(rs -> rs.scope_spans.or([]).map_each(ss -> ss.spans.or([]).map_each(s -> s.merge({
               "resource": rs.resource,
               "resource_schema_url": rs.schema_url.or(""),
@@ -75,27 +78,38 @@ pipeline:
             if this.parent_span_id.or("") != "" {
               root.parent_span_id = this.parent_span_id.decode("base64").encode("hex")
             }
-            meta time_partition = (this.end_time_unix_nano.or("0").number() / 1000000000).ts_strftime("year=%Y/month=%m/day=%d/hour=%H", "UTC")
+            # A span that has not ended is filed by when it started. The
+            # seconds are cut from the string: dividing nanoseconds as a
+            # number would round a time just before the hour up into it.
+            let nanos = this.end_time_unix_nano.or(this.start_time_unix_nano).or("0")
+            let seconds = if $nanos.length() > 9 { $nanos.slice(0, $nanos.length() - 9).number() } else { 0 }
+            meta time_partition = $seconds.ts_strftime("year=%Y/month=%m/day=%d/hour=%H", "UTC")
 
             # Internal attributes are not exported. In "metadata" mode the
             # prompt and response content is not exported either.
             map kept {
-              let internal_prefix = "${secrets.TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIX:redpanda.}"
-              let content_keys = if "${secrets.TRACE_EXPORT_CONTENT_MODE:full}" == "metadata" {
+              let internal_prefixes = """${secrets.TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES:redpanda.,aigw.}""".split(",").map_each(p -> p.trim()).filter(p -> p != "")
+              let content_keys = if """${secrets.TRACE_EXPORT_CONTENT_MODE:full}""" == "metadata" {
                 ["gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]
               } else { [] }
-              root = this.filter(a -> !a.key.or("").has_prefix($internal_prefix) && !$content_keys.contains(a.key.or("")))
+              root = this.filter(a -> !$internal_prefixes.any(p -> a.key.or("").has_prefix(p)) && !$content_keys.contains(a.key.or("")))
             }
             # The same for anything that carries its own attributes.
             map with_kept_attributes {
               root = this
               root.attributes = if this.exists("attributes") { this.attributes.apply("kept") } else { deleted() }
             }
+            # A link names another span, so its ids are hex like the span's own.
+            map link_as_line {
+              root = this.apply("with_kept_attributes")
+              root.trace_id = if this.trace_id.or("") != "" { this.trace_id.decode("base64").encode("hex") } else { deleted() }
+              root.span_id = if this.span_id.or("") != "" { this.span_id.decode("base64").encode("hex") } else { deleted() }
+            }
             root.attributes = this.attributes.or([]).apply("kept")
             root.resource.attributes = this.resource.attributes.or([]).apply("kept")
             if this.scope.exists("attributes") { root.scope.attributes = this.scope.attributes.apply("kept") }
-            if this.exists("links") { root.links = this.links.map_each(l -> l.apply("with_kept_attributes")) }
-            root.events = if "${secrets.TRACE_EXPORT_CONTENT_MODE:full}" == "metadata" || !this.exists("events") {
+            if this.exists("links") { root.links = this.links.map_each(l -> l.apply("link_as_line")) }
+            root.events = if """${secrets.TRACE_EXPORT_CONTENT_MODE:full}""" == "metadata" || !this.exists("events") {
               deleted()
             } else {
               this.events.map_each(e -> e.apply("with_kept_attributes"))

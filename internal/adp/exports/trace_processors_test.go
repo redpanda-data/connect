@@ -158,6 +158,66 @@ func TestTraceProcessors(t *testing.T) {
 				// be left anywhere in the output.
 				assert.NotContains(t, string(got[0].content), "redpanda.")
 				assert.Contains(t, string(got[0].content), "lib.kept")
+				if tc.config == exports.TraceExportS3Config {
+					// A link's ids are hex in a line, like the span's own.
+					assert.Contains(t, string(got[0].content), `"span_id":"0001020304050607","trace_id":"000102030405060708090a0b0c0d0e0f"}]`)
+				}
+			})
+
+			t.Run("span ending just before the hour", func(t *testing.T) {
+				// 50 ns before 09:00:00 UTC. Nanoseconds this large lose
+				// that much precision as a float, which would round the
+				// span into the next hour.
+				const late = `{"resource_spans":[{"scope_spans":[{"spans":[{"trace_id":"AAECAwQFBgcICQoLDA0ODw==","span_id":"GBkaGxwdHh8=","name":"late","end_time_unix_nano":"1796029199999999950"}]}]}]}`
+				fx := traceFixture{Value: json.RawMessage(late), topic: gatewayTopic}
+				got := run(t, gatewayTopic, encode(fx.Value))
+				requireSpans(t, got, expectedSpans(t, md, []traceFixture{fx}))
+				if tc.config == exports.TraceExportS3Config {
+					assert.Equal(t, "year=2026/month=11/day=30/hour=08", got[0].meta["time_partition"])
+				}
+			})
+
+			t.Run("span that has not ended", func(t *testing.T) {
+				// No end time: the S3 config files it by its start time, not
+				// under 1970.
+				const open = `{"resource_spans":[{"scope_spans":[{"spans":[{"trace_id":"AAECAwQFBgcICQoLDA0ODw==","span_id":"EBESExQVFhc=","name":"open","start_time_unix_nano":"1796026045000000000"}]}]}]}`
+				fx := traceFixture{Value: json.RawMessage(open), topic: gatewayTopic}
+				got := run(t, gatewayTopic, encode(fx.Value))
+				requireSpans(t, got, expectedSpans(t, md, []traceFixture{fx}))
+				if tc.config == exports.TraceExportS3Config {
+					assert.Equal(t, "year=2026/month=11/day=30/hour=08", got[0].meta["time_partition"])
+				}
+			})
+
+			t.Run("internal prefixes from the secret", func(t *testing.T) {
+				// A list with spaces and an empty entry: the empty entry
+				// must not be read as a prefix that matches everything.
+				custom := maps.Clone(inputs)
+				custom["secrets.TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES"] = "gen_ai., ,http."
+				got := runTraceProcessors(t, tc.config, custom, gatewayTopic, encode(fixtures[0].Value))
+				require.NotEmpty(t, got)
+				var all strings.Builder
+				for _, msg := range got {
+					require.NoError(t, msg.err)
+					all.Write(msg.content)
+				}
+				assert.NotContains(t, all.String(), `"key":"gen_ai.`)
+				assert.NotContains(t, all.String(), `"key":"http.`)
+				assert.Contains(t, all.String(), `"key":"redpanda.`, "the default prefixes are replaced, not added to")
+				assert.Contains(t, all.String(), `"key":"url.`, "an empty entry in the list must not match every key")
+
+				// A list with no usable entry removes nothing, and a quote in
+				// an entry is part of the prefix, not of the mapping.
+				for _, list := range []string{" , ", `no"such.,other\.`} {
+					custom["secrets.TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES"] = list
+					all.Reset()
+					for _, msg := range runTraceProcessors(t, tc.config, custom, gatewayTopic, encode(fixtures[0].Value)) {
+						require.NoError(t, msg.err, "prefixes %q", list)
+						all.Write(msg.content)
+					}
+					assert.Contains(t, all.String(), `"key":"redpanda.`, "prefixes %q", list)
+					assert.Contains(t, all.String(), `"key":"gen_ai.`, "prefixes %q", list)
+				}
 			})
 
 			t.Run("span without an id fails its whole record", func(t *testing.T) {
@@ -175,7 +235,7 @@ func TestTraceProcessors(t *testing.T) {
 				// fall back to exporting content.
 				// An empty value is not in the list: Connect reads it as unset,
 				// which gives the default.
-				for _, mode := range []string{"Metadata", "metadata ", "metadata-only", "off"} {
+				for _, mode := range []string{"Metadata", "metadata ", "metadata-only", "off", `metadata" || "full`, `full\`} {
 					bad := maps.Clone(inputs)
 					bad["secrets.TRACE_EXPORT_CONTENT_MODE"] = mode
 					got := runTraceProcessors(t, tc.config, bad, gatewayTopic, encode(fixtures[0].Value), encode(json.RawMessage(`{}`)))
@@ -224,6 +284,157 @@ func TestTraceProcessors(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestTraceResourceAttributes checks the OTLP/HTTP config sets the configured
+// resource attributes on every span, and what it does with a value that is
+// malformed or hostile. The value reaches a mapping by text substitution, so
+// the cases include ones that would change the mapping if it were not held
+// in a raw literal.
+func TestTraceResourceAttributes(t *testing.T) {
+	md, schema := compileExportRequest(t)
+	srURL := runMockSchemaRegistries(t, map[int]string{1: schema})
+	encode := exportRequestEncoder(t, md, 1)
+	fixtures := loadTraceFixtures(t, "testdata/traces/gateway-requests.jsonl", gatewayTopic)
+	var values [][]byte
+	for _, fx := range fixtures {
+		values = append(values, encode(fx.Value))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		secret string
+		mode   string
+		// want is every configured key and its value. absent are keys that
+		// must not be on the resource.
+		want   map[string]string
+		absent []string
+	}{
+		{
+			name:   "pairs with spaces, an equals sign in a value and an entry that is not a pair",
+			secret: "openinference.project.name=my project, equation=a=b,not a pair",
+			want:   map[string]string{"openinference.project.name": "my project", "equation": "a=b"},
+			absent: []string{"not a pair"},
+		},
+		{
+			name:   "replaces an attribute the span already has",
+			secret: "service.name=replaced",
+			want:   map[string]string{"service.name": "replaced"},
+		},
+		{
+			name:   "last pair for a key wins",
+			secret: "a=1,b=x,a=2",
+			want:   map[string]string{"a": "2", "b": "x"},
+		},
+		{
+			name:   "pair with no key is ignored, empty value is kept",
+			secret: "=no key,empty=",
+			want:   map[string]string{"empty": ""},
+			absent: []string{""},
+		},
+		{
+			name:   "quotes, backslashes, interpolation syntax and mapping code are text",
+			secret: `q=say "hi",back=sl\ash,i=${! meta("kafka_topic") },code=x" + "y,raw=b""" + "c" + """`,
+			want:   map[string]string{"q": `say "hi"`, "back": `sl\ash`, "i": `${! meta("kafka_topic") }`, "code": `x" + "y`, "raw": `b""" + "c" + """`},
+		},
+		{
+			name:   "keys and values are percent-decoded, and what does not decode is kept",
+			secret: "name=Bob%27s project%2C EU,eq=a%3Db,pct=100%,plus=a+b,sp%20ace=v",
+			want:   map[string]string{"name": "Bob's project, EU", "eq": "a=b", "pct": "100%", "plus": "a+b", "sp ace": "v"},
+		},
+		{
+			name:   "a comma that is not encoded ends the value",
+			secret: "name=one,two",
+			want:   map[string]string{"name": "one"},
+			absent: []string{"two"},
+		},
+		{
+			name:   "set in metadata mode too",
+			secret: "openinference.project.name=p",
+			mode:   "metadata",
+			want:   map[string]string{"openinference.project.name": "p"},
+		},
+		{
+			name:   "an internal key given on purpose is kept",
+			secret: "redpanda.kept=yes",
+			want:   map[string]string{"redpanda.kept": "yes"},
+		},
+		{
+			name:   "nothing configured",
+			absent: []string{""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inputs := map[string]string{
+				"REDPANDA_SCHEMA_REGISTRY_URL":        srURL,
+				"secrets.TRACE_EXPORT_KAFKA_USERNAME": kafkaUser,
+				"secrets.TRACE_EXPORT_KAFKA_PASSWORD": kafkaPass,
+			}
+			if tc.secret != "" {
+				inputs["secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES"] = tc.secret
+			}
+			if tc.mode != "" {
+				inputs["secrets.TRACE_EXPORT_CONTENT_MODE"] = tc.mode
+			}
+			got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, inputs, gatewayTopic, values...)
+			require.NotEmpty(t, got)
+			for _, msg := range got {
+				require.NoError(t, msg.err)
+				var span struct {
+					Resource struct {
+						Attributes []struct {
+							Key   string `json:"key"`
+							Value struct {
+								String string `json:"string_value"`
+							} `json:"value"`
+						} `json:"attributes"`
+					} `json:"resource"`
+				}
+				require.NoError(t, json.Unmarshal(msg.content, &span))
+				seen := map[string][]string{}
+				for _, a := range span.Resource.Attributes {
+					seen[a.Key] = append(seen[a.Key], a.Value.String)
+				}
+				for k, v := range tc.want {
+					assert.Equal(t, []string{v}, seen[k], "resource attribute %q", k)
+				}
+				for _, k := range tc.absent {
+					assert.NotContains(t, seen, k)
+				}
+			}
+		})
+	}
+
+	t.Run("an apostrophe in the value stops the config from loading", func(t *testing.T) {
+		// The value sits in a single-quoted YAML string, which an apostrophe
+		// closes. The pipeline must refuse to start, not run with part of
+		// the value.
+		inputs := maps.Clone(traceRequiredInputs)
+		inputs["secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES"] = `team=o'brien, other: value`
+		sb := service.NewStreamBuilder()
+		sb.SetEnvVarLookupFunc(func(key string) (string, bool) {
+			v, ok := inputs[key]
+			return v, ok
+		})
+		err := sb.SetYAML(exports.TraceExportOTLPHTTPConfig)
+		if err == nil {
+			_, err = sb.Build()
+		}
+		require.Error(t, err)
+	})
+
+	t.Run("the s3 config does not use it", func(t *testing.T) {
+		inputs := map[string]string{
+			"REDPANDA_SCHEMA_REGISTRY_URL":             srURL,
+			"secrets.TRACE_EXPORT_KAFKA_USERNAME":      kafkaUser,
+			"secrets.TRACE_EXPORT_KAFKA_PASSWORD":      kafkaPass,
+			"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=p",
+		}
+		for _, msg := range runTraceProcessors(t, exports.TraceExportS3Config, inputs, gatewayTopic, values[0]) {
+			require.NoError(t, msg.err)
+			assert.NotContains(t, string(msg.content), "openinference.project.name")
+		}
+	})
 }
 
 // runMockSchemaRegistries serves protobuf schemas by id, which is all
@@ -279,9 +490,7 @@ func runTraceProcessors(t *testing.T, config string, inputs map[string]string, t
 	})
 	push, err := sb.AddBatchProducerFunc()
 	require.NoError(t, err)
-	for _, p := range traceProcessors(t, config, false) {
-		require.NoError(t, sb.AddProcessorYAML(p))
-	}
+	addTraceProcessors(t, sb, config, false)
 	var mu sync.Mutex
 	var out []processed
 	require.NoError(t, sb.AddBatchConsumerFunc(func(_ context.Context, batch service.MessageBatch) error {
@@ -325,12 +534,13 @@ func runTraceProcessors(t *testing.T, config string, inputs map[string]string, t
 	return out
 }
 
-// traceProcessors returns a trace config's pipeline processors as YAML
-// documents in execution order, followed by its output's batch processors
-// when withBatching is set.
-func traceProcessors(t testing.TB, config string, withBatching bool) []string {
+// addTraceProcessors adds a trace config's pipeline processors to a stream
+// in execution order, followed by its output's batch processors when
+// withBatching is set, along with the cache resources they use.
+func addTraceProcessors(t testing.TB, sb *service.StreamBuilder, config string, withBatching bool) {
 	t.Helper()
 	var conf struct {
+		Caches   []yaml.Node `yaml:"cache_resources"`
 		Pipeline struct {
 			Processors []yaml.Node `yaml:"processors"`
 		} `yaml:"pipeline"`
@@ -350,11 +560,14 @@ func traceProcessors(t testing.TB, config string, withBatching bool) []string {
 			nodes = append(nodes, out.Batching.Processors...)
 		}
 	}
-	docs := make([]string, len(nodes))
-	for i, n := range nodes {
+	for _, n := range conf.Caches {
 		doc, err := yaml.Marshal(&n)
 		require.NoError(t, err)
-		docs[i] = string(doc)
+		require.NoError(t, sb.AddCacheYAML(string(doc)))
 	}
-	return docs
+	for _, n := range nodes {
+		doc, err := yaml.Marshal(&n)
+		require.NoError(t, err)
+		require.NoError(t, sb.AddProcessorYAML(string(doc)))
+	}
 }
