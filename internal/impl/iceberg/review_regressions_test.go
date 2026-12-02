@@ -461,8 +461,8 @@ func TestCleanupSparesSupersededSnapshotFiles(t *testing.T) {
 	seedTbl, cat := newCOWTable(t, sc)
 	seedTbl = appendCOWRows(t, ctx, seedTbl, map[int64]string{1: "one", 2: "two", 3: "three"})
 	require.NotNil(t, seedTbl.CurrentSnapshot())
-	// The snapshot current when the commit call began: the scan's start marker.
-	startID := seedTbl.CurrentSnapshot().SnapshotID
+	// The table metadata when the commit call began: the scan starts after it.
+	startMeta := seedTbl.Metadata()
 	before := listParquetPaths(t, seedTbl.Location())
 
 	// A real committed copy-on-write upsert lands snapshot S1, whose files F we
@@ -510,7 +510,7 @@ func TestCleanupSparesSupersededSnapshotFiles(t *testing.T) {
 	for _, p := range landed {
 		candidates[p] = struct{}{}
 	}
-	comm.cleanupOrphanedOverwriteFiles(ctx, candidates, startID)
+	comm.cleanupOrphanedOverwriteFiles(ctx, candidates, startMeta)
 
 	for _, p := range landed {
 		_, statErr := os.Stat(p)
@@ -526,7 +526,7 @@ func TestCleanupSparesSupersededSnapshotFiles(t *testing.T) {
 	refs, err := comm.referencedCandidatePaths(ctx, map[string]struct{}{
 		landed[0]: {},
 		seedTbl.Location() + "/data/nonexistent.parquet": {},
-	}, startID)
+	}, startMeta)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]struct{}{landed[0]: {}}, refs,
 		"referencedCandidatePaths must return exactly the referenced subset of its candidates")

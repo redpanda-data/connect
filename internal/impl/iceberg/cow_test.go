@@ -1286,7 +1286,7 @@ func TestCommitOverwriteNoLeakOnConflictThenSuccess(t *testing.T) {
 	// protected) plus the files the winning snapshot references (disjoint from the
 	// seed, since the overwrite rewrote them into fresh files). If attempt 1's
 	// files had leaked, the count would be strictly larger.
-	referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), -1)
+	referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, referenced)
 	assert.Equal(t, seedCount+len(referenced), countParquetFiles(t, final.Location()),
@@ -1462,7 +1462,7 @@ func TestCommitOverwriteCleanupRunsOnDefinitiveFailures(t *testing.T) {
 		require.NoError(t, w.Write(ctx, service.MessageBatch{cowMsg(t, "upsert", map[string]any{"id": 2, "payload": "TWO"})}))
 		require.Equal(t, 2, cat.calls, "the conflict must force a second attempt")
 
-		referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), -1)
+		referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, referenced)
 		assert.Equal(t, seedCount+len(referenced), countParquetFiles(t, seedTbl.Location()),
@@ -1817,7 +1817,7 @@ func TestCleanupOverwriteReferenceGuard(t *testing.T) {
 		}
 		return nil
 	}))
-	referenced, err := comm.referencedCandidatePaths(ctx, candidates, -1)
+	referenced, err := comm.referencedCandidatePaths(ctx, candidates, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, referenced, "the seeded snapshot must reference at least one data file")
 
@@ -1831,7 +1831,7 @@ func TestCleanupOverwriteReferenceGuard(t *testing.T) {
 	for p := range referenced {
 		written[p] = struct{}{}
 	}
-	comm.cleanupOrphanedOverwriteFiles(ctx, written, -1)
+	comm.cleanupOrphanedOverwriteFiles(ctx, written, nil)
 
 	for p := range referenced {
 		_, statErr := os.Stat(p)
@@ -2036,7 +2036,7 @@ func TestCommitOverwriteCleanupSparesForeignFiles(t *testing.T) {
 
 		// Final on-disk parquet: the protected seed, the spared foreign file, and
 		// the winning attempt's referenced files — attempt 1's orphans cleaned.
-		referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), -1)
+		referenced, err := comm.referencedCandidatePaths(ctx, comm.writes.snapshot(), nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, referenced)
 		assert.Equal(t, seedCount+1+len(referenced), countParquetFiles(t, seedTbl.Location()),
