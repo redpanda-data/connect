@@ -482,7 +482,6 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 	lm.lobReplay = nil
 	lm.currentSCN = endSCN
-	lm.txnCache.MarkWindowMined()
 	return endSCN >= dbCurrentSCN, nil
 }
 

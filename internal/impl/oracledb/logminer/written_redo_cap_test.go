@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
-	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
 )
 
@@ -340,75 +339,6 @@ func (l *lockedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
-}
-
-func TestMarkWindowMinedLogLevel(t *testing.T) {
-	const (
-		debugLine = "its START is before the resume position"
-		warnLine  = "without having seen its START after the connector had already mined a window"
-	)
-	caches := []struct {
-		name string
-		new  func(*testing.T, *service.Logger) TransactionCache
-	}{
-		{"in_memory", func(_ *testing.T, l *service.Logger) TransactionCache {
-			return NewInMemoryCache(0, service.MockResources().Metrics(), l)
-		}},
-		{"connect_cache_resource", func(_ *testing.T, l *service.Logger) TransactionCache {
-			res := service.MockResources(service.MockResourcesOptAddCache("txn_cache"))
-			cfg := TransactionCacheConfig{CacheName: "txn_cache", CacheKey: "oracledb_cdc"}
-			return NewConnectCacheResource(res, cfg, res.Metrics(), l)
-		}},
-	}
-	for _, c := range caches {
-		t.Run(c.name, func(t *testing.T) {
-			buf := &lockedBuffer{}
-			logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-			cache := c.new(t, logger)
-			ev := &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}
-
-			// Before any window: DEBUG, not WARN.
-			require.NoError(t, cache.AddEvent(t.Context(), "txn1", 100, ev))
-			out := buf.String()
-			assert.Contains(t, out, "level=DEBUG")
-			assert.Contains(t, out, debugLine)
-			assert.NotContains(t, out, "level=WARN")
-			assert.NotContains(t, out, warnLine)
-
-			// After a window: WARN.
-			cache.MarkWindowMined()
-			require.NoError(t, cache.AddEvent(t.Context(), "txn2", 200, ev))
-			out = buf.String()
-			assert.Contains(t, out, "level=WARN")
-			assert.Contains(t, out, warnLine)
-			assert.Contains(t, out, "txn2")
-
-			// A transaction with a START never warns.
-			before := len(out)
-			require.NoError(t, cache.StartTransaction(t.Context(), "txn3", 300))
-			require.NoError(t, cache.AddEvent(t.Context(), "txn3", 301, ev))
-			assert.Len(t, buf.String(), before, "no log for a transaction whose START was seen")
-		})
-	}
-}
-
-func TestMiningCycleMarksWindowMined(t *testing.T) {
-	lm, conn, fc, _ := cappedMiner(t, WindowStrategySCNWindow)
-	buf := &lockedBuffer{}
-	lm.log = service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	lm.txnCache = NewInMemoryCache(0, service.MockResources().Metrics(), lm.log)
-	lm.currentSCN = 100_000
-	fc.currentSCN = 100_500
-
-	ev := &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}
-	require.NoError(t, lm.txnCache.AddEvent(t.Context(), "before", 1, ev))
-	assert.NotContains(t, buf.String(), "level=WARN")
-
-	_, err := lm.miningCycle(t.Context(), conn)
-	require.NoError(t, err)
-
-	require.NoError(t, lm.txnCache.AddEvent(t.Context(), "after", 2, ev))
-	assert.Contains(t, buf.String(), "level=WARN", "a completed mining cycle switches the log to WARN")
 }
 
 func TestCapLogIsRateLimited(t *testing.T) {
