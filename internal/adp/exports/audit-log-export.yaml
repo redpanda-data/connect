@@ -33,6 +33,7 @@ pipeline:
             protobuf:
               use_proto_names: true
               use_enum_numbers: true
+              serialize_to_json: false
 
         - label: to_ocsf_json
           mapping: |
