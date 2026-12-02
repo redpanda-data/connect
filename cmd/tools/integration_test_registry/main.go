@@ -143,8 +143,13 @@ func loadExisting() (map[string]testPackage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Unknown keys are an error: a key that testPackage does not know (a typo,
+	// or a field added only to TestPackage in cmd/tools/integration) would be
+	// dropped from packages.json by generate without a warning.
 	var pkgs []testPackage
-	if err := json.Unmarshal(data, &pkgs); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pkgs); err != nil {
 		return nil, err
 	}
 	m := make(map[string]testPackage, len(pkgs))
