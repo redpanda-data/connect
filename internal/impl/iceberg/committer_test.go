@@ -14,10 +14,9 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
@@ -29,6 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	// Registers the standard Bloblang methods (parse_duration) that the
+	// commit field lint rules use.
+	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 )
 
 // memCatalog is a minimal in-memory table.CatalogIO used to drive transaction
@@ -54,14 +57,14 @@ func (m *memCatalog) CommitTable(_ context.Context, _ table.Identifier, _ []tabl
 	return meta, m.metadataLocation, nil
 }
 
-func (m *memCatalog) snapshot() *table.Table {
-	return table.New(
-		m.ident,
-		m.meta,
-		m.metadataLocation,
-		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
-		m,
-	)
+func (m *memCatalog) snapshot() *table.Table { return tableBoundTo(m, m) }
+
+// tableBoundTo returns a LocalFS-backed table handle over mem's current
+// metadata whose commits go to cat: mem itself, or a wrapper around it whose
+// CommitTable must see every commit (scriptedCatalog, flakyCatalog, ...).
+func tableBoundTo(mem *memCatalog, cat table.CatalogIO) *table.Table {
+	return table.New(mem.ident, mem.meta, mem.metadataLocation,
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
 }
 
 // newTestTable creates an iceberg table backed by an in-memory catalog and the
@@ -175,6 +178,7 @@ const (
 	commitLandThenUnknown                          // apply the update but report ErrCommitStateUnknown (landed, ambiguous 5xx)
 	commitUnknownNoLand                            // do NOT apply the update and report ErrCommitStateUnknown (5xx before applying)
 	commitLandThenServerError                      // apply the update but report a NON-sentinel ambiguous 5xx (rest.ErrServerError)
+	commitBadRequest                               // do NOT apply the update and report rest.ErrBadRequest (definitive 400)
 )
 
 // scriptedCatalog drives per-call CommitTable outcomes so tests can model the
@@ -211,6 +215,8 @@ func (c *scriptedCatalog) CommitTable(ctx context.Context, ident table.Identifie
 		// iceberg-go maps only 500/502/503/504 to ErrCommitStateUnknown; other
 		// 5xx surface as ErrServerError. Equally ambiguous, different sentinel.
 		applies, retErr = true, fmt.Errorf("%w: internal error", rest.ErrServerError)
+	case commitBadRequest:
+		applies, retErr = false, fmt.Errorf("%w: rejected", rest.ErrBadRequest)
 	}
 
 	if applies {
@@ -224,15 +230,7 @@ func (c *scriptedCatalog) CommitTable(ctx context.Context, ident table.Identifie
 	return c.meta, c.metadataLocation, nil
 }
 
-func (c *scriptedCatalog) snapshot() *table.Table {
-	return table.New(
-		c.ident,
-		c.meta,
-		c.metadataLocation,
-		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
-		c,
-	)
-}
+func (c *scriptedCatalog) snapshot() *table.Table { return tableBoundTo(c.memCatalog, c) }
 
 // countDataFileRefs counts how many live data-file entries in the table's
 // current snapshot reference path. A correctly committed file appears exactly
@@ -354,6 +352,175 @@ func TestCommitterRetriesUnknownStateWithoutLanding(t *testing.T) {
 		"a file that did not land before an unknown-state response must be committed once on retry")
 }
 
+// manifestCountingIO is a local filesystem that counts opens of manifest files.
+// Manifest lists (snap-*.avro) are not counted.
+type manifestCountingIO struct {
+	iceio.LocalFS
+	opens *atomic.Int64
+}
+
+func (f manifestCountingIO) Open(name string) (iceio.File, error) {
+	if strings.HasSuffix(name, ".avro") && !strings.Contains(name, "/snap-") {
+		f.opens.Add(1)
+	}
+	return f.LocalFS.Open(name)
+}
+
+// removeAllButCurrentSnapshot removes every snapshot of mem except the current
+// one, as an expiry by another writer does. It removes the snapshots by ID, not
+// by age. Transaction.ExpireSnapshots goes by age: a snapshot sometimes stayed,
+// and a test that used it was flaky.
+func removeAllButCurrentSnapshot(tb testing.TB, mem *memCatalog) {
+	tb.Helper()
+	current := mem.meta.CurrentSnapshot().SnapshotID
+	var expired []int64
+	for _, s := range mem.meta.Snapshots() {
+		if s.SnapshotID != current {
+			expired = append(expired, s.SnapshotID)
+		}
+	}
+	meta, err := table.UpdateTableMetadata(mem.meta, []table.Update{table.NewRemoveSnapshotsUpdate(expired, false)}, "")
+	require.NoError(tb, err)
+	mem.meta = meta
+}
+
+// TestCommitterRetryReadsOnlyManifestsAddedSinceStart covers an append that
+// loses one race to another writer (a clean 409) on a table with many
+// manifests. After the first attempt started, only the peer added a manifest,
+// so the retry must read at most that one manifest. A retry that reads every
+// manifest is slow on a large table: the peer commits again in that time, and
+// the retry loses again (CON-650).
+//
+// Snapshot expiry removes old snapshots from the metadata but keeps the
+// manifests they added in the current manifest list. Those manifests also
+// existed before the first attempt, so the retry must not read them. This must
+// also hold on a format version 1 table, which has no sequence numbers.
+func TestCommitterRetryReadsOnlyManifestsAddedSinceStart(t *testing.T) {
+	tests := []struct {
+		name        string
+		newTbl      func(testing.TB) (*table.Table, *memCatalog)
+		expireSeeds bool
+	}{
+		{
+			name:        "format version 1, all snapshots retained",
+			newTbl:      newTestTableV1,
+			expireSeeds: false,
+		},
+		{
+			name:        "format version 2, all snapshots retained",
+			newTbl:      newTestTable,
+			expireSeeds: false,
+		},
+		{
+			name:        "format version 2, seed snapshots expired",
+			newTbl:      newTestTable,
+			expireSeeds: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl, mem := tt.newTbl(t)
+			seedTable(t, ctx, tbl, 50)
+			if tt.expireSeeds {
+				removeAllButCurrentSnapshot(t, mem)
+			}
+
+			var opens atomic.Int64
+			fsF := func(context.Context) (iceio.IO, error) { return manifestCountingIO{opens: &opens}, nil }
+			// While our first attempt is in flight, a peer lands one append.
+			// Our attempt then gets a clean 409.
+			cat := &commitHookCatalog{
+				CatalogIO: &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitConflict}},
+				hook: func(call int) {
+					if call == 1 {
+						seedTable(t, ctx, mem.snapshot(), 1)
+					}
+				},
+			}
+			load := func(context.Context) (*table.Table, error) {
+				return table.New(mem.ident, mem.meta, mem.metadataLocation, fsF, cat), nil
+			}
+			start, _ := load(ctx)
+
+			// SkipFormatUpgrade keeps the version 1 table at version 1.
+			c, err := NewCommitter(start, cat, CommitConfig{MaxRetries: 3, SkipFormatUpgrade: true}, load, service.MockResources().Logger())
+			require.NoError(t, err)
+			t.Cleanup(c.Close)
+
+			path := fmt.Sprintf("%s/data/mine-%s.parquet", mem.location, uuid.New())
+			df := synthDataFile(t, start.Spec(), path)
+			require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
+
+			assert.Equal(t, 2, cat.calls)
+			assert.LessOrEqual(t, opens.Load(), int64(1),
+				"a retry after a clean 409 must read only the manifests added since the first attempt began")
+			assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path))
+			assert.Equal(t, tbl.Metadata().Version(), mem.meta.Version(), "the table must keep its format version")
+		})
+	}
+}
+
+// TestCommitterRetryDropsLandedFileWithoutToken covers an attempt that landed
+// but reported a 409. Then a peer appended and expired every older snapshot,
+// so the commit-id token is gone. Only the path check can now see that the
+// file is already in the table. The retry must not add the file a second time.
+// This must also hold on a format version 1 table (copy-on-write skips the
+// upgrade to version 2).
+func TestCommitterRetryDropsLandedFileWithoutToken(t *testing.T) {
+	tests := []struct {
+		name    string
+		newTbl  func(testing.TB) (*table.Table, *memCatalog)
+		version int
+	}{
+		{
+			name:    "format version 1",
+			newTbl:  newTestTableV1,
+			version: 1,
+		},
+		{
+			name:    "format version 2",
+			newTbl:  newTestTable,
+			version: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl, mem := tt.newTbl(t)
+			seedTable(t, ctx, tbl, 3)
+			// The first attempt lands but gets a 409.
+			cat := &scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{commitLandThenFail}}
+			reloaded := false
+			reload := func(context.Context) (*table.Table, error) {
+				if !reloaded {
+					reloaded = true
+					// Before our reload, a peer appends and removes every older
+					// snapshot, so the snapshot with our commit-id token is gone.
+					seedTable(t, ctx, mem.snapshot(), 1)
+					removeAllButCurrentSnapshot(t, mem)
+				}
+				return cat.snapshot(), nil
+			}
+			c, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3, SkipFormatUpgrade: true},
+				reload, service.MockResources().Logger())
+			require.NoError(t, err)
+			t.Cleanup(c.Close)
+
+			path := fmt.Sprintf("%s/data/landed.parquet", mem.location)
+			df := synthDataFile(t, mem.snapshot().Spec(), path)
+			require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
+
+			assert.True(t, reloaded)
+			assert.Equal(t, tt.version, mem.meta.Version())
+			// The retry drops the landed file, so it has nothing left to commit.
+			assert.Equal(t, 1, cat.calls)
+			assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path),
+				"a file that landed on the failed attempt must not be re-added by the retry")
+		})
+	}
+}
+
 // TestStaleSchemaErrorOnAllEntryPoints (T-16) proves every commit entry point
 // rejects an input whose SchemaID no longer matches the table's current schema
 // with a StaleSchemaError carrying the right field values, and exercises the
@@ -410,27 +577,6 @@ func TestStaleSchemaErrorOnAllEntryPoints(t *testing.T) {
 	})
 }
 
-// TestCommitStampsMaxSnapshotAge (T-20) proves a committer configured with a
-// non-zero MaxSnapshotAge stamps MaxSnapshotAgeMsKey into the committed snapshot's
-// summary (via the shared props map in commitLocked).
-func TestCommitStampsMaxSnapshotAge(t *testing.T) {
-	ctx := t.Context()
-	tbl, cat := newTestTable(t)
-	const age = 48 * time.Hour
-	c, err := NewCommitter(tbl, cat, CommitConfig{MaxRetries: 1, MaxSnapshotAge: age}, reloadFn(cat), service.MockResources().Logger())
-	require.NoError(t, err)
-	defer c.Close()
-
-	df := synthDataFile(t, tbl.Spec(), fmt.Sprintf("%s/data/age-%s.parquet", tbl.Location(), uuid.New()))
-	require.NoError(t, c.Commit(ctx, CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()}))
-
-	snap := cat.snapshot().CurrentSnapshot()
-	require.NotNil(t, snap)
-	require.NotNil(t, snap.Summary)
-	assert.Equal(t, strconv.FormatInt(age.Milliseconds(), 10), snap.Summary.Properties[table.MaxSnapshotAgeMsKey],
-		"the committed snapshot summary must carry the configured max snapshot age")
-}
-
 // TestNewCommitterClampsMaxRetries (CORR-4) proves a configured MaxRetries below 1
 // is clamped up to 1, so the retry loop runs at least one attempt rather than
 // returning a "committing transaction after 0 attempts" error wrapping nil.
@@ -464,7 +610,7 @@ iceberg:
   table: t
   storage:
     aws_s3:
-      bucket: b
+      region: us-east-1
 ` + extra
 	}
 	cases := []struct {
@@ -572,6 +718,99 @@ func TestIsDefinitiveCommitRejection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, isDefinitiveCommitRejection(tc.err))
+		})
+	}
+}
+
+// TestMaxSnapshotAgeLint pins the floor on commit.max_snapshot_age: zero
+// disables expiry, anything else must be at least a minute.
+func TestMaxSnapshotAgeLint(t *testing.T) {
+	linter := service.GlobalEnvironment().NewComponentConfigLinter()
+	base := func(extra string) string {
+		return `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+  namespace: ns
+  table: t
+  storage:
+    aws_s3:
+      region: us-east-1
+` + extra
+	}
+	cases := []struct {
+		name     string
+		extra    string
+		wantLint bool
+	}{
+		{"default (no commit block)", "", false},
+		{"zero disables", "  commit:\n    max_snapshot_age: 0s\n", false},
+		{"one minute", "  commit:\n    max_snapshot_age: 1m\n", false},
+		{"a day", "  commit:\n    max_snapshot_age: 24h\n", false},
+		{"thirty seconds", "  commit:\n    max_snapshot_age: 30s\n", true},
+		{"negative", "  commit:\n    max_snapshot_age: -1h\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lints, err := linter.LintOutputYAML([]byte(base(tc.extra)))
+			require.NoError(t, err)
+			var found []string
+			for _, l := range lints {
+				if strings.Contains(l.Error(), ioFieldMaxSnapshotAge) {
+					found = append(found, l.Error())
+				}
+			}
+			if tc.wantLint {
+				assert.NotEmpty(t, found, "expected a %s lint, got: %v", ioFieldMaxSnapshotAge, lints)
+			} else {
+				assert.Empty(t, found, "expected no %s lint, got: %v", ioFieldMaxSnapshotAge, found)
+			}
+		})
+	}
+}
+
+// TestMaintenanceIntervalLint pins the config lint rule: maintenance_interval
+// must be a positive duration; the default and any positive value pass.
+func TestMaintenanceIntervalLint(t *testing.T) {
+	linter := service.GlobalEnvironment().NewComponentConfigLinter()
+	base := func(extra string) string {
+		return `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+  namespace: ns
+  table: t
+  storage:
+    aws_s3:
+      region: us-east-1
+` + extra
+	}
+	cases := []struct {
+		name     string
+		extra    string
+		wantLint bool
+	}{
+		{"default (no commit block)", "", false},
+		{"a second", "  commit:\n    maintenance_interval: 1s\n", false},
+		{"an hour", "  commit:\n    maintenance_interval: 1h\n", false},
+		{"zero", "  commit:\n    maintenance_interval: 0s\n", true},
+		{"negative", "  commit:\n    maintenance_interval: -10m\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lints, err := linter.LintOutputYAML([]byte(base(tc.extra)))
+			require.NoError(t, err)
+			var found []string
+			for _, l := range lints {
+				if strings.Contains(l.Error(), ioFieldMaintenanceInterval) {
+					found = append(found, l.Error())
+				}
+			}
+			if tc.wantLint {
+				assert.NotEmpty(t, found, "expected a %s lint, got: %v", ioFieldMaintenanceInterval, lints)
+			} else {
+				assert.Empty(t, found, "expected no %s lint, got: %v", ioFieldMaintenanceInterval, found)
+			}
 		})
 	}
 }

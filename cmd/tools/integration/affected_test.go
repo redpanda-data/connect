@@ -16,9 +16,12 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testMod = "example.com/m"
@@ -134,6 +137,37 @@ func TestParseGoListTestDeps(t *testing.T) {
 	}, got)
 }
 
+// TestGoListTestDepsCGOPackage checks that a package that builds only with cgo
+// gets its test dependencies when the environment sets CGO_ENABLED=0, as CI
+// does, and that go list does not fail for the other packages.
+func TestGoListTestDepsCGOPackage(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":            "module " + testMod + "\n\ngo 1.22\n",
+		"lib/lib.go":        "package lib\n",
+		"plain/plain.go":    "package plain\n",
+		"plain/x_test.go":   "package plain\n",
+		"cgoonly/cgo.go":    "//go:build cgo\n\npackage cgoonly\n\nimport _ \"" + testMod + "/lib\"\n",
+		"cgoonly/x_test.go": "//go:build cgo\n\npackage cgoonly\n",
+	}
+	for name, content := range files {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+	t.Chdir(dir)
+	t.Setenv("CGO_ENABLED", "0")
+	t.Setenv("GOFLAGS", "")
+
+	deps, err := goListTestDeps(testMod, []TestPackage{
+		{Path: "./plain"},
+		{Path: "./cgoonly", CGO: true},
+	})
+	require.NoError(t, err)
+	assert.True(t, deps["./cgoonly"][testMod+"/lib"])
+	assert.True(t, deps["./plain"][testMod+"/plain"])
+}
+
 func TestWriteAffected(t *testing.T) {
 	res := affectedResult{
 		Packages: []string{"./internal/impl/kafka", "./internal/impl/redis"},
@@ -144,20 +178,10 @@ func TestWriteAffected(t *testing.T) {
 	}
 
 	var out, log bytes.Buffer
-	assert.NoError(t, writeAffected(&out, &log, res, 10))
-	assert.Equal(t, "affected=./internal/impl/kafka ./internal/impl/redis\n"+
-		"filters=./internal/impl/kafka ./internal/impl/redis\n"+
-		"budget_exceeded=false\n", out.String())
-
-	// ./internal/impl/kafka also selects ./internal/impl/kafka/enterprise, so
-	// these two filters select three packages.
-	out.Reset()
-	assert.NoError(t, writeAffected(&out, &log, res, 2))
-	assert.Equal(t, "affected=./internal/impl/kafka ./internal/impl/redis\n"+
-		"filters=\n"+
-		"budget_exceeded=true\n", out.String())
+	assert.NoError(t, writeAffected(&out, &log, res))
+	assert.Equal(t, "filters=./internal/impl/kafka ./internal/impl/redis\n", out.String())
 
 	out.Reset()
-	assert.NoError(t, writeAffected(&out, &log, affectedResult{}, 2))
-	assert.Equal(t, "affected=\nfilters=\nbudget_exceeded=false\n", out.String())
+	assert.NoError(t, writeAffected(&out, &log, affectedResult{}))
+	assert.Equal(t, "filters=\n", out.String())
 }
