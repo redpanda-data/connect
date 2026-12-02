@@ -7,7 +7,7 @@ The file is submitted unchanged to the Redpanda Cloud pipeline API, and the
 tests here run it against the real wire format.
 
 Flow: `redpanda` input (SASL/SCRAM, TLS) → `schema_registry_decode`
-(protobuf, proto names, integer enums) → Bloblang (`time` to a number, OCSF
+(protobuf, proto names, integer enums, decoded form) → Bloblang (`time` to a number, OCSF
 class fix-ups) → batches of up to 2,000 events / 16 MiB / 60 s, split by
 event date → NDJSON → gzip → `aws_s3`.
 
@@ -101,14 +101,14 @@ pre-loads a real Redpanda with the requested number of events and times the
 pipeline until the last one is in localstack S3, once per batch count. Use
 a multiple of the batch counts so no partial batch waits out the period.
 
-Apple M3 Pro, Docker in colima with 4 cores, 2026-11-13, ~780-byte events:
+Apple M3 Pro, Docker in colima with 4 cores, 2026-12-02, ~780-byte events:
 
 | Benchmark | events/s | peak live heap |
 |---|---|---|
-| processors, serial | ~28k | ~50 MB |
-| processors, parallel | ~115k | ~440 MB |
-| end to end, 300k events, batch count 2000 | ~37k | ~125 MB |
-| end to end, 300k events, batch count 10000 | ~21k | ~310 MB |
+| processors, serial | ~51k | ~47 MB |
+| processors, parallel | ~180k | ~350 to 480 MB |
+| end to end, 300k events, batch count 2000 | ~36k | ~130 MB |
+| end to end, 300k events, batch count 10000 | ~37k | ~305 MB |
 
 End-to-end times include start-up and the final flush. Localstack is not
 S3, so read these as "the pipeline is not the bottleneck". Heap figures are
@@ -145,19 +145,33 @@ SATURATE=1 go test ./internal/adp/exports -run '^TestSaturateAuditLogExport$' -v
 ```
 
 400k events of ~1.6 KB (634 MB of protobuf), 400 MB, 0.1 CPU, same machine
-as above:
+as above, 2026-12-02. The events are padded with varied text, so they
+compress on the wire like real payloads:
 
-| batch count | fetch sizes | `GOMEMLIMIT` | result | peak memory |
-|---|---|---|---|---|
-| 10000 | 50 MiB / 1 MiB | unset | OOM killed after ~1 min, every restart, nothing exported | 381 MiB |
-| 10000 | 8 MiB / 512 KiB | 300MiB | OOM killed after ~2 min, every restart | 379 MiB |
-| 2000 | 8 MiB / 512 KiB | 300MiB | no kills, ~470 events/s | 290 MiB |
-| 2000 | 8 MiB / 512 KiB | unset | no kills, ~500 events/s | 311 MiB |
+| batch count | fetch sizes | `GOMEMLIMIT` | decoder output | result | peak memory |
+|---|---|---|---|---|---|
+| 10000 | 50 MiB / 1 MiB | unset | JSON text | OOM killed after 1 to 2 min, every restart, 3% exported in four lives | 382 MiB |
+| 10000 | 8 MiB / 512 KiB | 300MiB | JSON text | OOM killed after 1 to 2 min, in two lives of three | 381 MiB |
+| 2000 | 8 MiB / 512 KiB | 300MiB | JSON text | no kills, ~370 events/s | 284 MiB |
+| 2000 | 8 MiB / 512 KiB | unset | JSON text | no kills, ~290 to 330 events/s over two runs | 253 to 269 MiB |
+| 2000 | 8 MiB / 512 KiB | unset | decoded form | no kills, ~440 events/s | 247 MiB |
 
-At 0.1 CPU the pipeline is CPU-bound at about 500 events/s, above the 30M
-events/day average (~350 events/s) but below the peak; a backlog drains at
-that rate. Raising the batch count needs more memory than one compute unit
-has.
+The last row is the config as it is. At 0.1 CPU the pipeline is CPU-bound
+at about 440 events/s for events of this size, above the 30M events/day
+average (~350 events/s) and well below the peak; a backlog drains at the
+difference. The rate varies by tens of percent between runs, so read it as
+"about the average, with a little to spare". Raising the batch count needs
+more memory than one compute unit has.
+
+### Why `serialize_to_json` is off
+
+By default `schema_registry_decode` writes each decoded event out as JSON
+text, which the mapping then parses back into a structure. With
+`serialize_to_json: false` the mapping gets the decoded event directly. The
+exported records are the same: the two forms differ only in 64-bit
+integers, bytes and timestamps, the schema's one such field is `time`, and
+the mapping makes it a number either way. It is the largest CPU saving
+found: the serial processors benchmark went from ~28k to ~51k events/s.
 
 ### Why `unordered_processing` is on
 
