@@ -1,0 +1,17 @@
+name: postgres_cdc
+component: postgres_cdc
+kind: input
+summary: Snapshot read throughput of postgres_cdc on PostgreSQL 16 in Docker
+results: docs/benchmark-results/postgres.md
+requires:
+  tools: [docker, go, psql, pg_isready]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
+  ports: [5432]
+  notes: The wide scenario at its default size needs about 100 GB of Docker disk.
+scenarios:
+  - name: snapshot-wide
+    description: Blocking snapshot of the users table, 150k rows of about 650 KB
+    max_duration: 30m
+  - name: snapshot-narrow
+    description: Blocking snapshot of the cart table, 10M rows of about 520 B
+    max_duration: 15m
