@@ -1091,31 +1091,17 @@ func committedPaths(manifests []iceberg.ManifestFile, fs iceio.IO, files []icebe
 	return committed, nil
 }
 
-// manifestsAddedSince returns the data manifests of the current snapshot of
-// c.table that commits after start added, and the filesystem to read them
-// with. A file that a commit landed after start can only be in one of them.
+// manifestsAddedSince returns the current snapshot's data manifests added
+// since start and the table filesystem to read them. It is only useful after a
+// reload of c.table. Any live data file committed after start is in these
+// manifests: a merge or manifest rewrite after start writes the moved entries
+// to a new manifest.
 func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadata) ([]iceberg.ManifestFile, iceio.IO, error) {
-	// A merge or a manifest rewrite after start writes the moved entries to a
-	// new manifest, so the filter stays correct.
-	//
-	// Format version 2 added sequence numbers. On format version 1 every
-	// manifest has sequence number 0, so a sequence number cannot tell old
-	// manifests from new ones there.
-	tracksSeq := start.Version() >= 2
-	startSeq := start.LastSequenceNumber()
-	// Build the set once, because SnapshotByID can rebuild its index on each
-	// call.
-	before := make(map[int64]struct{}, len(start.Snapshots()))
-	for _, s := range start.Snapshots() {
-		before[s.SnapshotID] = struct{}{}
-	}
 	snap := c.table.CurrentSnapshot()
-	if snap == nil {
+	if snap == nil || start.SnapshotByID(snap.SnapshotID) != nil {
 		return nil, nil, nil
 	}
-	if _, ok := before[snap.SnapshotID]; ok {
-		return nil, nil, nil // no commit since start.
-	}
+
 	fs, err := c.table.FS(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving table filesystem: %w", err)
@@ -1124,25 +1110,43 @@ func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadat
 	if err != nil {
 		return nil, nil, err
 	}
+
+	isNew := newManifestPredicate(start)
 	var added []iceberg.ManifestFile
 	for _, m := range all {
-		if m.ManifestContent() != iceberg.ManifestContentData {
-			continue
+		if m.ManifestContent() == iceberg.ManifestContentData && isNew(m) {
+			added = append(added, m)
 		}
-		if tracksSeq {
-			// Expiry removes old snapshots from the metadata but keeps their
-			// manifests in the list. It does not change sequence numbers.
-			if m.SequenceNum() <= startSeq {
-				continue
-			}
-		} else if _, ok := before[m.SnapshotID()]; ok {
-			// After expiry, this check reads the manifests of expired
-			// snapshots.
-			continue
-		}
-		added = append(added, m)
 	}
 	return added, fs, nil
+}
+
+// newManifestPredicate returns a function that reports whether a manifest was
+// added since start.
+func newManifestPredicate(start table.Metadata) func(iceberg.ManifestFile) bool {
+	if start.Version() >= 2 {
+		// Format version 2+ tracks sequence numbers. Snapshot expiry removes old
+		// snapshots from metadata but keeps their manifests and preserves
+		// sequence numbers.
+		startSeq := start.LastSequenceNumber()
+		return func(m iceberg.ManifestFile) bool {
+			return m.SequenceNum() > startSeq
+		}
+	}
+
+	// Format version 1 sets every manifest's sequence number to 0, so fall back
+	// to snapshot IDs. Build the set once instead of a SnapshotByID call for
+	// each manifest, because SnapshotByID can rebuild its index on each call.
+	// After snapshot expiry, manifests from expired snapshots also pass this
+	// check.
+	priorSnapshots := make(map[int64]struct{}, len(start.Snapshots()))
+	for _, s := range start.Snapshots() {
+		priorSnapshots[s.SnapshotID] = struct{}{}
+	}
+	return func(m iceberg.ManifestFile) bool {
+		_, existed := priorSnapshots[m.SnapshotID()]
+		return !existed
+	}
 }
 
 // committedSnapshotHasID reports whether any snapshot in c.table's current
