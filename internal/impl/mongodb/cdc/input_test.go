@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/Jeffail/checkpoint"
-	"github.com/Masterminds/semver"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -1018,48 +1017,6 @@ incremental_snapshot:
 			require.Equal(t, tc.wantChunkSize, m.incChunkSize)
 			require.Equal(t, tc.wantCooldown, m.incRetryCooldown)
 			require.Equal(t, tc.wantSignal, m.signalCollection)
-		})
-	}
-}
-
-func TestCheckServerVersion(t *testing.T) {
-	tests := []struct {
-		name            string
-		version         string
-		collectionScope bool
-		wantErr         string
-	}{
-		{
-			name:    "database scope on 4.0.0",
-			version: "4.0.0",
-		},
-		{
-			name:    "database scope on 3.6.0",
-			version: "3.6.0",
-			wantErr: "requires MongoDB version 4 or higher",
-		},
-		{
-			// Without startAfter, the stream of a dropped or renamed
-			// collection cannot reopen after its invalidate event.
-			name:            "collection scope on 4.0.7",
-			version:         "4.0.7",
-			collectionScope: true,
-			wantErr:         "`stream_scope: collection` requires MongoDB version 4.2 or higher",
-		},
-		{
-			name:            "collection scope on 4.2.0",
-			version:         "4.2.0",
-			collectionScope: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := checkServerVersion(semver.MustParse(tt.version), tt.collectionScope)
-			if tt.wantErr == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
 }

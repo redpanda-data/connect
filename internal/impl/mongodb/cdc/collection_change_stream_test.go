@@ -13,10 +13,12 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Masterminds/semver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 )
 
 func operationEvent(data, operationType string) bson.Raw {
@@ -85,4 +87,14 @@ func TestCollectionChangeStreamOpenErrorNamesTheCollection(t *testing.T) {
 		},
 	}
 	require.EqualError(t, s.open(t.Context(), options.ChangeStream()), "opening change stream on collection orders: unauthorized")
+}
+
+func TestDriverRefusesServersOlderThanTheCollectionScopeSupports(t *testing.T) {
+	// collectionChangeStream reopens after an invalidate event with
+	// startAfter, which old servers do not have. The input has no version
+	// check for this, as the driver refuses servers older than 4.4, the
+	// oldest one the collection scope was tested on. If the driver accepts
+	// older servers, the collection scope needs a version check.
+	minimum := semver.MustParse(topology.MinSupportedMongoDBVersion)
+	assert.False(t, minimum.LessThan(semver.MustParse("4.4.0")), "driver minimum %s", minimum)
 }
