@@ -6,14 +6,16 @@ input:
       - "${secrets.TRACE_EXPORT_AGENT_TOPIC}"
       - "${secrets.TRACE_EXPORT_GATEWAY_TOPIC}"
     consumer_group: "trace-export-http-${REDPANDA_PIPELINE_ID}"
-    start_from_oldest: true
+    # Where a new pipeline starts: earliest reads everything the topics
+    # retain, latest only what arrives after it starts.
+    start_offset: ${secrets.TRACE_EXPORT_START_OFFSET:earliest}
     # A record that is rejected is retried by this input until it succeeds,
     # and nothing behind it on its partition is committed meanwhile. Do not
     # add input batching: the retry would then pick the wrong record.
     unordered_processing:
       enabled: true
-      checkpoint_limit: 1000
-    fetch_max_bytes: 8MiB
+      checkpoint_limit: 50
+    fetch_max_bytes: 2MiB
     fetch_max_partition_bytes: 512KiB
     client_id: "trace-export-http"
     tls:
