@@ -21,11 +21,15 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"golang.org/x/time/rate"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	pb "buf.build/gen/go/redpandadata/otel/protocolbuffers/go/redpanda/otel/v1"
 
@@ -48,6 +52,8 @@ const (
 	hoFieldTLS             = "tls"
 
 	defaultContentType = "protobuf"
+
+	maxErrorBodySize = 1024
 )
 
 type httpOutputConfig struct {
@@ -495,11 +501,18 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Discard response body on error to allow connection reuse
+		msg, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		if err != nil {
+			o.log.Warnf("Failed to read error response body: %v", err)
+		}
+		// Drain the rest so the connection can be reused.
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			o.log.Warnf("Failed to discard response body: %v", err)
 		}
-		return fmt.Errorf("unexpected HTTP status: %d %s", resp.StatusCode, resp.Status)
+		if s := o.errorMessage(msg); s != "" {
+			return fmt.Errorf("unexpected HTTP status: %s: %s", resp.Status, s)
+		}
+		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -595,6 +608,29 @@ func responseContentType(h http.Header, body []byte, fallback string) (contentTy
 		return jsonContentType, false
 	}
 	return fallback, false
+}
+
+// errorMessage returns the message of an OTLP error body, which the spec
+// defines as a google.rpc.Status. Servers that send another body, such as
+// Langfuse, get their text returned as is.
+func (o *httpOTLPOutput) errorMessage(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var st spb.Status
+	var err error
+	if o.contentType == pbContentType {
+		err = proto.Unmarshal(body, &st)
+	} else {
+		err = protojson.Unmarshal(body, &st)
+	}
+	if err == nil && st.GetMessage() != "" {
+		return st.GetMessage()
+	}
+	if !utf8.Valid(body) {
+		return ""
+	}
+	return strings.Join(strings.Fields(string(body)), " ")
 }
 
 // Close closes the HTTP client (no-op for HTTP transport).
