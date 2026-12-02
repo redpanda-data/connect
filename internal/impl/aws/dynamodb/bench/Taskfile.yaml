@@ -69,7 +69,8 @@ tasks:
       -jar DynamoDBLocal.jar -sharedDb -inMemory
 
   dynamodb:down:
-    cmd: docker rm -fv dynamodb-bench
+    # Quiet and successful when the container does not exist.
+    cmd: docker rm -fv dynamodb-bench >/dev/null 2>&1 || true
 
   dynamodb:logs:
     cmd: docker logs -f dynamodb-bench
