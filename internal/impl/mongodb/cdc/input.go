@@ -332,7 +332,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
 				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
-				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`, and `listCollections` on the database. A snapshot with `" + fieldSnapshotParallelism + "` above 1 also needs `collStats` and `splitVector` on the collections. Requires MongoDB 4.2 or higher. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`, and `listCollections` on the database. A snapshot with `" + fieldSnapshotParallelism + "` above 1 also needs `collStats` and `splitVector` on the collections. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
 			}).
 				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same change events in the same order, though they can split them into different message batches, and a pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
@@ -598,22 +598,6 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	}
 
 	return service.AutoRetryNacksBatchedToggled(conf, cdc)
-}
-
-// checkServerVersion returns an error if the server is too old for the input.
-func checkServerVersion(version *semver.Version, collectionScope bool) error {
-	if version.Major() < 4 {
-		return fmt.Errorf("`mongodc_cdc` requires MongoDB version 4 or higher - current version: %v", version.String())
-	}
-	// A collection stream reopens with startAfter after the invalidate event
-	// of a drop or rename, and startAfter is new in 4.2:
-	// https://www.mongodb.com/docs/manual/reference/method/db.collection.watch/
-	// Without it, the input reads the same drop on every reconnect. Servers
-	// from 4.2 also send the post-batch resume token that the merge needs.
-	if collectionScope && version.LessThan(semver.MustParse("4.2.0")) {
-		return fmt.Errorf("`%s: %s` requires MongoDB version 4.2 or higher - current version: %v", fieldStreamScope, streamScopeCollection, version.String())
-	}
-	return nil
 }
 
 // parseIncrementalSnapshot reads incremental_snapshot and the signal
@@ -962,8 +946,8 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("unable to parse mongodb version: %w", err)
 	}
-	if err := checkServerVersion(version, m.collectionScope); err != nil {
-		return err
+	if version.Major() < 4 {
+		return fmt.Errorf("`mongodc_cdc` requires MongoDB version 4 or higher - current version: %v", version.String())
 	}
 	resumeToken, err := m.checkpoint.Load(ctx)
 	if err != nil {
