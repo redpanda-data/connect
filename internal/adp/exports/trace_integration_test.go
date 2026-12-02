@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -38,6 +39,8 @@ import (
 	"github.com/bufbuild/protocompile"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sr"
@@ -61,8 +64,15 @@ const (
 	agentTopic   = "agent-traces"
 
 	traceAuthorization = "Basic cHVibGljLWtleTpzZWNyZXQta2V5"
-	internalPrefix     = "redpanda."
 )
+
+// internalPrefixes are the attribute key prefixes the configs remove by
+// default.
+var internalPrefixes = []string{"redpanda.", "aigw."}
+
+func isInternal(key string) bool {
+	return slices.ContainsFunc(internalPrefixes, func(p string) bool { return strings.HasPrefix(key, p) })
+}
 
 // traceContentKeys are the span attributes the configs remove in metadata
 // mode.
@@ -84,7 +94,8 @@ var traceObjectKeyRE = regexp.MustCompile(`^(?P<prefix>[^/]+)/(?P<time>year=\d{4
 //     fixtures say it should be, under an hour partition and the config's
 //     key scheme. In metadata mode the content attributes and events are gone.
 //   - otlp http: every span arrives exactly once as OTLP JSON on /v1/traces
-//     with the configured headers, and survives a target that fails first.
+//     with the configured headers, carries the configured resource
+//     attributes, and survives a target that fails first.
 //   - resume: a pipeline stopped and started again under the same id carries
 //     on from where it committed, exporting only what is new.
 //   - large record: a record of about 4 MiB, the most the producers allow,
@@ -204,6 +215,70 @@ func TestIntegrationTraceExport(t *testing.T) {
 		for id, want := range expected {
 			assert.Equal(t, want.otlp(true), got[id], "span %s", id)
 		}
+	})
+
+	t.Run("otlp http resource attributes", func(t *testing.T) {
+		// Through the real output: the configured attributes are on every
+		// span's resource at the target, one replacing what the span had.
+		target := newOTLPTarget(t, 0)
+		_, stopErr := env.runTraceHTTPUntil(t, "http-attrs", target, map[string]string{
+			"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=my project,service.name=replaced",
+		}, func() bool {
+			return target.spanCount() >= len(expected)
+		}, 0)
+		require.NoError(t, stopErr)
+
+		got, _ := target.spans()
+		require.Len(t, got, len(expected))
+		for id, want := range expected {
+			wantSpan := want.otlp(false)
+			wantSpan.Resource = maps.Clone(wantSpan.Resource)
+			wantSpan.Resource["openinference.project.name"] = "my project"
+			wantSpan.Resource["service.name"] = "replaced"
+			assert.Equal(t, wantSpan, got[id], "span %s", id)
+		}
+	})
+
+	t.Run("otlp http protobuf", func(t *testing.T) {
+		target := newOTLPTarget(t, 0)
+		_, stopErr := env.runTraceHTTPUntil(t, "http-proto", target, map[string]string{
+			"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE": "protobuf",
+		}, func() bool {
+			return target.spanCount() >= len(expected)
+		}, 0)
+		require.NoError(t, stopErr)
+
+		got, deliveries := target.spans()
+		require.Len(t, got, len(expected))
+		for id, want := range expected {
+			assert.Equal(t, want.otlp(false), got[id], "span %s", id)
+			assert.Equal(t, 1, deliveries[id], "span %s delivered more than once", id)
+		}
+		for _, req := range target.requests() {
+			assert.Equal(t, "application/x-protobuf", req.header.Get("Content-Type"))
+		}
+	})
+
+	t.Run("phoenix routes by resource attribute", func(t *testing.T) {
+		// A real OTLP service, and one that files spans by a resource
+		// attribute: Phoenix puts a span in the project named by
+		// openinference.project.name. It takes protobuf only.
+		const project = "routed, by attribute"
+		phoenix := startPhoenix(t)
+		_, stopErr := env.runTraceHTTPWithEndpointUntil(t, "http-phoenix", phoenix.url, map[string]string{
+			"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE":   "protobuf",
+			"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=routed%2C by attribute",
+		}, func() bool {
+			return len(phoenix.spanIDs(t, project)) >= len(expected)
+		}, 0)
+		require.NoError(t, stopErr)
+
+		got := phoenix.spanIDs(t, project)
+		assert.Len(t, got, len(expected), "spans in the project the attribute names")
+		for id := range expected {
+			assert.Contains(t, got, id, "span %s is not in the project", id)
+		}
+		assert.Empty(t, phoenix.spanIDs(t, "default"), "no span may fall back to the default project")
 	})
 
 	t.Run("otlp http target failing first", func(t *testing.T) {
@@ -457,10 +532,15 @@ func (e *testEnv) runTraceS3Until(t *testing.T, pipelineID, prefix string, extra
 
 func (e *testEnv) runTraceHTTPUntil(t *testing.T, pipelineID string, target *otlpTarget, extra map[string]string, done func() bool, linger time.Duration) (string, error) {
 	t.Helper()
+	// A base path, to check the output appends /v1/traces to it.
+	return e.runTraceHTTPWithEndpointUntil(t, pipelineID, target.server.URL+"/base", extra, done, linger)
+}
+
+func (e *testEnv) runTraceHTTPWithEndpointUntil(t *testing.T, pipelineID, endpoint string, extra map[string]string, done func() bool, linger time.Duration) (string, error) {
+	t.Helper()
 	inputs := e.traceInputs(pipelineID)
 	maps.Copy(inputs, map[string]string{
-		// A base path, to check the output appends /v1/traces to it.
-		"secrets.TRACE_EXPORT_HTTP_ENDPOINT":      target.server.URL + "/base",
+		"secrets.TRACE_EXPORT_HTTP_ENDPOINT":      endpoint,
 		"secrets.TRACE_EXPORT_HTTP_AUTHORIZATION": traceAuthorization,
 		"secrets.TRACE_EXPORT_HTTP_BATCH_PERIOD":  "1s",
 	})
@@ -677,13 +757,22 @@ func expectedSpans(t *testing.T, md protoreflect.MessageDescriptor, fixtures []t
 // s3Line is the JSON line the S3 pipeline must write for the span.
 func (e expectedSpan) s3Line(metadataOnly bool) map[string]any {
 	line := e.stripped(metadataOnly)
-	for _, field := range []string{"trace_id", "span_id", "parent_span_id"} {
-		if b64, _ := line[field].(string); b64 != "" {
-			raw, _ := base64.StdEncoding.DecodeString(b64)
-			line[field] = hex.EncodeToString(raw)
-		}
+	hexIDs(line, "trace_id", "span_id", "parent_span_id")
+	// stripped copied each link, so its ids can be rewritten in place.
+	for _, link := range asSlice(line["links"]) {
+		hexIDs(link.(map[string]any), "trace_id", "span_id")
 	}
 	return line
+}
+
+// hexIDs rewrites an object's base64 ids as hex.
+func hexIDs(obj map[string]any, fields ...string) {
+	for _, field := range fields {
+		if b64, _ := obj[field].(string); b64 != "" {
+			raw, _ := base64.StdEncoding.DecodeString(b64)
+			obj[field] = hex.EncodeToString(raw)
+		}
+	}
 }
 
 // stripped is the span's line with internal attributes removed from the
@@ -735,7 +824,7 @@ func keptAttributes(attrs any, metadataOnly bool) []any {
 	out := []any{}
 	for _, a := range asSlice(attrs) {
 		key, _ := a.(map[string]any)["key"].(string)
-		if strings.HasPrefix(key, internalPrefix) || (metadataOnly && slices.Contains(traceContentKeys, key)) {
+		if isInternal(key) || (metadataOnly && slices.Contains(traceContentKeys, key)) {
 			continue
 		}
 		out = append(out, a)
@@ -758,7 +847,7 @@ type otlpSpan struct {
 // otlp is the span the OTLP/HTTP pipeline must deliver.
 func (e expectedSpan) otlp(metadataOnly bool) otlpSpan {
 	return comparableSpan(e.span, e.resource, e.scope, func(key string) bool {
-		return !strings.HasPrefix(key, internalPrefix) && (!metadataOnly || !slices.Contains(traceContentKeys, key))
+		return !isInternal(key) && (!metadataOnly || !slices.Contains(traceContentKeys, key))
 	}, !metadataOnly)
 }
 
@@ -803,8 +892,9 @@ func spanIDBytes(s ptrace.Span) []byte {
 // S3 pipeline: the UTC hour of the span's end time.
 func hourPartition(t *testing.T, line map[string]any) string {
 	t.Helper()
-	nanos, err := strconv.ParseInt(stringOr(line["end_time_unix_nano"], ""), 10, 64)
-	require.NoError(t, err, "line without end_time_unix_nano: %v", line)
+	// A span that has not ended is filed by when it started.
+	nanos, err := strconv.ParseInt(stringOr(line["end_time_unix_nano"], stringOr(line["start_time_unix_nano"], "")), 10, 64)
+	require.NoError(t, err, "line without an end or start time: %v", line)
 	return time.Unix(0, nanos).UTC().Format("year=2006/month=01/day=02/hour=15")
 }
 
@@ -818,6 +908,70 @@ func stringOr(v any, fallback string) string {
 		return s
 	}
 	return fallback
+}
+
+// --- Phoenix ------------------------------------------------------------------
+
+// phoenixServer is an Arize Phoenix instance with authentication off.
+type phoenixServer struct {
+	url string
+}
+
+func startPhoenix(t *testing.T) phoenixServer {
+	t.Helper()
+	ctr, err := testcontainers.GenericContainer(t.Context(), testcontainers.GenericContainerRequest{
+		Image:        "arizephoenix/phoenix:version-22.1.0",
+		ExposedPorts: []string{"6006/tcp"},
+		Env:          map[string]string{"PHOENIX_ENABLE_AUTH": "false"},
+		WaitingFor:   wait.ForHTTP("/healthz").WithPort("6006/tcp").WithStartupTimeout(2 * time.Minute),
+		Started:      true,
+	})
+	testcontainers.CleanupContainer(t, ctr)
+	require.NoError(t, err)
+	host, err := ctr.Host(t.Context())
+	require.NoError(t, err)
+	port, err := ctr.MappedPort(t.Context(), "6006/tcp")
+	require.NoError(t, err)
+	return phoenixServer{url: fmt.Sprintf("http://%s:%s", host, port.Port())}
+}
+
+// spanIDs returns the hex ids of the spans Phoenix holds in a project, or
+// none if the project does not exist yet.
+func (p phoenixServer) spanIDs(t *testing.T, project string) map[string]struct{} {
+	t.Helper()
+	out := map[string]struct{}{}
+	cursor := ""
+	for {
+		u := p.url + "/v1/projects/" + url.PathEscape(project) + "/spans?limit=500"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		resp, err := http.Get(u)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		if resp.StatusCode == http.StatusNotFound {
+			return out
+		}
+		require.Equal(t, http.StatusOK, resp.StatusCode, "listing spans of %q: %s", project, body)
+		var page struct {
+			Data []struct {
+				Context struct {
+					SpanID string `json:"span_id"`
+				} `json:"context"`
+			} `json:"data"`
+			NextCursor *string `json:"next_cursor"`
+		}
+		require.NoError(t, json.Unmarshal(body, &page))
+		for _, s := range page.Data {
+			out[s.Context.SpanID] = struct{}{}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			return out
+		}
+		cursor = *page.NextCursor
+	}
 }
 
 // --- OTLP target --------------------------------------------------------------
@@ -860,7 +1014,15 @@ func (o *otlpTarget) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := ptraceotlp.NewExportRequest()
-	if err != nil || req.UnmarshalJSON(body) != nil {
+	protobuf := r.Header.Get("Content-Type") == "application/x-protobuf"
+	if err == nil {
+		if protobuf {
+			err = req.UnmarshalProto(body)
+		} else {
+			err = req.UnmarshalJSON(body)
+		}
+	}
+	if err != nil {
 		o.bad++
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -874,6 +1036,13 @@ func (o *otlpTarget) handle(w http.ResponseWriter, r *http.Request) {
 				o.deliveries[id]++
 			}
 		}
+	}
+	// Answer in the encoding of the request, as an OTLP endpoint does.
+	if protobuf {
+		resp, _ := ptraceotlp.NewExportResponse().MarshalProto()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(resp)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte("{}"))

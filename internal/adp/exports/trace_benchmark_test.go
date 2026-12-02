@@ -139,9 +139,7 @@ func BenchmarkTraceProcessors(b *testing.B) {
 				})
 				push, err := sb.AddBatchProducerFunc()
 				require.NoError(b, err)
-				for _, p := range traceProcessors(b, tc.config, tc.batching) {
-					require.NoError(b, sb.AddProcessorYAML(p))
-				}
+				addTraceProcessors(b, sb, tc.config, tc.batching)
 				require.NoError(b, sb.AddBatchConsumerFunc(func(_ context.Context, batch service.MessageBatch) error {
 					for _, m := range batch {
 						if err := m.GetError(); err != nil {
@@ -370,7 +368,8 @@ func newCountingOTLPTarget(t testing.TB) *countingOTLPTarget {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		// Every span carries exactly one "spanId" key; a parent is
+		// Counts "spanId" keys, so it needs JSON requests and spans without
+		// links, which is what the benchmark sends. A parent is
 		// "parentSpanId", which the quoted form does not match.
 		target.spans.Add(int64(bytes.Count(body, []byte(`"spanId"`))))
 		target.requests.Add(1)
