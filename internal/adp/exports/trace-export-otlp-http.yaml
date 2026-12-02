@@ -63,6 +63,7 @@ pipeline:
             # backslash in one is text. They are still configuration: three
             # quotes in a row would end the literal.
             let content_mode = """${secrets.TRACE_EXPORT_CONTENT_MODE:full}"""
+            let mark_agent_chat = """${secrets.TRACE_EXPORT_MARK_AGENT_CHAT_SPANS:true}"""
             let spans = this.resource_spans.or([]).map_each(rs -> rs.scope_spans.or([]).map_each(ss -> ss.spans.or([]).map_each(s -> s.merge({
               "resource": rs.resource,
               "resource_schema_url": rs.schema_url.or(""),
@@ -71,6 +72,8 @@ pipeline:
             }))).flatten()).flatten()
             root = if $content_mode != "full" && $content_mode != "metadata" {
               throw("TRACE_EXPORT_CONTENT_MODE must be full or metadata")
+            } else if $mark_agent_chat != "true" && $mark_agent_chat != "false" {
+              throw("TRACE_EXPORT_MARK_AGENT_CHAT_SPANS must be true or false")
             } else if !this.exists("resource_spans") && this.keys().length() > 0 {
               throw("record is not an OTLP export request")
             } else if $spans.any(s -> s.trace_id.or("") == "" || s.span_id.or("") == "") {
@@ -115,7 +118,26 @@ pipeline:
               "value": {"string_value": kv.split("=").slice(1).join("=").trim().apply("percent_decoded")},
             }).filter(p -> p.key != "")
             let added = $pairs.enumerated().filter(e -> !$pairs.slice(e.index + 1).any(p -> p.key == e.value.key)).map_each(e -> e.value)
-            root.attributes = this.attributes.or([]).apply("kept")
+            # A managed agent's chat span and the gateway's chat span below it
+            # report the same model call. Langfuse adds up tokens and cost
+            # over both, so the agent's goes out as a plain span at no cost.
+            # This reads redpanda.agent_uid, so it runs on the attributes as
+            # they came in, before the internal ones are removed.
+            let resource_in = this.resource.attributes.or([])
+            let managed_agent_chat = (
+              """${secrets.TRACE_EXPORT_MARK_AGENT_CHAT_SPANS:true}""" == "true" &&
+              @kafka_topic == """${secrets.TRACE_EXPORT_AGENT_TOPIC}""" &&
+              $resource_in.any(a -> a.key.or("") == "service.name" && a.value.string_value.or("") == "ai-agent") &&
+              $resource_in.any(a -> a.key.or("") == "redpanda.agent_uid") &&
+              this.attributes.or([]).any(a -> a.key.or("") == "gen_ai.operation.name" && a.value.string_value.or("") == "chat")
+            )
+            let attributes = this.attributes.or([]).apply("kept")
+            root.attributes = if $managed_agent_chat {
+              $attributes.filter(a -> a.key.or("") != "langfuse.observation.type" && a.key.or("") != "gen_ai.usage.cost").concat([
+                {"key": "langfuse.observation.type", "value": {"string_value": "span"}},
+                {"key": "gen_ai.usage.cost", "value": {"double_value": 0}},
+              ])
+            } else { $attributes }
             root.resource.attributes = this.resource.attributes.or([]).apply("kept").filter(a -> !$added.any(e -> e.key == a.key)).concat($added)
             if this.scope.exists("attributes") { root.scope.attributes = this.scope.attributes.apply("kept") }
             if this.exists("links") { root.links = this.links.map_each(l -> l.apply("with_kept_attributes")) }

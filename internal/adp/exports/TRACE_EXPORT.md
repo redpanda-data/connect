@@ -50,6 +50,7 @@ Secrets both configs read:
 | `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
 | `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
 | `TRACE_EXPORT_RESOURCE_ATTRIBUTES` | empty | resource attributes to set on every span, as `key=value` pairs separated by commas |
+| `TRACE_EXPORT_MARK_AGENT_CHAT_SPANS` | `true` | `true` sends a managed agent's chat spans as plain spans at no cost, for Langfuse. `false` sends them unchanged. Any other value fails every record |
 
 `trace-export-s3.yaml`:
 
@@ -109,6 +110,20 @@ Both:
   pipeline reads the pairs as
   data through a cache, not as part of a mapping, so text a customer typed
   cannot change what the pipeline does.
+- A managed agent's chat span and the gateway's chat span below it report
+  the same model call, and both carry its token counts. Langfuse adds up
+  tokens and cost over every generation in a trace. Without a fix, a managed
+  agent run shows twice the tokens. The cost is more than twice, because
+  Langfuse also prices each span from its own price table. The config sets
+  `langfuse.observation.type=span` and `gen_ai.usage.cost=0` on the agent's
+  chat span, replacing any value it had. The first stops Langfuse counting
+  the tokens, the second stops it pricing the span. The gateway's span stays
+  a generation and is counted once. A managed agent's chat span is one from the agent topic whose
+  resource has `service.name=ai-agent` and `redpanda.agent_uid`. An agent
+  outside ADP keeps its chat span as it is, because the gateway did not see
+  that call. For a target other than
+  Langfuse, `TRACE_EXPORT_MARK_AGENT_CHAT_SPANS=false` sends the span
+  unchanged, so a zero cost does not show where none was meant.
 - Some targets take only protobuf: set `TRACE_EXPORT_HTTP_CONTENT_TYPE` to
   `protobuf`. Arize Phoenix answers 415 to JSON. Langfuse must stay on
   `json`: it accepts a protobuf request but answers with a body the output

@@ -103,6 +103,7 @@ func TestTraceProcessors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			inputs := map[string]string{
 				"REDPANDA_SCHEMA_REGISTRY_URL":        srURL,
+				"secrets.TRACE_EXPORT_AGENT_TOPIC":    agentTopic,
 				"secrets.TRACE_EXPORT_KAFKA_USERNAME": kafkaUser,
 				"secrets.TRACE_EXPORT_KAFKA_PASSWORD": kafkaPass,
 			}
@@ -367,6 +368,7 @@ func TestTraceResourceAttributes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			inputs := map[string]string{
 				"REDPANDA_SCHEMA_REGISTRY_URL":        srURL,
+				"secrets.TRACE_EXPORT_AGENT_TOPIC":    agentTopic,
 				"secrets.TRACE_EXPORT_KAFKA_USERNAME": kafkaUser,
 				"secrets.TRACE_EXPORT_KAFKA_PASSWORD": kafkaPass,
 			}
@@ -437,6 +439,103 @@ func TestTraceResourceAttributes(t *testing.T) {
 	})
 }
 
+// TestTraceAgentChatMarker checks which spans the OTLP/HTTP config sends as a
+// plain span at no cost, so that Langfuse does not count a model call twice.
+func TestTraceAgentChatMarker(t *testing.T) {
+	md, schema := compileExportRequest(t)
+	srURL := runMockSchemaRegistries(t, map[int]string{1: schema})
+	encode := exportRequestEncoder(t, md, 1)
+	fixtures := loadTraceFixtures(t, "testdata/traces/agent-requests.jsonl", agentTopic)
+	var values [][]byte
+	for _, fx := range fixtures {
+		values = append(values, encode(fx.Value))
+	}
+	expected := expectedSpans(t, md, fixtures)
+	var marked, external int
+	for _, e := range expected {
+		if e.managedAgentChat() {
+			marked++
+		} else if op, ok := e.span.Attributes().Get("gen_ai.operation.name"); ok && op.Str() == "chat" {
+			external++
+		}
+	}
+	require.NotZero(t, marked, "the fixtures must hold a managed agent chat span")
+	require.NotZero(t, external, "the fixtures must hold a chat span of an agent outside ADP")
+
+	inputs := map[string]string{
+		"REDPANDA_SCHEMA_REGISTRY_URL":        srURL,
+		"secrets.TRACE_EXPORT_AGENT_TOPIC":    agentTopic,
+		"secrets.TRACE_EXPORT_KAFKA_USERNAME": kafkaUser,
+		"secrets.TRACE_EXPORT_KAFKA_PASSWORD": kafkaPass,
+	}
+	// markedCount is how many messages carry the marker, failing on any that
+	// carries only half of it.
+	markedCount := func(t *testing.T, got []processed) int {
+		t.Helper()
+		n := 0
+		for _, msg := range got {
+			require.NoError(t, msg.err)
+			hasType := strings.Contains(string(msg.content), `"key":"langfuse.observation.type"`)
+			hasCost := strings.Contains(string(msg.content), `"key":"gen_ai.usage.cost"`)
+			require.Equal(t, hasType, hasCost, "span with half the marker: %s", msg.content)
+			if hasType {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("on by default, only managed agent chat spans", func(t *testing.T) {
+		got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, inputs, agentTopic, values...)
+		assert.Equal(t, marked, markedCount(t, got))
+	})
+
+	t.Run("in metadata mode too", func(t *testing.T) {
+		meta := maps.Clone(inputs)
+		meta["secrets.TRACE_EXPORT_CONTENT_MODE"] = "metadata"
+		got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, meta, agentTopic, values...)
+		assert.Equal(t, marked, markedCount(t, got))
+	})
+
+	t.Run("turned off", func(t *testing.T) {
+		off := maps.Clone(inputs)
+		off["secrets.TRACE_EXPORT_MARK_AGENT_CHAT_SPANS"] = "false"
+		got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, off, agentTopic, values...)
+		assert.Len(t, got, len(expected))
+		assert.Zero(t, markedCount(t, got))
+	})
+
+	t.Run("not on another topic", func(t *testing.T) {
+		got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, inputs, gatewayTopic, values...)
+		assert.Len(t, got, len(expected))
+		assert.Zero(t, markedCount(t, got))
+	})
+
+	t.Run("replaces a marker the span already has", func(t *testing.T) {
+		const span = `{"resource_spans":[{"resource":{"attributes":[{"key":"service.name","value":{"string_value":"ai-agent"}},{"key":"redpanda.agent_uid","value":{"string_value":"u"}}]},"scope_spans":[{"spans":[{"trace_id":"AAECAwQFBgcICQoLDA0ODw==","span_id":"AAECAwQFBgc=","name":"chat m","end_time_unix_nano":"1796026045000000000","attributes":[{"key":"gen_ai.operation.name","value":{"string_value":"chat"}},{"key":"langfuse.observation.type","value":{"string_value":"generation"}},{"key":"gen_ai.usage.cost","value":{"double_value":1.5}}]}]}]}]}`
+		got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, inputs, agentTopic, encode(json.RawMessage(span)))
+		require.Len(t, got, 1)
+		require.NoError(t, got[0].err)
+		var line struct {
+			Attributes []any `json:"attributes"`
+		}
+		require.NoError(t, json.Unmarshal(got[0].content, &line))
+		assert.Equal(t, append([]any{
+			map[string]any{"key": "gen_ai.operation.name", "value": map[string]any{"string_value": "chat"}},
+		}, agentChatMarker...), line.Attributes)
+	})
+
+	t.Run("unknown value fails every record", func(t *testing.T) {
+		for _, v := range []string{"True", "yes", "on", "1", `true" || "x`} {
+			bad := maps.Clone(inputs)
+			bad["secrets.TRACE_EXPORT_MARK_AGENT_CHAT_SPANS"] = v
+			got := runTraceProcessors(t, exports.TraceExportOTLPHTTPConfig, bad, agentTopic, values[0])
+			require.Len(t, got, 1, "value %q", v)
+			assert.ErrorContains(t, got[0].err, "TRACE_EXPORT_MARK_AGENT_CHAT_SPANS must be true or false", "value %q", v)
+		}
+	})
+}
+
 // runMockSchemaRegistries serves protobuf schemas by id, which is all
 // schema_registry_decode asks of the registry.
 func runMockSchemaRegistries(t testing.TB, schemas map[int]string) string {
@@ -460,7 +559,17 @@ func runMockSchemaRegistries(t testing.TB, schemas map[int]string) string {
 func (e expectedSpan) httpMessage(metadataOnly bool) map[string]any {
 	line := e.stripped(metadataOnly)
 	delete(line, "source_topic")
+	if e.managedAgentChat() {
+		line["attributes"] = append(asSlice(line["attributes"]), agentChatMarker...)
+	}
 	return line
+}
+
+// agentChatMarker is what the OTLP/HTTP config adds to a managed agent's chat
+// span, as protojson attributes.
+var agentChatMarker = []any{
+	map[string]any{"key": "langfuse.observation.type", "value": map[string]any{"string_value": "span"}},
+	map[string]any{"key": "gen_ai.usage.cost", "value": map[string]any{"double_value": float64(0)}},
 }
 
 // spanIDOf returns a processed span's id as hex, whichever form the config
