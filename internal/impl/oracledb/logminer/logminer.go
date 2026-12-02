@@ -526,16 +526,13 @@ func wrapThreadViewError(err error) error {
 		"Grant the Oracle user access to it: GRANT SELECT ON V_$THREAD TO <user> (or GRANT SELECT ANY DICTIONARY TO <user>)", err)
 }
 
-// cappedTip returns the highest SCN a window may query up to. Redo at or below
-// the database's CURRENT_SCN may not yet be written by the log writer, and
-// LogMiner does not return it. Advancing past it would lose those rows for
-// good, including the START of a transaction. The tip is therefore capped to
-// one below the lowest LAST_REDO_CHANGE# of the open, non-private threads
-// (records at that SCN may still be partly unwritten). Rows below the cap are
-// not lost: they are mined once the writer catches up.
+// cappedTip returns the highest SCN a window may query up to: CURRENT_SCN,
+// capped to one below the written redo SCN. LogMiner does not return redo the
+// log writer has not written, so mining past it would lose those rows. The
+// minus one is because records at the written SCN itself may still be
+// unwritten.
 //
-// With no such thread or no LAST_REDO_CHANGE# the written redo is unknown, and
-// running uncapped is the data loss this prevents, so it is an error.
+// An unknown written redo SCN is an error, as mining uncapped risks that loss.
 func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
 	if !pos.hasWrittenRedo {
 		return 0, errors.New("V$THREAD reports no open redo thread with a LAST_REDO_CHANGE#, so the redo written by the log writer cannot be determined; refusing to mine up to CURRENT_SCN as it could skip unwritten redo")
