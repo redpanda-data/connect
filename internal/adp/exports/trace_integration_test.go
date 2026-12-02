@@ -98,6 +98,8 @@ var traceObjectKeyRE = regexp.MustCompile(`^(?P<prefix>[^/]+)/(?P<time>year=\d{4
 //     attributes, and survives a target that fails first.
 //   - resume: a pipeline stopped and started again under the same id carries
 //     on from where it committed, exporting only what is new.
+//   - start from now: with TRACE_EXPORT_START_OFFSET=latest a new
+//     pipeline exports only what arrives after it starts.
 //   - large record: a record of about 4 MiB, the most the producers allow,
 //     goes through both pipelines.
 //   - poison: with one undecodable record in a topic, neither pipeline ever
@@ -368,6 +370,36 @@ func TestIntegrationTraceExport(t *testing.T) {
 		}
 	})
 
+	t.Run("start from now", func(t *testing.T) {
+		// With TRACE_EXPORT_START_OFFSET=latest a new pipeline exports
+		// only what is produced after it starts, not what the topics hold.
+		target := newOTLPTarget(t, 0)
+		stream, logBuf := buildTraceStream(t, exports.TraceExportOTLPHTTPConfig, env.traceHTTPInputs("http-from-now", target.server.URL, map[string]string{
+			"secrets.TRACE_EXPORT_START_OFFSET": "latest",
+		}))
+		var added map[string]expectedSpan
+		var once sync.Once
+		_, stopErr := runStreamUntil(t, stream, logBuf, func() bool {
+			// Produce once the pipeline has joined its group, so the record
+			// is after the position it starts from.
+			if !strings.Contains(logBuf.String(), "Input type redpanda is now active") {
+				return false
+			}
+			once.Do(func() {
+				time.Sleep(5 * time.Second)
+				added = produceCopy(t, fixtures[1])
+			})
+			return target.spanCount() >= len(added)
+		}, 3*time.Second)
+		require.NoError(t, stopErr)
+
+		got, _ := target.spans()
+		assert.Len(t, got, len(added), "only the spans produced after the start")
+		for id := range added {
+			assert.Contains(t, got, id)
+		}
+	})
+
 	t.Run("large record", func(t *testing.T) {
 		// One span carrying 4 MiB of prompt, which makes a record close to
 		// the producers' hard limit and well over every batch and fetch size
@@ -538,6 +570,12 @@ func (e *testEnv) runTraceHTTPUntil(t *testing.T, pipelineID string, target *otl
 
 func (e *testEnv) runTraceHTTPWithEndpointUntil(t *testing.T, pipelineID, endpoint string, extra map[string]string, done func() bool, linger time.Duration) (string, error) {
 	t.Helper()
+	stream, logBuf := buildTraceStream(t, exports.TraceExportOTLPHTTPConfig, e.traceHTTPInputs(pipelineID, endpoint, extra))
+	return runStreamUntil(t, stream, logBuf, done, linger)
+}
+
+// traceHTTPInputs is what the OTLP/HTTP pipeline is given, with extra on top.
+func (e *testEnv) traceHTTPInputs(pipelineID, endpoint string, extra map[string]string) map[string]string {
 	inputs := e.traceInputs(pipelineID)
 	maps.Copy(inputs, map[string]string{
 		"secrets.TRACE_EXPORT_HTTP_ENDPOINT":      endpoint,
@@ -545,8 +583,7 @@ func (e *testEnv) runTraceHTTPWithEndpointUntil(t *testing.T, pipelineID, endpoi
 		"secrets.TRACE_EXPORT_HTTP_BATCH_PERIOD":  "1s",
 	})
 	maps.Copy(inputs, extra)
-	stream, logBuf := buildTraceStream(t, exports.TraceExportOTLPHTTPConfig, inputs)
-	return runStreamUntil(t, stream, logBuf, done, linger)
+	return inputs
 }
 
 // buildTraceStream builds a trace export config in-process, resolving ${...}
