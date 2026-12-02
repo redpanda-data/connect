@@ -1,8 +1,21 @@
 version: '3'
 
+# This suite follows the benchmark suite contract, see
+# cmd/tools/bench/README.md. bench:start and bench:rerun come from the include.
+includes:
+  std:
+    taskfile: ../../../../../taskfiles/bench-suite.yml
+    flatten: true
+
 vars:
   ENDPOINT: http://localhost:8000
   REGION: us-east-1
+  SCENARIO: '{{.SCENARIO | default "streams"}}'
+  # Items across the three tables. The seeder builds its own items, so there is
+  # no ROW_BYTES: an item is about 2 KB.
+  ROWS: '{{.ROWS | default "450000"}}'
+  ROWS_PER_TABLE: '{{div .ROWS 3}}'
+  CONFIG: '{{.CONFIG | default "./benchmark_config.yaml"}}'
 
 env:
   AWS_ACCESS_KEY_ID: xxxxx
@@ -10,14 +23,38 @@ env:
   AWS_DEFAULT_REGION: "{{.REGION}}"
 
 tasks:
-  run:
-    desc: Start DynamoDB, seed all tables, and run the benchmark
+  bench:up:
+    desc: Start DynamoDB Local and create the tables
     cmds:
+      - task: bench:down
       - task: dynamodb:up
       - cmd: sleep 2
       - task: create
+
+  bench:load:
+    desc: Seed the three tables with ROWS items in total, on a freshly started DynamoDB Local
+    cmds:
+      # DynamoDB Local keeps the tables and their streams in memory: starting it
+      # again is what empties them, so that a second load does not add to the first.
+      - task: bench:up
       - task: seed
-      - go run ../../../../../cmd/redpanda-connect/main.go run ./benchmark_config.yaml
+
+  bench:reset:
+    desc: Drop the checkpoint table so the next run reads the streams from the start
+    cmds:
+      - task: drop-checkpoint
+
+  bench:run:
+    desc: Run the pipeline until the streams are drained, and write result.json
+    cmds:
+      - task: bench:connect
+        vars:
+          CONFIG: '{{.CONFIG}}'
+
+  bench:down:
+    desc: Stop and remove DynamoDB Local
+    cmds:
+      - task: dynamodb:down
 
   seed:
     desc: Seed all tables in parallel
@@ -41,13 +78,13 @@ tasks:
     cmd: go run . setup --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   data:users:
-    cmd: go run . seed --table bench-users --endpoint {{.ENDPOINT}} --region {{.REGION}}
+    cmd: go run . seed --table bench-users --total {{.ROWS_PER_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   data:products:
-    cmd: go run . seed --table bench-products --endpoint {{.ENDPOINT}} --region {{.REGION}}
+    cmd: go run . seed --table bench-products --total {{.ROWS_PER_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   data:orders:
-    cmd: go run . seed --table bench-orders --endpoint {{.ENDPOINT}} --region {{.REGION}}
+    cmd: go run . seed --table bench-orders --total {{.ROWS_PER_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   drop-checkpoint:
     cmd: go run . drop-checkpoint --endpoint {{.ENDPOINT}} --region {{.REGION}}
