@@ -456,7 +456,7 @@ func TestCommitterRetryReadsOnlyManifestsAddedSinceStart(t *testing.T) {
 			assert.LessOrEqual(t, opens.Load(), int64(1),
 				"a retry after a clean 409 must read only the manifests added since the first attempt began")
 			assert.Equal(t, 1, countDataFileRefs(t, ctx, mem.snapshot(), path))
-			assert.Equal(t, tbl.Metadata().Version(), mem.meta.Version())
+			assert.Equal(t, tbl.Metadata().Version(), mem.meta.Version(), "the table must keep its format version")
 		})
 	}
 }

@@ -1098,15 +1098,11 @@ func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadat
 	// A merge or a manifest rewrite after start writes the moved entries to a
 	// new manifest, so the filter stays correct.
 	//
-	// Two checks find the manifests that existed before start:
-	//   - The sequence number (format version 2 and later). Expiry does not
-	//     change it, so it also finds manifests whose adding snapshot is
-	//     expired. Expiry keeps those manifests in the manifest list, so
-	//     without this check a table with expiry gets close to a full scan.
-	//   - The added-snapshot ID, listed in start's metadata. Format version 1
-	//     has no sequence numbers (always 0), so only this check works there.
+	// Format version 2 added sequence numbers. On format version 1 every
+	// manifest has sequence number 0, so a sequence number cannot tell old
+	// manifests from new ones there.
+	tracksSeq := start.Version() >= 2
 	startSeq := start.LastSequenceNumber()
-	hasSeq := start.Version() >= 2
 	// Build the set once, because SnapshotByID can rebuild its index on each
 	// call.
 	before := make(map[int64]struct{}, len(start.Snapshots()))
@@ -1133,10 +1129,15 @@ func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadat
 		if m.ManifestContent() != iceberg.ManifestContentData {
 			continue
 		}
-		if hasSeq && m.SequenceNum() <= startSeq {
-			continue
-		}
-		if _, ok := before[m.SnapshotID()]; ok {
+		if tracksSeq {
+			// Expiry removes old snapshots from the metadata but keeps their
+			// manifests in the list. It does not change sequence numbers.
+			if m.SequenceNum() <= startSeq {
+				continue
+			}
+		} else if _, ok := before[m.SnapshotID()]; ok {
+			// After expiry, this check reads the manifests of expired
+			// snapshots.
 			continue
 		}
 		added = append(added, m)
