@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"golang.org/x/time/rate"
 
 	pb "buf.build/gen/go/redpandadata/otel/protocolbuffers/go/redpanda/otel/v1"
 
@@ -100,6 +102,12 @@ The `+"`content_type`"+` field supports two content types:
 - `+"`protobuf`"+` (default): `+"`application/x-protobuf`"+`
 - `+"`json`"+`: `+"`application/json`"+`
 
+== Responses
+
+Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points, and that fails the batch.
+
+The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body, or a body that cannot be decoded, is treated as success. The latter logs a warning, at most once a minute.
+
 == Authentication
 
 This output supports the following authentication methods:
@@ -113,7 +121,7 @@ This output supports the following authentication methods:
 			service.NewStringField(hoFieldEndpoint).
 				Description("The HTTP endpoint of the remote OTLP collector (without the signal path)."),
 			service.NewStringEnumField(hoFieldContentType, "protobuf", "json").
-				Description("Content type for HTTP requests. Options: 'protobuf' or 'json'.").
+				Description("Content type for HTTP requests. Options: 'protobuf' or 'json'. The response is decoded according to its own `Content-Type` header, so a collector can answer in either.").
 				Default(defaultContentType).
 				Advanced(),
 			service.NewInterpolatedStringMapField(hoFieldHeaders).
@@ -164,6 +172,10 @@ type httpOTLPOutput struct {
 	logsURL     string
 	metricsURL  string
 	contentType string
+
+	// undecodableLog limits the warning for a 2xx response that cannot be
+	// decoded, which a collector would otherwise cause for every batch.
+	undecodableLog rate.Sometimes
 }
 
 // HTTPOutputFromParsed creates an OTLP HTTP output from a parsed config.
@@ -263,6 +275,8 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		logsURL:     logsURL,
 		metricsURL:  metricsURL,
 		contentType: contentType,
+
+		undecodableLog: rate.Sometimes{Interval: time.Minute},
 	}, nil
 }
 
@@ -506,7 +520,14 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 	default:
 		panic("unreachable")
 	}
-	switch o.contentType {
+	// The status code has already said that the collector accepted the batch.
+	// The body is only read for a partial success, so a body that is empty or
+	// cannot be decoded must not fail the batch: that would redeliver data the
+	// collector already has.
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	switch responseContentType(resp.Header, body, o.contentType) {
 	case pbContentType:
 		err = obj.UnmarshalProto(body)
 	case jsonContentType:
@@ -515,7 +536,11 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		panic("unreachable")
 	}
 	if err != nil {
-		return fmt.Errorf("unmarshal response: %w", err)
+		o.undecodableLog.Do(func() {
+			o.log.Warnf("Treating %s export as accepted: the collector answered %d with a body that could not be decoded (Content-Type %q), so any rejected items it reported are unknown. This is logged at most once a minute: %v",
+				signalType, resp.StatusCode, resp.Header.Get("Content-Type"), err)
+		})
+		return nil
 	}
 
 	switch r := obj.(type) {
@@ -539,6 +564,28 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 	}
 
 	return nil
+}
+
+// responseContentType returns the content type to decode a response body
+// with: the one the response declares when it is JSON or protobuf, otherwise
+// JSON when the body starts a JSON object, otherwise fallback.
+func responseContentType(h http.Header, body []byte, fallback string) string {
+	// A media type with a malformed parameter is still returned.
+	mediaType, _, err := mime.ParseMediaType(h.Get("Content-Type"))
+	if err == nil || errors.Is(err, mime.ErrInvalidMediaParameter) {
+		switch mediaType {
+		case pbContentType, "application/protobuf":
+			return pbContentType
+		case jsonContentType:
+			return jsonContentType
+		}
+	}
+	// No export response encoded as protobuf starts with this byte. The body
+	// is not trimmed first: a protobuf partial success starts with a newline.
+	if bytes.HasPrefix(body, []byte("{")) {
+		return jsonContentType
+	}
+	return fallback
 }
 
 // Close closes the HTTP client (no-op for HTTP transport).
