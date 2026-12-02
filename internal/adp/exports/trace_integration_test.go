@@ -883,9 +883,32 @@ type otlpSpan struct {
 
 // otlp is the span the OTLP/HTTP pipeline must deliver.
 func (e expectedSpan) otlp(metadataOnly bool) otlpSpan {
-	return comparableSpan(e.span, e.resource, e.scope, func(key string) bool {
+	out := comparableSpan(e.span, e.resource, e.scope, func(key string) bool {
 		return !isInternal(key) && (!metadataOnly || !slices.Contains(traceContentKeys, key))
 	}, !metadataOnly)
+	if e.managedAgentChat() {
+		out.Attributes["langfuse.observation.type"] = "span"
+		out.Attributes["gen_ai.usage.cost"] = float64(0)
+	}
+	return out
+}
+
+// managedAgentChat reports whether the OTLP/HTTP config must send the span as
+// a plain span at no cost: a managed agent's chat span, whose model call the
+// gateway's chat span reports too.
+func (e expectedSpan) managedAgentChat() bool {
+	if e.line["source_topic"] != agentTopic {
+		return false
+	}
+	service, ok := e.resource.Attributes().Get("service.name")
+	if !ok || service.Str() != "ai-agent" {
+		return false
+	}
+	if _, ok := e.resource.Attributes().Get("redpanda.agent_uid"); !ok {
+		return false
+	}
+	op, ok := e.span.Attributes().Get("gen_ai.operation.name")
+	return ok && op.Str() == "chat"
 }
 
 func comparableSpan(s ptrace.Span, r pcommon.Resource, sc pcommon.InstrumentationScope, keep func(key string) bool, events bool) otlpSpan {
