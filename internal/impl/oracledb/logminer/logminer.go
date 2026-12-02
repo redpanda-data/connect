@@ -44,8 +44,6 @@ const (
 	// threads serve only instance recovery and are excluded. The last column is
 	// NULL when no such thread is open.
 	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN' AND (ENABLED IS NULL OR ENABLED <> 'PRIVATE')) FROM V$DATABASE`
-	// redoThreadAccessQuery only proves V$THREAD is readable.
-	redoThreadAccessQuery = `SELECT 1 FROM V$THREAD WHERE ROWNUM = 1`
 	// capLogInterval limits how often the debug line for an active written-redo
 	// cap is logged.
 	capLogInterval = 30 * time.Second
@@ -511,20 +509,6 @@ func (lm *LogMiner) queryPosition(ctx context.Context, conn *sql.Conn) (pos dbPo
 		pos.writtenRedoSCN, pos.hasWrittenRedo = uint64(written.Int64), true
 	}
 	return pos, nil
-}
-
-// CheckRedoThreadAccess verifies that the connected user can read V$THREAD,
-// which every mining cycle needs, so a missing grant fails at start-up with
-// the grant hint instead of in the first cycle. It runs in the container the
-// miner queries in, so db must be the handle passed to NewMiner. A view that
-// returns no rows is not an error here: cappedTip reports that per cycle.
-func CheckRedoThreadAccess(ctx context.Context, db *sql.DB) error {
-	var one int
-	err := db.QueryRowContext(ctx, redoThreadAccessQuery).Scan(&one)
-	if err == nil || errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	return wrapThreadViewError(fmt.Errorf("querying V$THREAD: %w", err))
 }
 
 // wrapThreadViewError names the grant to add when the user cannot read
