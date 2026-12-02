@@ -1039,16 +1039,16 @@ func TestCheckServerVersion(t *testing.T) {
 			wantErr: "requires MongoDB version 4 or higher",
 		},
 		{
-			// Without post-batch resume tokens, an idle collection holds back
-			// the events of all the others.
-			name:            "collection scope on 4.0.6",
-			version:         "4.0.6",
-			collectionScope: true,
-			wantErr:         "`stream_scope: collection` requires MongoDB version 4.0.7 or higher",
-		},
-		{
+			// Without startAfter, the stream of a dropped or renamed
+			// collection cannot reopen after its invalidate event.
 			name:            "collection scope on 4.0.7",
 			version:         "4.0.7",
+			collectionScope: true,
+			wantErr:         "`stream_scope: collection` requires MongoDB version 4.2 or higher",
+		},
+		{
+			name:            "collection scope on 4.2.0",
+			version:         "4.2.0",
 			collectionScope: true,
 		},
 	}
