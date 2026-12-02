@@ -37,30 +37,28 @@ var (
 	errCodeRedoLogHeaderMismatch = 1368
 )
 
-// currentSCNQuery returns the database's current SCN, its current UTC offset in
-// seconds (read from SYSTIMESTAMP) and the lowest LAST_REDO_CHANGE# over the
-// open redo threads. The last is the newest SCN each thread's log writer has
-// recorded in the online redo log, so a thread that lags holds the minimum
-// back. It is NULL when no thread is open.
-const currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
-
 const (
+	// currentSCNQuery returns the current SCN, the database's UTC offset in
+	// seconds, and the lowest LAST_REDO_CHANGE# across open redo threads: the
+	// newest SCN every log writer has recorded in the online redo log. Private
+	// threads serve only instance recovery and are excluded. The last column is
+	// NULL when no such thread is open.
+	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN' AND (ENABLED IS NULL OR ENABLED <> 'PRIVATE')) FROM V$DATABASE`
+	// capLogInterval limits how often the debug line for an active written-redo
+	// cap is logged.
+	capLogInterval = 30 * time.Second
 	// errCodeTableOrViewMissing is ORA-00942, which Oracle also raises for a
 	// view the user is not allowed to see.
 	errCodeTableOrViewMissing = 942
 	// errCodeInsufficientPrivileges is ORA-01031.
 	errCodeInsufficientPrivileges = 1031
-
-	// capLogInterval limits how often the debug line for an active written-redo
-	// cap is logged.
-	capLogInterval = 30 * time.Second
 )
 
 // dbPosition is what currentSCNQuery returns.
 type dbPosition struct {
 	currentSCN uint64
-	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open redo threads.
-	// It is only meaningful when hasWrittenRedo is set.
+	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open, non-private
+	// redo threads. It is only meaningful when hasWrittenRedo is set.
 	writtenRedoSCN uint64
 	hasWrittenRedo bool
 }
@@ -532,11 +530,11 @@ func wrapThreadViewError(err error) error {
 // the database's CURRENT_SCN may not yet be written by the log writer, and
 // LogMiner does not return it. Advancing past it would lose those rows for
 // good, including the START of a transaction. The tip is therefore capped to
-// one below the lowest LAST_REDO_CHANGE# of the open threads (records at that
-// SCN may still be partly unwritten). Rows below the cap are not lost: they are
-// mined once the writer catches up.
+// one below the lowest LAST_REDO_CHANGE# of the open, non-private threads
+// (records at that SCN may still be partly unwritten). Rows below the cap are
+// not lost: they are mined once the writer catches up.
 //
-// With no open thread or no LAST_REDO_CHANGE# the written redo is unknown, and
+// With no such thread or no LAST_REDO_CHANGE# the written redo is unknown, and
 // running uncapped is the data loss this prevents, so it is an error.
 func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
 	if !pos.hasWrittenRedo {
