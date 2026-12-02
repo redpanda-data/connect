@@ -57,11 +57,13 @@ func newE2EFixture(t *testing.T, name, fakeScript string) e2eFixture {
 	}
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "target"), 0o755))
-	dir, err := os.MkdirTemp(filepath.Join(root, "target"), "bench-e2e-")
-	require.NoError(t, err)
+	// Not t.TempDir(): the suite has to be inside the module, so that the
+	// shared Taskfile is two directories up and `go run` works from it.
+	dir := filepath.Join(root, "target", "bench-e2e-"+name)
 	results := filepath.Join(root, filepath.FromSlash(resultsDir), name)
+	require.NoError(t, os.RemoveAll(dir))
 	require.NoError(t, os.RemoveAll(results))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
 	t.Cleanup(func() {
 		_ = os.RemoveAll(dir)
 		_ = os.RemoveAll(results)

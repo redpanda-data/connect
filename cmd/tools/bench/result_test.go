@@ -31,8 +31,10 @@ func TestGitInfo(t *testing.T) {
 	root := t.TempDir()
 	git := func(args ...string) {
 		t.Helper()
-		args = append([]string{"-C", root, "-c", "user.name=bench", "-c", "user.email=bench@example.com",
-			"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+		args = append([]string{
+			"-C", root, "-c", "user.name=bench", "-c", "user.email=bench@example.com",
+			"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+		}, args...)
 		out, err := exec.Command("git", args...).CombinedOutput()
 		require.NoError(t, err, string(out))
 	}
