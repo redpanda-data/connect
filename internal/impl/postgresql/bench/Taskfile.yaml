@@ -20,6 +20,8 @@ vars:
   ROW_BYTES: '{{.ROW_BYTES | default (ternary "520" "650000" (eq .SCENARIO "snapshot-narrow"))}}'
   # batching.count of the input, recorded with the result.
   BATCH: '{{.BATCH | default "1000"}}'
+  # The pipeline bench:run measures.
+  CONFIG: '{{.CONFIG | default "./benchmark_config.yaml"}}'
   PG_DSN: '{{.PG_DSN | default "postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable"}}'
   PG_USER: '{{.PG_USER | default "postgres"}}'
   PG_PASSWORD: '{{.PG_PASSWORD | default "postgres"}}'
@@ -69,7 +71,7 @@ tasks:
     cmds:
       - task: bench:connect
         vars:
-          CONFIG: ./benchmark_config.yaml
+          CONFIG: '{{.CONFIG}}'
 
   load:snapshot-wide:
     internal: true
