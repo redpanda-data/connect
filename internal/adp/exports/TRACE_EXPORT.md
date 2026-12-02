@@ -37,7 +37,7 @@ Secrets both configs read:
 | `TRACE_EXPORT_KAFKA_USERNAME` | required | SCRAM user that can read both topics and their schemas |
 | `TRACE_EXPORT_KAFKA_PASSWORD` | required | |
 | `TRACE_EXPORT_CONTENT_MODE` | `full` | `metadata` removes prompts, responses, tool call arguments and results, and span events. Any other value fails every record |
-| `TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIX` | `redpanda.` | span and resource attributes with this prefix are removed |
+| `TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES` | `redpanda.,aigw.` | attributes whose key starts with one of these, separated by commas, are removed. A lone `,` removes none: an empty value means the default |
 
 `trace-export-otlp-http.yaml`:
 
@@ -45,8 +45,10 @@ Secrets both configs read:
 |---|---|---|
 | `TRACE_EXPORT_HTTP_ENDPOINT` | required | base URL; the output appends `/v1/traces` |
 | `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value |
+| `TRACE_EXPORT_HTTP_CONTENT_TYPE` | `json` | `json` or `protobuf` |
 | `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
 | `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
+| `TRACE_EXPORT_RESOURCE_ATTRIBUTES` | empty | resource attributes to set on every span, as `key=value` pairs separated by commas |
 
 `trace-export-s3.yaml`:
 
@@ -96,14 +98,33 @@ Both:
   5 s. A span larger than that goes in a request of its own.
 - It sends two headers: `Authorization` and `x-langfuse-ingestion-version: 4`.
   A target that needs other headers needs the `headers` block edited.
+- `TRACE_EXPORT_RESOURCE_ATTRIBUTES` is for a target that routes on a
+  resource attribute, such as `openinference.project.name=my-project`. A
+  pair replaces the attribute of the same key, the last pair for a key wins,
+  and a pair with no key is ignored. Keys and values are percent-decoded, as
+  in `OTEL_RESOURCE_ATTRIBUTES`: write a comma as `%2C` and an apostrophe as
+  `%27`. A comma that is not encoded ends the value. An apostrophe that is
+  not encoded can stop the config loading or cut the value short. The
+  pipeline reads the pairs as
+  data through a cache, not as part of a mapping, so text a customer typed
+  cannot change what the pipeline does.
+- Some targets take only protobuf: set `TRACE_EXPORT_HTTP_CONTENT_TYPE` to
+  `protobuf`. Arize Phoenix answers 415 to JSON. Langfuse must stay on
+  `json`: it accepts a protobuf request but answers with a body the output
+  cannot read as protobuf, so the request counts as failed and is sent
+  again without end.
+- The other secrets that reach a mapping (content mode, internal prefixes)
+  are substituted into it as text, inside raw string literals. Treat them as
+  configuration: do not put text from outside in them.
 
 `trace-export-s3.yaml`:
 
 - Each line is the span's fields under their protobuf names, with ids as hex
-  and times as nanosecond strings, plus `resource`, `scope` and
-  `source_topic`.
+  (a link's too) and times as nanosecond strings, plus `resource`, `scope`
+  and `source_topic`.
 - Objects go under `<prefix>/year=YYYY/month=MM/day=DD/hour=HH/` in UTC, by
-  each span's end time. An object holds the spans of one topic and one hour.
+  each span's end time, or its start time if it has not ended. An object
+  holds the spans of one topic and one hour.
 - Both topics share the prefix. A commented `path` line in the config shows
   one prefix per topic.
 
@@ -165,6 +186,11 @@ count.
   with only its required inputs, for each S3 credential mechanism.
 - `TestTraceConfigsUseOnlyCloudComponents`: every component used is in the
   Redpanda Cloud distribution.
+- `TestTraceResourceAttributes`: the OTLP/HTTP config sets the configured
+  resource attributes on every span, in place of any it had. Covers
+  duplicate and keyless pairs, percent-encoded keys and values, metadata
+  mode, and values holding quotes, backslashes, interpolation syntax and
+  mapping code, which must arrive as text.
 - `TestTraceProcessors`: each config's processors in-process, with an
   in-memory schema registry, in full and metadata mode. Every fixture span
   comes out as the fixtures say it should. Also: a span with nothing optional
@@ -184,6 +210,10 @@ count.
   - requests go to `<endpoint>/v1/traces` as uncompressed JSON with the two
     headers;
   - metadata mode removes the content attributes and events;
+  - configured resource attributes arrive on every span at the target;
+  - with the content type set to protobuf, every span arrives exactly once;
+  - Arize Phoenix, run in a container, files every span under the project
+    named by `openinference.project.name` and none under its default;
   - with the target answering 503 to its first requests, every span still
     arrives;
   - a pipeline stopped and started again under the same id exports only what
@@ -198,4 +228,5 @@ Run the integration test with `task test:integration -- exports`.
 
 ## Not covered
 
-Role-based S3 auth, AWS S3 itself, `https` targets and any real OTLP service.
+Role-based S3 auth, AWS S3 itself, `https` targets, and OTLP services other
+than Arize Phoenix.

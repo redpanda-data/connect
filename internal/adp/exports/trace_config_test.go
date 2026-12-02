@@ -105,8 +105,9 @@ func TestTraceConfigsUseOnlyCloudComponents(t *testing.T) {
 			config: exports.TraceExportOTLPHTTPConfig,
 			used: map[plugins.TypeName][]string{
 				plugins.TypeInput:     {"redpanda"},
-				plugins.TypeProcessor: shared,
+				plugins.TypeProcessor: append(slices.Clone(shared), "branch", "cache"),
 				plugins.TypeOutput:    {"reject_errored", "broker", "otlp_http"},
+				plugins.TypeCache:     {"memory"},
 			},
 		},
 		"s3": {
@@ -154,5 +155,5 @@ func TestTraceConfigsUseOnlyCloudComponents(t *testing.T) {
 var traceStructuralKeys = map[string]struct{}{
 	"input": {}, "pipeline": {}, "processors": {}, "output": {}, "tls": {}, "sasl": {},
 	"basic_auth": {}, "protobuf": {}, "credentials": {}, "batching": {}, "topics": {},
-	"unordered_processing": {}, "headers": {}, "outputs": {},
+	"unordered_processing": {}, "headers": {}, "outputs": {}, "cache_resources": {}, "init_values": {},
 }

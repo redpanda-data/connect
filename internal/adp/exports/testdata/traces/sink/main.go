@@ -41,8 +41,9 @@ func main() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		// Every span in OTLP JSON carries exactly one "spanId" key; a parent
-		// is "parentSpanId", which the quoted form does not match.
+		// Counts "spanId" keys, so it needs JSON requests and spans without
+		// links, which is what the harness sends. A parent is "parentSpanId",
+		// which the quoted form does not match.
 		spans.Add(int64(bytes.Count(body, []byte(`"spanId"`))))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("{}"))
