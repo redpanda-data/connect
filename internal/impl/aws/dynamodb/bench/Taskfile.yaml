@@ -15,6 +15,8 @@ vars:
   # no ROW_BYTES: an item is about 2 KB.
   ROWS: '{{.ROWS | default "450000"}}'
   ROWS_PER_TABLE: '{{div .ROWS 3}}'
+  # The first table takes the remainder, so that the three add up to ROWS.
+  ROWS_FIRST_TABLE: '{{sub .ROWS (mul 2 (div .ROWS 3))}}'
   CONFIG: '{{.CONFIG | default "./benchmark_config.yaml"}}'
 
 env:
@@ -79,7 +81,7 @@ tasks:
     cmd: go run . setup --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   data:users:
-    cmd: go run . seed --table bench-users --total {{.ROWS_PER_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}
+    cmd: go run . seed --table bench-users --total {{.ROWS_FIRST_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}
 
   data:products:
     cmd: go run . seed --table bench-products --total {{.ROWS_PER_TABLE}} --endpoint {{.ENDPOINT}} --region {{.REGION}}

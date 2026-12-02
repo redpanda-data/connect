@@ -283,6 +283,42 @@ func TestWriteListGroups(t *testing.T) {
 	assert.Contains(t, out, "internal/impl/gadget/bench: no bench.yaml")
 }
 
+func TestWriteSuiteDetail(t *testing.T) {
+	root := t.TempDir()
+	manifest := strings.Replace(validManifest, "  env: [WIDGET_DSN]\n", "  env: [WIDGET_DSN]\n  ports: [5544]\n  notes: Needs 20 GB of disk.\n", 1)
+	manifest = strings.Replace(manifest, "  - name: snapshot\n", "  - name: snapshot\n    description: 1M rows of 1 KB\n", 1)
+	writeSuite(t, root, suiteDir, manifest, validTaskfile)
+	suites, err := discover(root)
+	require.NoError(t, err)
+	require.Empty(t, suites[0].Problems)
+
+	var buf bytes.Buffer
+	require.NoError(t, writeSuiteDetail(&buf, suites[0]))
+	out := buf.String()
+	// Everything someone needs before starting a run, without the README.
+	for _, want := range []string{
+		"widget_cdc", "Read throughput of the widget input", suiteDir,
+		"docker", "WIDGET_DSN", "port 5544", "Needs 20 GB of disk.",
+		"snapshot (default)", "1M rows of 1 KB", "max 10m",
+		"streaming", "max 2m",
+		"task bench:start SUITE=widget_cdc",
+	} {
+		assert.Contains(t, out, want)
+	}
+}
+
+// The build of Connect must not be part of the measured run: on a cold build
+// cache it takes minutes, which would count against the scenario's maximum
+// duration, and CORES would throttle it.
+func TestSharedIncludeBuildsConnectBeforeMeasuring(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", filepath.FromSlash(sharedInclude)))
+	require.NoError(t, err)
+	_, connect, ok := strings.Cut(string(raw), "\n  bench:connect:\n")
+	require.True(t, ok, "no bench:connect task in %s", sharedInclude)
+	assert.Contains(t, connect, "go build ")
+	assert.NotContains(t, connect, "go run ")
+}
+
 func TestManifestRejectsUnknownKey(t *testing.T) {
 	root := t.TempDir()
 	// vars and task were scenario keys of an earlier draft of the contract.

@@ -64,6 +64,8 @@ type Result struct {
 	Status        string `json:"status"`
 	// Error says why the status is not ok.
 	Error string `json:"error,omitempty"`
+	// Warnings say why an ok result may not mean what its labels say.
+	Warnings []string `json:"warnings,omitempty"`
 
 	// ConnectVersion is the git describe output of the measured tree.
 	ConnectVersion string `json:"connect_version"`

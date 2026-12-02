@@ -2,8 +2,8 @@ version: "3"
 
 # The snapshot benchmarks follow the benchmark suite contract, see
 # cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
-# - task bench:start                              # up, load, reset, run, down
-# - task bench:start SCENARIO=snapshot-narrow     # the cart table instead of users
+# - task bench:start                              # up, load, reset, run, down (cart table)
+# - task bench:start SCENARIO=snapshot-wide       # the users table instead of cart
 # The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
 # bench:run, bench:down.
 includes:
@@ -12,12 +12,12 @@ includes:
     flatten: true
 
 vars:
-  SCENARIO: '{{.SCENARIO | default "snapshot-wide"}}'
+  SCENARIO: '{{.SCENARIO | default "snapshot-narrow"}}'
   # Rows to load, and the size of the text column of a row. The defaults are
-  # those of the scenario: users is 150K rows of about 650 KB, cart is 10M rows
-  # of about 520 B.
-  ROWS: '{{.ROWS | default (ternary "10000000" "150000" (eq .SCENARIO "snapshot-narrow"))}}'
-  ROW_BYTES: '{{.ROW_BYTES | default (ternary "520" "650000" (eq .SCENARIO "snapshot-narrow"))}}'
+  # those of the scenario: cart (snapshot-narrow) is 10M rows of about 520 B,
+  # users (snapshot-wide) is 150K rows of about 650 KB.
+  ROWS: '{{.ROWS | default (ternary "150000" "10000000" (eq .SCENARIO "snapshot-wide"))}}'
+  ROW_BYTES: '{{.ROW_BYTES | default (ternary "650000" "520" (eq .SCENARIO "snapshot-wide"))}}'
   # batching.count of the input, recorded with the result.
   BATCH: '{{.BATCH | default "1000"}}'
   # The pipeline bench:run measures.

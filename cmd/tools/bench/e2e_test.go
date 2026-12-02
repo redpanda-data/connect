@@ -219,6 +219,46 @@ func TestSharedIncludeRerun(t *testing.T) {
 	assert.Equal(t, statusOK, f.result(t).Status)
 }
 
+// addTaskfileVar adds a top-level variable to the fixture's Taskfile.
+func (f e2eFixture) addTaskfileVar(t *testing.T, line string) {
+	t.Helper()
+	path := filepath.Join(f.dir, taskfileName)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	patched := strings.Replace(string(raw), "vars:\n", "vars:\n  "+line+"\n", 1)
+	require.NotEqual(t, string(raw), patched)
+	require.NoError(t, os.WriteFile(path, []byte(patched), 0o644))
+}
+
+// A source that is slow to produce its first message needs a longer idle
+// timeout than the shared default: its suite sets one in its own Taskfile.
+func TestSharedIncludeSuiteIdleTimeoutDefault(t *testing.T) {
+	f := newE2EFixture(t, "e2e_idle_timeout", fakeOK)
+	f.addTaskfileVar(t, `IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "120s"}}'`)
+
+	out, err := runTaskIn(t, f.dir, "bench:rerun")
+	require.NoError(t, err, out)
+	assert.Equal(t, "120s", f.result(t).Vars["idle_timeout"])
+
+	// The command line still wins over the suite's default.
+	out, err = runTaskIn(t, f.dir, "bench:rerun", "IDLE_TIMEOUT=10s")
+	require.NoError(t, err, out)
+	assert.Equal(t, "10s", f.result(t).Vars["idle_timeout"])
+}
+
+// A suite whose pipeline cannot stop by itself asks the helper to interrupt
+// it on idle, by default, in its own Taskfile.
+func TestSharedIncludeSuiteIdleSamplesDefault(t *testing.T) {
+	f := newE2EFixture(t, "e2e_idle_samples", echoBusy+"\nwhile :; do "+echoIdle+"; sleep 0.05; done\n")
+	f.addTaskfileVar(t, `IDLE_SAMPLES: '{{.IDLE_SAMPLES | default "2"}}'`)
+
+	out, err := runTaskIn(t, f.dir, "bench:rerun")
+	require.NoError(t, err, out)
+	res := f.result(t)
+	assert.Equal(t, stopIdle, res.StopReason)
+	assert.Equal(t, statusOK, res.Status)
+}
+
 func TestSharedIncludeInterrupt(t *testing.T) {
 	f := newE2EFixture(t, "e2e_interrupt", fakeForever)
 

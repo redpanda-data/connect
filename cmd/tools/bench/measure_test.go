@@ -139,6 +139,54 @@ func TestMeasureNoSamples(t *testing.T) {
 	assert.Equal(t, statusNoSamples, res.Status)
 }
 
+func TestMeasureNoSamplesSaysWhenTheRunWasCutShort(t *testing.T) {
+	root, opts := measureFixture(t, "sleep 30")
+	opts.MaxDuration = 300 * time.Millisecond
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusNoSamples, res.Status)
+	assert.Equal(t, stopMaxDuration, res.StopReason)
+	// Not the pipeline's fault: it never got to log anything.
+	assert.Contains(t, res.Error, "maximum duration of 300ms")
+}
+
+// A rerun given another SCENARIO or ROWS than the load would otherwise be an
+// ok result with the wrong label.
+func TestMeasureWarnsWhenMessagesDifferFromRows(t *testing.T) {
+	script := strings.Join([]string{echoBusy, echoBusy, echoBusy}, "; ")
+
+	root, opts := measureFixture(t, script)
+	opts.Environ = append(opts.Environ, "BENCH_ROWS=5000")
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusOK, res.Status)
+	require.Len(t, res.Warnings, 1)
+	assert.Contains(t, res.Warnings[0], "3000 messages")
+	assert.Contains(t, res.Warnings[0], "5000 rows")
+	assert.Equal(t, res.Warnings, readResult(t, opts).Warnings)
+
+	root, opts = measureFixture(t, script)
+	opts.Environ = append(opts.Environ, "BENCH_ROWS=3000")
+	res, err = measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Empty(t, res.Warnings)
+
+	// A suite that does not say how many rows it loaded is not checked.
+	root, opts = measureFixture(t, script)
+	res, err = measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Empty(t, res.Warnings)
+
+	// A run cut at its maximum duration did not read everything: the count
+	// says nothing about the label.
+	root, opts = measureFixture(t, "while :; do "+echoBusy+"; sleep 0.2; done")
+	opts.MaxDuration = time.Second
+	opts.Environ = append(opts.Environ, "BENCH_ROWS=5000")
+	res, err = measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Empty(t, res.Warnings)
+}
+
 func TestMeasureFailedCommand(t *testing.T) {
 	root, opts := measureFixture(t, echoBusy+"; exit 3")
 	res, err := measure(t.Context(), root, opts)

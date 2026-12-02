@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // recordedDir is where results kept in git live, relative to the repository
@@ -56,6 +57,9 @@ func saveResult(root string, s *Suite, scenario string, allowDirty bool) (string
 	if res.GitDirty && !allowDirty {
 		return "", fmt.Errorf("%s was measured on a tree with uncommitted changes, so its build_sha does not say what ran: commit and run again, or pass --allow-dirty",
 			res.ResultPath)
+	}
+	if len(res.Warnings) > 0 {
+		return "", fmt.Errorf("%s has a warning and is not recorded: %s", res.ResultPath, strings.Join(res.Warnings, "; "))
 	}
 	res.Samples = nil
 	res.ResultPath = ""

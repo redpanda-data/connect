@@ -9,9 +9,9 @@ requires:
   ports: [5432]
   notes: The wide scenario at its default size needs about 100 GB of Docker disk.
 scenarios:
-  - name: snapshot-wide
-    description: Blocking snapshot of the users table, 150k rows of about 650 KB
-    max_duration: 30m
   - name: snapshot-narrow
-    description: Blocking snapshot of the cart table, 10M rows of about 520 B
+    description: Blocking snapshot of the cart table, 10M rows of about 520 B (about 6 GB in PostgreSQL)
     max_duration: 15m
+  - name: snapshot-wide
+    description: Blocking snapshot of the users table, 150k rows of about 650 KB of text (about 100 GB read by the snapshot)
+    max_duration: 30m

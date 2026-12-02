@@ -7,8 +7,11 @@ version: '3'
 vars:
   BENCH_REPO: '{{.TASKFILE_DIR}}/..'
   BENCH_TOOL: 'go -C {{.TASKFILE_DIR}}/.. run ./cmd/tools/bench'
-  IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
-  IDLE_SAMPLES: '{{.IDLE_SAMPLES | default "0"}}'
+  # Where bench:connect builds Redpanda Connect. It is git-ignored.
+  BENCH_CONNECT_BIN: '{{.TASKFILE_DIR}}/../target/bench/bin/redpanda-connect'
+  # IDLE_TIMEOUT (default 30s) and IDLE_SAMPLES (default 0) are not declared
+  # here on purpose: a variable of this file would win over the one a suite
+  # declares in its own Taskfile, and a suite must be able to set its default.
 
 tasks:
   bench:start:
@@ -46,16 +49,19 @@ tasks:
       BENCH_ROWS: '{{.ROWS}}'
       BENCH_ROW_BYTES: '{{.ROW_BYTES}}'
       BENCH_CORES: '{{.CORES}}'
-      BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT}}'
+      BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
     cmds:
-      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES}} -- {{.CMD}}'
+      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}} -- {{.CMD}}'
 
   # Runs Redpanda Connect on CONFIG, with the optional ARGS, under the helper.
+  # Connect is built first, outside the measured run: on a cold build cache the
+  # build takes minutes, and CORES must limit the pipeline, not the compiler.
   bench:connect:
     internal: true
     requires:
       vars: [CONFIG]
     cmds:
+      - go build -o "{{.BENCH_CONNECT_BIN}}" "{{.BENCH_REPO}}/cmd/redpanda-connect"
       - task: bench:measure
         vars:
-          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}go run {{.BENCH_REPO}}/cmd/redpanda-connect run {{.ARGS}} {{.CONFIG}}'
+          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'

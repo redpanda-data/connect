@@ -104,6 +104,16 @@ func TestSaveRefusesDirty(t *testing.T) {
 	assert.Equal(t, true, readSaved(t, root, rel)["git_dirty"])
 }
 
+func TestSaveRefusesAResultWithWarnings(t *testing.T) {
+	root, s, res := saveFixture(t)
+	res.Warnings = []string{"the pipeline processed 3000 messages but the run is labelled with 5000 rows"}
+	writeRunResult(t, root, "20261202T100000Z", res)
+
+	_, err := saveResult(root, s, "snapshot", false)
+	require.ErrorContains(t, err, "labelled with 5000 rows")
+	require.ErrorContains(t, err, "not recorded")
+}
+
 func TestSaveDoesNotOverwrite(t *testing.T) {
 	root, s, res := saveFixture(t)
 	writeRunResult(t, root, "20261202T100000Z", res)

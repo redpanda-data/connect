@@ -124,9 +124,24 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		res.Error = runErr.Error()
 	case res.Summary.Samples == 0:
 		res.Status = statusNoSamples
-		res.Error = "the run logged no rolling stats with messages: check that the pipeline has a benchmark processor with interval: 1s and that data was loaded"
+		if reason == stopMaxDuration {
+			res.Error = fmt.Sprintf("the run was stopped at its maximum duration of %s before the pipeline logged a sample with messages: the source may be slow to start, or the scenario's max_duration too short", maxDuration)
+		} else {
+			res.Error = "the run logged no rolling stats with messages: check that the pipeline has a benchmark processor with interval: 1s and that data was loaded"
+		}
 	default:
 		res.Status = statusOK
+		// A pipeline that drained its source read every row. When the count
+		// is not the one the run was given, the run was not given what was
+		// loaded, and its scenario and dataset labels cannot be trusted.
+		if res.Dataset != nil && res.Dataset.Rows > 0 && reason != stopMaxDuration && res.Messages != res.Dataset.Rows {
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"the pipeline processed %d messages but the run is labelled with %d rows: if the data was loaded with another SCENARIO, ROWS or ROW_BYTES than this run was given, the scenario and the dataset of this result are wrong",
+				res.Messages, res.Dataset.Rows))
+		}
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintln(opts.Stderr, "warning: "+w)
 	}
 
 	raw, err := json.MarshalIndent(res, "", "  ")

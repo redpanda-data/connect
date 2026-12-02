@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 )
 
 // loadSuites finds the repository root and every suite under it.
@@ -38,14 +39,29 @@ func cmdList(args []string, stdout io.Writer) error {
 	asJSON := fs.Bool("json", false, "Print the suites as a JSON array")
 	_ = fs.Parse(args)
 
-	_, suites, err := loadSuites()
+	root, suites, err := loadSuites()
 	if err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		// One suite, in full.
+		s, err := findSuite(root, suites, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeJSON(stdout, s)
+		}
+		return writeSuiteDetail(stdout, s)
 	}
 	if *asJSON {
 		return writeJSON(stdout, suites)
 	}
-	return writeList(stdout, suites)
+	if err := writeList(stdout, suites); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, "\nA suite's scenarios, sizes and notes: task bench:list -- <suite>")
+	return err
 }
 
 // writeList prints the suites in three groups: the ones that honour the
@@ -88,6 +104,67 @@ func writeList(stdout io.Writer, suites []*Suite) error {
 		func(s *Suite) bool { return !s.Conformant },
 		func(s *Suite) string { return fmt.Sprintf("%s: %s", s.Dir, strings.Join(s.Problems, "; ")) })
 	return nil
+}
+
+// writeSuiteDetail prints everything the manifest of one suite says, so that
+// its sizes and its caveats are read before a run is started, not after.
+func writeSuiteDetail(stdout io.Writer, s *Suite) error {
+	fmt.Fprintf(stdout, "%s: %s\n", s.Name, s.Summary)
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	if s.Component != "" {
+		fmt.Fprintf(tw, "  component:\t%s (%s)\n", s.Component, s.Kind)
+	}
+	fmt.Fprintf(tw, "  directory:\t%s\n", s.Dir)
+	if s.Results != "" {
+		fmt.Fprintf(tw, "  results:\t%s\n", s.Results)
+	}
+	if req := requirements(s.Requires); len(req) > 0 {
+		fmt.Fprintf(tw, "  requires:\t%s\n", strings.Join(req, ", "))
+	}
+	if s.Requires.Notes != "" {
+		fmt.Fprintf(tw, "  notes:\t%s\n", strings.TrimSpace(s.Requires.Notes))
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(s.Problems) > 0 {
+		fmt.Fprintf(stdout, "  problems:\n")
+		for _, p := range s.Problems {
+			fmt.Fprintf(stdout, "    %s\n", p)
+		}
+	}
+	if len(s.Scenarios) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(stdout, "  scenarios:")
+	tw = tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	for i, sc := range s.Scenarios {
+		name := sc.Name
+		if i == 0 {
+			name += " (default)"
+		}
+		fmt.Fprintf(tw, "    %s\t%s\tmax %s\n", name, sc.Description, shortDuration(sc.maxDuration()))
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if s.Conformant {
+		fmt.Fprintf(stdout, "  run: task bench:start SUITE=%s [SCENARIO=<name>] [ROWS=<n>]\n", s.Name)
+	}
+	return nil
+}
+
+// shortDuration prints 10m0s as 10m and 1h0m0s as 1h.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 // requirements flattens what a suite needs into short labels.
