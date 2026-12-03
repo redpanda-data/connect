@@ -554,9 +554,16 @@ func (i *mysqlStreamInput) readSnapshot(ctx context.Context, snapshot *Snapshot)
 func (i *mysqlStreamInput) snapshotTable(ctx context.Context, snapshot *Snapshot, tx *sql.Tx, table string) error {
 	i.logger.Infof("Starting snapshot of table '%s'", table)
 	// Pre-populate schema cache so snapshot messages carry schema metadata.
+	// The declared column types also give the snapshot the same DECIMAL
+	// precision and scale as the stream and the schema metadata.
+	var rawTypes map[string]string
 	if tbl, err := i.canal.GetTable(i.mysqlConfig.DBName, table); err == nil {
 		if _, err := i.getTableSchema(tbl); err != nil {
 			i.logger.Warnf("Failed to pre-populate schema for table %s during snapshot: %v", table, err)
+		}
+		rawTypes = make(map[string]string, len(tbl.Columns))
+		for _, col := range tbl.Columns {
+			rawTypes[col.Name] = col.RawType
 		}
 	} else {
 		i.logger.Warnf("Failed to fetch schema for table %s during snapshot: %v", table, err)
@@ -590,7 +597,7 @@ func (i *mysqlStreamInput) snapshotTable(ctx context.Context, snapshot *Snapshot
 			return fmt.Errorf("fetching column types: %s", err)
 		}
 
-		values, mappers := prepSnapshotScannerAndMappers(colTypes, i.mysqlConfig.Loc)
+		values, mappers := prepSnapshotScannerAndMappers(colTypes, rawTypes, i.mysqlConfig.Loc)
 		columns, err := batchRows.Columns()
 		if err != nil {
 			_ = batchRows.Close()
@@ -714,8 +721,9 @@ func parseSnapshotTime(s string, loc *time.Location) (any, error) {
 
 // prepSnapshotScannerAndMappers gives a scan destination and a mapper for each
 // snapshot column. loc is the time zone of DATE, DATETIME and TIMESTAMP
-// values, from the loc DSN option.
-func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, loc *time.Location) (values []any, mappers []func(any) (any, error)) {
+// values, from the loc DSN option. rawTypes maps a column name to its declared
+// type (such as "decimal(10,2) unsigned"), and may be nil.
+func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, rawTypes map[string]string, loc *time.Location) (values []any, mappers []func(any) (any, error)) {
 	stringMapping := func(mapper func(s string) (any, error)) func(any) (any, error) {
 		return func(v any) (any, error) {
 			s, ok := v.(*sql.NullString)
@@ -766,13 +774,23 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, loc *time.Location) (
 				return s.Int64, nil
 			}
 		case "DECIMAL", "NUMERIC":
-			precision, scale, hasSize := col.DecimalSize()
+			// Take the precision and scale from the declared type, as the
+			// stream does (see mapMessageColumn). The driver's
+			// col.DecimalSize() derives precision from the display width
+			// and always subtracts a sign character, so it gives one digit
+			// too few for an UNSIGNED column.
+			name := col.Name()
+			precision, scale, parsed := parseMySQLDecimal(rawTypes[name])
 			val = new(sql.NullString)
 			mapper = stringMapping(func(s string) (any, error) {
-				if !hasSize {
+				if !parsed {
 					return s, nil
 				}
-				return sqlutil.CanonicaliseDecimal(s, int32(precision), int32(scale))
+				canonical, err := sqlutil.CanonicaliseDecimal(s, precision, scale)
+				if err != nil {
+					return nil, fmt.Errorf("normalising decimal column %q: %w", name, err)
+				}
+				return canonical, nil
 			})
 		case "FLOAT":
 			val = new(sql.Null[float32])

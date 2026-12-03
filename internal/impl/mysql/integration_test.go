@@ -387,7 +387,9 @@ func TestIntegrationMySQLCDCAllTypes(t *testing.T) {
     mediumint_col MEDIUMINT,
     int_col INT,
     bigint_col BIGINT,
-    decimal_col DECIMAL(38, 2),
+    -- UNSIGNED, and the first row is full-width: the driver's column
+    -- metadata gives one digit too few for this in the snapshot.
+    decimal_col DECIMAL(38, 2) UNSIGNED,
     numeric_col NUMERIC(10, 2),
     float_col FLOAT,
     double_col DOUBLE,
@@ -1043,6 +1045,115 @@ mysql_cdc:
 			}
 			assert.EventuallyWithT(t, func(c *assert.CollectT) {
 				checkOutput(c, append(slices.Clone(snapshot), streamed...))
+			}, 30*time.Second, 100*time.Millisecond)
+		})
+	}
+}
+
+// TestIntegrationMySQLCDCUnsignedDecimal checks that the snapshot and the
+// stream give the same value for DECIMAL and NUMERIC columns that hold their
+// full declared width, for UNSIGNED and signed columns, with and without a
+// scale. The snapshot used to take the precision from the driver's column
+// metadata, which is one digit too few for an UNSIGNED column, so it failed
+// on such a value and started again without end.
+func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
+	for _, version := range []string{"8.0", "8.4"} {
+		t.Run(version, func(t *testing.T) {
+			dsn, db := setupTestWithMySQLVersion(t, version)
+			db.Exec(`CREATE TABLE unsigned_decimals (
+        id INT PRIMARY KEY,
+        u_3_1 DECIMAL(3,1) UNSIGNED,
+        u_3_0 DECIMAL(3,0) UNSIGNED,
+        u_5_2 NUMERIC(5,2) UNSIGNED,
+        u_38_2 DECIMAL(38,2) UNSIGNED,
+        u_bare DECIMAL UNSIGNED,
+        s_3_1 DECIMAL(3,1),
+        s_3_0 DECIMAL(3)
+      )`)
+			db.Exec(`INSERT INTO unsigned_decimals VALUES
+        (1, 9.5, 5, 1.5, 0, 1, 9.5, 5),
+        (2, 15.0, 150, 150.00, 123456789012345678901234567890123456.78, 1234567890, 15.0, 150),
+        (3, 99.9, 999, 999.99, 999999999999999999999999999999999999.99, 9999999999, -99.9, -999),
+        (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
+
+			streamOutBuilder := service.NewStreamBuilder()
+			require.NoError(t, streamOutBuilder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+			require.NoError(t, streamOutBuilder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - unsigned_decimals
+`, dsn)))
+
+			var outBatches []string
+			var outBatchMut sync.Mutex
+			require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+				for _, msg := range mb {
+					msgBytes, err := msg.AsBytes()
+					require.NoError(t, err)
+					outBatchMut.Lock()
+					outBatches = append(outBatches, string(msgBytes))
+					outBatchMut.Unlock()
+				}
+				return nil
+			}))
+
+			streamOut, err := streamOutBuilder.Build()
+			require.NoError(t, err)
+			license.InjectTestService(streamOut.Resources())
+
+			go func() {
+				if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			}()
+			t.Cleanup(func() {
+				require.NoError(t, streamOut.StopWithin(10*time.Second))
+			})
+
+			rows := func(idOffset int) []string {
+				return []string{
+					fmt.Sprintf(`{"id": %d, "u_3_1": "9.5", "u_3_0": "5", "u_5_2": "1.50", "u_38_2": "0.00", "u_bare": "1", "s_3_1": "9.5", "s_3_0": "5"}`, idOffset+1),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "15.0", "u_3_0": "150", "u_5_2": "150.00", "u_38_2": "123456789012345678901234567890123456.78", "u_bare": "1234567890", "s_3_1": "15.0", "s_3_0": "150"}`, idOffset+2),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "99.9", "u_3_0": "999", "u_5_2": "999.99", "u_38_2": "999999999999999999999999999999999999.99", "u_bare": "9999999999", "s_3_1": "-99.9", "s_3_0": "-999"}`, idOffset+3),
+					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
+				}
+			}
+			// checkOutput checks that the messages so far match want, in any
+			// order. It fails fast on a repeated row, because a snapshot that
+			// fails and starts again gives more messages than want.
+			checkOutput := func(c *assert.CollectT, want []string) {
+				outBatchMut.Lock()
+				defer outBatchMut.Unlock()
+				require.LessOrEqual(c, len(outBatches), len(want))
+				require.Len(c, outBatches, len(want))
+				var got, wantNorm []any
+				for i := range want {
+					var g, w any
+					require.NoError(c, json.Unmarshal([]byte(outBatches[i]), &g))
+					require.NoError(c, json.Unmarshal([]byte(want[i]), &w))
+					got = append(got, g)
+					wantNorm = append(wantNorm, w)
+				}
+				assert.ElementsMatch(c, wantNorm, got)
+			}
+			snapshot := rows(0)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, snapshot)
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// The input streams only after the snapshot ends. The copied
+			// rows have the same stored values, so the stream must give the
+			// same values as the snapshot.
+			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))
 			}, 30*time.Second, 100*time.Millisecond)
 		})
 	}
