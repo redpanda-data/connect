@@ -64,7 +64,7 @@ Consumer groups are not supported when you specify explicit partitions to consum
 // field shared by the ordered and unordered franz-go readers.
 func franzTopicLagRefreshPeriodField(name string) *service.ConfigField {
 	return service.NewDurationField(name).
-		Description("The interval between consumer lag refreshes. During each cycle, this input asks the brokers for the consumer group's committed offsets and the partition end offsets. It records the difference (the number of unread messages) for each topic partition in the consumer lag metric and the `kafka_lag` metadata field. The total for the partitions assigned to this input is also set as the `input_pending` gauge. Lag is only refreshed when `consumer_group` is set. This field accepts Go duration format strings such as `100ms`, `1s`, or `5s`.").
+		Description("The interval between consumer lag refreshes. During each cycle, this input asks the brokers for the consumer group's committed offsets and the partition end offsets. It records the difference (the number of unread messages) for each topic partition in the consumer lag metric and the `kafka_lag` metadata field. The total for the partitions assigned to this input is also set as the `input_pending` gauge. Unless `start_offset` is `earliest`, a partition with no committed offset counts in that total from the first record this input fetched from it, because the brokers count its lag from its log start. Lag is only refreshed when `consumer_group` is set. This field accepts Go duration format strings such as `100ms`, `1s`, or `5s`.").
 		Default("5s").
 		Advanced()
 }
@@ -103,12 +103,13 @@ type FranzReaderOrdered struct {
 	partState *partitionState
 	Client    *kgo.Client
 
-	consumerGroup         string
-	commitPeriod          time.Duration
-	cacheLimit            uint64
-	readBackOff           backoff.BackOff
-	topicLagRefreshPeriod time.Duration
-	batchMaxSize          uint64
+	consumerGroup           string
+	commitPeriod            time.Duration
+	cacheLimit              uint64
+	readBackOff             backoff.BackOff
+	topicLagRefreshPeriod   time.Duration
+	uncommittedFromLogStart bool
+	batchMaxSize            uint64
 
 	// lagMetricName is the name of the consumer lag gauge emitted by this
 	// reader. It is owned by the input rather than the reader so that inputs
@@ -138,6 +139,7 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
 	}
 
 	f.consumerGroup, _ = conf.FieldString(kroFieldConsumerGroup)
+	f.uncommittedFromLogStart = readsUncommittedFromLogStart(conf)
 
 	var err error
 	if f.cacheLimit, err = bytesFromStrField(kroFieldPartitionBuffer, conf); err != nil {
@@ -519,6 +521,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 	}
 
 	checkpoints := newPartitionState(commitFn)
+	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
 
 	if f.consumerGroup != "" {
 		clientOpts = append(clientOpts,
@@ -527,10 +530,12 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
 				checkpoints.removeTopicPartitions(m)
+				starts.forget(m)
 			}),
 			kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
 				checkpoints.removeTopicPartitions(m)
+				starts.forget(m)
 			}),
 			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
 				for topic, parts := range m {
@@ -566,7 +571,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 		if f.consumerGroup != "" {
 			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
 			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
-			consumerLag = NewConsumerLag(f.Client, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod)
+			consumerLag = NewConsumerLag(f.Client, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, starts)
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}
@@ -588,6 +593,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 			// In this case we don't want to actually resume any of them yet so
 			// I add a forced timeout to deal with it.
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
+			startsGen := starts.generation()
 			fetches := f.Client.PollFetches(stallCtx)
 			pollDone()
 
@@ -632,6 +638,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				if len(p.Records) == 0 {
 					return
 				}
+				starts.note(startsGen, p.Topic, p.Partition, p.Records[0].Offset)
 
 				batch := recordsToBatch(p.Records, consumerLag)
 				if len(batch.b) == 0 {

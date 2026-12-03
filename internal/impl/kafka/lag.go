@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,7 +45,9 @@ const (
 	// series. An input sets it to zero when it stops consuming. The Kafka
 	// family sets it to the lag of this member's assigned partitions on each
 	// refresh and leaves it untouched while the group is not stable, so the
-	// value can be a refresh period behind.
+	// value can be a refresh period behind. A partition with no commit that the
+	// input does not read from its log start counts from the first record the
+	// input fetched from it, or adds nothing before that.
 	InputPendingMetricName = "input_pending"
 )
 
@@ -57,11 +60,84 @@ type partitionKey struct {
 // lagSnapshot is the consumer group's lag as of one refresh.
 type lagSnapshot struct {
 	byPartition map[partitionKey]int64
-	// total is the lag of the partitions assigned to this member, and
-	// totalKnown is false while the group is rebalancing, before this client
-	// has joined, or when one of this member's partitions has an offset error.
+	// total is the pending records of the partitions assigned to this
+	// member, and totalKnown is false while the group is rebalancing, before
+	// this client has joined, or when one of this member's partitions has an
+	// offset error.
 	total      int64
 	totalKnown bool
+}
+
+// fetchStarts holds the offset of the first record an input fetched from
+// each partition it holds. It is nil when the input has no consumer group or
+// reads a partition with no commit from its log start, as the brokers' lag is
+// then right as it is.
+type fetchStarts struct {
+	mut sync.Mutex
+	m   map[partitionKey]int64
+	// gen counts the calls to forget, so that records polled before a
+	// partition was revoked cannot set its start again.
+	gen uint64
+}
+
+func newFetchStarts(consumerGroup string, uncommittedFromLogStart bool) *fetchStarts {
+	if consumerGroup == "" || uncommittedFromLogStart {
+		return nil
+	}
+	return &fetchStarts{m: map[partitionKey]int64{}}
+}
+
+// generation is taken before a poll and passed to note for its records.
+func (s *fetchStarts) generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	return s.gen
+}
+
+// note records offset as the start of a partition unless one is held, or a
+// partition was revoked or lost since the poll that fetched it.
+func (s *fetchStarts) note(gen uint64, topic string, partition int32, offset int64) {
+	if s == nil {
+		return
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	if gen != s.gen {
+		return
+	}
+	pk := partitionKey{topic, partition}
+	if _, ok := s.m[pk]; !ok {
+		s.m[pk] = offset
+	}
+}
+
+// forget drops the starts of partitions this input no longer holds. Should
+// one come back with no commit, the input starts on it afresh.
+func (s *fetchStarts) forget(m map[string][]int32) {
+	if s == nil {
+		return
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	s.gen++
+	for topic, parts := range m {
+		for _, p := range parts {
+			delete(s.m, partitionKey{topic, p})
+		}
+	}
+}
+
+func (s *fetchStarts) get(topic string, partition int32) (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	v, ok := s.m[partitionKey{topic, partition}]
+	return v, ok
 }
 
 // groupLagFetcher fetches the lag of a consumer group.
@@ -84,6 +160,7 @@ type ConsumerLag struct {
 	gauge         gaugeSetter
 	pending       gaugeSetter
 	refreshPeriod time.Duration
+	starts        *fetchStarts
 	snapshot      atomic.Pointer[lagSnapshot]
 }
 
@@ -94,6 +171,7 @@ func NewConsumerLag(
 	logger *service.Logger,
 	topicLagGauge, pendingGauge *service.MetricGauge,
 	topicLagRefreshPeriod time.Duration,
+	starts *fetchStarts,
 ) *ConsumerLag {
 	adminClient := kadm.NewClient(client)
 	return newConsumerLag(func(ctx context.Context) (kadm.DescribedGroupLags, error) {
@@ -101,7 +179,7 @@ func NewConsumerLag(
 	}, func() string {
 		id, _ := client.GroupMetadata()
 		return id
-	}, logger, topicLagGauge, pendingGauge, topicLagRefreshPeriod)
+	}, logger, topicLagGauge, pendingGauge, topicLagRefreshPeriod, starts)
 }
 
 func newConsumerLag(
@@ -111,6 +189,7 @@ func newConsumerLag(
 	topicLagGauge gaugeSetter,
 	pendingGauge gaugeSetter,
 	topicLagRefreshPeriod time.Duration,
+	starts *fetchStarts,
 ) *ConsumerLag {
 	cl := &ConsumerLag{
 		fetch:         fetch,
@@ -119,6 +198,7 @@ func newConsumerLag(
 		gauge:         topicLagGauge,
 		pending:       pendingGauge,
 		refreshPeriod: topicLagRefreshPeriod,
+		starts:        starts,
 	}
 	cl.lagUpdater = asyncroutine.NewPeriodicRunOnStart(topicLagRefreshPeriod, cl.refreshWithTimeout)
 	return cl
@@ -168,6 +248,11 @@ const groupStateStable = "Stable"
 // partitions had an error, since a confident zero in those states would read
 // as caught up. The pending gauge is set only when the total is known and so
 // keeps its last value otherwise.
+//
+// The brokers count the lag of a partition with no commit from its log start.
+// Unless the input starts there, the records before its start are ones it
+// will never read, so such a partition counts from the first record the input
+// fetched from it, and adds nothing before the input fetched any.
 func (cl *ConsumerLag) apply(lags kadm.DescribedGroupLags, me string) {
 	snap := &lagSnapshot{byPartition: map[partitionKey]int64{}, totalKnown: me != ""}
 	for _, gl := range lags {
@@ -187,7 +272,7 @@ func (cl *ConsumerLag) apply(lags kadm.DescribedGroupLags, me string) {
 				cl.gauge.Set(lag, pl.Topic, strconv.Itoa(int(pl.Partition)))
 				snap.byPartition[partitionKey{pl.Topic, pl.Partition}] = lag
 				if mine {
-					snap.total += lag
+					snap.total += cl.pendingOf(pl, lag)
 				}
 			}
 		}
@@ -203,6 +288,21 @@ func (cl *ConsumerLag) apply(lags kadm.DescribedGroupLags, me string) {
 	if snap.totalKnown {
 		cl.pending.Set(snap.total)
 	}
+}
+
+// pendingOf returns the records of one of this member's partitions the input
+// has yet to process, given the lag the brokers report for it. Like that lag
+// it runs to the high watermark, so under read_committed it also counts the
+// records of open transactions.
+func (cl *ConsumerLag) pendingOf(pl kadm.GroupMemberLag, lag int64) int64 {
+	if pl.Commit.At >= 0 || cl.starts == nil {
+		return lag
+	}
+	start, ok := cl.starts.get(pl.Topic, pl.Partition)
+	if !ok || pl.End.Err != nil {
+		return 0
+	}
+	return max(pl.End.Offset-start, 0)
 }
 
 // Start starts the lag updater. The first refresh runs straight away rather

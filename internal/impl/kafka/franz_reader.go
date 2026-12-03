@@ -84,6 +84,17 @@ const (
 	TransactionIsolationLevelReadCommitted TransactionIsolationLevel = "read_committed"
 )
 
+// readsUncommittedFromLogStart reports whether an input parsed from conf
+// reads a partition with no commit from its log start. A config without the
+// start offset field keeps the field's default, earliest.
+func readsUncommittedFromLogStart(conf *service.ParsedConfig) bool {
+	if !conf.Contains(kfrFieldStartOffset) {
+		return true
+	}
+	v, err := conf.FieldString(kfrFieldStartOffset)
+	return err != nil || startOffsetType(v) == startOffsetEarliest
+}
+
 // startOffsetType describes the offset to start consuming from, or if OffsetOutOfRange is seen while fetching,
 // to restart consuming from.
 type startOffsetType string
