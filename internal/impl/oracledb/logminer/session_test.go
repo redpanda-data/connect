@@ -532,6 +532,11 @@ type fakeConn struct {
 	contentRows func() driver.Rows
 	// contentCalls records every V$LOGMNR_CONTENTS query with its bound args.
 	contentCalls []contentCall
+	// writtenRedoSCN is the MIN(LAST_REDO_CHANGE#) answered with the current
+	// SCN; 0 means currentSCN+1, so the written-redo cap does not apply.
+	// writtenRedoNull answers NULL instead.
+	writtenRedoSCN  uint64
+	writtenRedoNull bool
 }
 
 type contentCall struct {
@@ -606,6 +611,20 @@ func (c *fakeConn) closeCount(substr string) int {
 	return n
 }
 
+func (c *fakeConn) lastContentArgs(t *testing.T) []any {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.NotEmpty(t, c.contentCalls)
+	return c.contentCalls[len(c.contentCalls)-1].args
+}
+
+func (c *fakeConn) contentCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.contentCalls)
+}
+
 func (c *fakeConn) Prepare(query string) (driver.Stmt, error) {
 	c.mu.Lock()
 	c.prepares = append(c.prepares, query)
@@ -642,6 +661,16 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 		if strings.Contains(query, "TIMEZONE_HOUR") {
 			row.offsetSecs = &c.dbOffsetSecs
 		}
+		if strings.Contains(query, "LAST_REDO_CHANGE#") {
+			// By default all redo up to the current SCN is written, so the cap
+			// does not apply. Tests script writtenRedoSCN (or its NULL).
+			written := c.writtenRedoSCN
+			if written == 0 {
+				written = c.currentSCN + 1
+			}
+			row.written = &written
+			row.writtenNull = c.writtenRedoNull
+		}
 		return row, nil
 	case strings.Contains(query, "V$LOGMNR_CONTENTS"):
 		// By default no redo events are returned - most tests only care about
@@ -652,6 +681,12 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 			return c.contentRows(), nil
 		}
 		return &fakeContentRows{}, nil
+	case strings.Contains(query, "MAX(BYTES) FROM V$LOG"):
+		// redo_volume strategy: the largest online redo log size.
+		return &singleIntRows{col: "MAX(BYTES)", val: 100}, nil
+	case strings.Contains(query, "THREAD# FROM V$THREAD"):
+		// redo_volume strategy: the open redo threads.
+		return &singleIntRows{col: "THREAD#", val: 1}, nil
 	default:
 		return &fakeRows{files: c.logFiles}, nil
 	}
@@ -732,15 +767,40 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+// singleIntRows implements driver.Rows over one single-column int row.
+type singleIntRows struct {
+	col  string
+	val  int64
+	done bool
+}
+
+func (r *singleIntRows) Columns() []string { return []string{r.col} }
+func (*singleIntRows) Close() error        { return nil }
+
+func (r *singleIntRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	dest[0] = r.val
+	r.done = true
+	return nil
+}
+
 // fakeSCNRow implements driver.Rows over a single CURRENT_SCN value and, when
 // offsetSecs is set, the UTC offset column of miningCycle's currentSCNQuery.
 type fakeSCNRow struct {
 	scn        uint64
 	offsetSecs *int64
-	done       bool
+	written    *uint64
+	// writtenNull answers the written column with NULL.
+	writtenNull bool
+	done        bool
 }
 
 func (r *fakeSCNRow) Columns() []string {
+	if r.written != nil {
+		return []string{"CURRENT_SCN", "OFFSET", "WRITTEN"}
+	}
 	if r.offsetSecs != nil {
 		return []string{"CURRENT_SCN", "OFFSET"}
 	}
@@ -756,6 +816,12 @@ func (r *fakeSCNRow) Next(dest []driver.Value) error {
 	dest[0] = int64(r.scn)
 	if r.offsetSecs != nil {
 		dest[1] = *r.offsetSecs
+	}
+	if r.written != nil {
+		dest[2] = int64(*r.written)
+		if r.writtenNull {
+			dest[2] = nil
+		}
 	}
 	r.done = true
 	return nil
