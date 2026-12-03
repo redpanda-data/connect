@@ -141,6 +141,73 @@ func TestOutputsDropUnknownJSONFields(t *testing.T) {
 	}
 }
 
+// TestOutputsUnknownJSONEnumValues covers an enum value the type does not
+// have. A name is dropped, so the field is sent as its zero value. A number
+// is kept, as protobuf enums are open.
+func TestOutputsUnknownJSONEnumValues(t *testing.T) {
+	span := createTestSpan()
+	require.Equal(t, pb.Span_SPAN_KIND_UNSPECIFIED, span.GetKind())
+	logRecord := createTestLogRecord()
+	logRecord.SeverityNumber = 99
+
+	withField := func(msg proto.Message, field string, value any) []byte {
+		b, err := protojson.Marshal(msg)
+		require.NoError(t, err)
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal(b, &obj))
+		obj[field] = value
+		b, err = json.Marshal(obj)
+		require.NoError(t, err)
+		return b
+	}
+
+	tests := []struct {
+		name       string
+		signalType otlp.SignalType
+		body       []byte
+		validateFn func(msgBytes []byte)
+	}{
+		{
+			name:       "unknown name is dropped",
+			signalType: otlp.SignalTypeTrace,
+			body:       withField(span, "kind", "SPAN_KIND_FROM_A_NEWER_SCHEMA"),
+			validateFn: func(msgBytes []byte) {
+				var got pb.Span
+				require.NoError(t, proto.Unmarshal(msgBytes, &got))
+				assert.EqualExportedValues(t, span, &got)
+			},
+		},
+		{
+			name:       "unknown number is kept",
+			signalType: otlp.SignalTypeLog,
+			body:       withField(createTestLogRecord(), "severityNumber", 99),
+			validateFn: func(msgBytes []byte) {
+				var got pb.LogRecord
+				require.NoError(t, proto.Unmarshal(msgBytes, &got))
+				assert.EqualExportedValues(t, logRecord, &got)
+			},
+		},
+	}
+
+	port, err := integration.GetFreePort()
+	require.NoError(t, err)
+	endpoint := "127.0.0.1:" + strconv.Itoa(port)
+
+	for _, out := range outputsUnderTest() {
+		t.Run(out.name, func(t *testing.T) {
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					msg := service.NewMessage(test.body)
+					msg.MetaSetMut(otlp.MetadataKeySignalType, test.signalType.String())
+
+					testOutputMessage(t, endpoint, out.contentType, msg, test.signalType, test.validateFn,
+						out.inputSpec, out.inputCtor, out.outputSpec, out.outputCtor)
+				})
+			}
+		})
+	}
+}
+
 func TestOutputsFailUndecodableMessage(t *testing.T) {
 	tests := []struct {
 		name           string
