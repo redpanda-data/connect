@@ -61,6 +61,43 @@ func TestHTTPOutputErrorIncludesResponseBody(t *testing.T) {
 			want:        "unexpected HTTP status: 401 Unauthorized: bad token",
 		},
 		{
+			name:        "status json body on a protobuf request",
+			contentType: "protobuf",
+			body:        []byte("{\"message\":\"Invalid credentials. Confirm that you've configured the correct host.\"}\n"),
+			want:        "unexpected HTTP status: 401 Unauthorized: Invalid credentials. Confirm that you've configured the correct host.",
+		},
+		{
+			name:        "status protobuf body on a json request",
+			contentType: "json",
+			body:        statusPB,
+			want:        "unexpected HTTP status: 401 Unauthorized: bad token",
+		},
+		{
+			name:        "status message with line breaks and control characters",
+			contentType: "json",
+			body:        []byte(`{"code":16,"message":"bad token\nlevel=error msg=forged\u001b[31m"}`),
+			want:        "unexpected HTTP status: 401 Unauthorized: bad token level=error msg=forged[31m",
+		},
+		{
+			name:        "text body with control characters",
+			contentType: "json",
+			body:        []byte("denied\x00\x1b[2J\r\nnext line"),
+			want:        "unexpected HTTP status: 401 Unauthorized: denied[2J next line",
+		},
+		{
+			// The cut at 1024 bytes falls inside the two-byte character.
+			name:        "long body cut inside a multi-byte character",
+			contentType: "json",
+			body:        []byte(strings.Repeat("a", 1023) + strings.Repeat("é", 100)),
+			want:        "unexpected HTTP status: 401 Unauthorized: " + strings.Repeat("a", 1023),
+		},
+		{
+			name:        "long body of multi-byte characters",
+			contentType: "json",
+			body:        []byte(strings.Repeat("€", 1000)),
+			want:        "unexpected HTTP status: 401 Unauthorized: " + strings.Repeat("€", 341),
+		},
+		{
 			name:        "binary body is dropped",
 			contentType: "protobuf",
 			body:        []byte{0xff, 0xfe, 0x00, 0x01},
