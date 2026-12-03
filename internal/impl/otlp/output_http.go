@@ -94,7 +94,7 @@ Messages produced by the `+"`otlp_grpc`"+` and `+"`otlp_http`"+` inputs already 
 
 A field or enum value name in a JSON message that the Redpanda OTEL v1 format does not have is dropped, and the rest of the message is sent. A JSON message with no known field fails the batch.
 
-A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent via HTTP POST.
+A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent using HTTP POST.
 
 == Endpoints
 
