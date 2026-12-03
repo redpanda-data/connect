@@ -78,6 +78,17 @@ func streamAs(h *incrementalHarness, auth, input string) *streamHelper {
 	return h.stream(strings.ReplaceAll(input, "$AUTH", auth))
 }
 
+// waitForStreams waits until the input has n change stream cursors open on
+// the harness database. A stream returns every change made after its cursor
+// opened, so the writes that follow are streamed.
+func waitForStreams(t *testing.T, h *incrementalHarness, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		got, err := openCursors(t.Context(), h.db.Database)
+		return err == nil && got >= n
+	}, 30*time.Second, 50*time.Millisecond)
+}
+
 func waitForMessages(t *testing.T, h *incrementalHarness, n int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -147,7 +158,7 @@ mongodb_cdc:
 `
 	database := streamAs(h, rootAuth, input)
 	wait := database.RunAsync(t)
-	time.Sleep(time.Second)
+	waitForStreams(t, h, 1)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
 	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
 	waitForMessages(t, h, 2)
@@ -188,30 +199,47 @@ mongodb_cdc:
 }
 
 func TestIntegrationMongoCDCStreamScopeCollectionDropAndRecreate(t *testing.T) {
+	// A drop ends a collection-level stream with an invalidate event. The
+	// other collections must keep flowing while the collection is gone, a
+	// restart in either scope must resume after the drop, and the collection
+	// must be seen again once it is created.
 	t.Parallel()
 	h := newScopedHarness(t, "foo", "bar")
-	stream := streamAs(h, scopedAuth(h), `
+	const input = `
 mongodb_cdc:
   url: '$URI'
   database: '$DATABASE'
   $AUTH
-  stream_scope: collection
   checkpoint_cache: $CACHE
   json_marshal_mode: relaxed
   collections:
     - foo
     - bar
-`)
+`
+	collectionAuth := scopedAuth(h) + "\n  stream_scope: collection"
+	stream := streamAs(h, collectionAuth, input)
 	wait := stream.RunAsync(t)
-	time.Sleep(time.Second)
+	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
 	waitForMessages(t, h, 1)
-	// A drop ends a collection-level stream with an invalidate event. The
-	// input must carry on, and see the collection again once it is created.
 	require.NoError(t, h.db.Collection("foo").Drop(t.Context()))
 	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
+	waitForMessages(t, h, 2)
+	stream.Stop(t)
+	wait()
+
+	// The stored position is at or after the drop.
 	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
+	stream = streamAs(h, rootAuth, input)
+	wait = stream.RunAsync(t)
 	waitForMessages(t, h, 3)
+	stream.Stop(t)
+	wait()
+
+	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "d"})
+	stream = streamAs(h, collectionAuth, input)
+	wait = stream.RunAsync(t)
+	waitForMessages(t, h, 4)
 	stream.Stop(t)
 	wait()
 
@@ -219,6 +247,7 @@ mongodb_cdc:
 		map[string]any{"_id": json.Number("1"), "data": "a"},
 		map[string]any{"_id": json.Number("2"), "data": "b"},
 		map[string]any{"_id": json.Number("3"), "data": "c"},
+		map[string]any{"_id": json.Number("4"), "data": "d"},
 	}, h.output.Messages(t))
 }
 
@@ -241,7 +270,7 @@ mongodb_cdc:
     - foo
 `)
 	wait := stream.RunAsync(t)
-	time.Sleep(time.Second)
+	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
 	waitForMessages(t, h, 1)
 	require.NoError(t, h.db.Collection("signals").Drop(t.Context()))
@@ -303,7 +332,7 @@ mongodb_cdc:
     - foo
 `)
 	wait := stream.RunAsync(t)
-	time.Sleep(time.Second)
+	waitForStreams(t, h, 1)
 	// A database-level stream returns each change once, whatever the list. A
 	// duplicate would come right after its original, as both have the same
 	// resume token.
@@ -337,7 +366,7 @@ mongodb_cdc:
     - bar
 `)
 	wait := stream.RunAsync(t)
-	time.Sleep(time.Second)
+	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1})
 	waitForMessages(t, h, 1)
 	n, err := openCursors(t.Context(), h.db.Database)
