@@ -12,6 +12,7 @@
 package otlp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -36,6 +37,8 @@ func newOTLPOutput(mgr *service.Resources) otlpOutput {
 	}
 }
 
+var jsonUnmarshalOptions = protojson.UnmarshalOptions{DiscardUnknown: true}
+
 // detectSignalType determines the signal type from the first message in the
 // batch. Assumes all messages in the batch have the same signal type.
 func detectSignalType(batch service.MessageBatch) (SignalType, error) {
@@ -56,7 +59,10 @@ func detectSignalType(batch service.MessageBatch) (SignalType, error) {
 // P must be a pointer to T that implements proto.Message.
 //
 // Automatically detects encoding by trying JSON first, then falling back to
-// protobuf.
+// protobuf. A JSON field or enum value name the type does not have is
+// dropped, as the protobuf decoding of an unknown field never fails either:
+// the messages can come from a schema that has gained fields. A JSON message
+// with no known field at all is rejected, since it is not of this type.
 func unmarshalBatch[T any, P interface {
 	*T
 	proto.Message
@@ -70,11 +76,18 @@ func unmarshalBatch[T any, P interface {
 		}
 
 		ptr := P(&results[i])
-		jsonErr := protojson.Unmarshal(msgBytes, ptr)
+		jsonErr := jsonUnmarshalOptions.Unmarshal(msgBytes, ptr)
 		if jsonErr == nil {
+			if proto.Size(ptr) == 0 {
+				return nil, fmt.Errorf("message %d: unmarshalling %s: message has no field of this type", i, typeName)
+			}
 			continue
 		}
 		if pbErr := proto.Unmarshal(msgBytes, ptr); pbErr != nil {
+			if json.Valid(msgBytes) {
+				// The message is JSON, so the protobuf error says nothing.
+				return nil, fmt.Errorf("message %d: unmarshalling %s: %w", i, typeName, jsonErr)
+			}
 			return nil, fmt.Errorf("message %d: unmarshalling %s: %w", i, typeName, errors.Join(jsonErr, pbErr))
 		}
 	}
