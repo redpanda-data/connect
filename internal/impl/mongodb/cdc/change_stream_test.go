@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func TestChangeStreamFilter(t *testing.T) {
@@ -65,4 +66,11 @@ func TestDecodeChangeEventDecodesNestedDocumentsAsMaps(t *testing.T) {
 	var got bson.M
 	require.NoError(t, decodeChangeEvent(event, &got))
 	assert.Equal(t, bson.M{"coll": "orders"}, got["ns"])
+}
+
+func TestDecodeChangeEventAppliesEveryClientBSONOption(t *testing.T) {
+	// decodeChangeEvent applies DefaultDocumentM only. Another option in
+	// clientBSONOptions would apply to snapshot reads but not to change
+	// events, so the two would decode differently.
+	assert.Equal(t, options.BSONOptions{DefaultDocumentM: true}, clientBSONOptions)
 }

@@ -88,14 +88,14 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 // clientBSONOptions is how every client of this input decodes documents:
 // nested documents as bson.M, which the event handling and the snapshot
 // reads rely on. decodeChangeEvent applies the same options to the events of
-// a stream, which may not come from a driver cursor.
+// a stream, which may not come from a driver cursor. A new option here must
+// also be applied there, or snapshot documents and change events decode
+// differently.
 var clientBSONOptions = options.BSONOptions{DefaultDocumentM: true}
 
 // decodeChangeEvent unmarshals a change event into v with clientBSONOptions.
 func decodeChangeEvent(event bson.Raw, v any) error {
 	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(event)))
-	if clientBSONOptions.DefaultDocumentM {
-		dec.DefaultDocumentM()
-	}
+	dec.DefaultDocumentM()
 	return dec.Decode(v)
 }
