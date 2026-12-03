@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
@@ -509,7 +510,7 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			o.log.Warnf("Failed to discard response body: %v", err)
 		}
-		if s := o.errorMessage(msg); s != "" {
+		if s := errorMessage(msg); s != "" {
 			return fmt.Errorf("unexpected HTTP status: %s: %s", resp.Status, s)
 		}
 		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
@@ -612,25 +613,51 @@ func responseContentType(h http.Header, body []byte, fallback string) (contentTy
 
 // errorMessage returns the message of an OTLP error body, which the spec
 // defines as a google.rpc.Status. Servers that send another body, such as
-// Langfuse, get their text returned as is.
-func (o *httpOTLPOutput) errorMessage(body []byte) string {
+// Langfuse, get their text returned as is. body is the start of the response
+// body, cut at maxErrorBodySize.
+func errorMessage(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
+	// Servers do not always answer in the encoding of the request, so the
+	// body decides: a JSON Status is an object, and no protobuf Status starts
+	// with this byte.
 	var st spb.Status
 	var err error
-	if o.contentType == pbContentType {
-		err = proto.Unmarshal(body, &st)
-	} else {
+	if body[0] == '{' {
 		err = protojson.Unmarshal(body, &st)
+	} else {
+		err = proto.Unmarshal(body, &st)
 	}
 	if err == nil && st.GetMessage() != "" {
-		return st.GetMessage()
+		return cleanErrorText(st.GetMessage())
+	}
+	// The cut can fall inside a multi-byte character. Drop that one
+	// character, so that only a body that is not text is left out.
+	for i := len(body) - 1; i >= 0 && i >= len(body)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(body[i]) {
+			if !utf8.FullRune(body[i:]) {
+				body = body[:i]
+			}
+			break
+		}
 	}
 	if !utf8.Valid(body) {
 		return ""
 	}
-	return strings.Join(strings.Fields(string(body)), " ")
+	return cleanErrorText(string(body))
+}
+
+// cleanErrorText makes text from a server safe for one line of a log: runs of
+// whitespace become one space and other control characters are removed.
+func cleanErrorText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // Close closes the HTTP client (no-op for HTTP transport).
