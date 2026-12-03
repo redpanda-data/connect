@@ -389,6 +389,32 @@ func testOutput(
 ) {
 	t.Helper()
 
+	msg, err := otlp.NewMessageWithSignalType(newProto(), signalType, enc)
+	require.NoError(t, err)
+	testOutputMessage(t, endpoint, contentType, msg, signalType, validateFn,
+		inputSpec, inputCtor, outputSpec, outputCtor)
+}
+
+// testOutputMessage writes msg with an output and checks what an input on the
+// same endpoint receives.
+func testOutputMessage(
+	t *testing.T,
+	endpoint string,
+	contentType string,
+	msg *service.Message,
+	signalType otlp.SignalType,
+	validateFn func(msgBytes []byte),
+	inputSpec interface {
+		ParseYAML(yaml string, env *service.Environment) (*service.ParsedConfig, error)
+	},
+	inputCtor func(*service.ParsedConfig, *service.Resources) (service.BatchInput, error),
+	outputSpec interface {
+		ParseYAML(yaml string, env *service.Environment) (*service.ParsedConfig, error)
+	},
+	outputCtor func(*service.ParsedConfig, *service.Resources) (service.BatchOutput, error),
+) {
+	t.Helper()
+
 	// Start input server
 	inputConf, err := inputSpec.ParseYAML(fmt.Sprintf(`
 address: "%s"
@@ -453,9 +479,6 @@ endpoint: "%s"
 	}()
 
 	// Send message
-	protoMsg := newProto()
-	msg, err := otlp.NewMessageWithSignalType(protoMsg, signalType, enc)
-	require.NoError(t, err)
 	batch := service.MessageBatch{msg}
 	require.NoError(t, output.WriteBatch(t.Context(), batch))
 
