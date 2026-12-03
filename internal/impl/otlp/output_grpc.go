@@ -79,7 +79,7 @@ Messages produced by the `+"`otlp_grpc`"+` and `+"`otlp_http`"+` inputs already 
 
 A field or enum value name in a JSON message that the Redpanda OTEL v1 format does not have is dropped, and the rest of the message is sent. A JSON message with no known field fails the batch.
 
-A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent via gRPC.
+A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent using gRPC.
 
 == Authentication
 
@@ -273,14 +273,14 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 
 // WriteBatch converts and sends a batch of messages to the remote collector.
 func (o *grpcOTLPOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) error {
-	// Apply timeout
-	if o.conf.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
-		defer cancel()
-	}
-
 	return writeBySignalType(batch, func(signalType SignalType, part service.MessageBatch) error {
+		// The timeout is for one request, and each signal type is one.
+		ctx := ctx
+		if o.conf.Timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
+			defer cancel()
+		}
 		switch signalType {
 		case SignalTypeTrace:
 			return o.sendTraces(ctx, part)
