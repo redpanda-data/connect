@@ -1472,7 +1472,6 @@ func TestCappedTip(t *testing.T) {
 			assert.Equal(t, test.want, got)
 		})
 	}
-
 }
 
 func TestCapStallWarnerObserve(t *testing.T) {
