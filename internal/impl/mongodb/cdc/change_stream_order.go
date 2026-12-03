@@ -83,10 +83,17 @@ func newMergeOrder(start bson.Raw, opening []bson.Raw, maxPending int) (*mergeOr
 // addEvent adds an event of sub-stream sub, whose _id is token. It reports
 // whether the event was dropped because it is at or before the start.
 func (o *mergeOrder) addEvent(sub int, raw, token bson.Raw) (dropped bool, err error) {
-	pos, err := o.record(sub, token)
+	pos, err := o.parse(sub, token)
 	if err != nil {
 		return false, err
 	}
+	// The tokens of one stream only go up. An event at or before its stream's
+	// position could already be past low, so it would come out of order, or
+	// be lost on the next resume. Fail the read instead.
+	if !pos.after(o.positions[sub]) {
+		return false, fmt.Errorf("change stream %d returned an event at or before its position", sub)
+	}
+	o.positions[sub] = pos
 	if dropped = !pos.after(o.start); !dropped {
 		heap.Push(&o.pending, mergedEvent{sub: sub, pos: pos, raw: raw})
 	}

@@ -131,6 +131,43 @@ func TestMergeOrderKeepsTransactionOrder(t *testing.T) {
 	assert.Equal(t, "820000000A000000012B0404", nextData(o))
 }
 
+func TestMergeOrderHoldsEventsUntilStreamWithoutTokenReports(t *testing.T) {
+	// A stream that opened without a token may still return any event, so
+	// the events of the other streams wait for its first position.
+	o, err := newMergeOrder(nil, []bson.Raw{nil, resumeToken(beforeAll)}, 10)
+	require.NoError(t, err)
+	addEvent(t, o, 1, "820000000A000000012B0204")
+	assert.Empty(t, nextData(o))
+
+	addPosition(t, o, 0, "8200000014000000010004")
+	assert.Equal(t, "820000000A000000012B0204", nextData(o))
+}
+
+func TestMergeOrderRejectsEventAtOrBeforeItsStreamPosition(t *testing.T) {
+	// The tokens of one stream only go up. An event at or before the position
+	// its stream reported would be released out of order, or lost on the next
+	// resume, so it must fail the read instead.
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	addEvent(t, o, 0, "8200000014000000012B0204")
+	raw := changeEvent("820000000A000000012B0204", "coll")
+	_, err := o.addEvent(0, raw, raw.Lookup("_id").Document())
+	assert.Error(t, err)
+
+	addPosition(t, o, 1, "8200000014000000010004")
+	raw = changeEvent("8200000014000000012B0204", "coll")
+	_, err = o.addEvent(0, raw, raw.Lookup("_id").Document())
+	assert.Error(t, err, "an event at its stream's position")
+}
+
+func TestMergeOrderRejectsTokenWithoutData(t *testing.T) {
+	o := newTestOrder(t, nil, 10, beforeAll)
+	raw := changeEvent("820000000A000000012B0204", "coll")
+	token, err := bson.Marshal(bson.D{{Key: "x", Value: 1}})
+	require.NoError(t, err)
+	_, err = o.addEvent(0, raw, token)
+	assert.Error(t, err)
+}
+
 func TestMergeOrderSkipsEventsAtOrBeforeStart(t *testing.T) {
 	// A stream that starts at the start token's cluster time delivers the
 	// start event and its transaction peers again: the start is inclusive.
