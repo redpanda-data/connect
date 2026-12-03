@@ -332,7 +332,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
 				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
-				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. The user also needs `listCollections` on the database. A snapshot with `" + fieldSnapshotParallelism + "` above 1 also needs `collStats` and `splitVector` on the collections. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. The user also needs `listCollections` on the database. A snapshot with `" + fieldSnapshotParallelism + "` above 1 also needs `collStats` and `splitVector` on the collections. Not supported on a sharded cluster. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
 			}).
 				Description("The level the change streams are opened at, which sets the privileges the user needs. Both scopes emit the same change events in the same order. They can split them into different message batches. A pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
@@ -996,6 +996,14 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	var helloReply bson.M
 	if err := r.Decode(&helloReply); err != nil {
 		return fmt.Errorf("unable to decode replication info: %w", err)
+	}
+	// Through mongos, the post-batch token of an empty poll is the lowest
+	// position of the shards, not an oplog entry the stream read:
+	// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/s/query/async_results_merger.cpp#L263-L278
+	// A shard can still hold an event at that cluster time, so the merge
+	// could release the events of other collections before it.
+	if m.collectionScope && helloReply["msg"] == "isdbgrid" {
+		return fmt.Errorf("`%s: %s` does not support a sharded cluster (mongos), use `%s: %s`", fieldStreamScope, streamScopeCollection, fieldStreamScope, streamScopeDatabase)
 	}
 	ts, hasTS := bsonGetPath(helloReply, "lastWrite", "majorityOpTime", "ts").(bson.Timestamp)
 	// Capture the current change stream position as a resume token when a

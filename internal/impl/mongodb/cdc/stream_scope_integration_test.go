@@ -17,6 +17,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/service/integration"
+
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 // rootAuth is the YAML of the container's root credentials.
@@ -256,6 +261,30 @@ mongodb_cdc:
 		collections = append(collections, meta["collection"].(string))
 	}
 	require.Equal(t, []string{"foo", "foo", "signals", "foo"}, collections)
+}
+
+func TestIntegrationMongoCDCStreamScopeCollectionRefusesShardedCluster(t *testing.T) {
+	// Through mongos, an empty poll can report a position at a cluster time
+	// while a shard still holds an event at that time, so the merge cannot
+	// guarantee the order. The input must refuse to start.
+	integration.CheckSkip(t)
+	t.Parallel()
+	uri := startShardedCluster(t)
+	parsed, err := spec().ParseYAML(`
+url: '`+uri+`'
+database: refuses_sharded
+collections: [foo]
+stream_scope: collection
+checkpoint_cache: cache
+`, nil)
+	require.NoError(t, err)
+	res := service.MockResources(service.MockResourcesOptAddCache("cache"))
+	license.InjectTestService(res)
+	input, err := newMongoCDC(parsed, res)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = input.Close(context.Background()) })
+
+	require.ErrorContains(t, input.Connect(t.Context()), "sharded cluster")
 }
 
 func TestIntegrationMongoCDCStreamScopeCollectionListedTwice(t *testing.T) {
