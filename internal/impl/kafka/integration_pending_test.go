@@ -223,7 +223,11 @@ func TestIntegrationPendingFromLatestWithoutCommit(t *testing.T) {
 
 	t.Run("output delivers", func(t *testing.T) {
 		t.Parallel()
+
+		t.Log("Given: a topic with 50 records and a new group that starts at the latest offset")
 		p := startPendingFromLatest(t, false, "drop: {}")
+
+		t.Log("When: the input commits a record produced after its start")
 		p.produceUntil(func() bool {
 			offsets, err := p.adm.FetchOffsets(t.Context(), p.group)
 			if err != nil {
@@ -232,6 +236,8 @@ func TestIntegrationPendingFromLatestWithoutCommit(t *testing.T) {
 			o, ok := offsets.Lookup(p.topic, 0)
 			return ok && o.At > recordsBeforeStart
 		}, "the input commits a record produced after its start")
+
+		t.Log("Then: the gauge reaches zero and never counts the old records")
 		// Only a refresh after the commit shows the input caught up.
 		seen := len(p.recorder.values())
 		require.Eventually(t, func() bool {
@@ -247,9 +253,14 @@ func TestIntegrationPendingFromLatestWithoutCommit(t *testing.T) {
 	for _, unordered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("output rejects unordered=%t", unordered), func(t *testing.T) {
 			t.Parallel()
+
+			t.Log("Given: a topic with 50 records, a new group that starts at the latest offset and an output that rejects every write")
 			p := startPendingFromLatest(t, unordered, `reject: "nope"`)
+
+			t.Log("When: records are produced after the start")
 			p.produceUntil(func() bool { return p.last() > 0 }, "the records the input fetched are pending")
 
+			t.Log("Then: each new record adds one to the gauge, which never counts the old records")
 			before := p.settled()
 			require.NoError(t, p.produce(5))
 			require.Eventually(t, func() bool { return p.last() == before+5 }, 10*time.Second, 50*time.Millisecond,

@@ -109,7 +109,7 @@ func (s *fetchStarts) note(gen uint64, topic string, partition int32, offset int
 		return
 	}
 	pk := partitionKey{topic, partition}
-	if _, ok := s.m[pk]; !ok {
+	if _, exists := s.m[pk]; !exists {
 		s.m[pk] = offset
 	}
 }
@@ -136,8 +136,8 @@ func (s *fetchStarts) get(topic string, partition int32) (int64, bool) {
 	}
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	v, ok := s.m[partitionKey{topic, partition}]
-	return v, ok
+	v, exists := s.m[partitionKey{topic, partition}]
+	return v, exists
 }
 
 // groupLagFetcher fetches the lag of a consumer group.
