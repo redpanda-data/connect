@@ -106,7 +106,7 @@ The `+"`content_type`"+` field supports two content types:
 
 Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points, and that fails the batch.
 
-The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body, or a body that cannot be decoded, is treated as success. The latter logs a warning, at most once a minute.
+The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
 
 == Authentication
 
@@ -521,13 +521,13 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		panic("unreachable")
 	}
 	// The status code has already said that the collector accepted the batch.
-	// The body is only read for a partial success, so a body that is empty or
-	// cannot be decoded must not fail the batch: that would redeliver data the
-	// collector already has.
+	// The body is only read for a partial success, so an empty body must not
+	// fail the batch: that would redeliver data the collector already has.
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
-	switch responseContentType(resp.Header, body, o.contentType) {
+	contentType, declared := responseContentType(resp.Header, body, o.contentType)
+	switch contentType {
 	case pbContentType:
 		err = obj.UnmarshalProto(body)
 	case jsonContentType:
@@ -536,6 +536,14 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		panic("unreachable")
 	}
 	if err != nil {
+		// A body that is not an export response at all, such as the page of a
+		// proxy, means the endpoint is not a collector, so the batch fails. A
+		// collector that declares JSON or protobuf and sends a malformed body
+		// has still accepted the batch.
+		if !declared {
+			return fmt.Errorf("export %s: the endpoint answered %d with a body that is not an OTLP response (Content-Type %q): %w",
+				signalType, resp.StatusCode, resp.Header.Get("Content-Type"), err)
+		}
 		o.undecodableLog.Do(func() {
 			o.log.Warnf("Treating %s export as accepted: the collector answered %d with a body that could not be decoded (Content-Type %q), so any rejected items it reported are unknown. This is logged at most once a minute: %v",
 				signalType, resp.StatusCode, resp.Header.Get("Content-Type"), err)
@@ -568,24 +576,25 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 
 // responseContentType returns the content type to decode a response body
 // with: the one the response declares when it is JSON or protobuf, otherwise
-// JSON when the body starts a JSON object, otherwise fallback.
-func responseContentType(h http.Header, body []byte, fallback string) string {
+// JSON when the body starts a JSON object, otherwise fallback. declared is
+// true in the first case.
+func responseContentType(h http.Header, body []byte, fallback string) (contentType string, declared bool) {
 	// A media type with a malformed parameter is still returned.
 	mediaType, _, err := mime.ParseMediaType(h.Get("Content-Type"))
 	if err == nil || errors.Is(err, mime.ErrInvalidMediaParameter) {
 		switch mediaType {
 		case pbContentType, "application/protobuf":
-			return pbContentType
+			return pbContentType, true
 		case jsonContentType:
-			return jsonContentType
+			return jsonContentType, true
 		}
 	}
 	// No export response encoded as protobuf starts with this byte. The body
 	// is not trimmed first: a protobuf partial success starts with a newline.
 	if bytes.HasPrefix(body, []byte("{")) {
-		return jsonContentType
+		return jsonContentType, false
 	}
-	return fallback
+	return fallback, false
 }
 
 // Close closes the HTTP client (no-op for HTTP transport).

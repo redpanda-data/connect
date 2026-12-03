@@ -146,8 +146,18 @@ func TestHTTPOutputResponseDecoding(t *testing.T) {
 			resp: response{http.StatusNoContent, "", raw("")},
 		},
 		{
-			name: "body that is neither",
-			resp: response{http.StatusOK, "text/html", raw("<html><body>ok</body></html>")},
+			name:    "page declared as html",
+			resp:    response{http.StatusOK, "text/html", raw("<html><body>ok</body></html>")},
+			wantErr: "not an OTLP response",
+		},
+		{
+			name:    "page without content type header",
+			resp:    response{http.StatusOK, "", raw("<html><body>ok</body></html>")},
+			wantErr: "not an OTLP response",
+		},
+		{
+			name: "empty json object declared as text",
+			resp: response{http.StatusOK, "text/plain; charset=utf-8", raw("{}")},
 		},
 		{
 			name: "body that does not match its declared type",
@@ -268,7 +278,7 @@ content_type: "%s"
 								return
 							}
 							require.ErrorContains(t, err, tt.wantErr)
-							if tt.resp.status < 300 {
+							if tt.resp.status < 300 && tt.wantErr == "3" {
 								require.ErrorContains(t, err, "rejected by the collector")
 							}
 						})
