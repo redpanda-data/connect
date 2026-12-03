@@ -97,7 +97,7 @@ func TracesFromRedpanda(spans []pb.Span) ptraceotlp.ExportRequest {
 			resourceFromRedpanda(span.Resource, curResourceSpans.Resource())
 			curResourceSpans.SetSchemaUrl(span.ResourceSchemaUrl)
 			curResHash = resHash
-			curScopeHash = "" // Reset scope hash
+			curScopeHash = "-" // Reset scope hash; a message with no scope hashes to ""
 		}
 		if scopeHash != curScopeHash {
 			curScopeSpans = curResourceSpans.ScopeSpans().AppendEmpty()
