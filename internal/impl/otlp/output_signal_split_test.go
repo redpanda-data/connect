@@ -16,14 +16,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"google.golang.org/grpc"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/impl/otlp"
@@ -222,4 +227,71 @@ func TestHTTPOutputSplitsBatchBySignalType(t *testing.T) {
 			assert.Equal(t, map[string]int{"/v1/traces": 1, "/v1/logs": 1, "/v1/metrics": 1}, requests)
 		})
 	}
+}
+
+// deadlineTraceServer takes a while over each export, and deadlineLogServer
+// records how long the deadline of an export still has to run.
+type deadlineTraceServer struct {
+	ptraceotlp.UnimplementedGRPCServer
+	delay time.Duration
+}
+
+func (s *deadlineTraceServer) Export(context.Context, ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	time.Sleep(s.delay)
+	return ptraceotlp.NewExportResponse(), nil
+}
+
+type deadlineLogServer struct {
+	plogotlp.UnimplementedGRPCServer
+	remaining chan time.Duration
+}
+
+func (s *deadlineLogServer) Export(ctx context.Context, _ plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	deadline, _ := ctx.Deadline()
+	s.remaining <- time.Until(deadline)
+	return plogotlp.NewExportResponse(), nil
+}
+
+// TestGRPCOutputTimeoutIsPerRequest sends one batch of two signal types. The
+// timeout is for one request, so the time the first request takes must not
+// come off the deadline of the second.
+func TestGRPCOutputTimeoutIsPerRequest(t *testing.T) {
+	const (
+		timeout    = 30 * time.Second
+		traceDelay = time.Second
+	)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	remaining := make(chan time.Duration, 1)
+	srv := grpc.NewServer()
+	ptraceotlp.RegisterGRPCServer(srv, &deadlineTraceServer{delay: traceDelay})
+	plogotlp.RegisterGRPCServer(srv, &deadlineLogServer{remaining: remaining})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	conf, err := otlp.GRPCOutputSpec().ParseYAML(fmt.Sprintf(`
+endpoint: "%s"
+timeout: %s
+`, lis.Addr(), timeout), nil)
+	require.NoError(t, err)
+	res := service.MockResources()
+	license.InjectTestService(res)
+	output, err := otlp.GRPCOutputFromParsed(conf, res)
+	require.NoError(t, err)
+	require.NoError(t, output.Connect(t.Context()))
+	t.Cleanup(func() {
+		_ = output.Close(context.Background())
+	})
+
+	spanMsg, err := otlp.NewMessageWithSignalType(createTestSpan(), otlp.SignalTypeTrace, otlp.EncodingJSON)
+	require.NoError(t, err)
+	logMsg, err := otlp.NewMessageWithSignalType(createTestLogRecord(), otlp.SignalTypeLog, otlp.EncodingJSON)
+	require.NoError(t, err)
+
+	require.NoError(t, output.WriteBatch(t.Context(), service.MessageBatch{spanMsg, logMsg}))
+
+	// With one deadline for the batch, the log request has at most the
+	// timeout less the trace delay left.
+	assert.Greater(t, <-remaining, timeout-traceDelay/2)
 }
