@@ -41,9 +41,9 @@ const (
 	// currentSCNQuery returns the current SCN, the database's UTC offset in
 	// seconds, and the lowest LAST_REDO_CHANGE# across open redo threads: the
 	// newest SCN every log writer has recorded in the online redo log. Private
-	// threads serve only instance recovery and are excluded. The last column is
-	// NULL when no such thread is open.
-	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN' AND (ENABLED IS NULL OR ENABLED <> 'PRIVATE')) FROM V$DATABASE`
+	// threads are included: an instance writes its normal redo to one, and that
+	// redo is mined too. The last column is NULL when no thread is open.
+	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
 	// capLogInterval limits how often the debug line for an active written-redo
 	// cap is logged.
 	capLogInterval = 30 * time.Second
@@ -57,8 +57,8 @@ const (
 // dbPosition is what currentSCNQuery returns.
 type dbPosition struct {
 	currentSCN uint64
-	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open, non-private
-	// redo threads. It is only meaningful when hasWrittenRedo is set.
+	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open redo threads.
+	// It is only meaningful when hasWrittenRedo is set.
 	writtenRedoSCN uint64
 	hasWrittenRedo bool
 }
