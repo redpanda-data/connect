@@ -219,8 +219,10 @@ func (p *pendingFromLatest) assertNeverOldRecords() {
 
 func TestIntegrationPendingFromLatestWithoutCommit(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	t.Run("output delivers", func(t *testing.T) {
+		t.Parallel()
 		p := startPendingFromLatest(t, false, "drop: {}")
 		p.produceUntil(func() bool {
 			offsets, err := p.adm.FetchOffsets(t.Context(), p.group)
@@ -244,6 +246,7 @@ func TestIntegrationPendingFromLatestWithoutCommit(t *testing.T) {
 	// pending, and the ones before its start are not.
 	for _, unordered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("output rejects unordered=%t", unordered), func(t *testing.T) {
+			t.Parallel()
 			p := startPendingFromLatest(t, unordered, `reject: "nope"`)
 			p.produceUntil(func() bool { return p.last() > 0 }, "the records the input fetched are pending")
 
