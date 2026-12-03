@@ -522,7 +522,7 @@ func wrapThreadViewError(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w\n\nThe connector reads V$THREAD to avoid mining past redo the log writer has not written yet, which would lose rows.\n"+
-		"Grant the Oracle user access to it: GRANT SELECT ON V_$THREAD TO <user> (or GRANT SELECT ANY DICTIONARY TO <user>)", err)
+		"Grant the Oracle user access to it: GRANT SELECT ON V_$THREAD TO <user> (or GRANT SELECT_CATALOG_ROLE TO <user>, or GRANT SELECT ANY DICTIONARY TO <user>)", err)
 }
 
 // cappedTip returns the highest SCN a window may query up to: CURRENT_SCN,
