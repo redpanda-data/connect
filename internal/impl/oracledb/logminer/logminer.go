@@ -44,9 +44,10 @@ const (
 	// threads are included: an instance writes its normal redo to one, and that
 	// redo is mined too. The last column is NULL when no thread is open.
 	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
-	// capLogInterval limits how often the debug line for an active written-redo
-	// cap is logged.
-	capLogInterval = 30 * time.Second
+	// capStallWarnAfter is how long the capped tip may stay at one SCN, while
+	// CURRENT_SCN grows, before a warning is logged. Warnings repeat at this
+	// interval. LAST_REDO_CHANGE# normally advances every few seconds.
+	capStallWarnAfter = time.Minute
 	// errCodeTableOrViewMissing is ORA-00942, which Oracle also raises for a
 	// view the user is not allowed to see.
 	errCodeTableOrViewMissing = 942
@@ -118,8 +119,8 @@ type LogMiner struct {
 	// lastCheckpointRequest is when checkpointMinedPosition last called CheckpointWindow.
 	// Used for rate-limiting checkpoint requests.
 	lastCheckpointRequest time.Time
-	// lastCapLog is when the written-redo cap was last logged.
-	lastCapLog time.Time
+	// capWarner warns when the capped tip stops moving.
+	capWarner capStallWarner
 
 	publishLagMetric     *service.MetricTimer
 	timeToFirstRowMetric *service.MetricTimer
@@ -532,6 +533,8 @@ func wrapThreadViewError(err error) error {
 // unwritten.
 //
 // An unknown written redo SCN is an error, as mining uncapped risks that loss.
+//
+// A capped tip that stops moving is logged as a warning (see capStallWarner).
 func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
 	if !pos.hasWrittenRedo {
 		return 0, errors.New("V$THREAD reports no open redo thread with a LAST_REDO_CHANGE#, so the redo written by the log writer cannot be determined; refusing to mine up to CURRENT_SCN as it could skip unwritten redo")
@@ -539,14 +542,46 @@ func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
 	// A value of 1 leaves nothing written below it, so the tip is 0 and the
 	// cycle is skipped.
 	safe := pos.writtenRedoSCN - 1
+	now := time.Now()
 	if safe >= pos.currentSCN {
+		lm.capWarner.observe(false, 0, 0, now)
 		return pos.currentSCN, nil
 	}
-	if now := time.Now(); now.Sub(lm.lastCapLog) >= capLogInterval {
-		lm.lastCapLog = now
-		lm.log.Debugf("Capping the mining tip to SCN %d: the database is at SCN %d but its redo is written only up to SCN %d (%d SCNs below the current SCN)", safe, pos.currentSCN, pos.writtenRedoSCN, pos.currentSCN-safe)
+	if warn, held, sinceSCN := lm.capWarner.observe(true, safe, pos.currentSCN, now); warn {
+		lm.log.Warnf("The mining tip has been held at SCN %d for %s while the database advanced from SCN %d to %d. V$THREAD reports redo written only up to SCN %d on at least one open redo thread, so changes above the tip are not delivered until it advances. On RAC this can be an instance that is writing no redo; check LAST_REDO_CHANGE# in V$THREAD", safe, held.Round(time.Second), sinceSCN, pos.currentSCN, pos.writtenRedoSCN)
 	}
 	return safe, nil
+}
+
+// capStallWarner detects a capped tip that stays at one SCN while CURRENT_SCN
+// grows.
+type capStallWarner struct {
+	tip      uint64
+	since    time.Time
+	sinceSCN uint64
+	lastWarn time.Time
+}
+
+// observe records one cycle. It reports whether to warn, how long tip has been
+// held, and CURRENT_SCN when the hold began. An uncapped cycle or a new tip
+// resets it.
+func (w *capStallWarner) observe(capped bool, tip, currentSCN uint64, now time.Time) (warn bool, held time.Duration, sinceSCN uint64) {
+	if !capped {
+		*w = capStallWarner{}
+		return false, 0, 0
+	}
+	if w.since.IsZero() || tip != w.tip {
+		*w = capStallWarner{tip: tip, since: now, sinceSCN: currentSCN}
+	}
+	held, sinceSCN = now.Sub(w.since), w.sinceSCN
+	if held < capStallWarnAfter || currentSCN <= w.sinceSCN {
+		return false, held, sinceSCN
+	}
+	if !w.lastWarn.IsZero() && now.Sub(w.lastWarn) < capStallWarnAfter {
+		return false, held, sinceSCN
+	}
+	w.lastWarn = now
+	return true, held, sinceSCN
 }
 
 const (

@@ -1473,17 +1473,71 @@ func TestCappedTip(t *testing.T) {
 		})
 	}
 
-	t.Run("cap log is rate limited", func(t *testing.T) {
+}
+
+func TestCapStallWarnerObserve(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	steps := []struct {
+		name      string
+		capped    bool
+		tip       uint64
+		currentSC uint64
+		offset    time.Duration
+		wantWarn  bool
+		wantHeld  time.Duration
+		wantSince uint64
+	}{
+		{"first sight does not warn", true, 100, 500, 0, false, 0, 500},
+		{"no warn before one minute", true, 100, 600, capStallWarnAfter - time.Second, false, capStallWarnAfter - time.Second, 500},
+		{"warn at one minute when CURRENT_SCN grew", true, 100, 700, capStallWarnAfter, true, capStallWarnAfter, 500},
+		{"no repeat right after a warning", true, 100, 800, capStallWarnAfter + time.Second, false, capStallWarnAfter + time.Second, 500},
+		{"no repeat before another minute", true, 100, 900, 2*capStallWarnAfter - time.Second, false, 2*capStallWarnAfter - time.Second, 500},
+		{"second warn after another minute", true, 100, 1000, 2 * capStallWarnAfter, true, 2 * capStallWarnAfter, 500},
+		{"tip change resets", true, 101, 1100, 3 * capStallWarnAfter, false, 0, 1100},
+		{"no warn at one minute when CURRENT_SCN did not grow", true, 101, 1100, 4 * capStallWarnAfter, false, capStallWarnAfter, 1100},
+		{"warn once CURRENT_SCN grows after a long hold", true, 101, 1101, 4*capStallWarnAfter + time.Second, true, capStallWarnAfter + time.Second, 1100},
+		{"uncapped observation resets", false, 0, 1200, 5 * capStallWarnAfter, false, 0, 0},
+		{"same tip after reset restarts the clock", true, 101, 1300, 5*capStallWarnAfter + time.Second, false, 0, 1300},
+		{"same tip after reset can warn again", true, 101, 1400, 6*capStallWarnAfter + time.Second, true, capStallWarnAfter, 1300},
+	}
+
+	var w capStallWarner
+	for _, step := range steps {
+		warn, held, since := w.observe(step.capped, step.tip, step.currentSC, base.Add(step.offset))
+		assert.Equal(t, step.wantWarn, warn, step.name)
+		assert.Equal(t, step.wantHeld, held, step.name)
+		assert.Equal(t, step.wantSince, since, step.name)
+	}
+}
+
+func TestCappedTipStallWarning(t *testing.T) {
+	newLogged := func(t *testing.T) (*LogMiner, *lockedBuffer) {
 		lm, _, _ := newCapMiner(t, NewDefaultConfig())
 		buf := &lockedBuffer{}
 		lm.log = service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-		pos := dbPosition{currentSCN: 1000, writtenRedoSCN: 900, hasWrittenRedo: true}
+		return lm, buf
+	}
+	pos := dbPosition{currentSCN: 1000, writtenRedoSCN: 900, hasWrittenRedo: true}
+
+	t.Run("stalled tip logs a warning", func(t *testing.T) {
+		lm, buf := newLogged(t)
+		lm.capWarner = capStallWarner{tip: 899, since: time.Now().Add(-2 * capStallWarnAfter), sinceSCN: 500}
+		tip, err := lm.cappedTip(pos)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(899), tip)
+		assert.Contains(t, buf.String(), "level=WARN")
+		assert.Contains(t, buf.String(), "held at SCN 899")
+		assert.Contains(t, buf.String(), "from SCN 500 to 1000")
+		assert.Contains(t, buf.String(), "written only up to SCN 900")
+	})
+
+	t.Run("normal capping logs nothing", func(t *testing.T) {
+		lm, buf := newLogged(t)
 		for range 5 {
 			_, err := lm.cappedTip(pos)
 			require.NoError(t, err)
 		}
-		assert.Equal(t, 1, strings.Count(buf.String(), "Capping the mining tip to SCN 899"))
-		assert.Contains(t, buf.String(), "101 SCNs below the current SCN")
+		assert.Empty(t, buf.String())
 	})
 }
 
