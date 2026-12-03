@@ -319,7 +319,8 @@ func TestMergedChangeStreamBatchesWaitingUpdates(t *testing.T) {
 	a := newFakeStream(resumeToken(beforeAll))
 	b := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 100, a, b)
-	for i := 1; i <= 40; i += 2 {
+	// After the opening token, beforeAll, at T5.
+	for i := 0x10; i < 0x10+40; i += 2 {
 		a.event(fmt.Sprintf("82%08X000000012B0204", i), "a")
 		b.event(fmt.Sprintf("82%08X000000012B0204", i+1), "b")
 	}
