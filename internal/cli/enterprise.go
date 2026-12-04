@@ -28,6 +28,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/pipelinestatus"
 	"github.com/redpanda-data/connect/v4/internal/rpcplugin"
+	"github.com/redpanda-data/connect/v4/internal/secrets"
 	"github.com/redpanda-data/connect/v4/internal/telemetry"
 )
 
@@ -251,7 +252,7 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 				return nil
 			}),
 		service.CLIOptSetEnvVarLookup(func(ctx context.Context, key string) (string, bool) {
-			return secretLookupFn(ctx, key)
+			return secrets.ForConfig(secretLookupFn)(ctx, key)
 		}),
 
 		// Custom subcommands

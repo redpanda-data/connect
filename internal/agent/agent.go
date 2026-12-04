@@ -29,6 +29,7 @@ import (
 
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/mcp"
+	"github.com/redpanda-data/connect/v4/internal/secrets"
 )
 
 type agentConfig struct {
@@ -116,7 +117,7 @@ func RunAgent(
 		b.SetHTTPMux(&gMux{m: mux, prefix: "/" + name})
 		b.SetLogger(logger)
 		b.SetEnvVarLookupFunc(func(key string) (string, bool) {
-			return envVarLookupFunc(context.Background(), key)
+			return secrets.ForConfig(envVarLookupFunc)(context.Background(), key)
 		})
 		configs := []struct {
 			name    string

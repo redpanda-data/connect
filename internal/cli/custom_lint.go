@@ -19,6 +19,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/mcp/repository"
+	"github.com/redpanda-data/connect/v4/internal/secrets"
 	"github.com/redpanda-data/connect/v4/public/schema"
 )
 
@@ -98,7 +99,7 @@ func directoryMode(c *cli.Context, repositoryDir string) error {
 	cLinter.SetRejectDeprecated(c.Bool("deprecated"))
 	cLinter.SetRequireLabels(c.Bool("labels"))
 	cLinter.SetSkipEnvVarCheck(c.Bool("skip-env-var-check"))
-	cLinter.SetEnvVarLookupFunc(secretLookupFn)
+	cLinter.SetEnvVarLookupFunc(secrets.ForConfig(secretLookupFn))
 
 	verbose := c.Bool("verbose")
 

@@ -25,6 +25,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/mcp/repository"
 	"github.com/redpanda-data/connect/v4/internal/rpcplugin"
+	"github.com/redpanda-data/connect/v4/internal/secrets"
 )
 
 func isDirectory(path string) bool {
@@ -209,7 +210,7 @@ func (d *dryRunner) dryRunFile(c *cli.Context, filePath string) error {
 
 	confQuerier := d.schema.NewConfigQuerier()
 	confQuerier.SetResources(resources)
-	confQuerier.SetEnvVarLookupFunc(d.secretLookupFn)
+	confQuerier.SetEnvVarLookupFunc(secrets.ForConfig(d.secretLookupFn))
 
 	qFile, err := confQuerier.ParseYAML(string(fileContents))
 	if err != nil {

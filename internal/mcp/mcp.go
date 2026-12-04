@@ -36,6 +36,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/mcp/repository"
 	"github.com/redpanda-data/connect/v4/internal/mcp/starlark"
 	"github.com/redpanda-data/connect/v4/internal/mcp/tools"
+	"github.com/redpanda-data/connect/v4/internal/secrets"
 
 	_ "github.com/redpanda-data/connect/v4/public/components/all"
 )
@@ -103,7 +104,7 @@ func NewServer(
 	env := service.GlobalEnvironment()
 
 	resWrapper := tools.NewResourcesWrapper(logger, s, filterFunc, tagFilterFunc)
-	resWrapper.SetEnvVarLookupFunc(envVarLookupFunc)
+	resWrapper.SetEnvVarLookupFunc(secrets.ForConfig(envVarLookupFunc))
 	resWrapper.SetHTTPMultiplexer(&gMux{m: mux})
 
 	repoScanner := repository.NewScanner(os.DirFS(repositoryDir))
