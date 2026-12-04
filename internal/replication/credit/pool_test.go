@@ -133,3 +133,35 @@ func TestPoolReserveIsAtMostMaxPending(t *testing.T) {
 		assert.False(t, acquireNow(t, c, 0))
 	})
 }
+
+func TestPoolAcquireWithStopClosedTakesNothing(t *testing.T) {
+	// With stop closed, Acquire takes no credit, also when one is free.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPool(1, 1)
+		stop := make(chan struct{})
+		close(stop)
+		assert.False(t, c.Acquire(0, stop))
+		assert.Zero(t, c.Out())
+	})
+}
+
+func TestPoolReleaseWithNoCreditOutPanics(t *testing.T) {
+	// A Release with no credit out is a bug in the caller. Without the
+	// panic, it frees a credit that another source holds.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPool(2, 1)
+		require.True(t, acquireNow(t, c, 0))
+		assert.Panics(t, func() { c.Release(1) })
+		assert.Equal(t, 1, c.Out())
+	})
+}
+
+func TestPoolMaxPendingBelowOneActsAsOne(t *testing.T) {
+	// With no credit, Acquire would block forever.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPool(1, 0)
+		require.True(t, acquireNow(t, c, 0))
+		require.True(t, acquireNow(t, c, 0))
+		assert.False(t, acquireNow(t, c, 0))
+	})
+}
