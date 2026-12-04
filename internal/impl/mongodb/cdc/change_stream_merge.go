@@ -25,80 +25,45 @@ import (
 // its collection, where a database-level stream needs them on the whole
 // database.
 //
-// It returns the events of all sub-streams in the order mergeOrder gives,
-// which is the order of a database-level stream. An event is held until
-// every sub-stream is past it, so it can wait for up to the sub-streams'
-// maxAwaitTime, the time an idle sub-stream takes to report a new position.
+// It returns the events of all sub-streams in the order of a database-level
+// stream. The events go through three stages:
 //
-// One goroutine per sub-stream polls it, because an empty poll blocks for
-// maxAwaitTime and polling the sub-streams in turn would add those waits up.
-// Every other method runs on the caller's goroutine, which must be one
-// goroutine at a time, as for *mongo.ChangeStream.
+//	sub-stream ─ feed ─┐
+//	sub-stream ─ feed ─┼─▶ inbox ─▶ order ─▶ TryNext, Current
+//	sub-stream ─ feed ─┘
+//
+// Step by step:
+//
+//  1. Each feed polls its sub-stream on its own goroutine, and puts every poll
+//     in inbox.
+//  2. TryNext takes the polls that wait in inbox and adds them to order.
+//  3. order releases an event when every sub-stream is past it. So an event
+//     can wait for up to maxAwaitTime, the time an idle sub-stream takes to
+//     report a new position.
+//
+// Every method other than the feeds runs on the caller's goroutine, which must
+// be one goroutine at a time, as for *mongo.ChangeStream.
 type mergedChangeStream struct {
-	subs  []changeStream
+	feeds []*subFeed
 	inbox mergeInbox
-	// credits[i] holds one value per update of sub-stream i in the merge:
-	// from its poll until TryNext applies it, or for an event that order
-	// keeps, until order returns it. Its capacity bounds the events a
-	// sub-stream buffers while another one holds the merge back, and the
-	// size of inbox. The sub-stream that holds the merge back has no update
-	// in the merge while TryNext waits, so it never waits for a credit.
-	credits []chan struct{}
-	order   *mergeOrder
+	order *mergeOrder
+
 	// maxAwaitTime is how long TryNext waits for an event before it returns
 	// false, like one getMore of a single change stream.
 	maxAwaitTime time.Duration
-	err          error
-	closed       bool
+	// err is the error that ended the merge: of a sub-stream, of order, or of
+	// the caller's context.
+	err error
+	// closed is set when a sub-stream ended. The merge cannot order events
+	// past it, so it ends too.
+	closed bool
 
-	// shutSig stops the goroutines, and reports when they all returned. A
-	// soft stop ends them after their current poll. A hard stop also
-	// interrupts the poll, which Close does only at its deadline: the driver
-	// then sends killCursors with the cancelled context, so the cursor stays
-	// on the server until it times out.
+	// shutSig stops the feeds, and reports when they all returned. A soft stop
+	// ends them after their current poll. A hard stop also interrupts the
+	// poll, which Close does only at its deadline: the driver then sends
+	// killCursors with the cancelled context, so the cursor stays on the
+	// server until it times out.
 	shutSig *shutdown.Signaller
-}
-
-// mergeInbox is the queue from the poll goroutines to TryNext. It grows with
-// the updates that wait, which the credits bound, so an idle merge holds no
-// buffer.
-type mergeInbox struct {
-	mu      sync.Mutex
-	updates []streamUpdate
-	// wake holds a value when put added an update since TryNext last waited.
-	wake chan struct{}
-}
-
-func (b *mergeInbox) put(u streamUpdate) {
-	b.mu.Lock()
-	b.updates = append(b.updates, u)
-	b.mu.Unlock()
-	select {
-	case b.wake <- struct{}{}:
-	default:
-	}
-}
-
-// take returns every update that waits, in the order of put.
-func (b *mergeInbox) take() []streamUpdate {
-	b.mu.Lock()
-	updates := b.updates
-	b.updates = nil
-	b.mu.Unlock()
-	return updates
-}
-
-// streamUpdate is what a sub-stream's goroutine sends for each poll.
-type streamUpdate struct {
-	sub int
-	// event is the change event, nil for an empty poll.
-	event bson.Raw
-	// postBatch is the post-batch resume token, the sub-stream's position
-	// after the poll. It is set for an empty poll and for an event that ends
-	// its batch, and nil for an event inside a batch.
-	postBatch bson.Raw
-	err       error
-	closed    bool
 }
 
 // newMergedChangeStream merges subs and drops their events at or before
@@ -123,12 +88,12 @@ type streamUpdate struct {
 // maxAwaitTime is the wait of one TryNext with no event. On success the merge
 // owns subs, and its Close closes them. On error the caller still owns them.
 func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, maxAwaitTime time.Duration) (*mergedChangeStream, error) {
-	// At least 1: a poll takes a credit before it hands an event over, so
-	// with none it would block on its first event.
-	maxPending = max(maxPending, 1)
 	if len(subs) == 0 {
 		return nil, errors.New("merging change streams: no change stream to merge")
 	}
+	// At least 1: a poll takes a slot before it goes to inbox, so with none it
+	// would block on its first event.
+	maxPending = max(maxPending, 1)
 	opening := make([]bson.Raw, len(subs))
 	for i, s := range subs {
 		// The token of the opening aggregate, if the server sent one.
@@ -139,114 +104,59 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 		return nil, err
 	}
 	m := &mergedChangeStream{
-		subs:         subs,
+		feeds:        make([]*subFeed, len(subs)),
 		inbox:        mergeInbox{wake: make(chan struct{}, 1)},
-		credits:      make([]chan struct{}, len(subs)),
 		order:        order,
 		maxAwaitTime: maxAwaitTime,
+		shutSig:      shutdown.NewSignaller(),
 	}
-	for i := range subs {
-		m.credits[i] = make(chan struct{}, maxPending)
+	for i, s := range subs {
+		m.feeds[i] = &subFeed{sub: i, stream: s, slots: make(chan struct{}, maxPending)}
 	}
+	m.start()
+	return m, nil
+}
 
-	m.shutSig = shutdown.NewSignaller()
+// start runs each feed on its own goroutine until shutSig stops them.
+func (m *mergedChangeStream) start() {
 	ctx, cancel := m.shutSig.HardStopCtx(context.Background())
 	var wg sync.WaitGroup
-	for i := range subs {
-		wg.Go(func() { m.poll(ctx, i) })
+	for _, f := range m.feeds {
+		wg.Go(func() { f.run(ctx, m.shutSig.SoftStopChan(), &m.inbox) })
 	}
 	go func() {
 		wg.Wait()
 		cancel()
 		m.shutSig.TriggerHasStopped()
 	}()
-	return m, nil
-}
-
-func (m *mergedChangeStream) poll(ctx context.Context, i int) {
-	s := m.subs[i]
-	for {
-		select {
-		case <-m.shutSig.SoftStopChan():
-			return
-		default:
-		}
-		var u streamUpdate
-		switch {
-		case s.TryNext(ctx):
-			// A copy: Current is valid only until the next TryNext.
-			u = streamUpdate{sub: i, event: slices.Clone(s.Current())}
-			// After the last event of a batch, the driver reports the
-			// post-batch resume token, which can be far past the event.
-			// Without it, the merge would wait for the next getMore of this
-			// sub-stream, up to maxAwaitTime when it is idle.
-			if s.RemainingBatchLength() == 0 {
-				u.postBatch = slices.Clone(s.ResumeToken())
-			}
-		case s.Err() != nil || s.Closed():
-			// Without a credit: the sub-stream may hold them all, and the
-			// error must still reach TryNext.
-			m.inbox.put(streamUpdate{sub: i, err: s.Err(), closed: true})
-			return
-		default:
-			u = streamUpdate{sub: i, postBatch: slices.Clone(s.ResumeToken())}
-		}
-		select {
-		case m.credits[i] <- struct{}{}:
-		case <-m.shutSig.SoftStopChan():
-			return
-		}
-		m.inbox.put(u)
-	}
 }
 
 // TryNext reports whether an event is available as Current. Like the
 // driver's TryNext, it waits up to maxAwaitTime for an event and returns
 // false if none is released in time, or if the stream ended.
 func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
-	// timer is the deadline, one getMore of a single change stream. It starts
-	// at the first wait, so that an event already released needs no timer.
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
+	// deadline starts at the first wait, so that an event already released
+	// needs no timer.
+	var deadline <-chan time.Time
 	for {
-		// 1. A stream that ended stays ended. Return the next released event,
-		//    if there is one.
-		if m.err != nil {
+		switch {
+		case m.err != nil:
 			return false
-		}
-		if m.next() {
+		case m.next():
 			return true
-		}
-		if m.closed {
+		case m.closed:
 			return false
-		}
-
-		// 2. Apply every update the polls sent since the last loop: events,
-		//    post-batch tokens, errors and closes, then go back to step 1.
-		//    One pass over all of them lets the events they release come out
-		//    as one batch.
-		if updates := m.inbox.take(); len(updates) > 0 {
-			for _, u := range updates {
-				m.apply(u)
-				if m.err != nil || m.closed {
-					break
-				}
-			}
+		case m.addInbox():
+			// The polls can release events: look again.
 			continue
 		}
-
-		// 3. Wait for more updates, the deadline, or the caller.
-		if timer == nil {
-			timer = time.NewTimer(m.maxAwaitTime)
+		if deadline == nil {
+			deadline = time.After(m.maxAwaitTime)
 		}
 		select {
 		case <-m.inbox.wake:
-			// A poll sent an update: go back to step 1.
-		case <-timer.C:
+			// A feed put a poll in inbox.
+		case <-deadline:
 			// Idle: the input commits ResumeToken, the merged position, as
 			// it does after an empty getMore of a database-level stream.
 			return false
@@ -258,30 +168,45 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 	}
 }
 
-// next makes the next released event Current, if any, and returns its credit.
+// next makes the next released event Current, if any. The merge is then done
+// with the event, so its slot goes back.
 func (m *mergedChangeStream) next() bool {
 	sub, ok := m.order.next()
 	if ok {
-		<-m.credits[sub]
+		m.feeds[sub].done()
 	}
 	return ok
 }
 
-// apply records u.
-func (m *mergedChangeStream) apply(u streamUpdate) {
+// addInbox adds every poll that waits in inbox to order, and reports whether
+// there was one. One pass over all of them lets the events they release come
+// out as one batch.
+func (m *mergedChangeStream) addInbox() bool {
+	polls := m.inbox.take()
+	for _, p := range polls {
+		if m.add(p); m.err != nil || m.closed {
+			break
+		}
+	}
+	return len(polls) > 0
+}
+
+// add adds p to order. The merge is done with an empty poll or a dropped event
+// at once, so their slots go back here.
+func (m *mergedChangeStream) add(p pollResult) {
 	switch {
-	case u.closed:
-		if u.err != nil {
-			m.err = fmt.Errorf("reading change stream %d: %w", u.sub, u.err)
+	case p.ended:
+		if p.err != nil {
+			m.err = fmt.Errorf("reading change stream %d: %w", p.sub, p.err)
 		}
 		m.closed = true
-	case u.event == nil:
-		<-m.credits[u.sub]
-		m.err = m.order.addEmptyPoll(u.sub, u.postBatch)
+	case p.event == nil:
+		m.feeds[p.sub].done()
+		m.err = m.order.addEmptyPoll(p.sub, p.postBatch)
 	default:
-		dropped, err := m.order.addEvent(u.sub, u.event, u.postBatch)
+		dropped, err := m.order.addEvent(p.sub, p.event, p.postBatch)
 		if dropped {
-			<-m.credits[u.sub]
+			m.feeds[p.sub].done()
 		}
 		m.err = err
 	}
@@ -298,11 +223,10 @@ func (m *mergedChangeStream) RemainingBatchLength() int { return m.order.remaini
 
 func (m *mergedChangeStream) Err() error { return m.err }
 
-// Closed reports whether a sub-stream was closed by the server. The merge
-// cannot order events past a sub-stream that ended, so it ends too.
+// Closed reports whether a sub-stream ended.
 func (m *mergedChangeStream) Closed() bool { return m.closed }
 
-// Close stops the goroutines and closes every sub-stream at once. It waits
+// Close stops the feeds and closes every sub-stream at once. It waits
 // for the current polls to return, up to maxAwaitTime, so that each
 // sub-stream can kill its cursor, and interrupts them when ctx is done.
 //
@@ -318,11 +242,118 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 	}
 	// In parallel, as each close is a killCursors round trip: one after the
 	// other, hundreds of them can outlast ctx and leave cursors open.
-	errs := make([]error, len(m.subs))
+	errs := make([]error, len(m.feeds))
 	var wg sync.WaitGroup
-	for i, s := range m.subs {
-		wg.Go(func() { errs[i] = s.Close(ctx) })
+	for i, f := range m.feeds {
+		wg.Go(func() { errs[i] = f.stream.Close(ctx) })
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// subFeed polls one sub-stream on its own goroutine, because an empty poll
+// blocks for maxAwaitTime and polling the sub-streams in turn would add those
+// waits up.
+type subFeed struct {
+	sub    int
+	stream changeStream
+	// slots bounds how far the sub-stream runs ahead of the merge, and so the
+	// size of inbox. A poll takes a slot before it goes to inbox. The merge
+	// gives the slot back when it is done with the poll: at once for an empty
+	// poll or a dropped event, and when TryNext returns a kept event. The
+	// sub-stream that holds the merge back has no poll in the merge while
+	// TryNext waits, so it never waits for a slot.
+	slots chan struct{}
+}
+
+// run polls the sub-stream and puts each poll in inbox, until the sub-stream
+// ends or stop is closed.
+func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInbox) {
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		p := f.read(ctx)
+		if p.ended {
+			// Without a slot: the merge may hold them all, and the end must
+			// still reach TryNext.
+			inbox.put(p)
+			return
+		}
+		select {
+		case f.slots <- struct{}{}:
+		case <-stop:
+			return
+		}
+		inbox.put(p)
+	}
+}
+
+// read polls the sub-stream once.
+func (f *subFeed) read(ctx context.Context) pollResult {
+	s := f.stream
+	switch {
+	case s.TryNext(ctx):
+		// A copy: Current is valid only until the next TryNext.
+		p := pollResult{sub: f.sub, event: slices.Clone(s.Current())}
+		// After the last event of a batch, the driver reports the post-batch
+		// resume token, which can be far past the event. Without it, the
+		// merge would wait for the next getMore of this sub-stream, up to
+		// maxAwaitTime when it is idle.
+		if s.RemainingBatchLength() == 0 {
+			p.postBatch = slices.Clone(s.ResumeToken())
+		}
+		return p
+	case s.Err() != nil || s.Closed():
+		return pollResult{sub: f.sub, err: s.Err(), ended: true}
+	default:
+		return pollResult{sub: f.sub, postBatch: slices.Clone(s.ResumeToken())}
+	}
+}
+
+// done gives back the slot of a poll the merge is done with.
+func (f *subFeed) done() { <-f.slots }
+
+// pollResult is what a feed puts in inbox for each poll of its sub-stream.
+type pollResult struct {
+	sub int
+	// event is the change event, nil for an empty poll.
+	event bson.Raw
+	// postBatch is the post-batch resume token, the sub-stream's position
+	// after the poll. It is set for an empty poll and for an event that ends
+	// its batch, and nil for an event inside a batch.
+	postBatch bson.Raw
+	// ended is set when the sub-stream ended, with err if it failed.
+	ended bool
+	err   error
+}
+
+// mergeInbox is the queue from the feeds to TryNext. It grows with the polls
+// that wait, which the slots bound, so an idle merge holds no buffer.
+type mergeInbox struct {
+	mu    sync.Mutex
+	polls []pollResult
+	// wake holds a value when put added a poll since TryNext last waited.
+	wake chan struct{}
+}
+
+func (b *mergeInbox) put(p pollResult) {
+	b.mu.Lock()
+	b.polls = append(b.polls, p)
+	b.mu.Unlock()
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+// take returns every poll that waits, in the order of put.
+func (b *mergeInbox) take() []pollResult {
+	b.mu.Lock()
+	polls := b.polls
+	b.polls = nil
+	b.mu.Unlock()
+	return polls
 }
