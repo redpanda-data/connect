@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/adp/exports"
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 // TestTraceProcessors runs each trace config's pipeline processors in-process,
@@ -435,6 +437,80 @@ func TestTraceResourceAttributes(t *testing.T) {
 			assert.NotContains(t, string(msg.content), "openinference.project.name")
 		}
 	})
+}
+
+// TestTraceHTTPAuthorizationIsSentAsText runs the OTLP/HTTP config's
+// processors and output against a local endpoint. The Authorization value is
+// text a customer sets, so interpolation syntax in it must arrive as it is.
+func TestTraceHTTPAuthorizationIsSentAsText(t *testing.T) {
+	const authorization = `Bearer ${! batch_size() }`
+
+	md, schema := compileExportRequest(t)
+	srURL := runMockSchemaRegistries(t, map[int]string{1: schema})
+	fixtures := loadTraceFixtures(t, "testdata/traces/gateway-requests.jsonl", gatewayTopic)
+	require.NotEmpty(t, fixtures)
+	value := exportRequestEncoder(t, md, 1)(fixtures[0].Value)
+
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case got <- r.Header.Get("Authorization"):
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	t.Cleanup(srv.Close)
+
+	inputs := map[string]string{
+		"REDPANDA_SCHEMA_REGISTRY_URL":            srURL,
+		"secrets.TRACE_EXPORT_KAFKA_USERNAME":     kafkaUser,
+		"secrets.TRACE_EXPORT_KAFKA_PASSWORD":     kafkaPass,
+		"secrets.TRACE_EXPORT_HTTP_ENDPOINT":      srv.URL,
+		"secrets.TRACE_EXPORT_HTTP_AUTHORIZATION": authorization,
+		"secrets.TRACE_EXPORT_HTTP_BATCH_COUNT":   "1",
+	}
+	sb := service.NewStreamBuilder()
+	sb.SetLogger(slog.New(slog.DiscardHandler))
+	sb.SetEnvVarLookupFunc(func(key string) (string, bool) {
+		v, ok := inputs[key]
+		return v, ok
+	})
+	push, err := sb.AddBatchProducerFunc()
+	require.NoError(t, err)
+	addTraceProcessors(t, sb, exports.TraceExportOTLPHTTPConfig, false)
+	var conf struct {
+		Output yaml.Node `yaml:"output"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(exports.TraceExportOTLPHTTPConfig), &conf))
+	output, err := yaml.Marshal(&conf.Output)
+	require.NoError(t, err)
+	require.NoError(t, sb.AddOutputYAML(string(output)))
+
+	stream, err := sb.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- stream.Run(ctx) }()
+
+	msg := service.NewMessage(value)
+	msg.MetaSetMut("kafka_topic", gatewayTopic)
+	msg.MetaSetMut("kafka_partition", 0)
+	msg.MetaSetMut("kafka_offset", 0)
+	require.NoError(t, push(ctx, service.MessageBatch{msg}))
+	require.NoError(t, stream.StopWithin(30*time.Second))
+	cancel()
+	requireCleanRun(t, <-runErr)
+
+	select {
+	case header := <-got:
+		assert.Equal(t, authorization, header)
+	default:
+		t.Fatal("the endpoint received no request")
+	}
 }
 
 // runMockSchemaRegistries serves protobuf schemas by id, which is all
