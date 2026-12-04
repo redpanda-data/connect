@@ -18,11 +18,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// FuzzMergeOrder feeds mergeOrder random histories of collection-level
-// streams, read the way the server returns them, and checks it against a
-// database-level stream: every event after the start, once, in token order,
-// with a ResumeToken from which a restart neither loses nor repeats an event.
-
 // fuzzOplog is the oplog the fuzzed streams read. Entry i is at cluster time
 // i+1, and holds the events of one write or one transaction.
 type fuzzOplog struct {
@@ -55,7 +50,10 @@ func (l *fuzzOplog) write(colls []int) {
 // fuzzStream reads the events of one collection from the oplog like a
 // collection-level stream: a getMore returns up to batch events, and its
 // post-batch token is the last event's, or a high-water mark at the last
-// entry read once it read past the last event.
+// entry read once it read past the last event. This is a model of the
+// server, which FuzzMergeOrder takes as true:
+// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/pipeline/plan_executor_pipeline.cpp#L185-L196
+// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/exec/collection_scan.cpp#L302-L304
 type fuzzStream struct {
 	coll int
 	// read is the number of oplog entries the stream read, and pending the
@@ -108,10 +106,38 @@ func (b *fuzzBytes) next(n int) int {
 	return v
 }
 
+// FuzzMergeOrder checks mergeOrder against a database-level change stream.
+// It builds a random oplog (single writes, transactions across collections,
+// writes to unwatched collections) and a random start, and reads it through
+// one fuzzStream per collection. The merge must return every watched event
+// after the start once, in token order. Each ResumeToken must be at or after
+// the last returned event and before the next one, so that a restart neither
+// loses nor repeats an event.
+//
+// fuzzStream.getMore is a model of the server, not a fact the test proves.
+// The test is only as good as that model.
+//
+// Each input byte is one choice, taken modulo the number of options: the
+// number of collections, maxPending, the history before the start, the kind
+// of start, then a sequence of write, poll and consume steps. When the input
+// is used up, every choice is 0.
+//
+// The test does not check latency, invalidate events, or token versions other
+// than version 2.
+//
+// CI runs only the seeds. To fuzz:
+//
+//	go test ./internal/impl/mongodb/cdc/ -run '^$' -fuzz FuzzMergeOrder -fuzztime 5m
 func FuzzMergeOrder(f *testing.F) {
 	f.Add([]byte{2, 1, 0, 3, 0, 1, 2, 0, 1, 1, 2, 2, 0, 3, 1, 0, 2})
 	f.Add([]byte{1, 0, 2, 4, 1, 1, 1, 1, 3, 3, 3, 0, 0, 0, 2, 2, 2, 1})
 	f.Add([]byte{3, 2, 1, 2, 3, 3, 1, 0, 2, 1, 3, 0, 2, 3, 1, 1, 0, 2, 3})
+	// Catches a start check that keeps the start event
+	// (dropped = o.start.after(pos)).
+	f.Add([]byte("\x02\x01970000100200010"))
+	// Catches a resumeToken guard that compares low by its sort key, not its
+	// token, and so returns a token before the last returned event.
+	f.Add([]byte("200002010120000110102110200"))
 	f.Fuzz(func(t *testing.T, input []byte) {
 		in := fuzzBytes(input)
 		colls := 1 + in.next(4)
