@@ -285,25 +285,10 @@ func resolveLiteralEscapes(raw string, declared int64) string {
 	return raw
 }
 
-// lengthMatches reports whether s has n characters, counting either runes or
-// UTF-16 code units (CLOB/NCLOB lengths use the latter for non-BMP data).
+// lengthMatches reports whether s has n characters. Oracle (11g and 23ai,
+// CLOB and NCLOB) declares dbms_lob.write amounts in characters.
 func lengthMatches(s string, n int64) bool {
-	runes := int64(utf8.RuneCountInString(s))
-	if runes == n {
-		return true
-	}
-	// UTF-16 units are never fewer than runes, and pure ASCII has no
-	// surrogate pairs, so only scan when neither shortcut applies.
-	if n < runes || int64(len(s)) == runes {
-		return false
-	}
-	var supplementary int64
-	for _, r := range s {
-		if r >= 0x10000 {
-			supplementary++
-		}
-	}
-	return runes+supplementary == n
+	return int64(utf8.RuneCountInString(s)) == n
 }
 
 func trimSpaceBack(s string, end int) int {
