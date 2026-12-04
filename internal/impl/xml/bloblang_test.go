@@ -66,3 +66,23 @@ func TestParseXML(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatXMLRootTag(t *testing.T) {
+	target := map[string]any{"item": "value"}
+	for _, test := range []struct {
+		args string
+		want string
+	}{
+		{`no_indent: true, root_tag: "record"`, `<record><item>value</item></record>`},
+		{`root_tag: "record", indent: "  "`, "<record>\n  <item>value</item>\n</record>"},
+		{`no_indent: true`, `<item>value</item>`},
+	} {
+		t.Run(test.args, func(t *testing.T) {
+			mapping, err := bloblang.Parse(fmt.Sprintf("root = this.format_xml(%s)", test.args))
+			require.NoError(t, err)
+			result, err := mapping.Query(target)
+			require.NoError(t, err)
+			require.Equal(t, []byte(test.want), result)
+		})
+	}
+}
