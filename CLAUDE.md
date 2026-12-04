@@ -107,6 +107,16 @@ go run ./cmd/redpanda-connect --config ./config.yaml
 rpk connect run ./config.yaml
 ```
 
+### Benchmarks
+```bash
+task bench:list                   # Every connector benchmark suite, what it needs, its scenarios
+task bench:start SUITE=aws_dynamodb_cdc   # Run a whole benchmark, writes target/bench/.../result.json
+task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow ROWS=10000
+task bench:check                  # Suites follow the suite contract
+```
+
+Every suite with a `bench.yaml` is run this way. The suite contract and the result schema are in `cmd/tools/bench/README.md`; how to write a suite is in `docs/benchmarking.md`. Check `status` and `messages` in `result.json` before reading a throughput number. Enterprise connectors need `REDPANDA_LICENSE_FILEPATH`.
+
 ### Other Commands
 ```bash
 task deps                         # Tidy Go modules

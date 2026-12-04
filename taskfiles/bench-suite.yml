@@ -1,0 +1,67 @@
+version: '3'
+
+# Shared by every benchmark suite. A suite includes this file with
+# `flatten: true` and implements bench:up, bench:load, bench:reset, bench:run
+# and bench:down. See cmd/tools/bench/README.md.
+
+vars:
+  BENCH_REPO: '{{.TASKFILE_DIR}}/..'
+  BENCH_TOOL: 'go -C {{.TASKFILE_DIR}}/.. run ./cmd/tools/bench'
+  # Where bench:connect builds Redpanda Connect. It is git-ignored.
+  BENCH_CONNECT_BIN: '{{.TASKFILE_DIR}}/../target/bench/bin/redpanda-connect'
+  # IDLE_TIMEOUT (default 30s) and IDLE_SAMPLES (default 0) are not declared
+  # here on purpose: a variable of this file would win over the one a suite
+  # declares in its own Taskfile, and a suite must be able to set its default.
+
+tasks:
+  bench:start:
+    desc: Run the whole benchmark (up, load, reset, run), write result.json, and tear down. KEEP=1 skips the teardown.
+    cmds:
+      - task: bench:down
+      - '{{.BENCH_TOOL}} preflight --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - defer: {task: bench:teardown}
+      - task: bench:up
+      - task: bench:load
+      - task: bench:reset
+      - task: bench:run
+
+  bench:rerun:
+    desc: Reset and run again on a suite that is already up and loaded
+    cmds:
+      - '{{.BENCH_TOOL}} preflight --skip-ports --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - task: bench:reset
+      - task: bench:run
+
+  bench:teardown:
+    internal: true
+    status:
+      - '[ -n "{{.KEEP}}" ]'
+    cmds:
+      - task: bench:down
+
+  # Runs CMD, the pipeline of the suite, under the helper that captures its
+  # log and writes result.json.
+  bench:measure:
+    internal: true
+    requires:
+      vars: [CMD]
+    env:
+      BENCH_ROWS: '{{.ROWS}}'
+      BENCH_ROW_BYTES: '{{.ROW_BYTES}}'
+      BENCH_CORES: '{{.CORES}}'
+      BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
+    cmds:
+      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}} -- {{.CMD}}'
+
+  # Runs Redpanda Connect on CONFIG, with the optional ARGS, under the helper.
+  # Connect is built first, outside the measured run: on a cold build cache the
+  # build takes minutes, and CORES must limit the pipeline, not the compiler.
+  bench:connect:
+    internal: true
+    requires:
+      vars: [CONFIG]
+    cmds:
+      - go build -o "{{.BENCH_CONNECT_BIN}}" "{{.BENCH_REPO}}/cmd/redpanda-connect"
+      - task: bench:measure
+        vars:
+          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'
