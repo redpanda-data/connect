@@ -93,11 +93,9 @@ type streamUpdate struct {
 	sub int
 	// event is the change event, nil for an empty poll.
 	event bson.Raw
-	// token is the post-batch resume token of an empty poll, nil for an
-	// event.
-	token bson.Raw
-	// postBatch is the post-batch resume token when the event ends its
-	// batch, nil otherwise. It is the sub-stream's position after the event.
+	// postBatch is the post-batch resume token, the sub-stream's position
+	// after the poll. It is set for an empty poll and for an event that ends
+	// its batch, and nil for an event inside a batch.
 	postBatch bson.Raw
 	err       error
 	closed    bool
@@ -186,15 +184,12 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 				u.postBatch = slices.Clone(s.ResumeToken())
 			}
 		case s.Err() != nil || s.Closed():
-			u = streamUpdate{sub: i, err: s.Err(), closed: true}
-		default:
-			u = streamUpdate{sub: i, token: slices.Clone(s.ResumeToken())}
-		}
-		if u.closed {
 			// Without a credit: the sub-stream may hold them all, and the
 			// error must still reach TryNext.
-			m.inbox.put(u)
+			m.inbox.put(streamUpdate{sub: i, err: s.Err(), closed: true})
 			return
+		default:
+			u = streamUpdate{sub: i, postBatch: slices.Clone(s.ResumeToken())}
 		}
 		select {
 		case m.credits[i] <- struct{}{}:
@@ -209,37 +204,20 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 // driver's TryNext, it waits up to maxAwaitTime for an event and returns
 // false if none is released in time, or if the stream ended.
 func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
-	// Fast path: a stream that ended stays ended, and an event that was
-	// already released returns at once, without a wait.
-	if m.err != nil {
-		return false
-	}
-	if m.next() {
-		return true
-	}
-	if m.closed {
-		return false
-	}
-
-	// Slow path: nothing is released yet. The deadline is one getMore of a
-	// single change stream.
-	timer := time.NewTimer(m.maxAwaitTime)
-	defer timer.Stop()
-	for {
-		// 1. Apply every update the polls sent since the last loop: events,
-		//    post-batch tokens, errors and closes. One pass over all of them
-		//    lets the events they release come out as one batch.
-		for _, u := range m.inbox.take() {
-			m.apply(u)
-			if m.err != nil {
-				return false
-			}
-			if m.closed {
-				break
-			}
+	// timer is the deadline, one getMore of a single change stream. It starts
+	// at the first wait, so that an event already released needs no timer.
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-
-		// 2. Return the next released event, if the updates released one.
+	}()
+	for {
+		// 1. A stream that ended stays ended. Return the next released event,
+		//    if there is one.
+		if m.err != nil {
+			return false
+		}
 		if m.next() {
 			return true
 		}
@@ -247,7 +225,24 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 			return false
 		}
 
+		// 2. Apply every update the polls sent since the last loop: events,
+		//    post-batch tokens, errors and closes, then go back to step 1.
+		//    One pass over all of them lets the events they release come out
+		//    as one batch.
+		if updates := m.inbox.take(); len(updates) > 0 {
+			for _, u := range updates {
+				m.apply(u)
+				if m.err != nil || m.closed {
+					break
+				}
+			}
+			continue
+		}
+
 		// 3. Wait for more updates, the deadline, or the caller.
+		if timer == nil {
+			timer = time.NewTimer(m.maxAwaitTime)
+		}
 		select {
 		case <-m.inbox.wake:
 			// A poll sent an update: go back to step 1.
@@ -282,7 +277,7 @@ func (m *mergedChangeStream) apply(u streamUpdate) {
 		m.closed = true
 	case u.event == nil:
 		<-m.credits[u.sub]
-		m.err = m.order.addEmptyPoll(u.sub, u.token)
+		m.err = m.order.addEmptyPoll(u.sub, u.postBatch)
 	default:
 		dropped, err := m.order.addEvent(u.sub, u.event, u.postBatch)
 		if dropped {
@@ -321,8 +316,6 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 		m.shutSig.TriggerHardStop()
 		<-m.shutSig.HasStoppedChan()
 	}
-	// Ends the context of the polls, which have all returned.
-	m.shutSig.TriggerHardStop()
 	// In parallel, as each close is a killCursors round trip: one after the
 	// other, hundreds of them can outlast ctx and leave cursors open.
 	errs := make([]error, len(m.subs))
