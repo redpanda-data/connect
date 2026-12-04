@@ -58,7 +58,7 @@ func FuzzPool(f *testing.F) {
 				reserveOut: make([]int, n),
 				out:        make([]int, n),
 			}
-			m.reserveCap = min(reserveSize, m.poolCap)
+			m.reserveCap = min(ReserveSize, m.poolCap)
 			for step, b := range data[2:] {
 				i := int(b&0x3f) % n
 				switch b >> 6 {

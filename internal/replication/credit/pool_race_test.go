@@ -30,7 +30,7 @@ func TestPoolConcurrentUse(t *testing.T) {
 		perSource  = 2000
 	)
 	p := NewPool(sources, maxPending)
-	bound := maxPending + sources*min(reserveSize, maxPending)
+	bound := maxPending + sources*min(ReserveSize, maxPending)
 
 	work := make(chan int, sources)
 	stop := make(chan struct{})
