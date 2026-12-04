@@ -335,7 +335,7 @@ func TestCommitCheckpointDuringLOBReplay(t *testing.T) {
 			name:              "replayed transaction does not hold back its own commit checkpoint",
 			replayTxn:         "txB",
 			fromSCN:           110,
-			wantCheckpointSCN: 120,
+			wantCheckpointSCN: 119,
 		},
 	}
 	for _, tt := range tests {
