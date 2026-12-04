@@ -60,7 +60,11 @@ func (f *fakeStream) TryNext(ctx context.Context) bool {
 		switch {
 		case s.event != nil:
 			f.current = s.event
-			f.token = s.event.Lookup("_id").Document()
+			// Without _id, the token stays as is: the merge must reject the
+			// event itself.
+			if id, ok := s.event.Lookup("_id").DocumentOK(); ok {
+				f.token = id
+			}
 			if s.token != nil {
 				// Like the driver after the last event of a batch.
 				f.token = s.token
@@ -186,6 +190,24 @@ func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
 		require.False(t, m.TryNext(ctx))
 	}
 	assert.ErrorIs(t, m.Err(), errBoom)
+	assert.False(t, m.TryNext(ctx))
+}
+
+func TestMergedChangeStreamRejectsEventWithoutResumeToken(t *testing.T) {
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders, users)
+
+	event, err := bson.Marshal(bson.D{{Key: "operationType", Value: "insert"}})
+	require.NoError(t, err)
+	users.steps <- fakeStep{event: event}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for m.Err() == nil {
+		require.False(t, m.TryNext(ctx))
+	}
+	assert.ErrorContains(t, m.Err(), "without a resume token")
 	assert.False(t, m.TryNext(ctx))
 }
 
