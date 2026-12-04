@@ -337,7 +337,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("The level the change streams are opened at, which sets the privileges the user needs. In both scopes, `listCollections` on the database lets the input read schemas and, for `incremental_snapshot`, primary keys. Without it, schemas are inferred from the documents, and an incremental snapshot fails. `collStats` and `splitVector` on the collections let a snapshot with `"+fieldSnapshotParallelism+"` above 1 split a collection into chunks. Without them, the snapshot reads each collection in one scan. Both scopes emit the same change events in the same order. They can split them into different message batches. A pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
 				Default(streamScopeDatabase).
-				Version("4.121.0").
+				Version("4.122.0").
 				Advanced(),
 			service.NewStringField(fieldCheckpointKey).
 				Description("The key identifier used to store the stream's resume position in `checkpoint_cache`. If you have multiple `mongodb_cdc` inputs sharing the same cache, you can provide an alternative key.").
