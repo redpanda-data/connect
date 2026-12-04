@@ -2,7 +2,7 @@ module github.com/redpanda-data/connect/public/bundle/free/v4
 
 go 1.27.4
 
-require github.com/redpanda-data/connect/v4 v4.120.0
+require github.com/redpanda-data/connect/v4 v4.121.0
 
 require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.11-20260415201107-50325440f8f2.1 // indirect
