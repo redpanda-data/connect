@@ -100,6 +100,36 @@ func TestMergeOrderKeepsOpeningTokenOfEmptyPoll(t *testing.T) {
 	assert.Empty(t, nextData(o))
 }
 
+func TestMergeOrderKeepsPositionOfEmptyPollAtLastEvent(t *testing.T) {
+	// An empty poll that repeats the token of the stream's last event shows
+	// nothing new: after T10#1, the stream may still return T10#2 of the
+	// same transaction. So T10#3 of the other stream must wait, and T10#2
+	// must not fail the read.
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000001")
+	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
+	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000003", "820000000B000000012B0429")
+	assert.Equal(t, "820000000A000000012B042C01000001", nextData(o))
+	assert.Empty(t, nextData(o), "T10#3 came out before T10#2")
+
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
+	mustAddEmptyPoll(t, o, 0, "820000000B000000012B0429")
+	assert.Equal(t, "820000000A000000012B042C01000002", nextData(o))
+	assert.Equal(t, "820000000A000000012B042C01000003", nextData(o))
+}
+
+func TestMergeOrderReleasesEventAtTimeOfRepeatedBatchEnd(t *testing.T) {
+	// The batch of T9#0 ends with a high-water mark at T10, and the next
+	// poll is empty at the same mark. That poll shows that the stream read
+	// T10, so T10#0 of the other stream must not wait for a later entry.
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	mustAddLastEvent(t, o, 0, "8200000009000000012B042C01000000", "820000000A000000012B0429")
+	mustAddEmptyPoll(t, o, 0, "820000000A000000012B0429")
+	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000000", "820000000B000000012B0429")
+	assert.Equal(t, "8200000009000000012B042C01000000", nextData(o))
+	assert.Equal(t, "820000000A000000012B042C01000000", nextData(o))
+}
+
 func TestMergeOrderResumeTokenAfterEmptyPollAtEventTime(t *testing.T) {
 	// The post-batch token at T10 sorts before the event at T10 that the
 	// input returned. Resuming from it would return that event again.
