@@ -31,6 +31,12 @@ type mergeOrder struct {
 	// are dropped. The sub-streams start at its cluster time, which is
 	// inclusive, so they return it and its transaction peers again.
 	start mergePosition
+	// opening[i] is the token sub-stream i opened at. addEmptyPoll keeps it
+	// as is, as the stream has not read the oplog at its time yet.
+	opening []bson.Raw
+	// maxPending is the most events one batch in ready holds. It is at least 1.
+	maxPending int
+
 	// positions[i] is the position sub-stream i is through: its last event or
 	// post-batch resume token. Zero until the sub-stream reports one.
 	positions []mergePosition
@@ -44,11 +50,7 @@ type mergeOrder struct {
 	// sub-streams that release events at once.
 	ready []mergedEvent
 	// last is the event next returned last.
-	last       mergedEvent
-	maxPending int
-	// opening[i] is the token sub-stream i opened at. addEmptyPoll keeps it
-	// as is, as the stream has not read the oplog at its time yet.
-	opening []bson.Raw
+	last mergedEvent
 }
 
 // newMergeOrder orders the events of len(opening) sub-streams. start is the
@@ -57,9 +59,9 @@ type mergeOrder struct {
 // most events one batch holds.
 func newMergeOrder(start bson.Raw, opening []bson.Raw, maxPending int) (*mergeOrder, error) {
 	o := &mergeOrder{
-		positions:  make([]mergePosition, len(opening)),
-		maxPending: max(maxPending, 1),
 		opening:    make([]bson.Raw, len(opening)),
+		maxPending: max(maxPending, 1),
+		positions:  make([]mergePosition, len(opening)),
 	}
 	if start != nil {
 		var err error
@@ -72,18 +74,17 @@ func newMergeOrder(start bson.Raw, opening []bson.Raw, maxPending int) (*mergeOr
 			continue
 		}
 		o.opening[i] = slices.Clone(token)
-		if _, err := o.record(i, o.opening[i]); err != nil {
+		if err := o.addPosition(i, o.opening[i]); err != nil {
 			return nil, err
 		}
 	}
-	o.advanceLow()
 	return o, nil
 }
 
 // addEvent adds an event of sub-stream sub, whose _id is token. It reports
 // whether the event was dropped because it is at or before the start.
 func (o *mergeOrder) addEvent(sub int, raw, token bson.Raw) (dropped bool, err error) {
-	pos, err := o.parse(sub, token)
+	pos, err := parseStreamPosition(sub, token)
 	if err != nil {
 		return false, err
 	}
@@ -103,9 +104,11 @@ func (o *mergeOrder) addEvent(sub int, raw, token bson.Raw) (dropped bool, err e
 
 // addPosition adds a post-batch resume token of sub-stream sub.
 func (o *mergeOrder) addPosition(sub int, token bson.Raw) error {
-	if _, err := o.record(sub, token); err != nil {
+	pos, err := parseStreamPosition(sub, token)
+	if err != nil {
 		return err
 	}
+	o.raise(sub, pos)
 	o.advanceLow()
 	return nil
 }
@@ -121,39 +124,25 @@ func (o *mergeOrder) addPosition(sub int, token bson.Raw) error {
 // would wait for a later oplog entry, 10 s or more on a quiet database. The
 // opening token stays as is: the stream has not read the oplog at its time.
 func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
-	pos, err := o.parse(sub, token)
+	pos, err := parseStreamPosition(sub, token)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(token, o.opening[sub]) {
 		pos = pos.endOfClusterTime()
 	}
-	if pos.after(o.positions[sub]) {
-		o.positions[sub] = pos
-	}
+	o.raise(sub, pos)
 	o.advanceLow()
 	return nil
 }
 
-func (*mergeOrder) parse(sub int, token bson.Raw) (mergePosition, error) {
-	pos, err := newMergePosition(token)
-	if err != nil {
-		return mergePosition{}, fmt.Errorf("parsing change stream %d position: %w", sub, err)
-	}
-	return pos, nil
-}
-
-// record parses token and makes it the position of sub-stream sub, if it is
-// later.
-func (o *mergeOrder) record(sub int, token bson.Raw) (mergePosition, error) {
-	pos, err := o.parse(sub, token)
-	if err != nil {
-		return mergePosition{}, err
-	}
+// raise moves the position of sub-stream sub to pos, if pos is later. A
+// post-batch token can sort before the last event of its stream, which must
+// not move the position back.
+func (o *mergeOrder) raise(sub int, pos mergePosition) {
 	if pos.after(o.positions[sub]) {
 		o.positions[sub] = pos
 	}
-	return pos, nil
 }
 
 // advanceLow moves low to the lowest sub-stream position, which releases the
@@ -179,16 +168,19 @@ func (o *mergeOrder) released() bool {
 	return o.pending.Len() > 0 && !o.pending[0].pos.after(o.low)
 }
 
+// drained reports whether next has returned every released event.
+func (o *mergeOrder) drained() bool {
+	return len(o.ready) == 0 && !o.released()
+}
+
 // next makes the next released event current, if any, and returns its
 // sub-stream.
 func (o *mergeOrder) next() (sub int, ok bool) {
 	if len(o.ready) == 0 {
-		for len(o.ready) < o.maxPending && o.released() {
-			o.ready = append(o.ready, heap.Pop(&o.pending).(mergedEvent))
-		}
-		if len(o.ready) == 0 {
-			return 0, false
-		}
+		o.fillBatch()
+	}
+	if len(o.ready) == 0 {
+		return 0, false
 	}
 	o.last = o.ready[0]
 	// Clear the slot and drop a drained array, so that the array does not
@@ -199,6 +191,13 @@ func (o *mergeOrder) next() (sub int, ok bool) {
 		o.ready = nil
 	}
 	return o.last.sub, true
+}
+
+// fillBatch moves up to maxPending released events from pending to ready.
+func (o *mergeOrder) fillBatch() {
+	for len(o.ready) < o.maxPending && o.released() {
+		o.ready = append(o.ready, heap.Pop(&o.pending).(mergedEvent))
+	}
 }
 
 // current is the event next returned last.
@@ -215,7 +214,7 @@ func (o *mergeOrder) resumeToken() bson.Raw {
 	// A position at the end of a cluster time keeps its post-batch token,
 	// which sorts before the events at that time. Resuming from it after the
 	// current event would return that event again.
-	if len(o.ready) == 0 && !o.released() && bytes.Compare(o.low.tokenKeyString(), pos.tokenKeyString()) > 0 {
+	if o.drained() && o.low.tokenAfter(pos) {
 		pos = o.low
 	}
 	return pos.token
@@ -237,6 +236,15 @@ type mergePosition struct {
 	tokenKey []byte
 }
 
+// parseStreamPosition is the position of token, read from sub-stream sub.
+func parseStreamPosition(sub int, token bson.Raw) (mergePosition, error) {
+	pos, err := newMergePosition(token)
+	if err != nil {
+		return mergePosition{}, fmt.Errorf("parsing change stream %d position: %w", sub, err)
+	}
+	return pos, nil
+}
+
 func newMergePosition(token bson.Raw) (mergePosition, error) {
 	keyString, err := resumeTokenKeyString(token)
 	if err != nil {
@@ -249,13 +257,18 @@ func newMergePosition(token bson.Raw) (mergePosition, error) {
 // before the next one. A KeyString starts with the cluster time: a type byte
 // and 8 bytes of timestamp.
 func (p mergePosition) endOfClusterTime() mergePosition {
-	const clusterTimeLen = 9
+	const (
+		clusterTimeLen = 1 + 8
+		// afterEveryKey is a KeyString byte above every type byte, so it
+		// sorts after every key that follows the cluster time.
+		afterEveryKey = 0xFF
+	)
 	if len(p.keyString) < clusterTimeLen {
 		return p
 	}
 	return mergePosition{
 		token:     p.token,
-		keyString: append(slices.Clone(p.keyString[:clusterTimeLen]), 0xFF),
+		keyString: append(slices.Clone(p.keyString[:clusterTimeLen]), afterEveryKey),
 		tokenKey:  p.tokenKeyString(),
 	}
 }
@@ -269,10 +282,17 @@ func (p mergePosition) tokenKeyString() []byte {
 	return p.keyString
 }
 
+// tokenAfter reports whether p's token resumes after other's token. Unlike
+// after, it ignores the end-of-cluster-time adjustment.
+func (p mergePosition) tokenAfter(other mergePosition) bool {
+	return bytes.Compare(p.tokenKeyString(), other.tokenKeyString()) > 0
+}
+
 func (p mergePosition) isZero() bool { return p.keyString == nil }
 
-func (p mergePosition) after(o mergePosition) bool {
-	return bytes.Compare(p.keyString, o.keyString) > 0
+// after reports whether p sorts after other.
+func (p mergePosition) after(other mergePosition) bool {
+	return bytes.Compare(p.keyString, other.keyString) > 0
 }
 
 // mergedEvent is a change event of sub-stream sub, positioned by its token.
@@ -282,6 +302,8 @@ type mergedEvent struct {
 	raw bson.Raw
 }
 
+// mergeHeap is a container/heap of the pending events of a mergeOrder, lowest
+// position first.
 type mergeHeap []mergedEvent
 
 func (h mergeHeap) Len() int           { return len(h) }
