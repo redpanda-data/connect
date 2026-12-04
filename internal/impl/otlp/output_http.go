@@ -58,9 +58,12 @@ const (
 )
 
 type httpOutputConfig struct {
-	Endpoint        string
-	ContentType     string
-	Headers         map[string]*service.InterpolatedString
+	Endpoint    string
+	ContentType string
+	Headers     map[string]*service.InterpolatedString
+	// StaticHeaders is set in place of Headers when the header values are
+	// not interpolated.
+	StaticHeaders   http.Header
 	AuthToken       string
 	Timeout         time.Duration
 	ProxyURL        string
@@ -141,6 +144,7 @@ This output supports the following authentication methods:
 				}).
 				Default(map[string]any{}).
 				Advanced(),
+			interpolateHeaderValuesField(),
 			service.NewDurationField(hoFieldTimeout).
 				Description("Timeout for HTTP requests.").
 				Default("30s").
@@ -207,8 +211,23 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 	if conf.ContentType, err = pConf.FieldString(hoFieldContentType); err != nil {
 		return nil, err
 	}
-	if conf.Headers, err = pConf.FieldInterpolatedStringMap(hoFieldHeaders); err != nil {
+	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
+	if err != nil {
 		return nil, err
+	}
+	if interpolateHeaders {
+		if conf.Headers, err = pConf.FieldInterpolatedStringMap(hoFieldHeaders); err != nil {
+			return nil, err
+		}
+	} else {
+		headers, err := pConf.FieldStringMap(hoFieldHeaders)
+		if err != nil {
+			return nil, err
+		}
+		conf.StaticHeaders = make(http.Header, len(headers))
+		for k, v := range headers {
+			conf.StaticHeaders.Set(k, v)
+		}
 	}
 	if conf.Timeout, err = pConf.FieldDuration(hoFieldTimeout); err != nil {
 		return nil, err
@@ -435,6 +454,9 @@ func (o *httpOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageB
 }
 
 func (o *httpOTLPOutput) headersFrom(batch service.MessageBatch) (http.Header, error) {
+	if o.conf.StaticHeaders != nil {
+		return o.conf.StaticHeaders, nil
+	}
 	if len(o.conf.Headers) == 0 {
 		return nil, nil
 	}

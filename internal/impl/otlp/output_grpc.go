@@ -48,13 +48,16 @@ const (
 )
 
 type grpcOutputConfig struct {
-	Endpoint     string
-	Headers      map[string]*service.InterpolatedString
-	TLS          tlsClientConfig
-	OAuth2       oauth2.Config
-	Timeout      time.Duration
-	Compression  string
-	DialerConfig netutil.DialerConfig
+	Endpoint string
+	Headers  map[string]*service.InterpolatedString
+	// StaticHeaders is set in place of Headers when the header values are
+	// not interpolated.
+	StaticHeaders metadata.MD
+	TLS           tlsClientConfig
+	OAuth2        oauth2.Config
+	Timeout       time.Duration
+	Compression   string
+	DialerConfig  netutil.DialerConfig
 }
 
 // GRPCOutputSpec returns the configuration spec for the OTLP gRPC output.
@@ -98,6 +101,7 @@ To send a static bearer token, add an `+"`authorization`"+` header using the `+"
 				}).
 				Default(map[string]any{}).
 				Advanced(),
+			interpolateHeaderValuesField(),
 			service.NewDurationField(goFieldTimeout).
 				Description("Timeout for gRPC requests.").
 				Default("30s").
@@ -145,8 +149,20 @@ func GRPCOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 	if conf.Endpoint, err = pConf.FieldString(goFieldEndpoint); err != nil {
 		return nil, err
 	}
-	if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
+	if err != nil {
 		return nil, err
+	}
+	if interpolateHeaders {
+		if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+			return nil, err
+		}
+	} else {
+		headers, err := pConf.FieldStringMap(goFieldHeaders)
+		if err != nil {
+			return nil, err
+		}
+		conf.StaticHeaders = metadata.New(headers)
 	}
 	if conf.Timeout, err = pConf.FieldDuration(goFieldTimeout); err != nil {
 		return nil, err
@@ -293,6 +309,9 @@ func (o *grpcOTLPOutput) WriteBatch(ctx context.Context, batch service.MessageBa
 }
 
 func (o *grpcOTLPOutput) headersFrom(ctx context.Context, batch service.MessageBatch) (context.Context, error) {
+	if len(o.conf.StaticHeaders) > 0 {
+		return metadata.NewOutgoingContext(ctx, o.conf.StaticHeaders), nil
+	}
 	if len(o.conf.Headers) == 0 {
 		return ctx, nil
 	}
