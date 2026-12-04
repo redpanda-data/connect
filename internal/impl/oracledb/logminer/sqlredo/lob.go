@@ -10,6 +10,7 @@ package sqlredo
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -71,7 +73,7 @@ func (a *LobAccumulator) AddFragment(offset int64, data []byte) {
 //
 // NOTE: this guards the two arithmetic crash paths (negative index, int64 overflow)
 // but does not bound the resulting allocation: a corrupt-but-non-overflowing offset
-// (e.g. 1<<50) still drives Assemble's make([]byte, totalLen) to panic/OOM. Fully
+// (e.g. 1<<50) still drives Assemble's allocation of the full LOB size to panic/OOM. Fully
 // closing that requires a maximum-LOB-size policy and is tracked as a follow-up;
 // legitimate Oracle output never produces such an offset.
 func (f LobFragment) usableOffset() bool {
@@ -79,50 +81,116 @@ func (f LobFragment) usableOffset() bool {
 }
 
 // Assemble assembles all fragments into the final column value:
-//   - BLOB → []byte (raw bytes, gaps zero-filled)
-//   - CLOB → string (plain string, gaps space-filled)
-//   - NCLOB → string (plain string from LOB_WRITE string literal, gaps space-filled)
+//   - BLOB → []byte (raw bytes placed by byte offset, gaps zero-filled)
+//   - CLOB/NCLOB → string (placed by character offset, gaps space-filled)
 //
-// Returns nil when no fragments have been added.
+// Where fragments overlap, the later fragment wins. Returns nil when no
+// fragments have been added.
 func (a *LobAccumulator) Assemble() any {
 	if len(a.Fragments) == 0 {
 		return nil
 	}
+	if a.IsBinary {
+		return a.assembleBinary()
+	}
+	return a.assembleText()
+}
 
+func (a *LobAccumulator) assembleBinary() []byte {
 	var totalLen int64
 	for _, f := range a.Fragments {
 		if !f.usableOffset() {
 			continue // skip malformed offsets (< 1 or overflowing) rather than crashing
 		}
-		end := (f.Offset - 1) + int64(len(f.Data))
-		if end > totalLen {
-			totalLen = end
-		}
+		totalLen = max(totalLen, (f.Offset-1)+int64(len(f.Data)))
 	}
 
 	result := make([]byte, totalLen)
-	if !a.IsBinary {
-		// Fill with spaces for CLOB/NCLOB gaps.
-		for i := range result {
-			result[i] = ' '
-		}
-	}
-
 	for _, f := range a.Fragments {
 		if !f.usableOffset() {
 			continue
 		}
-		start := f.Offset - 1 // convert 1-based offset to 0-based
-		copy(result[start:], f.Data)
+		copy(result[f.Offset-1:], f.Data) // convert 1-based offset to 0-based
+	}
+	return result
+}
+
+// textSpan is a CLOB/NCLOB fragment positioned in characters: [start, end)
+// are 0-based character positions and data is its UTF-8 encoding.
+type textSpan struct {
+	start, end int64
+	data       []byte
+}
+
+// assembleText places CLOB/NCLOB fragments by character offset. Oracle
+// declares dbms_lob.write offsets in characters (on 11g and 23ai, for CLOB and
+// NCLOB alike), while the fragment data is UTF-8, so byte positions only line
+// up for ASCII. Fragments that do not overlap, the usual case of sequential
+// chunks, are concatenated in offset order without decoding; overlapping
+// fragments fall back to placing each character individually.
+func (a *LobAccumulator) assembleText() string {
+	spans := make([]textSpan, 0, len(a.Fragments))
+	for _, f := range a.Fragments {
+		if !f.usableOffset() {
+			continue // skip malformed offsets (< 1 or overflowing) rather than crashing
+		}
+		start := f.Offset - 1
+		spans = append(spans, textSpan{start: start, end: start + int64(utf8.RuneCount(f.Data)), data: f.Data})
 	}
 
-	switch {
-	case a.IsBinary:
-		return result
-	default:
-		// CLOB and NCLOB: Oracle delivers data as plain string literals in LOB_WRITE SQL.
-		return string(result)
+	sorted := slices.Clone(spans)
+	slices.SortStableFunc(sorted, func(x, y textSpan) int { return cmp.Compare(x.start, y.start) })
+
+	var (
+		size int64
+		pos  int64
+	)
+	for _, s := range sorted {
+		if s.start < pos {
+			if s.start == s.end {
+				continue // an empty fragment inside existing data changes nothing
+			}
+			return assembleOverlappingText(spans)
+		}
+		size += (s.start - pos) + int64(len(s.data))
+		pos = s.end
 	}
+
+	var sb strings.Builder
+	sb.Grow(int(size))
+	pos = 0
+	for _, s := range sorted {
+		if s.start < pos {
+			continue
+		}
+		for ; pos < s.start; pos++ {
+			sb.WriteByte(' ') // fill gaps with spaces
+		}
+		sb.Write(s.data)
+		pos = s.end
+	}
+	return sb.String()
+}
+
+// assembleOverlappingText places each character of each span, in arrival
+// order, so later fragments overwrite earlier ones.
+func assembleOverlappingText(spans []textSpan) string {
+	var total int64
+	for _, s := range spans {
+		total = max(total, s.end)
+	}
+	chars := make([]rune, total)
+	for i := range chars {
+		chars[i] = ' '
+	}
+	for _, s := range spans {
+		i := s.start
+		for _, r := range string(s.data) {
+			chars[i] = r
+			i++
+		}
+	}
+	return string(chars)
 }
 
 // TxnLOBState tracks LOB accumulation state for a single in-flight transaction.

@@ -96,6 +96,7 @@ func TestParseLobRedoFixtures(t *testing.T) {
 				if len(pending) == 0 {
 					return
 				}
+				arrival := slices.Clone(pending)
 				slices.SortFunc(pending, func(a, b chunk) int { return int(a.offset - b.offset) })
 				var (
 					data []byte
@@ -109,6 +110,17 @@ func TestParseLobRedoFixtures(t *testing.T) {
 					} else {
 						next += int64(utf8.RuneCount(c.data))
 					}
+				}
+				// Assemble must produce the same value from the chunks in the
+				// order LogMiner emitted them.
+				acc := &LobAccumulator{IsBinary: binary}
+				for _, c := range arrival {
+					acc.AddFragment(c.offset, c.data)
+				}
+				if binary {
+					require.Equal(t, data, acc.Assemble(), "Assemble")
+				} else {
+					require.Equal(t, string(data), acc.Assemble(), "Assemble")
 				}
 				lobs = append(lobs, fixtureLOB{binary: binary, data: data, chunks: len(pending)})
 				pending = nil

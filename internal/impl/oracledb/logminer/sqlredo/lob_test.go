@@ -174,6 +174,44 @@ func TestAssembleOffsetValidation(t *testing.T) {
 	})
 }
 
+// Oracle declares CLOB/NCLOB offsets in characters, not UTF-8 bytes.
+func TestAssembleCharacterOffsets(t *testing.T) {
+	t.Run("multibyte chunks are placed by character offset", func(t *testing.T) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(1, []byte("é😀"))
+		acc.AddFragment(3, []byte("日本"))
+		assert.Equal(t, "é😀日本", acc.Assemble())
+	})
+
+	t.Run("out-of-order multibyte chunks", func(t *testing.T) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(3, []byte("日本"))
+		acc.AddFragment(1, []byte("é😀"))
+		assert.Equal(t, "é😀日本", acc.Assemble())
+	})
+
+	t.Run("gaps after multibyte data are space-filled by character", func(t *testing.T) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(1, []byte("😀"))
+		acc.AddFragment(4, []byte("é"))
+		assert.Equal(t, "😀  é", acc.Assemble())
+	})
+
+	t.Run("later overlapping fragment wins, by character", func(t *testing.T) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(1, []byte("😀😀😀😀"))
+		acc.AddFragment(2, []byte("éé"))
+		assert.Equal(t, "😀éé😀", acc.Assemble())
+	})
+
+	t.Run("invalid UTF-8 bytes in non-overlapping chunks are preserved", func(t *testing.T) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(1, []byte{'a', 0xff})
+		acc.AddFragment(3, []byte("b"))
+		assert.Equal(t, "a\xffb", acc.Assemble())
+	})
+}
+
 func TestPkMatches(t *testing.T) {
 	t.Run("empty pkValues does not vacuously match", func(t *testing.T) {
 		assert.False(t, pkMatches(map[string]any{"ID": "1", "VAL": "x"}, map[string]any{}))
