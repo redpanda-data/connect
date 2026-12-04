@@ -4,9 +4,9 @@
 // License (the "License"); you may not use this file except in compliance with
 // the License. You may obtain a copy of the License at
 //
-// https://github.com/redpanda-data/connect/v4/blob/main/licenses/rcl.md
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
-package cdc
+package credit
 
 import (
 	"testing"
@@ -16,31 +16,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// acquireNow reports whether acquire takes a credit for sub-stream i without
-// a wait. If acquire blocks, it stops it. Call it in a synctest bubble.
-func acquireNow(t *testing.T, c mergeCredits, i int) bool {
+// acquireNow reports whether Acquire takes a credit for source i without
+// a wait. If Acquire blocks, it stops it. Call it in a synctest bubble.
+func acquireNow(t *testing.T, c Pool, i int) bool {
 	t.Helper()
 	stop := make(chan struct{})
 	var took, returned bool
 	go func() {
-		took = c.acquire(i, stop)
+		took = c.Acquire(i, stop)
 		returned = true
 	}()
 	synctest.Wait()
 	if !returned {
 		close(stop)
 		synctest.Wait()
-		require.True(t, returned, "acquire did not return after stop")
-		require.False(t, took, "acquire took a credit after stop")
+		require.True(t, returned, "Acquire did not return after stop")
+		require.False(t, took, "Acquire took a credit after stop")
 	}
 	return took
 }
 
-func TestMergeCreditsSubStreamGetsPoolThenReserve(t *testing.T) {
-	// A sub-stream can take the whole pool, then its own reserve, and no
+func TestPoolSourceGetsPoolThenReserve(t *testing.T) {
+	// A source can take the whole pool, then its own reserve, and no
 	// more.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(2, 3)
+		c := NewPool(2, 3)
 		for range 3 + 3 {
 			require.True(t, acquireNow(t, c, 0))
 		}
@@ -48,11 +48,11 @@ func TestMergeCreditsSubStreamGetsPoolThenReserve(t *testing.T) {
 	})
 }
 
-func TestMergeCreditsIdleSubStreamGetsCreditWhenPoolIsFull(t *testing.T) {
-	// A sub-stream with no credit out must get one, also when the others hold
+func TestPoolIdleSourceGetsCreditWhenPoolIsFull(t *testing.T) {
+	// A source with no credit out must get one, also when the others hold
 	// the whole pool.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(3, 4)
+		c := NewPool(3, 4)
 		for range 4 {
 			require.True(t, acquireNow(t, c, 0))
 		}
@@ -63,19 +63,19 @@ func TestMergeCreditsIdleSubStreamGetsCreditWhenPoolIsFull(t *testing.T) {
 	})
 }
 
-func TestMergeCreditsTakesPoolBeforeReserve(t *testing.T) {
-	// While the pool has a free credit, a sub-stream leaves its reserve free,
+func TestPoolTakesPoolBeforeReserve(t *testing.T) {
+	// While the pool has a free credit, a source leaves its reserve free,
 	// so that the reserve is there when the pool is full.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(2, 2)
-		// Sub-stream 0 takes one credit, from the pool.
+		c := NewPool(2, 2)
+		// Source 0 takes one credit, from the pool.
 		require.True(t, acquireNow(t, c, 0))
-		// Sub-stream 1 takes the last pool credit, then its reserve.
+		// Source 1 takes the last pool credit, then its reserve.
 		for range 1 + 2 {
 			require.True(t, acquireNow(t, c, 1))
 		}
 		assert.False(t, acquireNow(t, c, 1))
-		// Sub-stream 0 still has its whole reserve.
+		// Source 0 still has its whole reserve.
 		for range 2 {
 			require.True(t, acquireNow(t, c, 0))
 		}
@@ -83,20 +83,20 @@ func TestMergeCreditsTakesPoolBeforeReserve(t *testing.T) {
 	})
 }
 
-func TestMergeCreditsReleaseFreesReserveFirst(t *testing.T) {
-	// A sub-stream with no credit out must have its whole reserve free, also
+func TestPoolReleaseFreesReserveFirst(t *testing.T) {
+	// A source with no credit out must have its whole reserve free, also
 	// after it used the reserve.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(2, 2)
-		// Sub-stream 0 takes the pool and one credit of its reserve.
+		c := NewPool(2, 2)
+		// Source 0 takes the pool and one credit of its reserve.
 		for range 3 {
 			require.True(t, acquireNow(t, c, 0))
 		}
 		// It gives back two: the reserve credit, then one of the pool. So it
-		// keeps one pool credit, and sub-stream 1 gets the other one and its
+		// keeps one pool credit, and source 1 gets the other one and its
 		// reserve.
-		c.release(0)
-		c.release(0)
+		c.Release(0)
+		c.Release(0)
 		for range 1 + 2 {
 			require.True(t, acquireNow(t, c, 1))
 		}
@@ -104,17 +104,18 @@ func TestMergeCreditsReleaseFreesReserveFirst(t *testing.T) {
 	})
 }
 
-func TestMergeCreditsReleaseAllFreesAll(t *testing.T) {
-	// After a sub-stream gives back every credit, the pool and its reserve
+func TestPoolReleaseAllFreesAll(t *testing.T) {
+	// After a source gives back every credit, the pool and its reserve
 	// are as new.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(1, 2)
+		c := NewPool(1, 2)
 		for range 4 {
 			require.True(t, acquireNow(t, c, 0))
 		}
 		for range 4 {
-			c.release(0)
+			c.Release(0)
 		}
+		require.Zero(t, c.Out())
 		for range 4 {
 			require.True(t, acquireNow(t, c, 0))
 		}
@@ -122,11 +123,11 @@ func TestMergeCreditsReleaseAllFreesAll(t *testing.T) {
 	})
 }
 
-func TestMergeCreditsReserveIsAtMostMaxPending(t *testing.T) {
-	// With a pool smaller than subStreamReserve, the reserve has the size of
+func TestPoolReserveIsAtMostMaxPending(t *testing.T) {
+	// With a pool smaller than reserveSize, the reserve has the size of
 	// the pool.
 	synctest.Test(t, func(t *testing.T) {
-		c := newMergeCredits(1, 1)
+		c := NewPool(1, 1)
 		require.True(t, acquireNow(t, c, 0))
 		require.True(t, acquireNow(t, c, 0))
 		assert.False(t, acquireNow(t, c, 0))
