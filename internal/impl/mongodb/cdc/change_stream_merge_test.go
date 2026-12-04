@@ -409,9 +409,9 @@ func TestMergedChangeStreamReturnsFalseWhenNothingMoves(t *testing.T) {
 	require.NoError(t, m.Err())
 }
 
-func TestMergedChangeStreamReturnsCreditsOfDroppedEvents(t *testing.T) {
+func TestMergedChangeStreamReturnsSlotsOfDroppedEvents(t *testing.T) {
 	// A resumed stream returns the events at the start's cluster time again.
-	// Each dropped event must give its credit back, or the stream stops
+	// Each dropped event must give its slot back, or the stream stops
 	// reading after maxPending of them.
 	orders := newFakeStream(resumeToken("820000000A00000001"))
 	m := newTestMerge(t, resumeToken("820000000A000000012B0A04"), 2, orders)
@@ -449,9 +449,9 @@ func TestNewMergedChangeStreamRejectsNoStreams(t *testing.T) {
 	require.Error(t, err)
 }
 
-// len is the number of updates that wait for TryNext.
+// len is the number of polls that wait for TryNext.
 func (b *mergeInbox) len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.updates)
+	return len(b.polls)
 }

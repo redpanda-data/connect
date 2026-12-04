@@ -22,7 +22,7 @@ import (
 )
 
 // FuzzMergedChangeStream checks that mergedChangeStream, with its poll
-// goroutines and credits, returns the same events, in the same order, as one
+// goroutines and slots, returns the same events, in the same order, as one
 // database-level change stream does. It plays the scenarios of
 // FuzzMergeOrder, and checks the same things, but each stream is a
 // fuzzChangeStream that a poll goroutine of the merge reads.
@@ -30,14 +30,14 @@ import (
 // The run is in a synctest bubble, so it is deterministic: before each step,
 // the test waits until every goroutine blocks, and the wait of TryNext ends
 // at once on the fake clock. A poll step runs a getMore only when the
-// stream's goroutine waits for one. When it waits for a credit, the step does
+// stream's goroutine waits for one. When it waits for a slot, the step does
 // nothing.
 //
 // The test also fails on these, which the merge must never do:
 //
 //   - A deadlock: synctest fails the run when every goroutine blocks, for
-//     example on a credit that is never returned.
-//   - No progress in catchUp: every poll waits for a credit, and TryNext
+//     example on a slot that is never returned.
+//   - No progress in catchUp: every poll waits for a slot, and TryNext
 //     releases nothing.
 //   - A goroutine that Close does not end.
 //
@@ -111,7 +111,7 @@ func (r *shellFuzzRun) poll(stream, batch int) bool {
 	synctest.Wait()
 	sub := r.subs[stream]
 	if !sub.waiting.Load() {
-		r.t.Logf("poll %d: waits for a credit", stream)
+		r.t.Logf("poll %d: waits for a slot", stream)
 		return false
 	}
 	events, postBatch := r.streams[stream].getMore(&r.oplog, batch)
@@ -145,12 +145,12 @@ func (r *shellFuzzRun) consume(n int) {
 }
 
 // catchUp lets the merge return every event it holds, as orderFuzzRun.catchUp
-// does. A stream can poll only when the merge returned its credits, so each
+// does. A stream can poll only when the merge returned its slots, so each
 // round polls every stream that can, then reads the merge.
 //
 // A round is a deadlock if no stream polled, the merge returned nothing, and
 // still no stream can poll. The read alone can let a stream poll: TryNext
-// returns the credit of an empty poll without an event.
+// returns the slot of an empty poll without an event.
 func (r *shellFuzzRun) catchUp() {
 	r.oplog.write([]int{r.sc.colls})
 	// done[i] is true once stream i polled empty at the end of the oplog.
