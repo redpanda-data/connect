@@ -142,7 +142,11 @@ func (e *tableEntry) noteProbeErr(tbl *table.Table, err error) bool {
 
 // Router routes message batches to per-table writers.
 type Router struct {
-	catalogCfg    catalogx.Config
+	// loadCatalog gives the catalog of each catalog client the router
+	// creates. NewRouter sets the REST loader. Tests in this package set a
+	// local catalog, so the recovery paths of writeWithRetry run without a
+	// catalog server.
+	loadCatalog   catalogx.Loader
 	namespaceStr  *service.InterpolatedString
 	tableStr      *service.InterpolatedString
 	caseSensitive bool
@@ -190,7 +194,7 @@ func NewRouter(
 	logger *service.Logger,
 ) *Router {
 	return &Router{
-		catalogCfg:    catalogCfg,
+		loadCatalog:   catalogx.RESTLoader(catalogCfg),
 		namespaceStr:  namespaceStr,
 		tableStr:      tableStr,
 		caseSensitive: caseSensitive,
@@ -367,7 +371,7 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -465,7 +469,7 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -753,7 +757,7 @@ func (r *Router) evolveSchema(ctx context.Context, key tableKey, schemaErr *Batc
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -842,7 +846,7 @@ func (r *Router) makeColumnOptional(ctx context.Context, key tableKey, reqNullEr
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -936,7 +940,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	nsParts := strings.Split(key.namespace, ".")
 
 	// Create catalog client for this namespace
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return nil, fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -967,7 +971,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	// reloadTable creates a fresh catalog client and reloads the table,
 	// allowing the committer to recover from stale metadata or auth errors.
 	reloadTable := func(ctx context.Context) (*table.Table, error) {
-		rc, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+		rc, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 		if err != nil {
 			return nil, fmt.Errorf("creating catalog client for table reload: %w", err)
 		}
