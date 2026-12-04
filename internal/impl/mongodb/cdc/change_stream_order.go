@@ -110,7 +110,9 @@ func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw) (dropped bool, e
 	if !ok {
 		return false, o.fail(fmt.Errorf("change stream %d returned an event without a resume token", sub))
 	}
-	pos, err := parseStreamPosition(sub, token)
+	// A copy, as the position of the sub-stream can outlive the event, which
+	// can be megabytes with document images.
+	pos, err := parseStreamPosition(sub, slices.Clone(token))
 	if err != nil {
 		return false, o.fail(err)
 	}

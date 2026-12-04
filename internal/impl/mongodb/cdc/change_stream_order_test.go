@@ -354,3 +354,19 @@ func TestMergePositionOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeOrderPositionDoesNotKeepEventAlive(t *testing.T) {
+	// The position of a stream outlives its last event, which can be
+	// megabytes with document images, so the position must not point into
+	// the event. The test clears the event, which a caller must not do, to
+	// see if the position still has its token.
+	o := newTestOrder(t, nil, 10, beforeAll)
+	raw := changeEvent("820000000A000000012B0204", "coll")
+	_, err := o.addEvent(0, raw, nil)
+	require.NoError(t, err)
+	_, ok := o.next()
+	require.True(t, ok)
+
+	clear(raw)
+	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(o))
+}
