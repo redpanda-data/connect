@@ -45,7 +45,7 @@ Secrets both configs read:
 | Secret | Default | Meaning |
 |---|---|---|
 | `TRACE_EXPORT_HTTP_ENDPOINT` | required | base URL; the output appends `/v1/traces` |
-| `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value |
+| `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value, sent as text. Malformed `${!` syntax in it stops the pipeline from starting |
 | `TRACE_EXPORT_HTTP_CONTENT_TYPE` | `json` | `json` or `protobuf` |
 | `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
 | `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
