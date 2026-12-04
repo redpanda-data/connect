@@ -120,6 +120,11 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 // https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/pipeline/document_source_change_stream_ensure_resume_token_present.cpp#L122-L126
 // This also lets the input resume a position stored with stream_scope:
 // database.
+//
+// A zero from opens each stream at its own time, so a transaction committed
+// between two opens can reach only some of the streams. Only
+// getCurrentResumeToken does that, and it keeps only the merged ResumeToken:
+// the earliest opening token, from which every stream returns all of it.
 func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (changeStream, error) {
 	start := options.ChangeStream()
 	switch {
