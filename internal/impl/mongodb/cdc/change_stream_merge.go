@@ -83,7 +83,7 @@ type mergedChangeStream struct {
 // start, in token order, are the ones the input already emitted.
 //
 // start is nil on a first start.
-// maxPending is the number of events a sub-stream may buffer in the merge, and
+// maxPending is the size of the credit pool that the sub-streams share, and
 // the most events one batch holds.
 // maxAwaitTime is the wait of one TryNext with no event. On success the merge
 // owns subs, and its Close closes them. On error the caller still owns them.
@@ -110,8 +110,9 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 		maxAwaitTime: maxAwaitTime,
 		shutSig:      shutdown.NewSignaller(),
 	}
+	credits := newMergeCredits(len(subs), maxPending)
 	for i, s := range subs {
-		m.feeds[i] = &subFeed{sub: i, stream: s, credits: make(chan struct{}, maxPending)}
+		m.feeds[i] = &subFeed{sub: i, stream: s, credits: credits}
 	}
 	m.start()
 	return m, nil
@@ -257,18 +258,20 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 type subFeed struct {
 	sub    int
 	stream changeStream
-	// credits limits how far the feed reads ahead of the merge. The feed
-	// does not wait for TryNext, and the merge can hold an event for up to
-	// maxAwaitTime. Without a limit, a busy sub-stream would fill memory.
-	// With it, the feed stops at maxPending polls in the merge, and the
-	// rest stays in the oplog.
+	// credits limits how far the feeds read ahead of the merge. All feeds
+	// share it. A feed does not wait for TryNext, and the merge can hold an
+	// event for up to maxAwaitTime. Without a limit, a busy sub-stream would
+	// fill memory. With it, the feeds stop at maxPending polls in the merge,
+	// plus a reserve for each, and the rest stays in the oplog.
 	//
 	// The feed takes a credit before it puts a poll in inbox. The merge
 	// gives it back when it is done with the poll: at once for an empty
 	// poll or a dropped event, and when TryNext returns a kept event. The
 	// sub-stream that holds the merge back has no poll in the merge while
-	// TryNext waits, so it never waits for a credit.
-	credits chan struct{}
+	// TryNext waits, so it has no credit out, and its reserve lets it hand
+	// over the poll that moves the merge. Without the reserve, the other
+	// feeds could hold the whole pool, and the merge would deadlock.
+	credits mergeCredits
 }
 
 // run polls the sub-stream and puts each poll in inbox, until the sub-stream
@@ -287,9 +290,7 @@ func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInb
 			inbox.put(p)
 			return
 		}
-		select {
-		case f.credits <- struct{}{}:
-		case <-stop:
+		if !f.credits.acquire(f.sub, stop) {
 			return
 		}
 		inbox.put(p)
@@ -319,7 +320,7 @@ func (f *subFeed) read(ctx context.Context) pollResult {
 }
 
 // release gives back the credit of a poll the merge is done with.
-func (f *subFeed) release() { <-f.credits }
+func (f *subFeed) release() { f.credits.release(f.sub) }
 
 // pollResult is what a feed puts in inbox for each poll of its sub-stream.
 type pollResult struct {
