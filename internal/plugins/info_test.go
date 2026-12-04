@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
 func TestInfoCSV(t *testing.T) {
@@ -108,4 +110,34 @@ func TestFormatCSVRoundTripsUseCases(t *testing.T) {
 		got[info.key()] = info
 	}
 	assert.Equal(t, in, got)
+}
+
+func TestHydrateClearsUseCasesWhenDeprecated(t *testing.T) {
+	env := service.NewEmptyEnvironment()
+	require.NoError(t, env.RegisterInput("foo", service.NewConfigSpec().Deprecated(),
+		func(*service.ParsedConfig, *service.Resources) (service.Input, error) {
+			return nil, nil
+		}))
+
+	coll := InfoCollection{}
+	info := PluginInfo{Name: "foo", Type: TypeInput, Support: "community", UseCases: []string{"kafka-migration"}}
+	coll[info.key()] = info
+
+	coll.Hydrate(env)
+
+	got := coll[info.key()]
+	assert.True(t, got.Deprecated)
+	assert.Empty(t, got.UseCases)
+
+	b, err := coll.FormatCSV()
+	require.NoError(t, err)
+	records, err := csv.NewReader(bytes.NewReader(b)).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	m := map[string]string{}
+	for i, name := range records[0] {
+		m[strings.TrimSpace(name)] = strings.TrimSpace(records[1][i])
+	}
+	_, err = pluginInfoFromMap(m)
+	require.NoError(t, err)
 }

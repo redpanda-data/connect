@@ -196,6 +196,10 @@ func (i InfoCollection) addIfMissing(info PluginInfo) {
 	} else {
 		if existingInfo.Deprecated != info.Deprecated {
 			existingInfo.Deprecated = info.Deprecated
+			if existingInfo.Deprecated {
+				// A deprecated plugin must not list use cases.
+				existingInfo.UseCases = nil
+			}
 			i[info.key()] = existingInfo
 		}
 	}
