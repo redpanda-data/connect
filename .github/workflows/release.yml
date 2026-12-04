@@ -617,7 +617,7 @@ jobs:
 
   notify-slack:
     runs-on: ubuntu-latest
-    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, update-downstream, update-cloud-docs]
+    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, latest-release, update-downstream, update-cloud-docs]
     # always() is required because update-bundles/update-downstream/update-cloud-docs may be skipped
     # (pre-release/RC), and by default a skipped dependency skips this job too.
     if: always() && github.event_name == 'push' && endsWith(github.ref_name, '.0') && !contains(github.ref_name, '-rc')
@@ -636,6 +636,7 @@ jobs:
           DOCS_CHECK_RESULT: ${{ needs.docs-check.result }}
           DOCS_ASSET_RESULT: ${{ needs.docs-asset.result }}
           BUNDLES_RESULT: ${{ needs.update-bundles.result }}
+          LATEST_RELEASE_RESULT: ${{ needs.latest-release.result }}
           DOWNSTREAM_RESULT: ${{ needs.update-downstream.result }}
           CLOUD_DOCS_RESULT: ${{ needs.update-cloud-docs.result }}
         run: |
@@ -662,6 +663,9 @@ jobs:
           fi
           if [ "$BUNDLES_RESULT" = "failure" ]; then
             FAILURES="${FAILURES}:red_circle: update-bundles failed  "
+          fi
+          if [ "$LATEST_RELEASE_RESULT" = "failure" ]; then
+            FAILURES="${FAILURES}:red_circle: latest-release failed, so update-downstream and update-cloud-docs were skipped (dispatch them by hand)  "
           fi
           if [ "$DOWNSTREAM_RESULT" = "failure" ]; then
             FAILURES="${FAILURES}:red_circle: update-downstream failed  "
