@@ -143,3 +143,15 @@ func unmarshalBatch[T any, P interface {
 
 	return results, nil
 }
+
+const fieldInterpolateHeaderValues = "interpolate_header_values"
+
+// interpolateHeaderValuesField is the field of the HTTP and gRPC outputs that
+// turns interpolation of the `headers` values on or off.
+func interpolateHeaderValuesField() *service.ConfigField {
+	return service.NewBoolField(fieldInterpolateHeaderValues).
+		Description("Whether the values of `headers` support interpolation functions. Set this to `false` when a header value comes from a source that the author of the config does not control, such as a secret that another person sets. The values are then sent as they are.").
+		Default(true).
+		Advanced().
+		Version("4.122.0")
+}
