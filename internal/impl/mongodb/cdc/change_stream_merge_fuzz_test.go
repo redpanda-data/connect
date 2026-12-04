@@ -58,6 +58,15 @@ func FuzzMergedChangeStream(f *testing.F) {
 			}
 			r.catchUp()
 			r.check()
+			// After catchUp, the merge holds no poll, so every credit must be
+			// back. A credit that leaks only stalls the merge once the pool
+			// and the reserve are empty, which a short run may not reach.
+			synctest.Wait()
+			credits := r.merge.feeds[0].credits // All feeds share it.
+			assert.Empty(t, credits.pool, "credits out of the pool")
+			for i, reserve := range credits.reserve {
+				assert.Emptyf(t, reserve, "credits out of the reserve of stream %d", i)
+			}
 		})
 	})
 }

@@ -246,30 +246,81 @@ func TestMergedChangeStreamTryNextEndsWithContext(t *testing.T) {
 	assert.ErrorIs(t, m.Err(), context.Canceled)
 }
 
-func TestMergedChangeStreamBoundsEventsHeldBack(t *testing.T) {
-	// users holds the merge back at T=1, so orders events pile up. With room
-	// for 2, orders hands over 2, reads a 3rd and waits.
+// eventToken is the _data of an event at cluster time t.
+func eventToken(t int) string { return fmt.Sprintf("82%08X000000012B0204", t) }
+
+// consumed is the number of steps the merge took from subs.
+func consumed(sent int, subs ...*fakeStream) int {
+	for _, s := range subs {
+		sent -= len(s.steps)
+	}
+	return sent
+}
+
+func TestMergedChangeStreamBoundsEventsHeldBackInAll(t *testing.T) {
+	// users holds the merge back at T=1, so the events of 5 busy collections
+	// pile up. What they hold together must not grow with each collection by
+	// maxPending, or a database with hundreds of collections runs out of
+	// memory while one collection holds the merge back.
+	const maxPending = 20
+	users := newFakeStream(resumeToken("820000000100000001"))
+	busy := make([]*fakeStream, 5)
+	subs := []*fakeStream{users}
+	for i := range busy {
+		busy[i] = newFakeStream(resumeToken("820000000100000001"))
+		subs = append(subs, busy[i])
+	}
+	m := newTestMerge(t, nil, maxPending, subs...)
+
+	sent := 0
+	for i, b := range busy {
+		// More than one collection can hand over, so that each poll ends up
+		// waiting for a credit.
+		for j := range 40 {
+			b.event(eventToken(10+j*len(busy)+i), "busy")
+			sent++
+		}
+	}
+	// The shared maxPending, the reserve of each busy collection, and one
+	// event each poll holds while it waits for a credit.
+	want := maxPending + len(busy)*subStreamReserve + len(busy)
+	require.Eventually(t, func() bool { return consumed(sent, busy...) == want }, 5*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return consumed(sent, busy...) > want }, 50*time.Millisecond, time.Millisecond)
+
+	users.poll("8200000FFF000000010004")
+	for _, b := range busy {
+		b.poll("8200000FFF000000010004")
+	}
+	for i := range sent {
+		require.Equal(t, eventToken(10+i), nextEvent(t, m))
+	}
+}
+
+func TestMergedChangeStreamMovesWhileOthersHoldAllCredits(t *testing.T) {
+	// orders has events past users, which holds the merge back, and takes
+	// every shared credit. users must still hand over its events one by one,
+	// or the merge waits forever.
+	const maxPending = 20
 	orders := newFakeStream(resumeToken("820000000100000001"))
 	users := newFakeStream(resumeToken("820000000100000001"))
-	m := newTestMerge(t, nil, 2, orders, users)
+	m := newTestMerge(t, nil, maxPending, orders, users)
 
-	events := []string{
-		"820000000A000000012B0204",
-		"8200000014000000012B0204",
-		"820000001E000000012B0204",
-		"8200000028000000012B0204",
-		"8200000032000000012B0204",
+	for i := range 40 {
+		orders.event(eventToken(100+i), "orders")
 	}
-	for _, e := range events {
-		orders.event(e, "orders")
-	}
-	require.Eventually(t, func() bool { return len(orders.steps) == 2 }, 5*time.Second, time.Millisecond)
-	require.Never(t, func() bool { return len(orders.steps) < 2 }, 50*time.Millisecond, time.Millisecond)
+	want := maxPending + subStreamReserve + 1
+	require.Eventually(t, func() bool { return consumed(40, orders) == want }, 5*time.Second, time.Millisecond)
 
-	users.poll("8200000064000000010004")
-	orders.poll("8200000064000000010004")
-	for _, want := range events {
-		require.Equal(t, want, nextEvent(t, m))
+	// More events than users has credits of its own.
+	for i := range 3 * subStreamReserve {
+		users.event(eventToken(2+i), "users")
+	}
+	for i := range 3 * subStreamReserve {
+		require.Equal(t, eventToken(2+i), nextEvent(t, m))
+	}
+	users.poll("8200000FFF000000010004")
+	for i := range 40 {
+		require.Equal(t, eventToken(100+i), nextEvent(t, m))
 	}
 }
 
