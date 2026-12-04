@@ -1,0 +1,114 @@
+# Real Oracle LogMiner SQL_REDO for LOB_WRITE and LOB_TRIM operations, captured
+# with DICT_FROM_ONLINE_CATALOG from Oracle AI Database 26ai Free 23.26.1 (AL32UTF8 / AL16UTF16) on a
+# table whose LOB columns use DISABLE STORAGE IN ROW:
+#
+#   create table lobq (id number primary key, c clob, n nclob, b blob)
+#     lob(c) store as (disable storage in row)
+#     lob(n) store as (disable storage in row)
+#     lob(b) store as (disable storage in row);
+#
+# The rows were written by:
+#
+#   declare
+#     l clob; nl nclob; bl blob; big varchar2(32767);
+#   begin
+#     insert into system.lobq values (1, empty_clob(), empty_clob(), empty_blob()) returning c, n, b into l, nl, bl;
+#     big := 'it''s ''x'' ok;'; dbms_lob.write(l, length(big), 1, big);
+#     declare nv nvarchar2(100) := unistr('\D83D\DE00') || 'a''''b''c'; begin dbms_lob.write(nl, length(nv), 1, nv); end;
+#     dbms_lob.write(bl, 3, 1, hextoraw('27273B'));
+#     commit;
+#     -- big CLOB with many quotes to force chunking
+#     big := rpad('q''', 9000, 'ab''');
+#     insert into system.lobq values (2, empty_clob(), empty_clob(), empty_blob()) returning c into l;
+#     dbms_lob.write(l, length(big), 1, big);
+#     commit;
+#     -- ending in a quote, and data that looks like SQL
+#     insert into system.lobq values (3, empty_clob(), empty_clob(), empty_blob()) returning c into l;
+#     dbms_lob.write(l, 40, 1, rpad('x := ''y''; dbms_lob.write(loc_c, 9, 9, buf_c);', 40, ''''));
+#     commit;
+#     -- trim
+#     select c into l from system.lobq where id = 1 for update;
+#     dbms_lob.trim(l, 4);
+#     insert into system.lobq values (4, empty_clob(), empty_clob(), empty_blob()) returning n into nl;
+#     declare nv nvarchar2(2000) := rpad(unistr('\D83D\DE00') || 'z''', 1500, unistr('\D83D\DE00') || '''''q'); begin dbms_lob.write(nl, length(nv), 1, nv); end;
+#     commit;
+#     commit;
+#   end;
+#   /
+#
+#   declare l clob; v varchar2(32767);
+#   begin
+#     insert into system.lobq values (5, empty_clob(), empty_clob(), empty_blob()) returning c into l;
+#     v := rpad(unistr('\D83D\DE00') || '''', 3000, unistr('\D83D\DE00') || '''x');
+#     dbms_lob.write(l, length(v), 1, v);
+#     commit;
+#   end;
+#   /
+#
+# Each record starts with a "-- <OPERATION> --" line, followed by its SQL_REDO
+# (with the leading newline LogMiner emits removed). Records are in
+# SCN, RS_ID, SSN order.
+-- LOB_WRITE --
+ buf_c := 'it''s ''x'' ok;';
+  dbms_lob.write(loc_c, 12, 1, buf_c);
+END;
+-- LOB_WRITE --
+ buf_nc := '😀a''''b''c';
+  dbms_lob.write(loc_nc, 7, 1, buf_nc);
+END;
+-- LOB_WRITE --
+ buf_b := HEXTORAW('27273b');
+  dbms_lob.write(loc_b, 3, 1, buf_b);
+END;
+-- LOB_WRITE --
+ buf_c := 'q''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''';
+  dbms_lob.write(loc_c, 1022, 1, buf_c);
+-- LOB_WRITE --
+ buf_c := 'ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab';
+  dbms_lob.write(loc_c, 1022, 1023, buf_c);
+-- LOB_WRITE --
+ buf_c := '''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''a';
+  dbms_lob.write(loc_c, 1022, 2045, buf_c);
+-- LOB_WRITE --
+ buf_c := 'b''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab';
+  dbms_lob.write(loc_c, 1000, 3067, buf_c);
+-- LOB_WRITE --
+ buf_c := '''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''a';
+  dbms_lob.write(loc_c, 1022, 4067, buf_c);
+-- LOB_WRITE --
+ buf_c := '''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''';
+  dbms_lob.write(loc_c, 1000, 7133, buf_c);
+-- LOB_WRITE --
+ buf_c := 'ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab';
+  dbms_lob.write(loc_c, 1022, 6111, buf_c);
+-- LOB_WRITE --
+ buf_c := 'b''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''';
+  dbms_lob.write(loc_c, 1022, 5089, buf_c);
+-- LOB_WRITE --
+ buf_c := 'ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''ab''a';
+  dbms_lob.write(loc_c, 868, 8133, buf_c);
+END;
+-- LOB_WRITE --
+ buf_c := 'x := ''y''; dbms_lob.write(loc_c, 9, 9, bu';
+  dbms_lob.write(loc_c, 40, 1, buf_c);
+END;
+-- LOB_TRIM --
+  dbms_lob.trim(loc_c, 4);
+END;
+-- LOB_WRITE --
+ buf_nc := '😀z''😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''';
+  dbms_lob.write(loc_nc, 817, 1, buf_nc);
+-- LOB_WRITE --
+ buf_nc := '''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q😀''''q ';
+  dbms_lob.write(loc_nc, 383, 818, buf_nc);
+END;
+-- LOB_WRITE --
+ buf_c := '😀''😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''';
+  dbms_lob.write(loc_c, 766, 1, buf_c);
+-- LOB_WRITE --
+ buf_c := '😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''';
+  dbms_lob.write(loc_c, 155, 1533, buf_c);
+END;
+-- LOB_WRITE --
+ buf_c := 'x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x😀''x';
+  dbms_lob.write(loc_c, 766, 767, buf_c);
