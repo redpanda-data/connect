@@ -409,9 +409,9 @@ func TestMergedChangeStreamReturnsFalseWhenNothingMoves(t *testing.T) {
 	require.NoError(t, m.Err())
 }
 
-func TestMergedChangeStreamReturnsSlotsOfDroppedEvents(t *testing.T) {
+func TestMergedChangeStreamReleasesCreditsOfDroppedEvents(t *testing.T) {
 	// A resumed stream returns the events at the start's cluster time again.
-	// Each dropped event must give its slot back, or the stream stops
+	// Each dropped event must release its credit, or the stream stops
 	// reading after maxPending of them.
 	orders := newFakeStream(resumeToken("820000000A00000001"))
 	m := newTestMerge(t, resumeToken("820000000A000000012B0A04"), 2, orders)

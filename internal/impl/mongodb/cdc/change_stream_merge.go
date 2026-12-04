@@ -91,8 +91,8 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	if len(subs) == 0 {
 		return nil, errors.New("merging change streams: no change stream to merge")
 	}
-	// At least 1: a poll takes a slot before it goes to inbox, so with none it
-	// would block on its first event.
+	// At least 1: a poll takes a credit before it goes to inbox, so with none
+	// it would block on its first event.
 	maxPending = max(maxPending, 1)
 	opening := make([]bson.Raw, len(subs))
 	for i, s := range subs {
@@ -111,7 +111,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 		shutSig:      shutdown.NewSignaller(),
 	}
 	for i, s := range subs {
-		m.feeds[i] = &subFeed{sub: i, stream: s, slots: make(chan struct{}, maxPending)}
+		m.feeds[i] = &subFeed{sub: i, stream: s, credits: make(chan struct{}, maxPending)}
 	}
 	m.start()
 	return m, nil
@@ -169,11 +169,11 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 }
 
 // next makes the next released event Current, if any. The merge is then done
-// with the event, so its slot goes back.
+// with the event, so it releases its credit.
 func (m *mergedChangeStream) next() bool {
 	sub, ok := m.order.next()
 	if ok {
-		m.feeds[sub].done()
+		m.feeds[sub].release()
 	}
 	return ok
 }
@@ -192,7 +192,7 @@ func (m *mergedChangeStream) addInbox() bool {
 }
 
 // add adds p to order. The merge is done with an empty poll or a dropped event
-// at once, so their slots go back here.
+// at once, so it releases their credits here.
 func (m *mergedChangeStream) add(p pollResult) {
 	switch {
 	case p.ended:
@@ -201,12 +201,12 @@ func (m *mergedChangeStream) add(p pollResult) {
 		}
 		m.closed = true
 	case p.event == nil:
-		m.feeds[p.sub].done()
+		m.feeds[p.sub].release()
 		m.err = m.order.addEmptyPoll(p.sub, p.postBatch)
 	default:
 		dropped, err := m.order.addEvent(p.sub, p.event, p.postBatch)
 		if dropped {
-			m.feeds[p.sub].done()
+			m.feeds[p.sub].release()
 		}
 		m.err = err
 	}
@@ -257,13 +257,18 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 type subFeed struct {
 	sub    int
 	stream changeStream
-	// slots bounds how far the sub-stream runs ahead of the merge, and so the
-	// size of inbox. A poll takes a slot before it goes to inbox. The merge
-	// gives the slot back when it is done with the poll: at once for an empty
+	// credits limits how far the feed reads ahead of the merge. The feed
+	// does not wait for TryNext, and the merge can hold an event for up to
+	// maxAwaitTime. Without a limit, a busy sub-stream would fill memory.
+	// With it, the feed stops at maxPending polls in the merge, and the
+	// rest stays in the oplog.
+	//
+	// The feed takes a credit before it puts a poll in inbox. The merge
+	// gives it back when it is done with the poll: at once for an empty
 	// poll or a dropped event, and when TryNext returns a kept event. The
 	// sub-stream that holds the merge back has no poll in the merge while
-	// TryNext waits, so it never waits for a slot.
-	slots chan struct{}
+	// TryNext waits, so it never waits for a credit.
+	credits chan struct{}
 }
 
 // run polls the sub-stream and puts each poll in inbox, until the sub-stream
@@ -277,13 +282,13 @@ func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInb
 		}
 		p := f.read(ctx)
 		if p.ended {
-			// Without a slot: the merge may hold them all, and the end must
+			// Without a credit: the merge may hold them all, and the end must
 			// still reach TryNext.
 			inbox.put(p)
 			return
 		}
 		select {
-		case f.slots <- struct{}{}:
+		case f.credits <- struct{}{}:
 		case <-stop:
 			return
 		}
@@ -313,8 +318,8 @@ func (f *subFeed) read(ctx context.Context) pollResult {
 	}
 }
 
-// done gives back the slot of a poll the merge is done with.
-func (f *subFeed) done() { <-f.slots }
+// release gives back the credit of a poll the merge is done with.
+func (f *subFeed) release() { <-f.credits }
 
 // pollResult is what a feed puts in inbox for each poll of its sub-stream.
 type pollResult struct {
@@ -331,7 +336,7 @@ type pollResult struct {
 }
 
 // mergeInbox is the queue from the feeds to TryNext. It grows with the polls
-// that wait, which the slots bound, so an idle merge holds no buffer.
+// that wait, which the credits bound, so an idle merge holds no buffer.
 type mergeInbox struct {
 	mu    sync.Mutex
 	polls []pollResult

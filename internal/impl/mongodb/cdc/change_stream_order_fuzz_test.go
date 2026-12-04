@@ -82,12 +82,12 @@ func addFuzzMergeSeeds(f *testing.F) {
 	f.Add([]byte("200002010120000110102110200"))
 	// Two streams, a batch of one event, three writes to c0, then three
 	// polls of c0 that return up to four events. The poll of c0 waits for a
-	// slot until the merge releases its first event.
+	// credit until the merge releases its first event.
 	f.Add([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3, 1, 0, 3, 1, 0, 3})
 	// One stream, a batch of one event, and two empty polls before a read.
-	// The second poll waits for the slot of the first, which TryNext
+	// The second poll waits for the credit of the first, which TryNext
 	// returns without an event. FuzzMergedChangeStream fails here if the
-	// merge keeps that slot.
+	// merge keeps that credit.
 	f.Add([]byte("02001001"))
 }
 
