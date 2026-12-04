@@ -124,7 +124,7 @@ func TestPoolReleaseAllFreesAll(t *testing.T) {
 }
 
 func TestPoolReserveIsAtMostMaxPending(t *testing.T) {
-	// With a pool smaller than reserveSize, the reserve has the size of
+	// With a pool smaller than ReserveSize, the reserve has the size of
 	// the pool.
 	synctest.Test(t, func(t *testing.T) {
 		c := NewPool(1, 1)

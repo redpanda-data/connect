@@ -15,8 +15,11 @@ import (
 	"sync/atomic"
 )
 
-// reserveSize is the number of credits that only one source can use.
-const reserveSize = 10
+// ReserveSize is the most credits that only one source can use, on top of
+// the shared pool. The reserve of a source is min(ReserveSize, maxPending)
+// credits, so a Pool for n sources has at most
+// maxPending + n*min(ReserveSize, maxPending) credits out.
+const ReserveSize = 10
 
 // Pool limits how much work a fixed set of sources has in flight at once.
 // A merge that reads ahead from many sources uses it to bound its memory.
@@ -58,7 +61,7 @@ func NewPool(n, maxPending int) Pool {
 		out:     make([]atomic.Int64, n),
 	}
 	for i := range p.reserve {
-		p.reserve[i] = make(chan struct{}, min(reserveSize, maxPending))
+		p.reserve[i] = make(chan struct{}, min(ReserveSize, maxPending))
 	}
 	return p
 }
