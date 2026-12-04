@@ -154,6 +154,9 @@ output:
             headers:
               Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
               x-langfuse-ingestion-version: "4"
+            # The Authorization value is text a customer sets, so it is sent as
+            # it is and never run as an interpolation.
+            interpolate_header_values: false
             timeout: 30s
             max_in_flight: 4
       batching:
