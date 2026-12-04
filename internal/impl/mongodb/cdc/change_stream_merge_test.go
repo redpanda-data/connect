@@ -44,8 +44,8 @@ type fakeStream struct {
 	closeCalls atomic.Int32
 	// closeDelay is how long Close takes, like a killCursors round trip.
 	closeDelay time.Duration
-	// waiting is 1 while TryNext blocks for a step.
-	waiting atomic.Int32
+	// waiting is true while TryNext blocks for a step.
+	waiting atomic.Bool
 }
 
 func newFakeStream(token bson.Raw) *fakeStream {
@@ -53,8 +53,8 @@ func newFakeStream(token bson.Raw) *fakeStream {
 }
 
 func (f *fakeStream) TryNext(ctx context.Context) bool {
-	f.waiting.Store(1)
-	defer f.waiting.Store(0)
+	f.waiting.Store(true)
+	defer f.waiting.Store(false)
 	select {
 	case s := <-f.steps:
 		switch {
@@ -130,17 +130,38 @@ func newTestMergeAwait(t *testing.T, maxAwaitTime time.Duration, start bson.Raw,
 	return m
 }
 
-// nextEvent calls TryNext until it returns an event, and returns the event's
-// _data.
-func nextEvent(t *testing.T, m *mergedChangeStream) string {
+// nextEvent returns the _id._data of the next event of s.
+func nextEvent(t *testing.T, s changeStream) string {
+	t.Helper()
+	return readTokens(t, s, 1)[0]
+}
+
+// readTokens returns the _id._data of the next n events of s.
+func readTokens(t *testing.T, s changeStream, n int) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var tokens []string
+	for len(tokens) < n {
+		if !s.TryNext(ctx) {
+			require.NoError(t, s.Err())
+			require.False(t, s.Closed())
+			continue
+		}
+		tokens = append(tokens, s.Current().Lookup("_id", "_data").StringValue())
+	}
+	return tokens
+}
+
+// tryNextUntilEnd calls TryNext until m has an error or is closed. TryNext
+// must return no event on the way.
+func tryNextUntilEnd(t *testing.T, m *mergedChangeStream) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	for !m.TryNext(ctx) {
-		require.NoError(t, m.Err())
-		require.False(t, m.Closed())
+	for m.Err() == nil && !m.Closed() {
+		require.False(t, m.TryNext(ctx))
 	}
-	return m.Current().Lookup("_id", "_data").StringValue()
 }
 
 func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
@@ -184,13 +205,9 @@ func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
 	errBoom := errors.New("boom")
 	users.steps <- fakeStep{err: errBoom}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for m.Err() == nil {
-		require.False(t, m.TryNext(ctx))
-	}
+	tryNextUntilEnd(t, m)
 	assert.ErrorIs(t, m.Err(), errBoom)
-	assert.False(t, m.TryNext(ctx))
+	assert.False(t, m.TryNext(t.Context()))
 }
 
 func TestMergedChangeStreamRejectsEventWithoutResumeToken(t *testing.T) {
@@ -202,13 +219,9 @@ func TestMergedChangeStreamRejectsEventWithoutResumeToken(t *testing.T) {
 	require.NoError(t, err)
 	users.steps <- fakeStep{event: event}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for m.Err() == nil {
-		require.False(t, m.TryNext(ctx))
-	}
+	tryNextUntilEnd(t, m)
 	assert.ErrorContains(t, m.Err(), "without a resume token")
-	assert.False(t, m.TryNext(ctx))
+	assert.False(t, m.TryNext(t.Context()))
 }
 
 func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
@@ -218,12 +231,9 @@ func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
 
 	users.steps <- fakeStep{closed: true}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for !m.Closed() {
-		require.False(t, m.TryNext(ctx))
-		require.NoError(t, m.Err())
-	}
+	tryNextUntilEnd(t, m)
+	assert.True(t, m.Closed())
+	assert.NoError(t, m.Err())
 }
 
 func TestMergedChangeStreamTryNextEndsWithContext(t *testing.T) {
@@ -283,7 +293,7 @@ func TestMergedChangeStreamCloseLetsPollsFinish(t *testing.T) {
 	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 	require.Eventually(t, func() bool {
-		return orders.waiting.Load() == 1 && users.waiting.Load() == 1
+		return orders.waiting.Load() && users.waiting.Load()
 	}, 5*time.Second, time.Millisecond)
 
 	closed := make(chan error, 1)
@@ -348,7 +358,7 @@ func TestMergedChangeStreamBatchesWaitingUpdates(t *testing.T) {
 	}
 	a.poll("8200000064000000010004")
 	b.poll("8200000064000000010004")
-	require.Eventually(t, func() bool { return inboxLen(m) == 42 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return m.inbox.len() == 42 }, 5*time.Second, time.Millisecond)
 
 	var sizes []int
 	n := 0
@@ -439,9 +449,7 @@ func TestNewMergedChangeStreamRejectsNoStreams(t *testing.T) {
 	require.Error(t, err)
 }
 
-// inboxLen is the number of updates that wait for TryNext.
-func inboxLen(m *mergedChangeStream) int { return m.inbox.len() }
-
+// len is the number of updates that wait for TryNext.
 func (b *mergeInbox) len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()

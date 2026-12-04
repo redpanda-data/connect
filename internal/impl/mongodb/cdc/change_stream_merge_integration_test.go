@@ -30,26 +30,29 @@ import (
 // default read_max_wait.
 const mergeITMaxAwaitTime = time.Second
 
-// newMergeITDB returns an empty database of the shared replica set with the
-// collections foo and bar.
+// mergeITCollections is the collections of these tests.
+var mergeITCollections = []string{"foo", "bar"}
+
+// newMergeITDB returns an empty database of the shared replica set with
+// mergeITCollections.
 func newMergeITDB(t *testing.T) *mongo.Database {
 	t.Helper()
 	integration.CheckSkip(t)
 	_, client := startMongoContainer(t)
 	db := client.Database(testDatabaseName(t))
 	require.NoError(t, db.Drop(t.Context()))
-	for _, c := range []string{"foo", "bar"} {
+	for _, c := range mergeITCollections {
 		require.NoError(t, db.CreateCollection(t.Context(), c))
 	}
 	return db
 }
 
-// mergeCollections opens a collection-level stream on each collection with
-// opts, and merges them from start.
-func mergeCollections(t *testing.T, db *mongo.Database, start bson.Raw, opts *options.ChangeStreamOptionsBuilder, collections ...string) *mergedChangeStream {
+// mergeCollections opens a collection-level stream on each of
+// mergeITCollections with opts, and merges them from start.
+func mergeCollections(t *testing.T, db *mongo.Database, start bson.Raw, opts *options.ChangeStreamOptionsBuilder) *mergedChangeStream {
 	t.Helper()
-	subs := make([]changeStream, len(collections))
-	for i, c := range collections {
+	subs := make([]changeStream, len(mergeITCollections))
+	for i, c := range mergeITCollections {
 		cs, err := db.Collection(c).Watch(t.Context(), mongo.Pipeline{}, opts.SetMaxAwaitTime(mergeITMaxAwaitTime))
 		require.NoError(t, err)
 		subs[i] = driverChangeStream{cs}
@@ -62,23 +65,6 @@ func mergeCollections(t *testing.T, db *mongo.Database, start bson.Raw, opts *op
 		_ = m.Close(ctx)
 	})
 	return m
-}
-
-// readTokens returns the _id._data of the next n events of s.
-func readTokens(t *testing.T, s changeStream, n int) []string {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	var tokens []string
-	for len(tokens) < n {
-		if !s.TryNext(ctx) {
-			require.NoError(t, s.Err())
-			require.False(t, s.Closed())
-			continue
-		}
-		tokens = append(tokens, s.Current().Lookup("_id", "_data").StringValue())
-	}
-	return tokens
 }
 
 // writeWithTransaction inserts foo 1, bar 2 and foo 3 in one transaction, so
@@ -104,13 +90,15 @@ func writeWithTransaction(t *testing.T, db *mongo.Database) {
 	require.NoError(t, err)
 }
 
-// watchDatabase opens a database-level stream on foo and bar.
+// watchDatabase opens the database-level stream on mergeITCollections that
+// the input opens, so that the tests compare the merge with that stream.
 func watchDatabase(t *testing.T, db *mongo.Database) changeStream {
 	t.Helper()
-	cs, err := db.Watch(t.Context(), changeStreamFilter([]string{"foo", "bar"}, ""), options.ChangeStream().SetMaxAwaitTime(mergeITMaxAwaitTime))
+	m := &mongoCDC{db: db, collections: mergeITCollections}
+	cs, err := m.openChangeStream(t.Context(), "", options.ChangeStream().SetMaxAwaitTime(mergeITMaxAwaitTime))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cs.Close(context.Background()) })
-	return driverChangeStream{cs}
+	return cs
 }
 
 func TestIntegrationMergedChangeStreamOrdersLikeDatabaseStream(t *testing.T) {
@@ -122,7 +110,7 @@ func TestIntegrationMergedChangeStreamOrdersLikeDatabaseStream(t *testing.T) {
 	database := watchDatabase(t, db)
 	ts, err := resumeTokenTimestamp(database.ResumeToken())
 	require.NoError(t, err)
-	merged := mergeCollections(t, db, nil, options.ChangeStream().SetStartAtOperationTime(&ts), "foo", "bar")
+	merged := mergeCollections(t, db, nil, options.ChangeStream().SetStartAtOperationTime(&ts))
 
 	writeWithTransaction(t, db)
 	want := readTokens(t, database, 4)
@@ -143,7 +131,7 @@ func TestIntegrationMergedChangeStreamResumesFromTokenOfOtherCollection(t *testi
 
 	ts, err := resumeTokenTimestamp(stored)
 	require.NoError(t, err)
-	merged := mergeCollections(t, db, stored, options.ChangeStream().SetStartAtOperationTime(&ts), "foo", "bar")
+	merged := mergeCollections(t, db, stored, options.ChangeStream().SetStartAtOperationTime(&ts))
 	assert.Equal(t, events[2:], readTokens(t, merged, 2))
 
 	// Nothing else: a repeated event would come out in the next rounds.
@@ -159,7 +147,7 @@ func TestIntegrationMergedChangeStreamReleasesWriteOnQuietDatabase(t *testing.T)
 	// until the next oplog entry, which the server can write 10 s later.
 	t.Parallel()
 	db := newMergeITDB(t)
-	merged := mergeCollections(t, db, nil, options.ChangeStream(), "foo", "bar")
+	merged := mergeCollections(t, db, nil, options.ChangeStream())
 	// Let both streams go idle.
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -183,7 +171,7 @@ func TestIntegrationMergedChangeStreamCloseKillsCursors(t *testing.T) {
 	// left, also while the polls wait in a getMore.
 	t.Parallel()
 	db := newMergeITDB(t)
-	merged := mergeCollections(t, db, nil, options.ChangeStream(), "foo", "bar")
+	merged := mergeCollections(t, db, nil, options.ChangeStream())
 	require.Eventually(t, func() bool {
 		n, err := openCursors(t.Context(), db)
 		return err == nil && n >= 2
