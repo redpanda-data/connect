@@ -18,37 +18,37 @@ import (
 
 // newTestOrder orders len(opening) sub-streams, which opened at the tokens
 // with these _data values.
-func newTestOrder(t *testing.T, start bson.Raw, maxPending int, opening ...string) *mergeOrder {
+func newTestOrder(t *testing.T, start bson.Raw, maxBatch int, opening ...string) *mergeOrder {
 	t.Helper()
 	tokens := make([]bson.Raw, len(opening))
 	for i, data := range opening {
 		tokens[i] = resumeToken(data)
 	}
-	o, err := newMergeOrder(start, tokens, maxPending)
+	o, err := newMergeOrder(start, tokens, maxBatch)
 	require.NoError(t, err)
 	return o
 }
 
-// addEvent adds the event with this _data to sub-stream sub, not the last of
-// its batch, and reports whether it was dropped.
-func addEvent(t *testing.T, o *mergeOrder, sub int, data string) bool {
+// mustAddEvent adds the event with this _data to sub-stream sub, not the
+// last of its batch, and reports whether it was dropped.
+func mustAddEvent(t *testing.T, o *mergeOrder, sub int, data string) bool {
 	t.Helper()
 	dropped, err := o.addEvent(sub, changeEvent(data, "coll"), nil)
 	require.NoError(t, err)
 	return dropped
 }
 
-// addLastEvent adds the event with this _data to sub-stream sub, as the last
-// of a batch with the post-batch token postBatch.
-func addLastEvent(t *testing.T, o *mergeOrder, sub int, data, postBatch string) {
+// mustAddLastEvent adds the event with this _data to sub-stream sub, as the
+// last of a batch with the post-batch token postBatch.
+func mustAddLastEvent(t *testing.T, o *mergeOrder, sub int, data, postBatch string) {
 	t.Helper()
 	_, err := o.addEvent(sub, changeEvent(data, "coll"), resumeToken(postBatch))
 	require.NoError(t, err)
 }
 
-// addEmptyPoll adds the post-batch token with this _data of an empty poll of
-// sub-stream sub.
-func addEmptyPoll(t *testing.T, o *mergeOrder, sub int, data string) {
+// mustAddEmptyPoll adds the post-batch token with this _data of an empty poll
+// of sub-stream sub.
+func mustAddEmptyPoll(t *testing.T, o *mergeOrder, sub int, data string) {
 	t.Helper()
 	err := o.addEmptyPoll(sub, resumeToken(data))
 	require.NoError(t, err)
@@ -69,12 +69,12 @@ func resumeTokenData(o *mergeOrder) string {
 func TestMergeOrderHoldsEventsUntilEveryStreamIsPastThem(t *testing.T) {
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
 
-	addEvent(t, o, 0, "8200000014000000012B0204")
-	addEmptyPoll(t, o, 1, "820000000F000000010004")
+	mustAddEvent(t, o, 0, "8200000014000000012B0204")
+	mustAddEmptyPoll(t, o, 1, "820000000F000000010004")
 	assert.Empty(t, nextData(o), "sub-stream 1 may still have an event before the event of 0")
 	assert.Equal(t, "820000000F000000010004", resumeTokenData(o))
 
-	addEmptyPoll(t, o, 1, "8200000019000000010004")
+	mustAddEmptyPoll(t, o, 1, "8200000019000000010004")
 	assert.Equal(t, "8200000014000000012B0204", nextData(o))
 }
 
@@ -85,8 +85,8 @@ func TestMergeOrderReleasesEventAtTimeOfEmptyPoll(t *testing.T) {
 	// event must not wait for a later oplog entry, which on a quiet database
 	// can take 10 s.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	addEvent(t, o, 0, "820000000A000000012B0204")
-	addEmptyPoll(t, o, 1, "820000000A00000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B0204")
+	mustAddEmptyPoll(t, o, 1, "820000000A00000001")
 	assert.Equal(t, "820000000A000000012B0204", nextData(o))
 }
 
@@ -95,8 +95,8 @@ func TestMergeOrderKeepsOpeningTokenOfEmptyPoll(t *testing.T) {
 	// opened at, at a time it has not read yet. Its events at that time may
 	// still come.
 	o := newTestOrder(t, nil, 10, beforeAll, "820000000A00000001")
-	addEvent(t, o, 0, "820000000A000000012B0204")
-	addEmptyPoll(t, o, 1, "820000000A00000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B0204")
+	mustAddEmptyPoll(t, o, 1, "820000000A00000001")
 	assert.Empty(t, nextData(o))
 }
 
@@ -104,14 +104,14 @@ func TestMergeOrderResumeTokenAfterEmptyPollAtEventTime(t *testing.T) {
 	// The post-batch token at T10 sorts before the event at T10 that the
 	// input returned. Resuming from it would return that event again.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	addEvent(t, o, 0, "820000000A000000012B0204")
-	addEmptyPoll(t, o, 1, "820000000A00000001")
-	addEmptyPoll(t, o, 0, "820000000A00000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B0204")
+	mustAddEmptyPoll(t, o, 1, "820000000A00000001")
+	mustAddEmptyPoll(t, o, 0, "820000000A00000001")
 	require.Equal(t, "820000000A000000012B0204", nextData(o))
 	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(o))
 
-	addEmptyPoll(t, o, 0, "820000001400000001")
-	addEmptyPoll(t, o, 1, "820000001400000001")
+	mustAddEmptyPoll(t, o, 0, "820000001400000001")
+	mustAddEmptyPoll(t, o, 1, "820000001400000001")
 	assert.Equal(t, "820000001400000001", resumeTokenData(o))
 }
 
@@ -121,9 +121,9 @@ func TestMergeOrderKeepsTransactionOrder(t *testing.T) {
 	// sorts before all of them, so it releases none.
 	o := newTestOrder(t, nil, 10, "820000000A00000001", "820000000A00000001")
 
-	addEvent(t, o, 0, "820000000A000000012B0004")
-	addLastEvent(t, o, 0, "820000000A000000012B0404", "820000000B000000010004")
-	addLastEvent(t, o, 1, "820000000A000000012B0204", "820000000B000000010004")
+	mustAddEvent(t, o, 0, "820000000A000000012B0004")
+	mustAddLastEvent(t, o, 0, "820000000A000000012B0404", "820000000B000000010004")
+	mustAddLastEvent(t, o, 1, "820000000A000000012B0204", "820000000B000000010004")
 
 	assert.Equal(t, "820000000A000000012B0004", nextData(o))
 	assert.Equal(t, "820000000A000000012B0204", nextData(o))
@@ -135,10 +135,10 @@ func TestMergeOrderHoldsEventsUntilStreamWithoutTokenReports(t *testing.T) {
 	// the events of the other streams wait for its first position.
 	o, err := newMergeOrder(nil, []bson.Raw{nil, resumeToken(beforeAll)}, 10)
 	require.NoError(t, err)
-	addEvent(t, o, 1, "820000000A000000012B0204")
+	mustAddEvent(t, o, 1, "820000000A000000012B0204")
 	assert.Empty(t, nextData(o))
 
-	addEmptyPoll(t, o, 0, "8200000014000000010004")
+	mustAddEmptyPoll(t, o, 0, "8200000014000000010004")
 	assert.Equal(t, "820000000A000000012B0204", nextData(o))
 }
 
@@ -162,7 +162,7 @@ func TestMergeOrderRejectsEventAtOrBeforeItsStreamPosition(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-			addEvent(t, o, 0, "8200000014000000012B0204")
+			mustAddEvent(t, o, 0, "8200000014000000012B0204")
 			_, err := o.addEvent(0, changeEvent(tc.event, "coll"), nil)
 			assert.Error(t, err)
 		})
@@ -210,8 +210,8 @@ func TestMergeOrderReleasesEventAtPostBatchToken(t *testing.T) {
 	// The post-batch token of the last event of a batch moves its stream past
 	// the event, so the events of the other stream before it are released.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	addLastEvent(t, o, 0, "820000000A000000012B0204", "8200000014000000010004")
-	addLastEvent(t, o, 1, "820000000F000000012B0204", "8200000014000000010004")
+	mustAddLastEvent(t, o, 0, "820000000A000000012B0204", "8200000014000000010004")
+	mustAddLastEvent(t, o, 1, "820000000F000000012B0204", "8200000014000000010004")
 
 	assert.Equal(t, "820000000A000000012B0204", nextData(o))
 	assert.Equal(t, "820000000F000000012B0204", nextData(o))
@@ -222,7 +222,7 @@ func TestMergeOrderFailsEveryCallAfterAnError(t *testing.T) {
 	// After an error, the positions of the order are no longer proven, so it
 	// must not take or release more events.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	addEvent(t, o, 0, "8200000014000000012B0204")
+	mustAddEvent(t, o, 0, "8200000014000000012B0204")
 	_, firstErr := o.addEvent(0, changeEvent("820000000A000000012B0204", "coll"), nil)
 	require.Error(t, firstErr)
 
@@ -238,9 +238,9 @@ func TestMergeOrderSkipsEventsAtOrBeforeStart(t *testing.T) {
 	// start event and its transaction peers again: the start is inclusive.
 	o := newTestOrder(t, resumeToken("8200000014000000012B0204"), 10, "820000000A00000001")
 
-	assert.True(t, addEvent(t, o, 0, "820000000A000000012B0204"))
-	assert.True(t, addEvent(t, o, 0, "8200000014000000012B0204"))
-	addLastEvent(t, o, 0, "820000001E000000012B0204", "8200000028000000010004")
+	assert.True(t, mustAddEvent(t, o, 0, "820000000A000000012B0204"))
+	assert.True(t, mustAddEvent(t, o, 0, "8200000014000000012B0204"))
+	mustAddLastEvent(t, o, 0, "820000001E000000012B0204", "8200000028000000010004")
 
 	assert.Equal(t, "820000001E000000012B0204", nextData(o))
 	assert.Empty(t, nextData(o))
@@ -252,40 +252,57 @@ func TestMergeOrderResumeTokenNeverPrecedesStart(t *testing.T) {
 	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(o))
 }
 
-func TestMergeOrderResumeToken(t *testing.T) {
+// newTestOrderWithBatchOfTwo returns an order with one batch of two released
+// events of sub-stream 0, at T10 and T20. Sub-stream 1 polled empty at T30,
+// and sub-stream 0 has not polled past T20.
+func newTestOrderWithBatchOfTwo(t *testing.T) *mergeOrder {
+	t.Helper()
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	mustAddEvent(t, o, 0, "820000000A000000012B0204")
+	mustAddEvent(t, o, 0, "8200000014000000012B0204")
+	mustAddEmptyPoll(t, o, 1, "820000001E000000010004")
+	return o
+}
 
-	// Both events of sub-stream 0 wait until 1 moves past them, so one
-	// position update releases them as one batch.
-	addEvent(t, o, 0, "820000000A000000012B0204")
-	addEvent(t, o, 0, "8200000014000000012B0204")
-	addEmptyPoll(t, o, 1, "820000001E000000010004")
+// TestMergeOrderResumeTokenInsideBatchIsReturnedEvent checks that, while
+// released events remain, ResumeToken is the token of the event just
+// returned, as the driver's is inside a batch. Low is already past the next
+// event, so a restart from low would lose it.
+func TestMergeOrderResumeTokenInsideBatchIsReturnedEvent(t *testing.T) {
+	o := newTestOrderWithBatchOfTwo(t)
 
-	// Inside the batch, like the driver: the event just read.
 	require.Equal(t, "820000000A000000012B0204", nextData(o))
 	require.Equal(t, 1, o.remaining())
 	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(o))
+}
 
-	// Past the batch: the lowest position of the sub-streams, here the last
-	// event of 0, as 0 has not polled past it yet.
+// TestMergeOrderResumeTokenAfterBatchIsLowestPosition checks that, once every
+// released event is returned, ResumeToken is the lowest position of the
+// sub-streams, and moves with it.
+func TestMergeOrderResumeTokenAfterBatchIsLowestPosition(t *testing.T) {
+	o := newTestOrderWithBatchOfTwo(t)
+	require.NotEmpty(t, nextData(o))
 	require.Equal(t, "8200000014000000012B0204", nextData(o))
 	require.Equal(t, 0, o.remaining())
+
+	// The lowest position is the last event of sub-stream 0.
 	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(o))
 
-	addEmptyPoll(t, o, 0, "820000001E000000010004")
+	// Sub-stream 0 polls empty at T30, so both are at T30.
+	mustAddEmptyPoll(t, o, 0, "820000001E000000010004")
 	assert.Equal(t, "820000001E000000010004", resumeTokenData(o))
 }
 
-func TestMergeOrderEndsBatchesAtMaxPending(t *testing.T) {
-	// Several sub-streams can release up to maxPending events each in one
+func TestMergeOrderEndsBatchesAtMaxBatch(t *testing.T) {
+	// Several sub-streams can release up to maxBatch events each in one
 	// step. The input sends one message batch per batch of the stream, so a
 	// batch must not grow with the number of sub-streams.
 	o := newTestOrder(t, nil, 2, beforeAll, beforeAll)
-	addEvent(t, o, 0, "820000000A000000012B0204")
-	addEvent(t, o, 0, "8200000014000000012B0204")
-	addLastEvent(t, o, 0, "820000001E000000012B0204", "8200000064000000010004")
-	addEvent(t, o, 1, "8200000028000000012B0204")
-	addLastEvent(t, o, 1, "8200000032000000012B0204", "8200000064000000010004")
+	mustAddEvent(t, o, 0, "820000000A000000012B0204")
+	mustAddEvent(t, o, 0, "8200000014000000012B0204")
+	mustAddLastEvent(t, o, 0, "820000001E000000012B0204", "8200000064000000010004")
+	mustAddEvent(t, o, 1, "8200000028000000012B0204")
+	mustAddLastEvent(t, o, 1, "8200000032000000012B0204", "8200000064000000010004")
 
 	var remaining []int
 	var tokens []string

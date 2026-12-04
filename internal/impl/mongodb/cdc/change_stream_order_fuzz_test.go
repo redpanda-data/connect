@@ -9,11 +9,14 @@
 package cdc
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -41,8 +44,9 @@ import (
 // The test is only as good as that model.
 //
 // The test computes what it expects from fuzzPos, not from the token bytes
-// that mergeOrder compares. So it also checks that the token bytes sort the
-// way the model says.
+// that mergeOrder compares. A run fails on token bytes that sort another way
+// only if its scenario hits such a pair, so TestFuzzPosDataSortsLikeCompare
+// checks every pair at small times.
 //
 // The test does not check latency, invalidate events, or token versions other
 // than version 2.
@@ -85,8 +89,8 @@ type fuzzScenario struct {
 	// collection colls go to the oplog, but no stream returns them. With
 	// colls 2, the streams watch c0 and c1, and c2 is unwatched.
 	colls int
-	// maxPending is the most events in one batch of the merge.
-	maxPending int
+	// maxBatch is the most events in one batch of the merge.
+	maxBatch int
 	// history is the oplog before the start: entry i holds one event per
 	// element, written to that collection.
 	history [][]int
@@ -121,14 +125,14 @@ const (
 
 // decodeFuzzScenario reads a scenario from the fuzz input. Each byte is one
 // choice, taken modulo the number of options, so that every input is a valid
-// scenario. The order is: the number of collections, maxPending, the history,
+// scenario. The order is: the number of collections, maxBatch, the history,
 // the start, then the steps. Once the input is used up, every choice is 0.
 //
 // The seeds of FuzzMergeOrder depend on this order. If you change it, check
 // that each seed still catches its bug.
 func decodeFuzzScenario(input []byte) fuzzScenario {
 	in := fuzzBytes(input)
-	sc := fuzzScenario{colls: 1 + in.next(4), maxPending: 1 + in.next(5)}
+	sc := fuzzScenario{colls: 1 + in.next(4), maxBatch: 1 + in.next(5)}
 	for range in.next(6) {
 		sc.history = append(sc.history, sc.decodeWrite(&in))
 	}
@@ -159,7 +163,7 @@ func decodeFuzzScenario(input []byte) fuzzScenario {
 			stream := in.next(sc.colls)
 			sc.steps = append(sc.steps, fuzzStep{kind: fuzzPoll, stream: stream, batch: 1 + in.next(4)})
 		case 2:
-			sc.steps = append(sc.steps, fuzzStep{kind: fuzzConsume, consume: 1 + in.next(sc.maxPending+1)})
+			sc.steps = append(sc.steps, fuzzStep{kind: fuzzConsume, consume: 1 + in.next(sc.maxBatch+1)})
 		}
 	}
 	return sc
@@ -214,8 +218,8 @@ type fuzzResume struct {
 
 // newFuzzRun writes the history and opens the streams and the merge.
 func newFuzzRun(t *testing.T, sc fuzzScenario) *fuzzRun {
-	t.Logf("watched c0..c%d, unwatched c%d, maxPending %d, history %v, start %v",
-		sc.colls-1, sc.colls, sc.maxPending, sc.history, sc.start)
+	t.Logf("watched c0..c%d, unwatched c%d, maxBatch %d, history %v, start %v",
+		sc.colls-1, sc.colls, sc.maxBatch, sc.history, sc.start)
 	r := &fuzzRun{t: t, sc: sc, tokens: map[string]fuzzPos{}}
 	for _, entry := range sc.history {
 		r.oplog.write(entry)
@@ -231,7 +235,7 @@ func newFuzzRun(t *testing.T, sc fuzzScenario) *fuzzRun {
 		opening[i] = r.token(s.token)
 	}
 	var err error
-	if r.merge, err = newMergeOrder(start, opening, sc.maxPending); err != nil {
+	if r.merge, err = newMergeOrder(start, opening, sc.maxBatch); err != nil {
 		t.Fatal(err)
 	}
 	return r
@@ -307,7 +311,7 @@ func (r *fuzzRun) readResumeToken() {
 func (r *fuzzRun) catchUp() {
 	r.oplog.write([]int{r.sc.colls})
 	for i, s := range r.streams {
-		for s.read < len(r.oplog.entries) || len(s.pending) > 0 {
+		for !s.caughtUp(&r.oplog) {
 			r.poll(i, 1)
 		}
 		r.poll(i, 1)
@@ -417,6 +421,29 @@ func (p fuzzPos) compare(q fuzzPos) int {
 	return cmp.Compare(p.op, q.op)
 }
 
+// TestFuzzPosDataSortsLikeCompare checks that the token bytes, which
+// mergeOrder compares, sort as the model does. FuzzMergeOrder computes what
+// it expects from the model, and a run sees a pair that sorts another way only
+// if its scenario hits that pair.
+func TestFuzzPosDataSortsLikeCompare(t *testing.T) {
+	var all []fuzzPos
+	for ts := uint32(1); ts <= 16; ts++ {
+		all = append(all, fuzzPos{ts: ts, hwm: true})
+		for op := range 4 {
+			all = append(all, fuzzPos{ts: ts, op: op})
+		}
+	}
+	for _, p := range all {
+		for _, q := range all {
+			pk, err := resumeTokenKeyString(resumeToken(p.data()))
+			require.NoError(t, err)
+			qk, err := resumeTokenKeyString(resumeToken(q.data()))
+			require.NoError(t, err)
+			assert.Equal(t, p.compare(q), bytes.Compare(pk, qk), "%v vs %v", p, q)
+		}
+	}
+}
+
 func (p fuzzPos) String() string {
 	if p.hwm {
 		return fmt.Sprintf("T%dhwm", p.ts)
@@ -479,6 +506,12 @@ func openFuzzStream(coll int, l *fuzzOplog, start *fuzzPos) *fuzzStream {
 		return &fuzzStream{coll: coll, read: at, token: fuzzPos{ts: uint32(at), hwm: true}}
 	}
 	return &fuzzStream{coll: coll, read: int(start.ts) - 1, token: fuzzPos{ts: start.ts, hwm: true}}
+}
+
+// caughtUp reports whether the stream read every entry of the oplog and
+// returned every event it read.
+func (s *fuzzStream) caughtUp(l *fuzzOplog) bool {
+	return s.read == len(l.entries) && len(s.pending) == 0
 }
 
 // getMore returns the events of the next batch, and the post-batch token.

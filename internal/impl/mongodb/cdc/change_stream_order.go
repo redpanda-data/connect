@@ -40,8 +40,8 @@ type mergeOrder struct {
 	// opening[i] is the token sub-stream i opened at. addEmptyPoll keeps it
 	// as is, as the stream has not read the oplog at its time yet.
 	opening []bson.Raw
-	// maxPending is the most events one batch in ready holds. It is at least 1.
-	maxPending int
+	// maxBatch is the most events one batch in ready holds. It is at least 1.
+	maxBatch int
 
 	// positions[i] is the position sub-stream i is through: its last event or
 	// post-batch resume token. Zero until the sub-stream reports one.
@@ -50,7 +50,7 @@ type mergeOrder struct {
 	// at or before it, so the pending events at or before it are released.
 	low     mergePosition
 	pending mergeHeap
-	// ready is the current batch: up to maxPending released events, in
+	// ready is the current batch: up to maxBatch released events, in
 	// order, that next has not returned yet. next takes the next batch from
 	// pending once it is empty, so a batch does not grow with the number of
 	// sub-streams that release events at once.
@@ -65,13 +65,13 @@ type mergeOrder struct {
 
 // newMergeOrder orders the events of len(opening) sub-streams. start is the
 // position to resume after, nil on a first start. opening[i] is the token
-// sub-stream i opened at, nil if the server sent none. maxPending is the
+// sub-stream i opened at, nil if the server sent none. maxBatch is the
 // most events one batch holds.
-func newMergeOrder(start bson.Raw, opening []bson.Raw, maxPending int) (*mergeOrder, error) {
+func newMergeOrder(start bson.Raw, opening []bson.Raw, maxBatch int) (*mergeOrder, error) {
 	o := &mergeOrder{
-		opening:    make([]bson.Raw, len(opening)),
-		maxPending: max(maxPending, 1),
-		positions:  make([]mergePosition, len(opening)),
+		opening:   make([]bson.Raw, len(opening)),
+		maxBatch:  max(maxBatch, 1),
+		positions: make([]mergePosition, len(opening)),
 	}
 	if start != nil {
 		var err error
@@ -231,9 +231,9 @@ func (o *mergeOrder) next() (sub int, ok bool) {
 	return o.last.sub, true
 }
 
-// fillBatch moves up to maxPending released events from pending to ready.
+// fillBatch moves up to maxBatch released events from pending to ready.
 func (o *mergeOrder) fillBatch() {
-	for len(o.ready) < o.maxPending && o.released() {
+	for len(o.ready) < o.maxBatch && o.released() {
 		o.ready = append(o.ready, heap.Pop(&o.pending).(mergedEvent))
 	}
 }
@@ -344,10 +344,12 @@ type mergedEvent struct {
 // position first.
 type mergeHeap []mergedEvent
 
-func (h mergeHeap) Len() int           { return len(h) }
-func (h mergeHeap) Less(i, j int) bool { return h[j].pos.after(h[i].pos) }
-func (h mergeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *mergeHeap) Push(x any)        { *h = append(*h, x.(mergedEvent)) }
+func (h mergeHeap) Len() int { return len(h) }
+func (h mergeHeap) Less(i, j int) bool {
+	return bytes.Compare(h[i].pos.keyString, h[j].pos.keyString) < 0
+}
+func (h mergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *mergeHeap) Push(x any)   { *h = append(*h, x.(mergedEvent)) }
 
 func (h *mergeHeap) Pop() any {
 	old := *h
