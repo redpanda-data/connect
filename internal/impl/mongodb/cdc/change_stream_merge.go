@@ -9,7 +9,6 @@
 package cdc
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -94,7 +93,8 @@ type streamUpdate struct {
 	sub int
 	// event is the change event, nil for an empty poll.
 	event bson.Raw
-	// token is the event's _id, or the post-batch resume token.
+	// token is the post-batch resume token of an empty poll, nil for an
+	// event.
 	token bson.Raw
 	// postBatch is the post-batch resume token when the event ends its
 	// batch, nil otherwise. It is the sub-stream's position after the event.
@@ -176,21 +176,14 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 		var u streamUpdate
 		switch {
 		case s.TryNext(ctx):
-			raw := slices.Clone(s.Current())
-			token, ok := raw.Lookup("_id").DocumentOK()
-			if !ok {
-				u = streamUpdate{sub: i, err: errors.New("change event has no resume token"), closed: true}
-				break
-			}
-			// A copy, as the position of the sub-stream can outlive the event,
-			// which can be megabytes with document images.
-			u = streamUpdate{sub: i, event: raw, token: slices.Clone(token)}
+			// A copy: Current is valid only until the next TryNext.
+			u = streamUpdate{sub: i, event: slices.Clone(s.Current())}
 			// After the last event of a batch, the driver reports the
 			// post-batch resume token, which can be far past the event.
 			// Without it, the merge would wait for the next getMore of this
 			// sub-stream, up to maxAwaitTime when it is idle.
-			if postBatch := s.ResumeToken(); s.RemainingBatchLength() == 0 && !bytes.Equal(postBatch, token) {
-				u.postBatch = slices.Clone(postBatch)
+			if s.RemainingBatchLength() == 0 {
+				u.postBatch = slices.Clone(s.ResumeToken())
 			}
 		case s.Err() != nil || s.Closed():
 			u = streamUpdate{sub: i, err: s.Err(), closed: true}
@@ -291,12 +284,9 @@ func (m *mergedChangeStream) apply(u streamUpdate) {
 		<-m.credits[u.sub]
 		m.err = m.order.addEmptyPoll(u.sub, u.token)
 	default:
-		dropped, err := m.order.addEvent(u.sub, u.event, u.token)
+		dropped, err := m.order.addEvent(u.sub, u.event, u.postBatch)
 		if dropped {
 			<-m.credits[u.sub]
-		}
-		if err == nil && u.postBatch != nil {
-			err = m.order.addPosition(u.sub, u.postBatch)
 		}
 		m.err = err
 	}
