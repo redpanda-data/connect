@@ -282,6 +282,15 @@ func TestMergeOrderResumeTokenNeverPrecedesStart(t *testing.T) {
 	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(o))
 }
 
+func TestMergeOrderResumeTokenWithoutStartIsEarliestOpening(t *testing.T) {
+	// Without a start, each stream opens at its own time, so a transaction
+	// between two opening times can reach only the streams that opened
+	// first. A restart from the earliest opening token returns all of it.
+	o := newTestOrder(t, nil, 10, "8200000014000000012B0429", "820000000A000000012B0429")
+
+	assert.Equal(t, "820000000A000000012B0429", resumeTokenData(o))
+}
+
 // newTestOrderWithBatchOfTwo returns an order with one batch of two released
 // events of sub-stream 0, at T10 and T20. Sub-stream 1 polled empty at T30,
 // and sub-stream 0 has not polled past T20.
