@@ -1030,9 +1030,9 @@ func TestIdlePositionOfMergedStreamInTransaction(t *testing.T) {
 	// position at T would tell the incremental snapshot that every change at
 	// T was emitted, while foo 3 is still to come.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	addEvent(t, o, 0, "820000000A000000012B042C01000000")
-	addEvent(t, o, 1, "820000000A000000012B042C01000001")
-	addEvent(t, o, 0, "820000000A000000012B042C01000002")
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000000")
+	mustAddEvent(t, o, 1, "820000000A000000012B042C01000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
 	require.Equal(t, "820000000A000000012B042C01000000", nextData(o))
 	require.Equal(t, "820000000A000000012B042C01000001", nextData(o))
 	require.Empty(t, nextData(o))
