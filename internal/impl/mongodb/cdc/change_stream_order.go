@@ -333,6 +333,11 @@ func (p mergePosition) after(other mergePosition) bool {
 	return bytes.Compare(p.keyString, other.keyString) > 0
 }
 
+// before reports whether p sorts before other.
+func (p mergePosition) before(other mergePosition) bool {
+	return bytes.Compare(p.keyString, other.keyString) < 0
+}
+
 // mergedEvent is a change event of sub-stream sub, positioned by its token.
 type mergedEvent struct {
 	sub int
@@ -344,12 +349,10 @@ type mergedEvent struct {
 // position first.
 type mergeHeap []mergedEvent
 
-func (h mergeHeap) Len() int { return len(h) }
-func (h mergeHeap) Less(i, j int) bool {
-	return bytes.Compare(h[i].pos.keyString, h[j].pos.keyString) < 0
-}
-func (h mergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *mergeHeap) Push(x any)   { *h = append(*h, x.(mergedEvent)) }
+func (h mergeHeap) Len() int           { return len(h) }
+func (h mergeHeap) Less(i, j int) bool { return h[i].pos.before(h[j].pos) }
+func (h mergeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *mergeHeap) Push(x any)        { *h = append(*h, x.(mergedEvent)) }
 
 func (h *mergeHeap) Pop() any {
 	old := *h
