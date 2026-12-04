@@ -26,6 +26,12 @@ import (
 // event or post-batch resume token of that sub-stream, and then releases it.
 // It is synchronous: mergedChangeStream feeds it what its poll goroutines
 // read, on the goroutine that calls TryNext.
+//
+// It keeps the bson.Raw values that addEvent and addEmptyPoll get, without a
+// copy: the caller must not change them later. The driver's Current is valid
+// only until the next TryNext, so the caller copies it, and the tokens, first.
+// current and resumeToken return the values it keeps: the caller must not
+// change them.
 type mergeOrder struct {
 	// start is the position the merge resumes after: events at or before it
 	// are dropped. The sub-streams start at its cluster time, which is
@@ -51,6 +57,10 @@ type mergeOrder struct {
 	ready []mergedEvent
 	// last is the event next returned last.
 	last mergedEvent
+	// err is the first error of an add call. Once it is set, every add call
+	// returns it and next releases no more events: the positions are no
+	// longer proven, so an event could come out of order.
+	err error
 }
 
 // newMergeOrder orders the events of len(opening) sub-streams. start is the
@@ -74,43 +84,57 @@ func newMergeOrder(start bson.Raw, opening []bson.Raw, maxPending int) (*mergeOr
 			continue
 		}
 		o.opening[i] = slices.Clone(token)
-		if err := o.addPosition(i, o.opening[i]); err != nil {
+		pos, err := parseStreamPosition(i, o.opening[i])
+		if err != nil {
 			return nil, err
 		}
+		o.positions[i] = pos
 	}
+	o.advanceLow()
 	return o, nil
 }
 
-// addEvent adds an event of sub-stream sub, whose _id is token. It reports
-// whether the event was dropped because it is at or before the start.
-func (o *mergeOrder) addEvent(sub int, raw, token bson.Raw) (dropped bool, err error) {
+// addEvent adds an event of sub-stream sub. Its _id is its resume token.
+// postBatch is the post-batch resume token of its batch if the event is the
+// last of the batch, nil otherwise. That token can be past the event, when the
+// stream read further and found nothing more for its collection. For an empty
+// poll, use addEmptyPoll.
+//
+// It reports whether the event was dropped because it is at or before the
+// start.
+func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw) (dropped bool, err error) {
+	if o.err != nil {
+		return false, o.err
+	}
+	token, ok := raw.Lookup("_id").DocumentOK()
+	if !ok {
+		return false, o.fail(fmt.Errorf("change stream %d returned an event without a resume token", sub))
+	}
 	pos, err := parseStreamPosition(sub, token)
 	if err != nil {
-		return false, err
+		return false, o.fail(err)
 	}
 	// The tokens of one stream only go up. An event at or before its stream's
 	// position could already be past low, so it would come out of order, or
 	// be lost on the next resume. Fail the read instead.
 	if !pos.after(o.positions[sub]) {
-		return false, fmt.Errorf("change stream %d returned an event at or before its position", sub)
+		return false, o.fail(fmt.Errorf("change stream %d returned an event at or before its position", sub))
 	}
+	var batchEnd mergePosition
+	if postBatch != nil {
+		if batchEnd, err = parseStreamPosition(sub, postBatch); err != nil {
+			return false, o.fail(err)
+		}
+	}
+
 	o.positions[sub] = pos
 	if dropped = !pos.after(o.start); !dropped {
 		heap.Push(&o.pending, mergedEvent{sub: sub, pos: pos, raw: raw})
 	}
+	// The post-batch token is often the token of the event itself.
+	o.raise(sub, batchEnd)
 	o.advanceLow()
 	return dropped, nil
-}
-
-// addPosition adds a post-batch resume token of sub-stream sub.
-func (o *mergeOrder) addPosition(sub int, token bson.Raw) error {
-	pos, err := parseStreamPosition(sub, token)
-	if err != nil {
-		return err
-	}
-	o.raise(sub, pos)
-	o.advanceLow()
-	return nil
 }
 
 // addEmptyPoll adds the post-batch resume token of an empty poll of
@@ -124,9 +148,12 @@ func (o *mergeOrder) addPosition(sub int, token bson.Raw) error {
 // would wait for a later oplog entry, 10 s or more on a quiet database. The
 // opening token stays as is: the stream has not read the oplog at its time.
 func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
+	if o.err != nil {
+		return o.err
+	}
 	pos, err := parseStreamPosition(sub, token)
 	if err != nil {
-		return err
+		return o.fail(err)
 	}
 	if !bytes.Equal(token, o.opening[sub]) {
 		pos = pos.endOfClusterTime()
@@ -136,9 +163,15 @@ func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
 	return nil
 }
 
-// raise moves the position of sub-stream sub to pos, if pos is later. A
-// post-batch token can sort before the last event of its stream, which must
-// not move the position back.
+// fail records err as the first error of the order, and returns it.
+func (o *mergeOrder) fail(err error) error {
+	o.err = err
+	return err
+}
+
+// raise moves the position of sub-stream sub to pos, if pos is later. A zero
+// pos, or a post-batch token at the last event of its stream, keeps the
+// position as is.
 func (o *mergeOrder) raise(sub int, pos mergePosition) {
 	if pos.after(o.positions[sub]) {
 		o.positions[sub] = pos
@@ -176,6 +209,9 @@ func (o *mergeOrder) drained() bool {
 // next makes the next released event current, if any, and returns its
 // sub-stream.
 func (o *mergeOrder) next() (sub int, ok bool) {
+	if o.err != nil {
+		return 0, false
+	}
 	if len(o.ready) == 0 {
 		o.fillBatch()
 	}

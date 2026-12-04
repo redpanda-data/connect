@@ -254,22 +254,20 @@ func (r *fuzzRun) step(s fuzzStep) {
 // mergedChangeStream does. The merge learns from each call how far the
 // stream is:
 //
-//   - addEvent for each event.
-//   - addPosition when the post-batch token is past the last event: the
-//     stream read further and found nothing more for its collection.
+//   - addEvent for each event, with the post-batch token for the last one:
+//     it can be past the event, when the stream read further and found
+//     nothing more for its collection.
 //   - addEmptyPoll when the batch is empty.
 func (r *fuzzRun) poll(stream, batch int) {
 	events, postBatch := r.streams[stream].getMore(&r.oplog, batch)
 	r.t.Logf("poll %d: %v, post-batch %v", stream, events, postBatch)
 	for i, e := range events {
-		raw := changeEvent(r.data(e.fuzzPos), "coll")
-		if _, err := r.merge.addEvent(stream, raw, raw.Lookup("_id").Document()); err != nil {
-			r.t.Fatal(err)
+		var batchEnd bson.Raw
+		if i == len(events)-1 {
+			batchEnd = r.token(postBatch)
 		}
-		if i == len(events)-1 && postBatch != e.fuzzPos {
-			if err := r.merge.addPosition(stream, r.token(postBatch)); err != nil {
-				r.t.Fatal(err)
-			}
+		if _, err := r.merge.addEvent(stream, changeEvent(r.data(e.fuzzPos), "coll"), batchEnd); err != nil {
+			r.t.Fatal(err)
 		}
 	}
 	if len(events) == 0 {
