@@ -302,6 +302,19 @@ func (a *sqsWriter) getSQSAttributes(batch service.MessageBatch, i int) (sqsAttr
 	}, nil
 }
 
+// sqsEntry gives the batch entry of a message with the attributes a. The
+// first send and each send again use it, thus they send the same fields.
+func sqsEntry(id *string, a sqsAttributes) types.SendMessageBatchRequestEntry {
+	return types.SendMessageBatchRequestEntry{
+		Id:                     id,
+		MessageBody:            a.content,
+		MessageAttributes:      a.attrMap,
+		MessageGroupId:         a.groupID,
+		MessageDeduplicationId: a.dedupeID,
+		DelaySeconds:           a.delaySeconds,
+	}
+}
+
 func (a *sqsWriter) WriteBatch(ctx context.Context, batch service.MessageBatch) error {
 	if a.sqs == nil {
 		return service.ErrNotConnected
@@ -327,14 +340,7 @@ func (a *sqsWriter) WriteBatch(ctx context.Context, batch service.MessageBatch) 
 		if err != nil {
 			return fmt.Errorf("error interpolating %s: %w", sqsoFieldURL, err)
 		}
-		entries[url] = append(entries[url], types.SendMessageBatchRequestEntry{
-			Id:                     &id,
-			MessageBody:            attrs.content,
-			MessageAttributes:      attrs.attrMap,
-			MessageGroupId:         attrs.groupID,
-			MessageDeduplicationId: attrs.dedupeID,
-			DelaySeconds:           attrs.delaySeconds,
-		})
+		entries[url] = append(entries[url], sqsEntry(&id, attrs))
 	}
 
 	for url, entries := range entries {
@@ -395,14 +401,7 @@ func (a *sqsWriter) writeChunk(
 					a.log.Errorf("SQS record error: %v\n", err)
 					return err
 				}
-				aMap := attrMap[*v.Id]
-				input.Entries = append(input.Entries, types.SendMessageBatchRequestEntry{
-					Id:                     v.Id,
-					MessageBody:            aMap.content,
-					MessageAttributes:      aMap.attrMap,
-					MessageGroupId:         aMap.groupID,
-					MessageDeduplicationId: aMap.dedupeID,
-				})
+				input.Entries = append(input.Entries, sqsEntry(v.Id, attrMap[*v.Id]))
 			}
 			err = fmt.Errorf("sending %v messages", len(unproc))
 		} else {

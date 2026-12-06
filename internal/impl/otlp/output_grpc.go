@@ -48,13 +48,16 @@ const (
 )
 
 type grpcOutputConfig struct {
-	Endpoint     string
-	Headers      map[string]*service.InterpolatedString
-	TLS          tlsClientConfig
-	OAuth2       oauth2.Config
-	Timeout      time.Duration
-	Compression  string
-	DialerConfig netutil.DialerConfig
+	Endpoint string
+	Headers  map[string]*service.InterpolatedString
+	// StaticHeaders is set in place of Headers when the header values are
+	// not interpolated.
+	StaticHeaders metadata.MD
+	TLS           tlsClientConfig
+	OAuth2        oauth2.Config
+	Timeout       time.Duration
+	Compression   string
+	DialerConfig  netutil.DialerConfig
 }
 
 // GRPCOutputSpec returns the configuration spec for the OTLP gRPC output.
@@ -77,7 +80,9 @@ This output expects messages in Redpanda OTEL v1 format (protobuf or JSON, detec
 
 Messages produced by the `+"`otlp_grpc`"+` and `+"`otlp_http`"+` inputs already include this metadata.
 
-Each batch must contain messages of the same signal type. The entire batch is converted to a single OTLP export request and sent via gRPC.
+A field or enum value name in a JSON message that the Redpanda OTEL v1 format does not have is dropped, and the rest of the message is sent. A JSON message with no known field fails every message of its signal type. Other signal types in the same batch are still sent.
+
+A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent using gRPC.
 
 == Authentication
 
@@ -96,6 +101,7 @@ To send a static bearer token, add an `+"`authorization`"+` header using the `+"
 				}).
 				Default(map[string]any{}).
 				Advanced(),
+			interpolateHeaderValuesField(),
 			service.NewDurationField(goFieldTimeout).
 				Description("Timeout for gRPC requests.").
 				Default("30s").
@@ -143,8 +149,20 @@ func GRPCOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 	if conf.Endpoint, err = pConf.FieldString(goFieldEndpoint); err != nil {
 		return nil, err
 	}
-	if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
+	if err != nil {
 		return nil, err
+	}
+	if interpolateHeaders {
+		if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+			return nil, err
+		}
+	} else {
+		headers, err := pConf.FieldStringMap(goFieldHeaders)
+		if err != nil {
+			return nil, err
+		}
+		conf.StaticHeaders = metadata.New(headers)
 	}
 	if conf.Timeout, err = pConf.FieldDuration(goFieldTimeout); err != nil {
 		return nil, err
@@ -271,33 +289,29 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 
 // WriteBatch converts and sends a batch of messages to the remote collector.
 func (o *grpcOTLPOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) error {
-	// Apply timeout
-	if o.conf.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
-		defer cancel()
-	}
-
-	// Detect signal type from first message
-	signalType, err := detectSignalType(batch)
-	if err != nil {
-		return fmt.Errorf("detect signal type: %w", err)
-	}
-
-	// Convert and send based on signal type
-	switch signalType {
-	case SignalTypeTrace:
-		return o.sendTraces(ctx, batch)
-	case SignalTypeLog:
-		return o.sendLogs(ctx, batch)
-	case SignalTypeMetric:
-		return o.sendMetrics(ctx, batch)
-	default:
-		return fmt.Errorf("unknown signal_type: %s", signalType)
-	}
+	return writeBySignalType(batch, func(signalType SignalType, part service.MessageBatch) error {
+		// The timeout is for one request, and each signal type is one.
+		ctx := ctx
+		if o.conf.Timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
+			defer cancel()
+		}
+		switch signalType {
+		case SignalTypeTrace:
+			return o.sendTraces(ctx, part)
+		case SignalTypeLog:
+			return o.sendLogs(ctx, part)
+		default:
+			return o.sendMetrics(ctx, part)
+		}
+	})
 }
 
 func (o *grpcOTLPOutput) headersFrom(ctx context.Context, batch service.MessageBatch) (context.Context, error) {
+	if len(o.conf.StaticHeaders) > 0 {
+		return metadata.NewOutgoingContext(ctx, o.conf.StaticHeaders), nil
+	}
 	if len(o.conf.Headers) == 0 {
 		return ctx, nil
 	}

@@ -12,8 +12,10 @@
 package otlp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Jeffail/shutdown"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -36,19 +38,69 @@ func newOTLPOutput(mgr *service.Resources) otlpOutput {
 	}
 }
 
-// detectSignalType determines the signal type from the first message in the
-// batch. Assumes all messages in the batch have the same signal type.
-func detectSignalType(batch service.MessageBatch) (SignalType, error) {
+var jsonUnmarshalOptions = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+// signalTypes is the order in which the parts of a batch are sent.
+var signalTypes = []SignalType{SignalTypeTrace, SignalTypeLog, SignalTypeMetric}
+
+// writeBySignalType calls send once for each signal type in the batch, with
+// the messages of that type in their order. A batch does not have to hold
+// one signal type: an OTLP input emits all three, and batching merges them.
+//
+// When the batch holds more than one type and a send fails, only the
+// messages of that type are marked as failed, so the ones the collector took
+// are not sent again.
+func writeBySignalType(batch service.MessageBatch, send func(SignalType, service.MessageBatch) error) error {
 	if len(batch) == 0 {
-		return "", errors.New("empty batch")
+		return errors.New("empty batch")
 	}
 
-	signalType, exists := batch[0].MetaGet(MetadataKeySignalType)
-	if !exists {
-		return "", fmt.Errorf("missing %s metadata on message", MetadataKeySignalType)
+	indexes := map[SignalType][]int{}
+	for i, msg := range batch {
+		v, exists := msg.MetaGet(MetadataKeySignalType)
+		if !exists {
+			return fmt.Errorf("message %d: missing %s metadata", i, MetadataKeySignalType)
+		}
+		signalType := SignalType(v)
+		if !slices.Contains(signalTypes, signalType) {
+			return fmt.Errorf("message %d: unknown signal_type: %s", i, v)
+		}
+		indexes[signalType] = append(indexes[signalType], i)
 	}
 
-	return SignalType(signalType), nil
+	if len(indexes) == 1 {
+		for signalType := range indexes {
+			return send(signalType, batch)
+		}
+	}
+
+	var batchErr *service.BatchError
+	for _, signalType := range signalTypes {
+		idx := indexes[signalType]
+		if len(idx) == 0 {
+			continue
+		}
+		part := make(service.MessageBatch, len(idx))
+		for j, i := range idx {
+			part[j] = batch[i]
+		}
+		err := send(signalType, part)
+		if err == nil {
+			continue
+		}
+		// Message numbers in err count within the messages of this type.
+		err = fmt.Errorf("%s messages of the batch: %w", signalType, err)
+		if batchErr == nil {
+			batchErr = service.NewBatchError(batch, err)
+		}
+		for _, i := range idx {
+			batchErr = batchErr.Failed(i, err)
+		}
+	}
+	if batchErr != nil {
+		return batchErr
+	}
+	return nil
 }
 
 // unmarshalBatch converts a batch of messages into a slice of protobuf messages.
@@ -56,7 +108,10 @@ func detectSignalType(batch service.MessageBatch) (SignalType, error) {
 // P must be a pointer to T that implements proto.Message.
 //
 // Automatically detects encoding by trying JSON first, then falling back to
-// protobuf.
+// protobuf. A JSON field or enum value name the type does not have is
+// dropped, as the protobuf decoding of an unknown field never fails either:
+// the messages can come from a schema that has gained fields. A JSON message
+// with no known field at all is rejected, since it is not of this type.
 func unmarshalBatch[T any, P interface {
 	*T
 	proto.Message
@@ -70,14 +125,33 @@ func unmarshalBatch[T any, P interface {
 		}
 
 		ptr := P(&results[i])
-		jsonErr := protojson.Unmarshal(msgBytes, ptr)
+		jsonErr := jsonUnmarshalOptions.Unmarshal(msgBytes, ptr)
 		if jsonErr == nil {
+			if proto.Size(ptr) == 0 {
+				return nil, fmt.Errorf("message %d: unmarshalling %s: message has no field of this type", i, typeName)
+			}
 			continue
 		}
 		if pbErr := proto.Unmarshal(msgBytes, ptr); pbErr != nil {
+			if json.Valid(msgBytes) {
+				// The message is JSON, so the protobuf error says nothing.
+				return nil, fmt.Errorf("message %d: unmarshalling %s: %w", i, typeName, jsonErr)
+			}
 			return nil, fmt.Errorf("message %d: unmarshalling %s: %w", i, typeName, errors.Join(jsonErr, pbErr))
 		}
 	}
 
 	return results, nil
+}
+
+const fieldInterpolateHeaderValues = "interpolate_header_values"
+
+// interpolateHeaderValuesField is the field of the HTTP and gRPC outputs that
+// turns interpolation of the `headers` values on or off.
+func interpolateHeaderValuesField() *service.ConfigField {
+	return service.NewBoolField(fieldInterpolateHeaderValues).
+		Description("Whether the values of `headers` support interpolation functions. Set this to `false` when a header value comes from a source that the author of the config does not control, such as a secret that another person sets. The values are then sent as they are.").
+		Default(true).
+		Advanced().
+		Version("4.122.0")
 }

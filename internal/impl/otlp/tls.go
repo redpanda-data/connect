@@ -83,8 +83,8 @@ func parseTLSClientConfig(pConf *service.ParsedConfig) (tlsConf tlsClientConfig,
 	if tlsConf.KeyFile, err = pConf.FieldString(tlsFieldKeyFile); err != nil {
 		return
 	}
-	if tlsConf.Enabled && !tlsConf.SkipCertVerify && (tlsConf.CertFile == "" || tlsConf.KeyFile == "") {
-		err = errors.New("both cert_file and key_file must be provided when TLS is enabled and skip_cert_verify is false")
+	if tlsConf.Enabled && !tlsConf.SkipCertVerify && (tlsConf.CertFile == "") != (tlsConf.KeyFile == "") {
+		err = errors.New("cert_file and key_file must be provided together when TLS is enabled and skip_cert_verify is false")
 		return
 	}
 
