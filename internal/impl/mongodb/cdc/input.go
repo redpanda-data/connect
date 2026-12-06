@@ -834,7 +834,8 @@ type cachedSchema struct {
 // client this input builds - both the initial connection and the post-snapshot
 // credential refresh - so the two call sites cannot drift.
 func mongoClientBSONOptions(o *options.ClientOptions) {
-	o.SetBSONOptions(&options.BSONOptions{DefaultDocumentM: true})
+	bsonOpts := clientBSONOptions
+	o.SetBSONOptions(&bsonOpts)
 }
 
 func (m *mongoCDC) Connect(ctx context.Context) error {
@@ -1758,12 +1759,9 @@ func (m *mongoCDC) readSnapshotRange(
 // position, and replica sets, where servers report a post-batch resume token
 // from 4.0.7 onwards. Older servers return no token and this returns an error.
 func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) {
-	filter := []bson.M{{"$match": bson.M{
-		"ns.coll": bson.M{"$in": slices.Clone(m.collections)},
-	}}}
-	stream, err := m.db.Watch(
+	stream, err := m.openChangeStream(
 		ctx,
-		filter,
+		"",
 		options.ChangeStream().
 			SetBatchSize(int32(0)).
 			SetMaxAwaitTime(0*time.Millisecond),
@@ -1816,26 +1814,13 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 // chunks are emitted from this goroutine, between change events, into the same
 // tracker, so acknowledgements resolve in stream order.
 func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, run *incSnapshotRun) error {
-	match := bson.M{"ns.coll": bson.M{"$in": slices.Clone(m.collections)}}
-	if m.signalCollection != "" {
-		// Inserts only: nothing else is a signal, and with document_mode
-		// pre_and_post_images the server would fail the whole stream on an
-		// update or delete of a signal document, whose collection has no
-		// reason to keep images.
-		match = bson.M{"$or": bson.A{
-			match,
-			bson.M{"ns.coll": m.signalCollection, "operationType": "insert"},
-		}}
-	}
-	filter := []bson.M{{"$match": match}}
-	stream, err := m.db.Watch(ctx, filter, opts)
+	stream, err := m.openChangeStream(ctx, m.signalCollection, opts)
 	if err != nil {
 		// Tagged with errOpeningChangeStream so the recovery classifier can tell
 		// a rejected start position from a mid-stream failure. The sentinel's
 		// text is the message prefix this has always carried.
 		return fmt.Errorf("%w: %w", errOpeningChangeStream, err)
 	}
-	stream.SetBatchSize(int32(m.readBatchSize))
 	if run != nil {
 		// After the stream opens, so nothing the first chunk read misses can
 		// predate the stream's start.
@@ -1942,7 +1927,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 			if stream.TryNext(ctx) {
 				return true
 			}
-			if stream.Err() != nil || stream.ID() == 0 {
+			if stream.Err() != nil || stream.Closed() {
 				return false
 			}
 			if run != nil {
@@ -1994,7 +1979,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	}
 	for next() {
 		var data bson.M
-		if err := stream.Decode(&data); err != nil {
+		if err := decodeChangeEvent(stream.Current(), &data); err != nil {
 			return fmt.Errorf("unable to decode document: %w", err)
 		}
 		opType, ok := data["operationType"].(string)
@@ -2015,7 +2000,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 				}
 				continue
 			}
-			m.handleSignal(stream.Current, run)
+			m.handleSignal(stream.Current(), run)
 		}
 		var doc any
 		var keyOnly bool // true when doc is documentKey-only or synthetic partial update
@@ -2147,7 +2132,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		if run != nil {
 			// Before the advance below, which may release the chunk: a
 			// buffered copy of this document is older than this change.
-			if err := run.streamedChange(coll, stream.Current.Lookup("documentKey", "_id")); err != nil {
+			if err := run.streamedChange(coll, stream.Current().Lookup("documentKey", "_id")); err != nil {
 				return fmt.Errorf("unable to read the document key of a change: %w", err)
 			}
 		}

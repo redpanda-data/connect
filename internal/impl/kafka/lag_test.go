@@ -17,13 +17,16 @@ package kafka
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -32,6 +35,9 @@ type partLag struct {
 	member string
 	lag    int64
 	err    error
+	// uncommitted marks a partition the group has no commit for.
+	uncommitted bool
+	end         int64
 }
 
 func groupLags(lags map[string]map[int32]partLag) kadm.DescribedGroupLags {
@@ -48,6 +54,10 @@ func groupLagsInState(state string, lags map[string]map[int32]partLag) kadm.Desc
 		gl[topic] = map[int32]kadm.GroupMemberLag{}
 		for p, pl := range parts {
 			ml := kadm.GroupMemberLag{Topic: topic, Partition: p, Lag: pl.lag, Err: pl.err}
+			if pl.uncommitted {
+				ml.Commit.At = -1
+			}
+			ml.End.Offset = pl.end
 			if pl.member != "" {
 				ml.Member = &kadm.DescribedGroupMember{MemberID: pl.member}
 				members[pl.member] = struct{}{}
@@ -87,9 +97,14 @@ func (g *gaugeRecorder) values() []int64 {
 
 func newTestConsumerLag(t *testing.T, fetch groupLagFetcher) (*ConsumerLag, *gaugeRecorder) {
 	t.Helper()
+	return newTestConsumerLagFrom(t, fetch, true)
+}
+
+func newTestConsumerLagFrom(t *testing.T, fetch groupLagFetcher, uncommittedFromLogStart bool) (*ConsumerLag, *gaugeRecorder) {
+	t.Helper()
 	pending := &gaugeRecorder{}
 	cl := newConsumerLag(fetch, func() string { return "me" }, service.MockResources().Logger(),
-		&gaugeRecorder{}, pending, time.Hour)
+		&gaugeRecorder{}, pending, time.Hour, newFetchStarts("g", uncommittedFromLogStart))
 	return cl, pending
 }
 
@@ -218,4 +233,133 @@ func TestConsumerLagStartRefreshesImmediately(t *testing.T) {
 	cl.Stop() // waits for the start-up refresh
 
 	assert.Equal(t, []int64{3, 0}, pending.values(), "an immediate refresh, then Stop zeroes the gauge")
+}
+
+func TestConsumerLagUncommittedPartitions(t *testing.T) {
+	// The brokers count a/0 from its log start at 0, and the end is 300.
+	uncommitted := groupLags(map[string]map[int32]partLag{
+		"a": {0: {member: "me", lag: 300, end: 300, uncommitted: true}, 1: {member: "me", lag: 4, end: 900}},
+	})
+
+	// Starting at the log start, that lag is what the input will read.
+	cl, pending := newTestConsumerLagFrom(t, nil, true)
+	cl.starts.note(cl.starts.generation(), "a", 0, 290)
+	cl.apply(uncommitted, "me")
+	assert.Equal(t, []int64{304}, pending.values())
+
+	// Starting anywhere else, the partition adds nothing before the input
+	// fetched from it, then counts from the first record it fetched.
+	cl, pending = newTestConsumerLagFrom(t, nil, false)
+	cl.apply(uncommitted, "me")
+	cl.starts.note(cl.starts.generation(), "a", 0, 290)
+	cl.starts.note(cl.starts.generation(), "a", 0, 295)
+	cl.apply(uncommitted, "me")
+	assert.Equal(t, []int64{4, 14}, pending.values(), "the first fetched offset is the start")
+	assert.Equal(t, int64(300), cl.Load("a", 0), "per partition lag is the brokers' lag")
+
+	// A revoked partition starts afresh if it comes back without a commit.
+	cl.starts.forget(map[string][]int32{"a": {0}})
+	cl.apply(uncommitted, "me")
+	assert.Equal(t, []int64{4, 14, 4}, pending.values())
+
+	// An idle uncommitted partition gained in a rebalance must not freeze the
+	// total while the rest drains, and another member's partition is not ours.
+	cl.apply(groupLags(map[string]map[int32]partLag{
+		"a":     {0: {member: "me", lag: 300, end: 300, uncommitted: true}, 1: {member: "me", lag: 0, end: 904}},
+		"other": {0: {member: "other", lag: 50, end: 50, uncommitted: true}},
+	}), "me")
+	assert.Equal(t, []int64{4, 14, 4, 0}, pending.values())
+
+	// Once the partition has a commit the brokers' lag is used again.
+	cl.starts.note(cl.starts.generation(), "a", 0, 290)
+	cl.apply(groupLags(map[string]map[int32]partLag{
+		"a": {0: {member: "me", lag: 2, end: 300}, 1: {member: "me", lag: 0, end: 904}},
+	}), "me")
+	assert.Equal(t, []int64{4, 14, 4, 0, 2}, pending.values())
+}
+
+func TestFetchStartsNilWhenNotNeeded(t *testing.T) {
+	assert.Nil(t, newFetchStarts("g", true), "reading from the log start")
+	assert.Nil(t, newFetchStarts("", false), "no consumer group")
+
+	var s *fetchStarts
+	s.note(s.generation(), "a", 0, 1)
+	s.forget(map[string][]int32{"a": {0}})
+	_, ok := s.get("a", 0)
+	assert.False(t, ok)
+}
+
+func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
+	s := newFetchStarts("g", false)
+	gen := s.generation()
+	s.forget(map[string][]int32{"a": {0}})
+	s.note(gen, "a", 0, 100)
+	_, ok := s.get("a", 0)
+	assert.False(t, ok, "a poll from before the revoke sets no start")
+
+	s.note(s.generation(), "a", 0, 200)
+	v, ok := s.get("a", 0)
+	assert.True(t, ok)
+	assert.Equal(t, int64(200), v)
+}
+
+func TestReadsUncommittedFromLogStart(t *testing.T) {
+	spec := service.NewConfigSpec().Fields(FranzConsumerFields()...)
+	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+		conf, err := spec.ParseYAML("topics: [ foo ]\nstart_offset: "+offset, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, readsUncommittedFromLogStart(conf), offset)
+	}
+
+	conf, err := service.NewConfigSpec().ParseYAML("{}", nil)
+	require.NoError(t, err)
+	assert.True(t, readsUncommittedFromLogStart(conf), "a config without the field keeps the default")
+}
+
+// TestReadersTakeStartOffset builds the redpanda (ordered and unordered) and
+// kafka_franz readers the way their inputs do and checks they picked up
+// start_offset.
+func TestReadersTakeStartOffset(t *testing.T) {
+	res := service.MockResources()
+	noOpts := func() ([]kgo.Opt, error) { return nil, nil }
+	uncommittedFromLogStart := func(r service.BatchInput) bool {
+		switch r := r.(type) {
+		case *FranzReaderOrdered:
+			return r.uncommittedFromLogStart
+		case *FranzReaderUnordered:
+			return r.uncommittedFromLogStart
+		}
+		t.Fatalf("unexpected reader %T", r)
+		return false
+	}
+
+	for _, unordered := range []bool{false, true} {
+		for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+			conf, err := redpandaInputConfig().ParseYAML(fmt.Sprintf(`
+seed_brokers: [ localhost:9092 ]
+topics: [ foo ]
+consumer_group: g
+start_offset: %s
+unordered_processing:
+  enabled: %t
+`, offset, unordered), nil)
+			require.NoError(t, err)
+			r, err := NewFranzReaderToggledFromConfig(conf, res, noOpts)
+			require.NoError(t, err)
+			assert.Equal(t, want, uncommittedFromLogStart(r), "redpanda unordered=%t start_offset=%s", unordered, offset)
+		}
+	}
+
+	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+		conf, err := franzKafkaInputConfig().ParseYAML(fmt.Sprintf(`
+seed_brokers: [ localhost:9092 ]
+topics: [ foo ]
+consumer_group: g
+start_offset: %s
+`, offset), nil)
+		require.NoError(t, err)
+		r, err := NewFranzReaderUnorderedFromConfig(conf, res)
+		require.NoError(t, err)
+		assert.Equal(t, want, uncommittedFromLogStart(r), "kafka_franz start_offset=%s", offset)
+	}
 }

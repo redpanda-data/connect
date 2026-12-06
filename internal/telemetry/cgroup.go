@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"math/bits"
 	"os"
 	"runtime"
 	"strconv"
@@ -160,7 +162,17 @@ func cpuMillis(quota, period int64) (*int64, error) {
 	if quota <= 0 || period <= 0 {
 		return nil, fmt.Errorf("invalid cpu quota %d / period %d", quota, period)
 	}
-	m := quota * millicoresPerCore / period
+	// quota * millicoresPerCore in 128 bits, so that a big quota does not
+	// overflow.
+	hi, lo := bits.Mul64(uint64(quota), uint64(millicoresPerCore))
+	if hi >= uint64(period) {
+		return nil, fmt.Errorf("cpu quota %d / period %d is too big", quota, period)
+	}
+	q, _ := bits.Div64(hi, lo, uint64(period))
+	if q > math.MaxInt64 {
+		return nil, fmt.Errorf("cpu quota %d / period %d is too big", quota, period)
+	}
+	m := int64(q)
 	return &m, nil
 }
 

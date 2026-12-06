@@ -3,6 +3,32 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.121.0 - 2026-12-04
+
+### Added
+
+- exports: Added audit log export configuration with improved batching, decoding efficiency, and benchmarking. ([@Jeffail](https://github.com/Jeffail), [#5187](https://github.com/redpanda-data/connect/pull/5187))
+- exports: Added OpenTelemetry trace export configuration with support for OTLP/HTTP and S3 destinations with configurable resource attributes. ([@Jeffail](https://github.com/Jeffail), [#5317](https://github.com/redpanda-data/connect/pull/5317))
+
+### Fixed
+
+- kafka: Fixed pending record count for uncommitted partitions to count from the input's start offset instead of the log start, preventing false backlog reports. ([@alenkacz](https://github.com/alenkacz), [#5331](https://github.com/redpanda-data/connect/pull/5331))
+- oracledb_cdc: Fixed timestamp conversion for LogMiner to correctly use the database host's UTC offset, resolving source and commit timestamp accuracy issues. ([@josephwoodward](https://github.com/josephwoodward), [#5293](https://github.com/redpanda-data/connect/pull/5293))
+- otlp: Fixed OTLP/HTTP response handling to decode responses using their own Content-Type instead of the request encoding. ([@Jeffail](https://github.com/Jeffail), [#5323](https://github.com/redpanda-data/connect/pull/5323))
+- otlp: Fixed panic in OTLP outputs when messages have no scope and improved JSON parsing to drop unknown fields. ([@Jeffail](https://github.com/Jeffail), [#5332](https://github.com/redpanda-data/connect/pull/5332))
+
+### Changed
+
+- exports: Hardened audit log export with date-based batch splitting, improved error handling, and reduced JSON serialization overhead for better performance. ([@Jeffail](https://github.com/Jeffail), [#5187](https://github.com/redpanda-data/connect/pull/5187))
+- iceberg: Optimized commit retries to read only new manifests and skip expired snapshots, significantly reducing retry time on large tables. ([@Leward](https://github.com/Leward), [#5307](https://github.com/redpanda-data/connect/pull/5307))
+- oracledb_cdc: Enhanced mining window cap to prevent delivery of incomplete transactions by not mining past redo the log writer has not written. ([@josephwoodward](https://github.com/josephwoodward), [#5293](https://github.com/redpanda-data/connect/pull/5293))
+- oracledb_cdc: Improved mining window management to cap at the lowest written redo position and warn when the cap stops advancing. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
+- otlp: Enhanced OTLP/HTTP error messages to include decoded response bodies and improved error diagnostics. ([@alenkacz](https://github.com/alenkacz), [#5330](https://github.com/redpanda-data/connect/pull/5330))
+- otlp: Optimized OTLP output batches to split by signal type, with per-request timeouts for better error isolation and handling. ([@Jeffail](https://github.com/Jeffail), [#5332](https://github.com/redpanda-data/connect/pull/5332))
+- postgres_cdc: Improved IAM authentication handling by refreshing tokens for new connections and reusing tokens with periodic refresh. ([@squiidz](https://github.com/squiidz), [#5289](https://github.com/redpanda-data/connect/pull/5289))
+- postgres_cdc: Added testing support for PostgreSQL 18 and 19 while dropping end-of-life versions 12 and 13. ([@josephwoodward](https://github.com/josephwoodward), [#5292](https://github.com/redpanda-data/connect/pull/5292))
+- snowflake_streaming: Optimized Parquet encoding to write single row groups per BDEC file and parallelize column encoding for better performance. ([@squiidz](https://github.com/squiidz), [#5281](https://github.com/redpanda-data/connect/pull/5281))
+
 ## 4.120.0 - 2026-11-27
 
 ### Added
