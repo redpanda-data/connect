@@ -37,9 +37,32 @@ var (
 	errCodeRedoLogHeaderMismatch = 1368
 )
 
-// currentSCNQuery returns the database's current SCN and its current UTC
-// offset in seconds, read from SYSTIMESTAMP.
-const currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60 FROM V$DATABASE`
+const (
+	// currentSCNQuery returns the current SCN, the database's UTC offset in
+	// seconds, and the lowest LAST_REDO_CHANGE# across open redo threads: the
+	// newest SCN every log writer has recorded in the online redo log. Private
+	// threads are included: an instance writes its normal redo to one, and that
+	// redo is mined too. The last column is NULL when no thread is open.
+	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
+	// capStallWarnAfter is how long the capped tip may stay at one SCN, while
+	// CURRENT_SCN grows, before a warning is logged. Warnings repeat at this
+	// interval. LAST_REDO_CHANGE# normally advances every few seconds.
+	capStallWarnAfter = time.Minute
+	// errCodeTableOrViewMissing is ORA-00942, which Oracle also raises for a
+	// view the user is not allowed to see.
+	errCodeTableOrViewMissing = 942
+	// errCodeInsufficientPrivileges is ORA-01031.
+	errCodeInsufficientPrivileges = 1031
+)
+
+// dbPosition is what currentSCNQuery returns.
+type dbPosition struct {
+	currentSCN uint64
+	// writtenRedoSCN is the lowest LAST_REDO_CHANGE# of the open redo threads.
+	// It is only meaningful when hasWrittenRedo is set.
+	writtenRedoSCN uint64
+	hasWrittenRedo bool
+}
 
 // Publisher is the ChangePublisher that LogMiner sends change events and
 // checkpoint requests to. The snapshot does not checkpoint the mined position,
@@ -96,6 +119,8 @@ type LogMiner struct {
 	// lastCheckpointRequest is when checkpointMinedPosition last called CheckpointWindow.
 	// Used for rate-limiting checkpoint requests.
 	lastCheckpointRequest time.Time
+	// capWarner warns when the capped tip stops moving.
+	capWarner capStallWarner
 
 	publishLagMetric     *service.MetricTimer
 	timeToFirstRowMetric *service.MetricTimer
@@ -305,26 +330,19 @@ func (lm *LogMiner) endExpiredIdleSession(ctx context.Context, conn *sql.Conn) {
 	}
 }
 
+// miningCycle mines one window of redo. caughtUp reports that the window
+// reached the tip observed at the start of the cycle: the database's current
+// SCN, capped to the redo its log writer has written (see cappedTip).
 func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp bool, err error) {
-	// Get the database's current SCN to know our target, and its UTC offset to
-	// convert LogMiner timestamps. Stored before the early returns below so idle
-	// cycles keep the offset current.
-	if lm.currentSCNStmt == nil {
-		stmt, err := conn.PrepareContext(ctx, currentSCNQuery)
-		if err != nil {
-			return false, fmt.Errorf("preparing current SCN query: %w", err)
-		}
-		lm.currentSCNStmt = stmt
+	// Stored before the early returns below so idle cycles keep the UTC offset
+	// current.
+	pos, err := lm.queryPosition(ctx, conn)
+	if err != nil {
+		return false, err
 	}
-	var (
-		dbCurrentSCN uint64
-		offsetSecs   int
-	)
-	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&dbCurrentSCN, &offsetSecs); err != nil {
-		return false, fmt.Errorf("fetching current SCN and UTC offset: %w", err)
-	}
-	if lm.dbZone.setOffset(offsetSecs) {
-		lm.log.Infof("Database UTC offset is %s; LogMiner timestamps are converted from it", lm.dbZone)
+	dbCurrentSCN, err := lm.cappedTip(pos)
+	if err != nil {
+		return false, err
 	}
 
 	if lm.currentSCN >= dbCurrentSCN {
@@ -466,6 +484,104 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	lm.lobReplay = nil
 	lm.currentSCN = endSCN
 	return endSCN >= dbCurrentSCN, nil
+}
+
+// queryPosition reads the database's current SCN and the redo written so far,
+// and stores the database's UTC offset, which converts LogMiner timestamps.
+func (lm *LogMiner) queryPosition(ctx context.Context, conn *sql.Conn) (pos dbPosition, err error) {
+	if lm.currentSCNStmt == nil {
+		stmt, err := conn.PrepareContext(ctx, currentSCNQuery)
+		if err != nil {
+			return pos, wrapThreadViewError(fmt.Errorf("preparing current SCN query: %w", err))
+		}
+		lm.currentSCNStmt = stmt
+	}
+	var (
+		offsetSecs int
+		written    sql.NullInt64
+	)
+	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&pos.currentSCN, &offsetSecs, &written); err != nil {
+		return pos, wrapThreadViewError(fmt.Errorf("fetching current SCN, UTC offset and written redo SCN: %w", err))
+	}
+	if lm.dbZone.setOffset(offsetSecs) {
+		lm.log.Infof("Database UTC offset is %s; LogMiner timestamps are converted from it", lm.dbZone)
+	}
+	if written.Valid && written.Int64 > 0 {
+		pos.writtenRedoSCN, pos.hasWrittenRedo = uint64(written.Int64), true
+	}
+	return pos, nil
+}
+
+// wrapThreadViewError names the grant to add when the user cannot read
+// V$THREAD, instead of leaving a bare ORA-00942.
+func wrapThreadViewError(err error) error {
+	var oraErr *goora.OracleError
+	if !errors.As(err, &oraErr) {
+		return err
+	}
+	if oraErr.ErrCode != errCodeTableOrViewMissing && oraErr.ErrCode != errCodeInsufficientPrivileges {
+		return err
+	}
+	return fmt.Errorf("%w\n\nThe connector reads V$THREAD to avoid mining past redo the log writer has not written yet, which would lose rows.\n"+
+		"Grant the Oracle user access to it: GRANT SELECT ON V_$THREAD TO <user> (or GRANT SELECT_CATALOG_ROLE TO <user>, or GRANT SELECT ANY DICTIONARY TO <user>)", err)
+}
+
+// cappedTip returns the highest SCN a window may query up to: CURRENT_SCN,
+// capped to one below the written redo SCN. LogMiner does not return redo the
+// log writer has not written, so mining past it would lose those rows. The
+// minus one is because records at the written SCN itself may still be
+// unwritten.
+//
+// An unknown written redo SCN is an error, as mining uncapped risks that loss.
+//
+// A capped tip that stops moving is logged as a warning (see capStallWarner).
+func (lm *LogMiner) cappedTip(pos dbPosition) (uint64, error) {
+	if !pos.hasWrittenRedo {
+		return 0, errors.New("V$THREAD reports no open redo thread with a LAST_REDO_CHANGE#, so the redo written by the log writer cannot be determined; refusing to mine up to CURRENT_SCN as it could skip unwritten redo")
+	}
+	// A value of 1 leaves nothing written below it, so the tip is 0 and the
+	// cycle is skipped.
+	safe := pos.writtenRedoSCN - 1
+	now := time.Now()
+	if safe >= pos.currentSCN {
+		lm.capWarner.observe(false, 0, 0, now)
+		return pos.currentSCN, nil
+	}
+	if warn, held, sinceSCN := lm.capWarner.observe(true, safe, pos.currentSCN, now); warn {
+		lm.log.Warnf("The mining tip has been held at SCN %d for %s while the database advanced from SCN %d to %d. V$THREAD reports redo written only up to SCN %d on at least one open redo thread, so changes above the tip are not delivered until it advances. On RAC this can be an instance that is writing no redo; check LAST_REDO_CHANGE# in V$THREAD", safe, held.Round(time.Second), sinceSCN, pos.currentSCN, pos.writtenRedoSCN)
+	}
+	return safe, nil
+}
+
+// capStallWarner detects a capped tip that stays at one SCN while CURRENT_SCN
+// grows.
+type capStallWarner struct {
+	tip      uint64
+	since    time.Time
+	sinceSCN uint64
+	lastWarn time.Time
+}
+
+// observe records one cycle. It reports whether to warn, how long tip has been
+// held, and CURRENT_SCN when the hold began. An uncapped cycle or a new tip
+// resets it.
+func (w *capStallWarner) observe(capped bool, tip, currentSCN uint64, now time.Time) (warn bool, held time.Duration, sinceSCN uint64) {
+	if !capped {
+		*w = capStallWarner{}
+		return false, 0, 0
+	}
+	if w.since.IsZero() || tip != w.tip {
+		*w = capStallWarner{tip: tip, since: now, sinceSCN: currentSCN}
+	}
+	held, sinceSCN = now.Sub(w.since), w.sinceSCN
+	if held < capStallWarnAfter || currentSCN <= w.sinceSCN {
+		return false, held, sinceSCN
+	}
+	if !w.lastWarn.IsZero() && now.Sub(w.lastWarn) < capStallWarnAfter {
+		return false, held, sinceSCN
+	}
+	w.lastWarn = now
+	return true, held, sinceSCN
 }
 
 const (

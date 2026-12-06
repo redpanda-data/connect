@@ -23,3 +23,8 @@ func NewMessageWithSignalType(msg proto.Message, s SignalType, enc Encoding) (*s
 	input := otlpInput{encoding: enc}
 	return input.newMessageWithSignalType(msg, s)
 }
+
+// WriteBySignalType exposes writeBySignalType for testing.
+func WriteBySignalType(batch service.MessageBatch, send func(SignalType, service.MessageBatch) error) error {
+	return writeBySignalType(batch, send)
+}
