@@ -46,6 +46,9 @@ type fakeStream struct {
 	closeCalls atomic.Int32
 	// closeDelay is how long Close takes, like a killCursors round trip.
 	closeDelay time.Duration
+	// closeCtxErr is the error of the context of the last Close. With an
+	// error, the driver could not send killCursors.
+	closeCtxErr error
 	// waiting is true while TryNext blocks for a step.
 	waiting atomic.Bool
 }
@@ -91,7 +94,8 @@ func (f *fakeStream) ResumeToken() bson.Raw   { return f.token }
 func (*fakeStream) RemainingBatchLength() int { return 0 }
 func (f *fakeStream) Err() error              { return f.err }
 func (f *fakeStream) Closed() bool            { return f.closed }
-func (f *fakeStream) Close(context.Context) error {
+func (f *fakeStream) Close(ctx context.Context) error {
+	f.closeCtxErr = ctx.Err()
 	time.Sleep(f.closeDelay)
 	f.closeCalls.Add(1)
 	return nil
@@ -243,9 +247,13 @@ func TestMergedChangeStreamReturnsReleasedEventsBeforeEnd(t *testing.T) {
 	// getMore that fails or finds the cursor closed. The merge must do the
 	// same when the end comes in the same pass as the poll that releases an
 	// event.
-	for name, end := range map[string]fakeStep{
-		"close": {closed: true},
-		"error": {err: errors.New("boom")},
+	errBoom := errors.New("boom")
+	for name, tc := range map[string]struct {
+		end     fakeStep
+		wantErr error
+	}{
+		"close": {end: fakeStep{closed: true}},
+		"error": {end: fakeStep{err: errBoom}, wantErr: errBoom},
 	} {
 		t.Run(name, func(t *testing.T) {
 			orders := newFakeStream(resumeToken(beforeAll))
@@ -258,14 +266,15 @@ func TestMergedChangeStreamReturnsReleasedEventsBeforeEnd(t *testing.T) {
 			require.Eventually(t, func() bool { return m.inbox.len() == 1 }, 5*time.Second, time.Millisecond)
 			// Past the event of orders, so it releases it.
 			users.poll("8200000FFF000000010004")
-			users.steps <- end
+			users.steps <- tc.end
 			require.Eventually(t, func() bool { return m.inbox.len() == 3 }, 5*time.Second, time.Millisecond)
 
 			require.True(t, m.TryNext(t.Context()), "the released event")
 			assert.Equal(t, eventToken(10), m.Current().Lookup("_id", "_data").StringValue())
 
 			assert.False(t, m.TryNext(t.Context()))
-			assert.True(t, m.Closed() || m.Err() != nil, "the end after the event")
+			assert.True(t, m.Closed(), "the end after the event")
+			assert.ErrorIs(t, m.Err(), tc.wantErr)
 		})
 	}
 }
@@ -419,7 +428,8 @@ func TestMergedChangeStreamClosesSubStreamsTogether(t *testing.T) {
 
 func TestMergedChangeStreamCloseCancelsPollsAtDeadline(t *testing.T) {
 	// The fake's poll returns only when cancelled, so Close returns only if
-	// it cancels the poll at its deadline.
+	// it cancels the poll at its deadline. The sub-stream must still be able
+	// to kill its cursor after that deadline.
 	orders := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders)
 
@@ -427,6 +437,7 @@ func TestMergedChangeStreamCloseCancelsPollsAtDeadline(t *testing.T) {
 	defer cancel()
 	require.NoError(t, m.Close(ctx))
 	assert.Equal(t, int32(1), orders.closeCalls.Load())
+	assert.NoError(t, orders.closeCtxErr, "the context of the sub-stream close")
 }
 
 func TestMergedChangeStreamBatchesWaitingUpdates(t *testing.T) {
@@ -438,8 +449,8 @@ func TestMergedChangeStreamBatchesWaitingUpdates(t *testing.T) {
 	m := newTestMerge(t, nil, 100, a, b)
 	// After the opening token, beforeAll, at T5.
 	for i := 0x10; i < 0x10+40; i += 2 {
-		a.event(fmt.Sprintf("82%08X000000012B0204", i), "a")
-		b.event(fmt.Sprintf("82%08X000000012B0204", i+1), "b")
+		a.event(eventToken(i), "a")
+		b.event(eventToken(i+1), "b")
 	}
 	a.poll("8200000064000000010004")
 	b.poll("8200000064000000010004")
@@ -531,12 +542,12 @@ func TestNewMergedChangeStreamHoldsNoBufferWhenIdle(t *testing.T) {
 
 func TestNewMergedChangeStreamRejectsNoStreams(t *testing.T) {
 	_, err := newMergedChangeStream(nil, nil, 10, testMaxAwaitTime)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "no change stream to merge")
 }
 
 // len is the number of polls that wait for TryNext.
-func (b *mergeInbox) len() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.polls)
+func (in *mergeInbox) len() int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return len(in.polls)
 }

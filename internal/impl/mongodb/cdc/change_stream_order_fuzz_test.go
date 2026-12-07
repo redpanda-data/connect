@@ -203,7 +203,7 @@ func (b *fuzzBytes) next(n int) int {
 // fuzzRun is the model a merge fuzz test plays a fuzzScenario against: the
 // oplog, the streams that read it, and what the merge returned. The merge
 // itself is in the run of each test: orderFuzzRun for mergeOrder, and
-// shellFuzzRun for mergedChangeStream.
+// mergedFuzzRun for mergedChangeStream.
 type fuzzRun struct {
 	t       *testing.T
 	sc      fuzzScenario

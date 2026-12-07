@@ -52,7 +52,7 @@ func FuzzMergedChangeStream(f *testing.F) {
 	f.Fuzz(func(t *testing.T, input []byte) {
 		sc := decodeFuzzScenario(input)
 		synctest.Test(t, func(t *testing.T) {
-			r := newShellFuzzRun(t, sc)
+			r := newMergedFuzzRun(t, sc)
 			for _, s := range sc.steps {
 				r.step(s)
 			}
@@ -62,8 +62,7 @@ func FuzzMergedChangeStream(f *testing.F) {
 			// back. A credit that leaks only stalls the merge once the pool
 			// and the reserve are empty, which a short run may not reach.
 			synctest.Wait()
-			credits := r.merge.feeds[0].credits // All feeds share it.
-			assert.Zero(t, credits.Out(), "credits out after catchUp")
+			assert.Zero(t, r.merge.credits.Out(), "credits out after catchUp")
 		})
 	})
 }
@@ -72,15 +71,15 @@ func FuzzMergedChangeStream(f *testing.F) {
 // bubble it takes no real time.
 const fuzzMaxAwaitTime = time.Second
 
-// shellFuzzRun plays a fuzzScenario against a mergedChangeStream.
-type shellFuzzRun struct {
+// mergedFuzzRun plays a fuzzScenario against a mergedChangeStream.
+type mergedFuzzRun struct {
 	*fuzzRun
 	subs  []*fuzzChangeStream
 	merge *mergedChangeStream
 }
 
-func newShellFuzzRun(t *testing.T, sc fuzzScenario) *shellFuzzRun {
-	r := &shellFuzzRun{fuzzRun: newFuzzRun(t, sc)}
+func newMergedFuzzRun(t *testing.T, sc fuzzScenario) *mergedFuzzRun {
+	r := &mergedFuzzRun{fuzzRun: newFuzzRun(t, sc)}
 	opening := r.openingTokens()
 	subs := make([]changeStream, len(opening))
 	for i, token := range opening {
@@ -97,7 +96,7 @@ func newShellFuzzRun(t *testing.T, sc fuzzScenario) *shellFuzzRun {
 	return r
 }
 
-func (r *shellFuzzRun) step(s fuzzStep) {
+func (r *mergedFuzzRun) step(s fuzzStep) {
 	switch s.kind {
 	case fuzzWrite:
 		r.t.Logf("write %v", s.write)
@@ -113,7 +112,7 @@ func (r *shellFuzzRun) step(s fuzzStep) {
 // poll runs a getMore on a stream if its poll goroutine waits for one, and
 // reports whether it did. It returns once the goroutine has handed every
 // event it can over to the merge.
-func (r *shellFuzzRun) poll(stream, batch int) bool {
+func (r *mergedFuzzRun) poll(stream, batch int) bool {
 	synctest.Wait()
 	sub := r.subs[stream]
 	if !sub.waiting.Load() {
@@ -134,7 +133,7 @@ func (r *shellFuzzRun) poll(stream, batch int) bool {
 // consume calls TryNext up to n times, and reads the ResumeToken after each
 // event. It stops at the first TryNext that returns false, and reads the
 // token then too, as the input commits it after an idle wait.
-func (r *shellFuzzRun) consume(n int) {
+func (r *mergedFuzzRun) consume(n int) {
 	for range n {
 		if !r.merge.TryNext(r.t.Context()) {
 			require.NoError(r.t, r.merge.Err())
@@ -157,7 +156,7 @@ func (r *shellFuzzRun) consume(n int) {
 // A round is a deadlock if no stream polled, the merge returned nothing, and
 // still no stream can poll. The read alone can let a stream poll: TryNext
 // returns the credit of an empty poll without an event.
-func (r *shellFuzzRun) catchUp() {
+func (r *mergedFuzzRun) catchUp() {
 	r.oplog.write([]int{r.sc.colls})
 	// done[i] is true once stream i polled empty at the end of the oplog.
 	done := make([]bool, len(r.subs))
@@ -188,7 +187,7 @@ func (r *shellFuzzRun) catchUp() {
 }
 
 // canPoll reports whether a stream that is not done waits for a getMore.
-func (r *shellFuzzRun) canPoll(done []bool) bool {
+func (r *mergedFuzzRun) canPoll(done []bool) bool {
 	synctest.Wait()
 	for i, s := range r.subs {
 		if !done[i] && s.waiting.Load() {
@@ -201,7 +200,7 @@ func (r *shellFuzzRun) canPoll(done []bool) bool {
 // close closes the merge. The poll goroutines wait for a getMore that never
 // comes, as on an idle cursor, so Close interrupts them at its deadline.
 // synctest.Test then fails if a goroutine is still running.
-func (r *shellFuzzRun) close() {
+func (r *mergedFuzzRun) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), fuzzMaxAwaitTime)
 	defer cancel()
 	assert.NoError(r.t, r.merge.Close(ctx))

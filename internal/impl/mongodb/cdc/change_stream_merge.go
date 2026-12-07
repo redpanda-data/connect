@@ -51,8 +51,19 @@ type mergedChangeStream struct {
 	order *mergeOrder
 	// kept[i] are the credits of the events of sub-stream i that order
 	// holds, oldest first. order returns the events of one sub-stream in the
-	// order it got them, so next gives back the oldest. Only TryNext uses it.
+	// order it got them, so next gives back the oldest.
 	kept [][]*credit.Credit
+	// credits limits how far the feeds read ahead of the merge. A feed does
+	// not wait for TryNext, and the merge can hold an event for up to
+	// maxAwaitTime. With the limit, the feeds stop at maxPending polls in the
+	// merge, plus a reserve for each, and the oplog keeps the rest.
+	// credit.Pool says why each needs a reserve. The pool does not count the
+	// batch that the driver cursor of each sub-stream can keep.
+	//
+	// A feed takes a credit before it puts a poll in inbox, except for an
+	// end. The merge gives it back at once for an empty poll or a dropped
+	// event, and when TryNext returns a kept event.
+	credits credit.Pool
 
 	// maxAwaitTime is how long TryNext waits for an event before it returns
 	// false, like one getMore of a single change stream.
@@ -66,9 +77,7 @@ type mergedChangeStream struct {
 
 	// shutSig stops the feeds, and reports when they all returned. A soft stop
 	// ends them after their current poll. A hard stop also interrupts the
-	// poll, which Close does only at its deadline: the driver then sends
-	// killCursors with the cancelled context, so the cursor stays on the
-	// server until it times out.
+	// poll, which Close does only when its ctx is done.
 	shutSig *shutdown.Signaller
 }
 
@@ -97,9 +106,6 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	if len(subs) == 0 {
 		return nil, errors.New("merging change streams: no change stream to merge")
 	}
-	// At least 1, as in credit.NewPool: the batch of order has the size of
-	// the pool.
-	maxPending = max(maxPending, 1)
 	opening := make([]bson.Raw, len(subs))
 	for i, s := range subs {
 		// The token of the opening aggregate, if the server sent one.
@@ -114,29 +120,24 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 		kept:         make([][]*credit.Credit, len(subs)),
 		inbox:        mergeInbox{wake: make(chan struct{}, 1)},
 		order:        order,
+		credits:      credit.NewPool(len(subs), maxPending),
 		maxAwaitTime: maxAwaitTime,
 		shutSig:      shutdown.NewSignaller(),
 	}
-	credits := credit.NewPool(len(subs), maxPending)
-	for i, s := range subs {
-		m.feeds[i] = &subFeed{sub: i, stream: s, credits: credits}
-	}
-	m.start()
-	return m, nil
-}
-
-// start runs each feed on its own goroutine until shutSig stops them.
-func (m *mergedChangeStream) start() {
+	// Each feed runs on its own goroutine until shutSig stops them.
 	ctx, cancel := m.shutSig.HardStopCtx(context.Background())
 	var wg sync.WaitGroup
-	for _, f := range m.feeds {
-		wg.Go(func() { f.run(ctx, m.shutSig.SoftStopChan(), &m.inbox) })
+	for i, s := range subs {
+		f := &subFeed{sub: i, stream: s}
+		m.feeds[i] = f
+		wg.Go(func() { f.run(ctx, m.shutSig.SoftStopChan(), &m.inbox, m.credits) })
 	}
 	go func() {
 		wg.Wait()
 		cancel()
 		m.shutSig.TriggerHasStopped()
 	}()
+	return m, nil
 }
 
 // TryNext reports whether an event is available as Current. Like the
@@ -155,7 +156,7 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 			return true
 		case m.err != nil, m.closed:
 			return false
-		case m.addInbox():
+		case m.drainInbox():
 			// The polls can release events: look again.
 			continue
 		}
@@ -191,13 +192,14 @@ func (m *mergedChangeStream) next() bool {
 	return ok
 }
 
-// addInbox adds every poll that waits in inbox to order, and reports whether
+// drainInbox adds every poll that waits in inbox to order, and reports whether
 // there was one. One pass over all of them lets the events they release come
 // out as one batch.
-func (m *mergedChangeStream) addInbox() bool {
+func (m *mergedChangeStream) drainInbox() bool {
 	polls := m.inbox.take()
 	for _, p := range polls {
-		if m.add(p); m.err != nil || m.closed {
+		m.add(p)
+		if m.err != nil || m.closed {
 			break
 		}
 	}
@@ -241,9 +243,10 @@ func (m *mergedChangeStream) Err() error { return m.err }
 // Closed reports whether a sub-stream ended.
 func (m *mergedChangeStream) Closed() bool { return m.closed }
 
-// Close stops the feeds and closes every sub-stream at once. It waits
-// for the current polls to return, up to maxAwaitTime, so that each
-// sub-stream can kill its cursor, and interrupts them when ctx is done.
+// Close stops the feeds and closes every sub-stream at once. It waits for the
+// current polls to return, so that each sub-stream can kill its cursor. A poll
+// returns within maxAwaitTime. If ctx is done first, Close interrupts the
+// polls.
 //
 // A second call closes the sub-streams again, which returns nil, as a second
 // Close of a driver change stream does.
@@ -254,6 +257,11 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		m.shutSig.TriggerHardStop()
 		<-m.shutSig.HasStoppedChan()
+		// With a done ctx, no close could send killCursors, and the cursors
+		// would stay on the server until they time out.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), killCursorsTimeout)
+		defer cancel()
 	}
 	// In parallel, as each close is a killCursors round trip: one after the
 	// other, hundreds of them can outlast ctx and leave cursors open.
@@ -266,31 +274,21 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// killCursorsTimeout is how long Close gives the sub-streams to kill their
+// cursors when its ctx is done.
+const killCursorsTimeout = 5 * time.Second
+
 // subFeed polls one sub-stream on its own goroutine, because an empty poll
 // blocks for maxAwaitTime and polling the sub-streams in turn would add those
 // waits up.
 type subFeed struct {
 	sub    int
 	stream changeStream
-	// credits limits how far the feeds read ahead of the merge. All feeds
-	// share it. A feed does not wait for TryNext, and the merge can hold an
-	// event for up to maxAwaitTime. Without a limit, a busy sub-stream would
-	// fill memory. With it, the feeds stop at maxPending polls in the merge,
-	// plus a reserve for each, and the rest stays in the oplog.
-	//
-	// The feed takes a credit before it puts a poll in inbox. The merge
-	// gives it back when it is done with the poll: at once for an empty
-	// poll or a dropped event, and when TryNext returns a kept event. The
-	// sub-stream that holds the merge back has no poll in the merge while
-	// TryNext waits, so it has no credit out, and its reserve lets it hand
-	// over the poll that moves the merge. Without the reserve, the other
-	// feeds could hold the whole pool, and the merge would deadlock.
-	credits credit.Pool
 }
 
 // run polls the sub-stream and puts each poll in inbox, until the sub-stream
 // ends or stop is closed.
-func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInbox) {
+func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInbox, credits credit.Pool) {
 	for {
 		select {
 		case <-stop:
@@ -304,7 +302,7 @@ func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInb
 			inbox.put(p)
 			return
 		}
-		c, ok := f.credits.Acquire(f.sub, stop)
+		c, ok := credits.Acquire(f.sub, stop)
 		if !ok {
 			return
 		}
@@ -346,7 +344,9 @@ type pollResult struct {
 	postBatch bson.Raw
 	// ended is set when the sub-stream ended, with err if it failed.
 	ended bool
-	err   error
+	// err is the error that ended the sub-stream, nil for a close by the
+	// server. Set only with ended.
+	err error
 	// credit is the credit the feed took for the poll, nil for an end.
 	credit *credit.Credit
 }
@@ -360,21 +360,21 @@ type mergeInbox struct {
 	wake chan struct{}
 }
 
-func (b *mergeInbox) put(p pollResult) {
-	b.mu.Lock()
-	b.polls = append(b.polls, p)
-	b.mu.Unlock()
+func (in *mergeInbox) put(p pollResult) {
+	in.mu.Lock()
+	in.polls = append(in.polls, p)
+	in.mu.Unlock()
 	select {
-	case b.wake <- struct{}{}:
+	case in.wake <- struct{}{}:
 	default:
 	}
 }
 
 // take returns every poll that waits, in the order of put.
-func (b *mergeInbox) take() []pollResult {
-	b.mu.Lock()
-	polls := b.polls
-	b.polls = nil
-	b.mu.Unlock()
+func (in *mergeInbox) take() []pollResult {
+	in.mu.Lock()
+	polls := in.polls
+	in.polls = nil
+	in.mu.Unlock()
 	return polls
 }
