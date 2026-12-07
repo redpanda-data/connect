@@ -10,10 +10,7 @@
 // once, with a pool that the sources share and a small reserve for each.
 package credit
 
-import (
-	"fmt"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // ReserveSize is the most credits that only one source can use, on top of
 // the shared pool. The reserve of a source is min(ReserveSize, maxPending)
@@ -29,8 +26,8 @@ const ReserveSize = 10
 
 // Pool limits how much work a fixed set of sources has in flight at once.
 // A merge that reads ahead from many sources uses it to bound its memory.
-// A source takes a credit before it hands over one unit of work, and gives
-// it back when the consumer is done with that work.
+// A source takes a credit before it hands over one unit of work, and the
+// consumer gives it back when it is done with that work.
 //
 // All sources share a pool of maxPending credits, so that a busy source
 // can use all of it while the others are idle. With one budget per source
@@ -48,11 +45,20 @@ type Pool struct {
 	pool chan struct{}
 	// reserve[i] holds the credits source i took from its reserve.
 	reserve []chan struct{}
-	// out[i] is the number of credits source i has out. The channels do
-	// not give it: a credit in the pool does not say which source took it.
-	// Release needs it to detect a call with no credit out, which would
-	// otherwise free a credit of another source, or block forever.
-	out []atomic.Int64
+}
+
+// Credit is one credit that a source took from a Pool. Its holder gives it
+// back with Release.
+//
+// A credit is a value, and not only a count per source, so that a caller
+// cannot give back a credit it does not hold: a wrong count would break the
+// memory bound and the guarantee of the reserve, with no error.
+type Credit struct {
+	pool   Pool
+	source int
+	// released is true once the credit went back, so that a second Release
+	// does not free a credit that is still out.
+	released atomic.Bool
 }
 
 // NewPool returns a Pool for n sources, numbered 0 to n-1, that share
@@ -64,7 +70,6 @@ func NewPool(n, maxPending int) Pool {
 	p := Pool{
 		pool:    make(chan struct{}, maxPending),
 		reserve: make([]chan struct{}, n),
-		out:     make([]atomic.Int64, n),
 	}
 	for i := range p.reserve {
 		p.reserve[i] = make(chan struct{}, min(ReserveSize, maxPending))
@@ -75,51 +80,41 @@ func NewPool(n, maxPending int) Pool {
 // Acquire takes a credit for source i, from the pool if one is free, so
 // that the reserve stays free for when the pool is full. It returns false,
 // with no credit taken, if stop is closed before it gets one.
-func (p Pool) Acquire(i int, stop <-chan struct{}) bool {
+func (p Pool) Acquire(i int, stop <-chan struct{}) (*Credit, bool) {
 	// Check stop first: a select picks a ready case at random, so with stop
 	// closed and a credit free, the result would be random.
 	select {
 	case <-stop:
-		return false
+		return nil, false
 	default:
 	}
 	select {
 	case p.pool <- struct{}{}:
-		p.out[i].Add(1)
-		return true
+		return &Credit{pool: p, source: i}, true
 	default:
 	}
 	select {
 	case p.pool <- struct{}{}:
 	case p.reserve[i] <- struct{}{}:
 	case <-stop:
-		return false
+		return nil, false
 	}
-	p.out[i].Add(1)
-	return true
+	return &Credit{pool: p, source: i}, true
 }
 
-// Release gives back a credit of source i, to its reserve first. It panics
-// if source i has no credit out, like Release of x/sync/semaphore: that is
-// a bug in the caller, and the credit counts would then be wrong.
-//
-// The panic is a choice. An error would let the caller go on with wrong
-// counts: the memory bound and the guarantee of the reserve then no longer
-// hold, which can deadlock the merge with no error. So each credit must
-// have exactly one Release, and a caller with more than one path to it must
-// make sure that only one runs.
-func (p Pool) Release(i int) {
-	if p.out[i].Add(-1) < 0 {
-		p.out[i].Add(1)
-		panic(fmt.Sprintf("credit: Release of source %d with no credit out", i))
+// Release gives the credit back, to the reserve of its source first. A
+// second call does nothing.
+func (c *Credit) Release() {
+	if !c.released.CompareAndSwap(false, true) {
+		return
 	}
-	// The credits are alike, so a credit from the reserve can stand for one
-	// from the pool. Freeing the reserve first keeps the guarantee: when
-	// source i has no credit out, its reserve is empty.
+	// The credits of a source are alike, so a credit from the reserve can
+	// stand for one from the pool. Freeing the reserve first keeps the
+	// guarantee: when a source has no credit out, its reserve is empty.
 	select {
-	case <-p.reserve[i]:
+	case <-c.pool.reserve[c.source]:
 	default:
-		<-p.pool
+		<-c.pool.pool
 	}
 }
 

@@ -21,21 +21,26 @@ type poolModel struct {
 	poolOut    int
 	reserveOut []int
 	out        []int
+	// held[i] are the credits source i has out, oldest first.
+	held [][]*Credit
+	// released are credits that went back, for a second Release.
+	released []*Credit
 }
 
 // FuzzPool plays a random series of Acquire and Release calls on a Pool,
 // and compares each result and the state after each call with poolModel.
-// The series also has calls that a caller must not make, such as a Release
-// with no credit out, to check that the Pool detects them.
+// The series also has second Release calls of a credit, which must change
+// nothing.
 //
 // The first byte sets the number of sources, the second sets maxPending,
 // and each next byte is one call. Its top two bits pick the call:
 //
 //   - 0 or 1: Acquire.
 //   - 2: Acquire with stop closed before the call.
-//   - 3: Release.
+//   - 3: Release. If bit 5 is set, or the source has no credit out, it
+//     releases a credit that already went back, if there is one.
 //
-// The other bits pick the source.
+// The low 5 bits pick the source.
 //
 // The run is in a synctest bubble, so a call that blocks shows at once.
 func FuzzPool(f *testing.F) {
@@ -45,6 +50,7 @@ func FuzzPool(f *testing.F) {
 	f.Add([]byte{1, 1, 0x80, 0, 0x80})
 	f.Add([]byte{1, 1, 0xc0})
 	f.Add([]byte{1, 1, 0, 0xc1, 0, 0})
+	f.Add([]byte{2, 1, 0, 0, 1, 0xc0, 0xe0, 0xe1, 1, 1})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < 2 {
 			return
@@ -57,17 +63,18 @@ func FuzzPool(f *testing.F) {
 				poolCap:    max(maxPending, 1),
 				reserveOut: make([]int, n),
 				out:        make([]int, n),
+				held:       make([][]*Credit, n),
 			}
 			m.reserveCap = min(ReserveSize, m.poolCap)
 			for step, b := range data[2:] {
-				i := int(b&0x3f) % n
+				i := int(b&0x1f) % n
 				switch b >> 6 {
 				case 0, 1:
 					m.checkAcquire(t, step, p, i, false)
 				case 2:
 					m.checkAcquire(t, step, p, i, true)
 				case 3:
-					m.checkRelease(t, step, p, i)
+					m.checkRelease(t, step, i, b&0x20 != 0)
 				}
 				m.checkState(t, step, p)
 			}
@@ -83,9 +90,10 @@ func (m *poolModel) checkAcquire(t *testing.T, step int, p Pool, i int, stopClos
 	if stopClosed {
 		close(stop)
 	}
+	var credit *Credit
 	var took, returned bool
 	go func() {
-		took = p.Acquire(i, stop)
+		credit, took = p.Acquire(i, stop)
 		returned = true
 	}()
 	synctest.Wait()
@@ -110,6 +118,7 @@ func (m *poolModel) checkAcquire(t *testing.T, step int, p Pool, i int, stopClos
 	}
 	if want {
 		m.out[i]++
+		m.held[i] = append(m.held[i], credit)
 	}
 	if m.out[i] == 0 && !stopClosed && !took {
 		t.Fatalf("step %d: source %d has no credit out, but Acquire did not take one", step, i)
@@ -119,33 +128,33 @@ func (m *poolModel) checkAcquire(t *testing.T, step int, p Pool, i int, stopClos
 	}
 }
 
-// checkRelease calls Release for source i, and checks that it does not block.
-// With no credit out for source i, Release must panic.
-func (m *poolModel) checkRelease(t *testing.T, step int, p Pool, i int) {
+// checkRelease releases the oldest credit of source i, and checks that it
+// does not block. With again, or with no credit out for source i, it
+// releases a credit that already went back, and the state must not change.
+func (m *poolModel) checkRelease(t *testing.T, step, i int, again bool) {
 	t.Helper()
-	var returned, panicked bool
+	var credit *Credit
+	switch {
+	case !again && len(m.held[i]) > 0:
+		credit, m.held[i] = m.held[i][0], m.held[i][1:]
+	case len(m.released) > 0:
+		credit, again = m.released[step%len(m.released)], true
+	default:
+		return
+	}
+	var returned bool
 	go func() {
-		defer func() {
-			if recover() != nil {
-				panicked = true
-			}
-			returned = true
-		}()
-		p.Release(i)
+		credit.Release()
+		returned = true
 	}()
 	synctest.Wait()
 	if !returned {
-		t.Fatalf("step %d: Release(%d) blocked, with %d credits out for the source", step, i, m.out[i])
+		t.Fatalf("step %d: Release of a credit of source %d blocked (again: %v)", step, credit.source, again)
 	}
-	if m.out[i] == 0 {
-		if !panicked {
-			t.Fatalf("step %d: Release(%d) with no credit out did not panic", step, i)
-		}
+	if again {
 		return
 	}
-	if panicked {
-		t.Fatalf("step %d: Release(%d) panicked with %d credits out", step, i, m.out[i])
-	}
+	m.released = append(m.released, credit)
 	m.out[i]--
 	if m.reserveOut[i] > 0 {
 		m.reserveOut[i]--

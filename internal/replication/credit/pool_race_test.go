@@ -32,7 +32,7 @@ func TestPoolConcurrentUse(t *testing.T) {
 	p := NewPool(sources, maxPending)
 	bound := maxPending + sources*min(ReserveSize, maxPending)
 
-	work := make(chan int, sources)
+	work := make(chan *Credit, sources)
 	stop := make(chan struct{})
 	var inFlight, maxSeen atomic.Int64
 
@@ -40,7 +40,8 @@ func TestPoolConcurrentUse(t *testing.T) {
 	for i := range sources {
 		producers.Go(func() {
 			for range perSource {
-				if !p.Acquire(i, stop) {
+				credit, ok := p.Acquire(i, stop)
+				if !ok {
 					return
 				}
 				n := inFlight.Add(1)
@@ -50,7 +51,7 @@ func TestPoolConcurrentUse(t *testing.T) {
 						break
 					}
 				}
-				work <- i
+				work <- credit
 			}
 		})
 	}
@@ -67,22 +68,22 @@ func TestPoolConcurrentUse(t *testing.T) {
 
 	// The consumer holds some work, and gives back one item at random, as
 	// a merge does when it holds events back for the order.
-	var held []int
+	var held []*Credit
 	release := func(k int) {
 		inFlight.Add(-1)
-		p.Release(held[k])
+		held[k].Release()
 		held = append(held[:k], held[k+1:]...)
 	}
 	// When no work is ready, the producers may wait for the credits it
 	// holds, so it gives one back.
 	for open := true; open; {
 		select {
-		case i, ok := <-work:
+		case credit, ok := <-work:
 			if !ok {
 				open = false
 				break
 			}
-			held = append(held, i)
+			held = append(held, credit)
 			if rand.IntN(3) == 0 {
 				release(rand.IntN(len(held)))
 			}
@@ -91,12 +92,12 @@ func TestPoolConcurrentUse(t *testing.T) {
 				release(rand.IntN(len(held)))
 				continue
 			}
-			i, ok := <-work
+			credit, ok := <-work
 			if !ok {
 				open = false
 				break
 			}
-			held = append(held, i)
+			held = append(held, credit)
 		}
 	}
 	for len(held) > 0 {
