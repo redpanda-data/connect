@@ -440,8 +440,9 @@ func TestRedpandaInputStartsAtTimestamp(t *testing.T) {
 			if len(got) > 0 {
 				return true
 			}
-			produce(pastEndTopic, "late", start)
-			return false
+			record := &kgo.Record{Topic: pastEndTopic, Value: []byte("late"), Timestamp: start}
+			err := client.ProduceSync(t.Context(), record).FirstErr()
+			return !assert.NoError(t, err)
 		})
 		require.NotEmpty(t, got)
 		for _, value := range got {
