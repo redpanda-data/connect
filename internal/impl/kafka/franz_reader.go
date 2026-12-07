@@ -17,6 +17,7 @@ package kafka
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -57,6 +58,7 @@ const (
 	kfrFieldRegexpTopicsExclude    = "regexp_topics_exclude"
 	kfrFieldStartFromOldest        = "start_from_oldest"
 	kfrFieldStartOffset            = "start_offset"
+	kfrFieldStartTimestamp         = "start_timestamp"
 	kfrFieldFetchMaxBytes          = "fetch_max_bytes"
 	kfrFieldFetchMinBytes          = "fetch_min_bytes"
 	kfrFieldFetchMaxPartitionBytes = "fetch_max_partition_bytes"
@@ -106,6 +108,8 @@ const (
 	startOffsetLatest startOffsetType = "latest"
 	// startOffsetCommitted corresponds to auto.offset.reset "none"
 	startOffsetCommitted startOffsetType = "committed"
+	// startOffsetTimestamp starts from the first record at or after start_timestamp
+	startOffsetTimestamp startOffsetType = "timestamp"
 )
 
 const (
@@ -141,6 +145,15 @@ root = [
   # assume users will be OK if start_offset overwrites it silently
   if this.start_from_oldest == false && this.start_offset == "earliest" {
     "start_from_oldest cannot be set to false when start_offset is set to earliest"
+  },
+  if this.start_offset.or("earliest") == "timestamp" && this.start_timestamp.or("").string() == "" {
+    "start_timestamp must be set when start_offset is set to timestamp"
+  },
+  if this.start_offset.or("earliest") != "timestamp" && this.start_timestamp.or("").string() != "" {
+    "start_timestamp can only be set when start_offset is set to timestamp"
+  },
+  if this.start_timestamp.or("").string() != "" && this.start_timestamp.string().ts_parse("2006-01-02T15:04:05Z07:00").catch(null) == null {
+    "start_timestamp must be an RFC 3339 timestamp"
   }
 ]
 `
@@ -216,8 +229,15 @@ Finally, add another colon after the partition to set an explicit offset to cons
 			string(startOffsetEarliest):  "Start from the earliest offset. Corresponds to Kafka's `auto.offset.reset=earliest` option.",
 			string(startOffsetLatest):    "Start from the latest offset. Corresponds to Kafka's `auto.offset.reset=latest` option.",
 			string(startOffsetCommitted): "Prevents consuming a partition in a group if the partition has no prior commits. Corresponds to Kafka's `auto.offset.reset=none` option",
+			string(startOffsetTimestamp): "Start from the first record with a timestamp at or after `start_timestamp`. This applies to a partition with no committed offset. If no record is that new, start at the end of the partition.",
 		}).Description("Specify the offset from which this input starts or restarts consuming messages. Restarts occur when the `OffsetOutOfRange` error is seen during a fetch.").Version("4.53.0").
 			Default(string(startOffsetEarliest)).
+			Advanced(),
+		service.NewStringField(kfrFieldStartTimestamp).
+			Description("An RFC 3339 timestamp. It is used, and required, when `start_offset` is `timestamp`. It must be empty otherwise.").
+			Version("4.121.0").
+			Default("").
+			Example("2026-12-07T10:00:00Z").
 			Advanced(),
 		service.NewStringField(kfrFieldFetchMaxBytes).
 			Description(`The maximum number of bytes that a broker tries to send during a fetch.
@@ -315,15 +335,13 @@ func FranzConsumerDetailsFromConfig(conf *service.ParsedConfig) (*FranzConsumerD
 		return nil, err
 	}
 
-	switch startOffsetType(startOffset) {
-	case startOffsetEarliest:
-		d.StartOffset = kgo.NewOffset().AtStart()
-	case startOffsetLatest:
-		d.StartOffset = kgo.NewOffset().AtEnd()
-	case startOffsetCommitted:
-		d.StartOffset = kgo.NewOffset().AtCommitted()
-	default:
-		return nil, fmt.Errorf("invalid start offset type: %s", startOffset)
+	startTimestamp, err := conf.FieldString(kfrFieldStartTimestamp)
+	if err != nil {
+		return nil, err
+	}
+
+	if d.StartOffset, err = parseStartOffset(startOffset, startTimestamp); err != nil {
+		return nil, err
 	}
 
 	startFromOldest, err := conf.FieldBool(kfrFieldStartFromOldest)
@@ -355,8 +373,14 @@ func FranzConsumerDetailsFromConfig(conf *service.ParsedConfig) (*FranzConsumerD
 		topicList = regexpIncludeTopics
 	}
 
+	defaultPartitionOffset := d.StartOffset.EpochOffset().Offset
+	startsAtTimestamp := startOffsetType(startOffset) == startOffsetTimestamp
+	if startsAtTimestamp {
+		defaultPartitionOffset = timestampStartSentinel
+	}
+
 	var topicPartitionsInts map[string]map[int32]int64
-	if d.Topics, topicPartitionsInts, err = ParseTopics(topicList, d.StartOffset.EpochOffset().Offset, true); err != nil {
+	if d.Topics, topicPartitionsInts, err = ParseTopics(topicList, defaultPartitionOffset, true); err != nil {
 		return nil, err
 	}
 
@@ -365,6 +389,10 @@ func FranzConsumerDetailsFromConfig(conf *service.ParsedConfig) (*FranzConsumerD
 		for topic, partitions := range topicPartitionsInts {
 			partMap := map[int32]kgo.Offset{}
 			for part, offset := range partitions {
+				if startsAtTimestamp && offset == timestampStartSentinel {
+					partMap[part] = d.StartOffset
+					continue
+				}
 				partMap[part] = kgo.NewOffset().At(offset)
 			}
 			d.TopicPartitions[topic] = partMap
@@ -390,6 +418,40 @@ func FranzConsumerDetailsFromConfig(conf *service.ParsedConfig) (*FranzConsumerD
 	}
 
 	return &d, nil
+}
+
+// timestampStartSentinel marks a partition listed without an explicit offset
+// when start_offset is a timestamp, since a plain offset cannot express it.
+const timestampStartSentinel = math.MinInt64
+
+func parseStartOffset(mode, timestamp string) (kgo.Offset, error) {
+	t := startOffsetType(mode)
+	if t != startOffsetTimestamp && timestamp != "" {
+		return kgo.Offset{}, errors.New("start_timestamp can only be set when start_offset is set to timestamp")
+	}
+	switch t {
+	case startOffsetEarliest:
+		return kgo.NewOffset().AtStart(), nil
+	case startOffsetLatest:
+		return kgo.NewOffset().AtEnd(), nil
+	case startOffsetCommitted:
+		return kgo.NewOffset().AtCommitted(), nil
+	case startOffsetTimestamp:
+		if timestamp == "" {
+			return kgo.Offset{}, errors.New("start_timestamp must be set when start_offset is set to timestamp")
+		}
+		ts, err := time.Parse(time.RFC3339, timestamp)
+		if err != nil {
+			return kgo.Offset{}, fmt.Errorf("start_timestamp must be an RFC 3339 timestamp: %w", err)
+		}
+		ms := ts.UnixMilli()
+		if ms < 1 {
+			return kgo.Offset{}, fmt.Errorf("invalid start_timestamp %q: timestamp must be after the Unix epoch", timestamp)
+		}
+		return kgo.NewOffset().AfterMilli(ms), nil
+	default:
+		return kgo.Offset{}, fmt.Errorf("invalid start offset type: %s", mode)
+	}
 }
 
 // FranzOpts returns a slice of franz-go opts that establish a consumer
