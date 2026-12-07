@@ -17,11 +17,11 @@ import "sync/atomic"
 // credits, so a Pool for n sources has at most
 // maxPending + n*min(ReserveSize, maxPending) credits out.
 //
-// The guarantee in the Pool doc needs only 1. With 1, the source that holds
-// a merge back while the pool is full hands over its work in lockstep with
-// the consumer: it can take its next credit only after the consumer is done
-// with the last one. 10 lets it hand over a small batch, at a memory cost
-// of 10 units for each source.
+// The guarantee in the Pool doc needs a reserve of only 1. But with 1, a
+// source that holds a merge back while the pool is full hands over one
+// unit at a time: it waits for the consumer to finish each unit before it
+// takes the next. With 10, it can hand over a small batch. Each source then
+// costs up to 10 units of memory.
 const ReserveSize = 10
 
 // Pool limits how much work a fixed set of sources has in flight at once.
