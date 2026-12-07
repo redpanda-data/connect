@@ -151,9 +151,6 @@ root = [
   },
   if this.start_offset.or("earliest") != "timestamp" && this.start_timestamp.or("").string() != "" {
     "start_timestamp can only be set when start_offset is set to timestamp"
-  },
-  if this.start_timestamp.or("").string() != "" && this.start_timestamp.string().ts_parse("2006-01-02T15:04:05Z07:00").catch(null) == null {
-    "start_timestamp must be an RFC 3339 timestamp"
   }
 ]
 `
@@ -229,7 +226,7 @@ Finally, add another colon after the partition to set an explicit offset to cons
 			string(startOffsetEarliest):  "Start from the earliest offset. Corresponds to Kafka's `auto.offset.reset=earliest` option.",
 			string(startOffsetLatest):    "Start from the latest offset. Corresponds to Kafka's `auto.offset.reset=latest` option.",
 			string(startOffsetCommitted): "Prevents consuming a partition in a group if the partition has no prior commits. Corresponds to Kafka's `auto.offset.reset=none` option",
-			string(startOffsetTimestamp): "Start from the first record with a timestamp at or after `start_timestamp`. This applies to a partition with no committed offset. If no record is that new, start at the end of the partition.",
+			string(startOffsetTimestamp): "Start from the first record with a timestamp at or after `start_timestamp`. This applies whenever a partition has no committed offset to resume from, which is every restart when no consumer group is used. If no record is that new, start at the end of the partition.",
 		}).Description("Specify the offset from which this input starts or restarts consuming messages. Restarts occur when the `OffsetOutOfRange` error is seen during a fetch.").Version("4.53.0").
 			Default(string(startOffsetEarliest)).
 			Advanced(),
