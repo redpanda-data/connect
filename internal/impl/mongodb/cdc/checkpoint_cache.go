@@ -28,10 +28,16 @@ import (
 // as a reason to keep failing Connect.
 var errCorruptCheckpoint = errors.New("stored checkpoint could not be decoded")
 
+// cacheAccessor gives access to a cache resource by its name.
+// *service.Resources satisfies it. A test can wrap it to see each access.
+type cacheAccessor interface {
+	AccessCache(ctx context.Context, name string, fn func(c service.Cache)) error
+}
+
 // cacheEntry is one key in a cache resource. checkpointCache and incStateCache
 // embed it and add their own encoding on top.
 type cacheEntry struct {
-	resources *service.Resources
+	resources cacheAccessor
 	cacheName string
 	cacheKey  string
 }

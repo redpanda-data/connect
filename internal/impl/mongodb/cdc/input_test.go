@@ -25,7 +25,6 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 
-	"github.com/redpanda-data/connect/v4/internal/asyncroutine"
 	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
@@ -190,42 +189,33 @@ func TestStoreSnapshotCheckpointWaitsForSnapshotAcks(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(5), cp.Pending())
 
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
-	token := bson.Raw{5, 0, 0, 0, 0}
-	stored := make(chan bson.Raw, 1)
+	p := newTestPositionStore(t)
+	token := testToken(t, "pre-snapshot")
 	proceed := make(chan bool, 1)
 	go func() {
-		proceed <- m.storeSnapshotCheckpoint(t.Context(), m.tokenEpoch, cp, token, func(_ context.Context, rt bson.Raw) error {
-			stored <- rt
-			return nil
-		})
+		proceed <- p.storeSnapshotCheckpoint(t.Context(), p.beginTokenEpoch(nil), cp, token)
 	}()
 
 	// While a snapshot batch is unresolved nothing may be persisted: a restart
 	// loading that checkpoint would skip the undelivered part of the snapshot.
 	select {
-	case rt := <-stored:
-		t.Fatalf("checkpoint stored while a snapshot batch was in flight: %v", rt)
 	case <-proceed:
 		t.Fatal("returned while a snapshot batch was in flight")
 	case <-time.After(3 * snapshotAckPollInterval):
 	}
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	require.Nil(t, storedTokenOf(t, p), "checkpoint stored while a snapshot batch was in flight")
+	require.Nil(t, p.currentToken())
 
 	resolve()
 
 	select {
-	case rt := <-stored:
-		require.Equal(t, token, rt)
+	case ok := <-proceed:
+		require.True(t, ok)
 	case <-time.After(time.Minute):
-		t.Fatal("checkpoint was not stored after the snapshot batch resolved")
+		t.Fatal("did not return after the snapshot batch resolved")
 	}
-	require.True(t, <-proceed)
-	m.resumeTokenMu.Lock()
-	require.Equal(t, token, m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	require.Equal(t, token, storedTokenOf(t, p))
+	require.Equal(t, token, p.currentToken())
 }
 
 func TestStoreSnapshotCheckpointStopsOnShutdown(t *testing.T) {
@@ -234,13 +224,10 @@ func TestStoreSnapshotCheckpointStopsOnShutdown(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
+	p := newTestPositionStore(t)
 	proceed := make(chan bool, 1)
 	go func() {
-		proceed <- m.storeSnapshotCheckpoint(ctx, m.tokenEpoch, cp, bson.Raw{5, 0, 0, 0, 0}, func(context.Context, bson.Raw) error {
-			t.Error("checkpoint stored despite an unresolved snapshot batch")
-			return nil
-		})
+		proceed <- p.storeSnapshotCheckpoint(ctx, p.beginTokenEpoch(nil), cp, testToken(t, "pre-snapshot"))
 	}()
 	cancel()
 
@@ -250,9 +237,8 @@ func TestStoreSnapshotCheckpointStopsOnShutdown(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("wait loop did not exit on context cancellation")
 	}
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	require.Nil(t, storedTokenOf(t, p), "checkpoint stored despite an unresolved snapshot batch")
+	require.Nil(t, p.currentToken())
 }
 
 func TestStoreSnapshotCheckpointStoredDespiteCancelledContext(t *testing.T) {
@@ -266,18 +252,29 @@ func TestStoreSnapshotCheckpointStoredDespiteCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	token := bson.Raw{5, 0, 0, 0, 0}
-	var stored bson.Raw
-	m := &mongoCDC{logger: service.MockResources().Logger(), checkpointWriteTimeout: defaultCheckpointWriteTimeout}
-	require.True(t, m.storeSnapshotCheckpoint(ctx, m.tokenEpoch, cp, token, func(storeCtx context.Context, tok bson.Raw) error {
-		require.NoError(t, storeCtx.Err(), "store must receive a live context")
-		stored = tok
-		return nil
-	}))
-	require.Equal(t, token, stored)
-	m.resumeTokenMu.Lock()
-	require.Equal(t, token, m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	token := testToken(t, "pre-snapshot")
+	p := newTestPositionStore(t)
+	// The memory cache does not look at its context, so check it here.
+	live := &liveContextCache{cacheAccessor: p.tokens.resources}
+	p.tokens.resources = live
+	require.True(t, p.storeSnapshotCheckpoint(ctx, p.beginTokenEpoch(nil), cp, token))
+	require.Equal(t, 1, live.calls)
+	require.NoError(t, live.err, "store must receive a live context")
+	require.Equal(t, token, storedTokenOf(t, p))
+	require.Equal(t, token, p.currentToken())
+}
+
+// liveContextCache records the state of the context of each cache access.
+type liveContextCache struct {
+	cacheAccessor
+	calls int
+	err   error
+}
+
+func (c *liveContextCache) AccessCache(ctx context.Context, name string, fn func(service.Cache)) error {
+	c.calls++
+	c.err = errors.Join(c.err, ctx.Err())
+	return c.cacheAccessor.AccessCache(ctx, name, fn)
 }
 
 // rehearsedTracker scripts a sequence of Pending() results, then cancels a
@@ -312,26 +309,18 @@ func TestStoreSnapshotCheckpointStoredWhenAckWinsShutdownRace(t *testing.T) {
 	defer cancel()
 	cp := &rehearsedTracker{script: []int64{1}, then: cancel}
 
-	token := bson.Raw{5, 0, 0, 0, 0}
-	var stored bson.Raw
-	m := &mongoCDC{logger: service.MockResources().Logger(), checkpointWriteTimeout: defaultCheckpointWriteTimeout}
-	require.True(t, m.storeSnapshotCheckpoint(ctx, m.tokenEpoch, cp, token, func(_ context.Context, tok bson.Raw) error {
-		stored = tok
-		return nil
-	}))
-	require.Equal(t, token, stored)
+	token := testToken(t, "pre-snapshot")
+	p := newTestPositionStore(t)
+	require.True(t, p.storeSnapshotCheckpoint(ctx, p.beginTokenEpoch(nil), cp, token))
+	require.Equal(t, token, storedTokenOf(t, p))
 }
 
 func TestStoreSnapshotCheckpointSkippedWithoutToken(t *testing.T) {
 	cp := checkpoint.NewCapped[bson.Raw](10)
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
-	require.True(t, m.storeSnapshotCheckpoint(t.Context(), m.tokenEpoch, cp, nil, func(context.Context, bson.Raw) error {
-		t.Error("checkpoint stored without a resume token to store")
-		return nil
-	}))
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	p := newTestPositionStore(t)
+	require.True(t, p.storeSnapshotCheckpoint(t.Context(), p.beginTokenEpoch(nil), cp, nil))
+	require.Nil(t, storedTokenOf(t, p), "checkpoint stored without a resume token to store")
+	require.Nil(t, p.currentToken())
 }
 
 // TestStoreSnapshotCheckpointWaitsForAcksWithoutToken pins the half of the ack
@@ -350,13 +339,10 @@ func TestStoreSnapshotCheckpointWaitsForAcksWithoutToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(3), cp.Pending())
 
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
+	p := newTestPositionStore(t)
 	proceed := make(chan bool, 1)
 	go func() {
-		proceed <- m.storeSnapshotCheckpoint(t.Context(), m.tokenEpoch, cp, nil, func(context.Context, bson.Raw) error {
-			t.Error("checkpoint stored without a resume token to store")
-			return nil
-		})
+		proceed <- p.storeSnapshotCheckpoint(t.Context(), p.beginTokenEpoch(nil), cp, nil)
 	}()
 
 	select {
@@ -373,9 +359,8 @@ func TestStoreSnapshotCheckpointWaitsForAcksWithoutToken(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("did not return after the snapshot batch resolved")
 	}
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken, "the no-token path must leave the position untouched")
-	m.resumeTokenMu.Unlock()
+	require.Nil(t, storedTokenOf(t, p), "checkpoint stored without a resume token to store")
+	require.Nil(t, p.currentToken(), "the no-token path must leave the position untouched")
 }
 
 // TestStoreSnapshotCheckpointStopsOnShutdownWithoutToken is the no-token
@@ -388,13 +373,10 @@ func TestStoreSnapshotCheckpointStopsOnShutdownWithoutToken(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
+	p := newTestPositionStore(t)
 	proceed := make(chan bool, 1)
 	go func() {
-		proceed <- m.storeSnapshotCheckpoint(ctx, m.tokenEpoch, cp, nil, func(context.Context, bson.Raw) error {
-			t.Error("checkpoint stored without a resume token to store")
-			return nil
-		})
+		proceed <- p.storeSnapshotCheckpoint(ctx, p.beginTokenEpoch(nil), cp, nil)
 	}()
 	cancel()
 
@@ -440,96 +422,72 @@ func TestStoreSnapshotCheckpointSkippedWhenEpochMovedOn(t *testing.T) {
 	// resume from and must not be written.
 	cp := checkpoint.NewCapped[bson.Raw](10)
 	require.Zero(t, cp.Pending())
-	m := &mongoCDC{logger: service.MockResources().Logger(), checkpointWriteTimeout: defaultCheckpointWriteTimeout}
-	stale := m.tokenEpoch
-	m.beginTokenEpoch(nil)
+	p := newTestPositionStore(t)
+	stale := p.beginTokenEpoch(nil)
+	p.beginTokenEpoch(nil)
 
-	require.True(t, m.storeSnapshotCheckpoint(t.Context(), stale, cp, bson.Raw{5, 0, 0, 0, 0}, func(context.Context, bson.Raw) error {
-		t.Error("a superseded snapshot position was stored")
-		return nil
-	}))
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken, "a superseded snapshot position must not become the token to checkpoint")
-	m.resumeTokenMu.Unlock()
+	require.True(t, p.storeSnapshotCheckpoint(t.Context(), stale, cp, testToken(t, "pre-snapshot")))
+	require.Nil(t, storedTokenOf(t, p), "a superseded snapshot position was stored")
+	require.Nil(t, p.currentToken(), "a superseded snapshot position must not become the token to checkpoint")
 }
 
-// TestCommitResumeTokenDropsSupersededEpoch pins the guard that stops a late ack
+// TestCommitPositionDropsSupersededEpoch pins the guard that stops a late ack
 // from resurrecting a position the input has moved off. It is the unit-level
 // counterpart of the unresumable-checkpoint recovery: an ack resolved after the
 // clear carries a token at or before the dead position (for
 // ChangeStreamHistoryLost the whole prefix is gone from the capped oplog), so
 // writing it back would restore an equally dead checkpoint.
 //
-// checkpointFlusher is left nil throughout, which is the dangerous
+// deferWrites is left unset throughout, which is the dangerous
 // configuration: with checkpoint_interval: 0 an ack writes the cache directly
 // rather than parking the token for the flusher, so the epoch check is the only
 // thing standing between a stale ack and the cache.
-func TestCommitResumeTokenDropsSupersededEpoch(t *testing.T) {
+func TestCommitPositionDropsSupersededEpoch(t *testing.T) {
 	ctx := t.Context()
-	const cacheName = "checkpoints"
-	res := service.MockResources(service.MockResourcesOptAddCache(cacheName))
-	cp := &checkpointCache{cacheEntry{resources: res, cacheName: cacheName, cacheKey: "key"}}
-	m := &mongoCDC{logger: res.Logger(), checkpoint: cp}
+	p := newTestPositionStore(t)
+	cp := p.tokens
 
 	// An ack from the live generation is honoured, and with no flusher it writes
 	// straight through to the cache.
-	live := m.beginTokenEpoch(nil)
-	fresh, err := bson.Marshal(bson.M{"_data": "live"})
-	require.NoError(t, err)
-	require.NoError(t, m.commitResumeToken(ctx, live, bson.Raw(fresh)))
-	m.resumeTokenMu.Lock()
-	require.Equal(t, bson.Raw(fresh), m.resumeToken)
-	m.resumeTokenMu.Unlock()
+	live := p.beginTokenEpoch(nil)
+	fresh := testToken(t, "live")
+	require.NoError(t, p.commitPosition(ctx, live, streamPosition{token: fresh}))
+	require.Equal(t, fresh, p.currentToken())
 	loaded, err := cp.Load(ctx)
 	require.NoError(t, err)
-	require.Equal(t, bson.Raw(fresh), loaded, "a live-generation ack must reach the cache")
+	require.Equal(t, fresh, loaded, "a live-generation ack must reach the cache")
 
 	// The recovery clears the checkpoint and opens a new generation. The ack for
 	// `fresh` was already in flight and only resolves now: it must be dropped,
 	// leaving both the in-memory token and the cache untouched.
 	require.NoError(t, cp.Delete(ctx))
-	m.beginTokenEpoch(nil)
-	require.NoError(t, m.commitResumeToken(ctx, live, bson.Raw(fresh)))
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken, "a superseded ack must not resurrect the cleared position")
-	m.resumeTokenMu.Unlock()
+	current := p.beginTokenEpoch(nil)
+	require.NoError(t, p.commitPosition(ctx, live, streamPosition{token: fresh}))
+	require.Nil(t, p.currentToken(), "a superseded ack must not resurrect the cleared position")
 	loaded, err = cp.Load(ctx)
 	require.NoError(t, err)
 	require.Nil(t, loaded, "a superseded ack must not write the cleared position back to the cache")
 
 	// And the new generation still works, so the guard is not simply wedging
 	// everything after a clear.
-	next, err := bson.Marshal(bson.M{"_data": "next"})
-	require.NoError(t, err)
-	require.NoError(t, m.commitResumeToken(ctx, m.tokenEpoch, bson.Raw(next)))
+	next := testToken(t, "next")
+	require.NoError(t, p.commitPosition(ctx, current, streamPosition{token: next}))
 	loaded, err = cp.Load(ctx)
 	require.NoError(t, err)
-	require.Equal(t, bson.Raw(next), loaded, "the generation opened by the clear must accept new positions")
+	require.Equal(t, next, loaded, "the generation opened by the clear must accept new positions")
 }
 
-func TestCommitResumeTokenDefersToFlusher(t *testing.T) {
+func TestCommitPositionDefersToFlusher(t *testing.T) {
 	// With a flusher configured the ack only parks the token; the periodic write
 	// is what persists it. Pinning this keeps the epoch guard from being confused
 	// with the write-through behaviour it also protects.
-	ctx := t.Context()
-	const cacheName = "checkpoints"
-	res := service.MockResources(service.MockResourcesOptAddCache(cacheName))
-	cp := &checkpointCache{cacheEntry{resources: res, cacheName: cacheName, cacheKey: "key"}}
-	m := &mongoCDC{
-		logger:            res.Logger(),
-		checkpoint:        cp,
-		checkpointFlusher: asyncroutine.NewPeriodicWithContext(time.Hour, func(context.Context) {}),
-	}
+	p := newTestPositionStore(t)
+	p.deferWrites = true
 
-	token, err := bson.Marshal(bson.M{"_data": "parked"})
-	require.NoError(t, err)
-	require.NoError(t, m.commitResumeToken(ctx, m.beginTokenEpoch(nil), bson.Raw(token)))
-	m.resumeTokenMu.Lock()
-	require.Equal(t, bson.Raw(token), m.resumeToken)
-	m.resumeTokenMu.Unlock()
-	loaded, err := cp.Load(ctx)
-	require.NoError(t, err)
-	require.Nil(t, loaded, "the flusher owns the write when one is configured")
+	token := testToken(t, "parked")
+	require.NoError(t, p.commitPosition(t.Context(), p.beginTokenEpoch(nil), streamPosition{token: token}))
+	require.Equal(t, token, p.currentToken())
+	require.Nil(t, storedTokenOf(t, p), "the flusher owns the write when one is configured")
 }
 
 func TestCheckpointCacheRoundTripAndRecoverableFailures(t *testing.T) {
@@ -572,15 +530,6 @@ func TestCheckpointCacheRoundTripAndRecoverableFailures(t *testing.T) {
 	require.Nil(t, loaded)
 }
 
-// recoveryCount reads the consecutive unresumable-recovery count under the lock
-// that guards it. It exists so the tests do not reach through a chained selector
-// to lock a mutex they do not own.
-func (m *mongoCDC) recoveryCount() int {
-	m.resumeTokenMu.Lock()
-	defer m.resumeTokenMu.Unlock()
-	return m.unresumableRecoveries
-}
-
 // recoveryFixture builds a mongoCDC wired for the unresumable-recovery tests: a
 // real checkpoint cache (so a clear is observable as the position disappearing)
 // and the one-slot error channel the input reports fatal failures through.
@@ -592,20 +541,15 @@ type recoveryFixture struct {
 
 func newRecoveryFixture(t *testing.T, snapshotParallelism int, onUnresumable string) *recoveryFixture {
 	t.Helper()
-	const cacheName = "checkpoints"
-	res := service.MockResources(service.MockResourcesOptAddCache(cacheName))
-	cp := &checkpointCache{cacheEntry{resources: res, cacheName: cacheName, cacheKey: "key"}}
+	position := newTestPositionStore(t)
 	m := &mongoCDC{
-		logger:                 res.Logger(),
-		checkpoint:             cp,
-		errorChan:              make(chan error, 1),
-		snapshotParallelism:    snapshotParallelism,
-		onUnresumablePosition:  onUnresumable,
-		checkpointWriteTimeout: defaultCheckpointWriteTimeout,
+		logger:                position.logger,
+		position:              position,
+		errorChan:             make(chan error, 1),
+		snapshotParallelism:   snapshotParallelism,
+		onUnresumablePosition: onUnresumable,
 	}
-	raw, err := bson.Marshal(bson.M{"_data": "position"})
-	require.NoError(t, err)
-	return &recoveryFixture{m: m, cp: cp, token: bson.Raw(raw)}
+	return &recoveryFixture{m: m, cp: position.tokens, token: testToken(t, "position")}
 }
 
 // seed writes a checkpoint, so that the next assertion can tell "kept" from
@@ -668,7 +612,7 @@ func TestUnresumableRecoveryBreaksAfterConsecutiveRecoveries(t *testing.T) {
 	// than growing without bound.
 	f.m.recoverFromUnresumablePosition(t.Context(), cause)
 	require.Equal(t, f.token, f.stored(t), "the refusal must hold across reconnects")
-	require.Equal(t, maxConsecutiveUnresumableRecoveries, f.m.recoveryCount())
+	require.Equal(t, maxConsecutiveUnresumableRecoveries, f.m.position.recoveryCount())
 }
 
 // TestUnresumableRecoveryIncrementalCountsAsSnapshot pins that
@@ -689,7 +633,7 @@ func TestUnresumableRecoveryIncrementalCountsAsSnapshot(t *testing.T) {
 // TestUnresumableRecoveryCounterResetsOnStreamProgress is the other half of the
 // breaker: it may only fire on *consecutive* recoveries, so a run where the
 // stream genuinely advanced must not count towards it. Streaming progress is
-// signalled by commitResumeToken accepting a live-generation token, which is
+// signalled by commitPosition accepting a live-generation token, which is
 // reached only from the streaming phase - snapshot completion writes the position
 // directly, precisely so that it cannot reset the counter (every pass of the
 // re-snapshot loop completes a snapshot, so resetting there would disable the
@@ -703,13 +647,11 @@ func TestUnresumableRecoveryCounterResetsOnStreamProgress(t *testing.T) {
 		f.seed(t)
 		f.m.recoverFromUnresumablePosition(t.Context(), cause)
 	}
-	require.Equal(t, maxConsecutiveUnresumableRecoveries-1, f.m.recoveryCount())
+	require.Equal(t, maxConsecutiveUnresumableRecoveries-1, f.m.position.recoveryCount())
 
 	// The stream then opens and advances past the recovered position.
-	progress, err := bson.Marshal(bson.M{"_data": "advanced"})
-	require.NoError(t, err)
-	require.NoError(t, f.m.commitResumeToken(t.Context(), f.m.tokenEpoch, bson.Raw(progress)))
-	require.Zero(t, f.m.recoveryCount(), "stream progress must reset the consecutive count")
+	require.NoError(t, f.m.position.commitPosition(t.Context(), f.m.position.epoch, streamPosition{token: testToken(t, "advanced")}))
+	require.Zero(t, f.m.position.recoveryCount(), "stream progress must reset the consecutive count")
 
 	// So the budget is whole again: the next recoveries clear rather than refuse.
 	for i := 1; i < maxConsecutiveUnresumableRecoveries; i++ {
@@ -726,16 +668,14 @@ func TestUnresumableRecoveryCounterResetsOnStreamProgress(t *testing.T) {
 // it must not launder itself into evidence of progress either.
 func TestUnresumableRecoveryStaleAckDoesNotResetBreaker(t *testing.T) {
 	f := newRecoveryFixture(t, 1, onUnresumablePositionFail)
-	stale := f.m.beginTokenEpoch(nil)
+	stale := f.m.position.beginTokenEpoch(nil)
 
 	f.seed(t)
 	f.m.recoverFromUnresumablePosition(t.Context(), mongo.CommandError{Code: codeChangeStreamHistoryLost})
-	require.Equal(t, 1, f.m.recoveryCount())
+	require.Equal(t, 1, f.m.position.recoveryCount())
 
-	token, err := bson.Marshal(bson.M{"_data": "late"})
-	require.NoError(t, err)
-	require.NoError(t, f.m.commitResumeToken(t.Context(), stale, bson.Raw(token)))
-	require.Equal(t, 1, f.m.recoveryCount(), "a superseded ack proves nothing about the new generation")
+	require.NoError(t, f.m.position.commitPosition(t.Context(), stale, streamPosition{token: testToken(t, "late")}))
+	require.Equal(t, 1, f.m.position.recoveryCount(), "a superseded ack proves nothing about the new generation")
 }
 
 // TestUnresumableRecoveryWithoutSnapshot covers on_unresumable_position, which
@@ -755,7 +695,7 @@ func TestUnresumableRecoveryWithoutSnapshot(t *testing.T) {
 
 		// A configuration that never clears must not accumulate breaker state: the
 		// two refusals are different failures and must not report each other.
-		require.Zero(t, f.m.recoveryCount())
+		require.Zero(t, f.m.position.recoveryCount())
 
 		// Repeating the failure keeps reporting the same actionable reason.
 		f.m.recoverFromUnresumablePosition(t.Context(), cause)
@@ -823,19 +763,15 @@ checkpoint_cache: baz
 }
 
 func TestBeginTokenEpochAdvancesAndInstallsToken(t *testing.T) {
-	m := &mongoCDC{checkpointWriteTimeout: defaultCheckpointWriteTimeout}
+	p := &positionStore{}
 	loaded := bson.Raw{5, 0, 0, 0, 0}
 
-	first := m.beginTokenEpoch(loaded)
-	m.resumeTokenMu.Lock()
-	require.Equal(t, loaded, m.resumeToken, "the loaded checkpoint becomes the generation's starting position")
-	m.resumeTokenMu.Unlock()
+	first := p.beginTokenEpoch(loaded)
+	require.Equal(t, loaded, p.currentToken(), "the loaded checkpoint becomes the generation's starting position")
 
-	second := m.beginTokenEpoch(nil)
+	second := p.beginTokenEpoch(nil)
 	require.Greater(t, second, first, "each generation must be distinguishable from the last")
-	m.resumeTokenMu.Lock()
-	require.Nil(t, m.resumeToken, "clearing installs no position")
-	m.resumeTokenMu.Unlock()
+	require.Nil(t, p.currentToken(), "clearing installs no position")
 }
 
 const incSnapshotTestConfig = `
@@ -1011,12 +947,12 @@ incremental_snapshot:
 				logger:          res.Logger(),
 				collections:     collections,
 				checkpointLimit: limit,
-				checkpoint:      &checkpointCache{cacheEntry{resources: res, cacheName: "baz", cacheKey: key}},
+				position:        &positionStore{tokens: &checkpointCache{cacheEntry{resources: res, cacheName: "baz", cacheKey: key}}},
 			}
 			require.NoError(t, m.parseIncrementalSnapshot(parsed, streamSnapshot, "baz"))
 			require.Equal(t, tc.wantIncremental, m.incremental)
-			require.NotNil(t, m.incStateStore)
-			require.Equal(t, tc.wantKey, m.incStateStore.cacheKey)
+			require.NotNil(t, m.position.progress)
+			require.Equal(t, tc.wantKey, m.position.progress.cacheKey)
 			require.Equal(t, tc.wantChunkSize, m.incChunkSize)
 			require.Equal(t, tc.wantCooldown, m.incRetryCooldown)
 			require.Equal(t, tc.wantSignal, m.signalCollection)

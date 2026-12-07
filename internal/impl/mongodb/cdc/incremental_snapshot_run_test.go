@@ -254,40 +254,32 @@ type loadFixture struct {
 
 func newLoadFixture(t *testing.T) *loadFixture {
 	t.Helper()
-	const cacheName = "checkpoints"
-	res := service.MockResources(service.MockResourcesOptAddCache(cacheName))
+	position := newTestPositionStore(t)
 	// Connect does not dial: only the database name is used.
 	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
-	raw, err := bson.Marshal(bson.M{"_data": "position"})
-	require.NoError(t, err)
 	return &loadFixture{
 		m: &mongoCDC{
-			logger:      res.Logger(),
+			logger:      position.logger,
 			db:          client.Database("db"),
 			collections: []string{"foo", "bar"},
 			incremental: true,
-			checkpoint:  &checkpointCache{cacheEntry{resources: res, cacheName: cacheName, cacheKey: "key"}},
-			incStateStore: &incStateCache{cacheEntry{
-				resources: res, cacheName: cacheName, cacheKey: "key" + incSnapshotKeySuffix,
-			}},
+			position:    position,
 		},
-		token: bson.Raw(raw),
-		res:   res,
+		token: testToken(t, "position"),
+		res:   service.MockResources(),
 	}
 }
 
 func (f *loadFixture) storeProgress(t *testing.T, b []byte) {
 	t.Helper()
-	require.NoError(t, f.m.incStateStore.Store(t.Context(), b))
+	require.NoError(t, f.m.position.progress.Store(t.Context(), b))
 }
 
 func (f *loadFixture) storedToken(t *testing.T) bson.Raw {
 	t.Helper()
-	token, err := f.m.checkpoint.Load(t.Context())
-	require.NoError(t, err)
-	return token
+	return storedTokenOf(t, f.m.position)
 }
 
 func TestLoadIncSnapshotState(t *testing.T) {
@@ -306,7 +298,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, state)
 		assert.Nil(t, token)
-		stale, err := f.m.incStateStore.get(t.Context())
+		stale, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stale, "progress without a position is removed, or it could pair with the position this start stores")
 	})
@@ -325,7 +317,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
 		assert.Nil(t, state.CurrentTable)
-		stale, err := f.m.incStateStore.get(t.Context())
+		stale, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stale, "stale progress is removed")
 
@@ -420,7 +412,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f := newLoadFixture(t)
 		f.m.incremental = false
 		f.m.signalCollection = "signals"
-		require.NoError(t, f.m.checkpoint.Store(t.Context(), f.token))
+		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
 		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
@@ -429,7 +421,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
-		stored, err := f.m.incStateStore.Load(t.Context())
+		stored, err := f.m.position.progress.Load(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stored, "the corrupt progress is cleared")
 
@@ -440,7 +432,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 
 	t.Run("corrupt progress keeps the position and queues every collection", func(t *testing.T) {
 		f := newLoadFixture(t)
-		require.NoError(t, f.m.checkpoint.Store(t.Context(), f.token))
+		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
 		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
@@ -448,7 +440,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		assert.Nil(t, state, "no progress, so every collection is read again")
 		assert.Equal(t, f.token, token, "the stream must resume from its position, or deletes since it are lost")
 		assert.Equal(t, f.token, f.storedToken(t), "the stored position must survive")
-		stored, err := f.m.incStateStore.Load(t.Context())
+		stored, err := f.m.position.progress.Load(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stored, "the corrupt progress is cleared")
 
@@ -479,7 +471,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 
 	t.Run("unreadable cache fails", func(t *testing.T) {
 		f := newLoadFixture(t)
-		f.m.incStateStore.cacheName = "missing"
+		f.m.position.progress.cacheName = "missing"
 		_, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.ErrorContains(t, err, "unable to load incremental snapshot progress")
 	})
@@ -491,17 +483,17 @@ func TestLoadIncSnapshotState(t *testing.T) {
 // back.
 func TestCommitPositionStoresProgressBeforeToken(t *testing.T) {
 	f := newLoadFixture(t)
-	epoch := f.m.beginTokenEpoch(nil)
-	f.m.incStateStore.cacheName = "missing" // every progress write fails
+	epoch := f.m.position.beginTokenEpoch(nil)
+	f.m.position.progress.cacheName = "missing" // every progress write fails
 
-	err := f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)})
+	err := f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)})
 	require.ErrorContains(t, err, "storing incremental snapshot progress")
 	assert.Nil(t, f.storedToken(t), "the token must not be stored ahead of its progress")
 
-	f.m.incStateStore.cacheName = "checkpoints"
-	require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)}))
+	f.m.position.progress.cacheName = "checkpoints"
+	require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)}))
 	assert.Equal(t, f.token, f.storedToken(t))
-	stored, err := f.m.incStateStore.get(t.Context())
+	stored, err := f.m.position.progress.get(t.Context())
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"version":1}`, string(stored))
 }
@@ -515,43 +507,39 @@ func TestCommitPositionRefreshesProgress(t *testing.T) {
 	finished := []byte(`{"version":1,"tables":[{"schema":"db","table":"foo"}]}`)
 	expire := func(t *testing.T, f *loadFixture) {
 		t.Helper()
-		require.NoError(t, f.m.incStateStore.Delete(t.Context()))
+		require.NoError(t, f.m.position.progress.Delete(t.Context()))
 	}
 	stored := func(t *testing.T, f *loadFixture) []byte {
 		t.Helper()
-		b, err := f.m.incStateStore.get(t.Context())
+		b, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		return b
 	}
 
 	t.Run("pending progress is rewritten with each token", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		expire(t, f)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		assert.JSONEq(t, string(pending), string(stored(t, f)))
 	})
 
 	t.Run("pending progress is not rewritten without a token write", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		expire(t, f)
-		m := f.m
-		m.resumeTokenMu.Lock()
-		err := m.storeIncStateLocked(t.Context(), false)
-		m.resumeTokenMu.Unlock()
-		require.NoError(t, err)
+		require.NoError(t, f.m.position.flush(t.Context()))
 		assert.Nil(t, stored(t, f))
 	})
 
 	t.Run("finished progress is rewritten with each token", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
 		expire(t, f)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
 		assert.JSONEq(t, string(finished), string(stored(t, f)))
 	})
 }
