@@ -19,6 +19,12 @@ import (
 // the shared pool. The reserve of a source is min(ReserveSize, maxPending)
 // credits, so a Pool for n sources has at most
 // maxPending + n*min(ReserveSize, maxPending) credits out.
+//
+// The guarantee in the Pool doc needs only 1. With 1, the source that holds
+// a merge back while the pool is full hands over its work in lockstep with
+// the consumer: it can take its next credit only after the consumer is done
+// with the last one. 10 lets it hand over a small batch, at a memory cost
+// of 10 units for each source.
 const ReserveSize = 10
 
 // Pool limits how much work a fixed set of sources has in flight at once.
@@ -96,6 +102,12 @@ func (p Pool) Acquire(i int, stop <-chan struct{}) bool {
 // Release gives back a credit of source i, to its reserve first. It panics
 // if source i has no credit out, like Release of x/sync/semaphore: that is
 // a bug in the caller, and the credit counts would then be wrong.
+//
+// The panic is a choice. An error would let the caller go on with wrong
+// counts: the memory bound and the guarantee of the reserve then no longer
+// hold, which can deadlock the merge with no error. So each credit must
+// have exactly one Release, and a caller with more than one path to it must
+// make sure that only one runs.
 func (p Pool) Release(i int) {
 	if p.out[i].Add(-1) < 0 {
 		p.out[i].Add(1)

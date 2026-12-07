@@ -165,3 +165,60 @@ func TestPoolMaxPendingBelowOneActsAsOne(t *testing.T) {
 		assert.False(t, acquireNow(t, c, 0))
 	})
 }
+
+// acquireLater starts an Acquire for source i that must wait. The returned
+// function reports whether it has returned, and with what. Call it in a
+// synctest bubble.
+func acquireLater(t *testing.T, c Pool, i int) (result func() (returned, took bool)) {
+	t.Helper()
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	var took, returned bool
+	go func() {
+		took = c.Acquire(i, stop)
+		returned = true
+	}()
+	synctest.Wait()
+	require.False(t, returned, "Acquire did not wait")
+	return func() (bool, bool) {
+		synctest.Wait()
+		return returned, took
+	}
+}
+
+func TestPoolWaitingSourceGetsItsReleasedReserve(t *testing.T) {
+	// A source that waits gets the credit it gives back.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPool(1, 1)
+		require.True(t, acquireNow(t, c, 0))
+		require.True(t, acquireNow(t, c, 0))
+		result := acquireLater(t, c, 0)
+
+		c.Release(0)
+		returned, took := result()
+		assert.True(t, returned)
+		assert.True(t, took)
+	})
+}
+
+func TestPoolWaitingSourceGetsCreditFreedInPool(t *testing.T) {
+	// A source with a full reserve waits for the pool. A release of another
+	// source frees that source's reserve first, so only the next release
+	// frees the pool.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPool(2, 1)
+		require.True(t, acquireNow(t, c, 0)) // The pool.
+		require.True(t, acquireNow(t, c, 0)) // The reserve of 0.
+		require.True(t, acquireNow(t, c, 1)) // The reserve of 1.
+		result := acquireLater(t, c, 1)
+
+		c.Release(0)
+		returned, _ := result()
+		require.False(t, returned, "a credit of the reserve of 0 went to 1")
+
+		c.Release(0)
+		returned, took := result()
+		assert.True(t, returned)
+		assert.True(t, took)
+	})
+}
