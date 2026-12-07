@@ -77,29 +77,45 @@ func NewPool(n, maxPending int) Pool {
 	return p
 }
 
-// Acquire takes a credit for source i, from the pool if one is free, so
-// that the reserve stays free for when the pool is full. It returns false,
-// with no credit taken, if stop is closed before it gets one.
+// Acquire takes a credit for source i. It returns false, with no credit
+// taken, if stop is closed before it gets one.
+//
+// The caller closes stop when it no longer wants a credit, for example when
+// the consumer shuts down. A consumer that stops gives back no more
+// credits, so without stop, a source that waits for one would wait forever.
+//
+// Acquire works in this order:
+//
+//  1. If stop is closed, it takes nothing.
+//  2. If the pool has a free credit, it takes it.
+//  3. Else it waits for a credit of the pool or of the reserve of i,
+//     whichever frees first, or for stop.
 func (p Pool) Acquire(i int, stop <-chan struct{}) (*Credit, bool) {
-	// Check stop first: a select picks a ready case at random, so with stop
-	// closed and a credit free, the result would be random.
+	credit := &Credit{pool: p, source: i}
+	// Once stop is closed, take nothing, also when a credit is free. The
+	// next two steps cannot make sure of that: the first does not look at
+	// stop, and when stop and a credit are both ready, the second picks one
+	// of them at random.
 	select {
 	case <-stop:
 		return nil, false
 	default:
 	}
+	// The pool before the reserve, so that the reserve stays free for when
+	// the pool is full.
 	select {
 	case p.pool <- struct{}{}:
-		return &Credit{pool: p, source: i}, true
+		return credit, true
 	default:
 	}
 	select {
 	case p.pool <- struct{}{}:
+		return credit, true
 	case p.reserve[i] <- struct{}{}:
+		return credit, true
 	case <-stop:
 		return nil, false
 	}
-	return &Credit{pool: p, source: i}, true
 }
 
 // Release gives the credit back, to the reserve of its source first. A
