@@ -54,6 +54,7 @@ const (
 	ociFieldBatching                  = "batching"
 	ociFieldPDBName                   = "pdb_name"
 	ociFieldSnapshotMode              = "snapshot_mode"
+	ociFieldUnboundedNumberHandling   = "unbounded_number_handling"
 
 	//-- logminer specific
 	ociFieldLogMiner             = "logminer"
@@ -173,6 +174,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		ShortDescription("Controls snapshot behaviour, from skipping it entirely to a full snapshot before streaming.").
 		Optional().
 		Version("4.99.0"),
+	).
+	Field(service.NewStringAnnotatedEnumField(ociFieldUnboundedNumberHandling, map[string]string{
+		string(replication.UnboundedNumberPrecise): "Emit these columns as arbitrary-precision decimals: schema type `BIG_DECIMAL` and canonical decimal string values. Lossless.",
+		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits.",
+	}).
+		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), `NUMBER` with a negative scale, `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
+		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
+		Default(string(replication.UnboundedNumberPrecise)).
+		Advanced().
+		Version("4.122.0"),
 	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField("Each reader reads one table, or one range chunk of a large table. Tables are only split into chunks when this is greater than 1.\n\nA table is not split, and is read by a single reader alongside the other tables, when it has a `" + ociFieldSnapshotFilters + "` entry. The same is true when it has no primary key, or one that isn't enabled and validated, or when it has too few distinct keys to split. It is also true when it has a key that must be sampled (anything other than a single NUMBER, FLOAT, DATE or TIMESTAMP column) but no optimizer statistics.\n\nTables are split into at most one chunk per 10,000 rows, so tables with fewer than 20,000 rows aren't split. The row count comes from the table's optimizer statistics. When those are missing or show fewer than 20,000 rows, for example because they're stale, the connector counts the table's rows instead, stopping once it has counted enough to plan every chunk.\n\nEach parallel reader holds its own database connection, so keep this well below the database's `processes` and `sessions` limits, allowing for the other connections the database serves. If the database runs out of connections, readers wait for one to be released and retry with backoff. The snapshot fails only if no reader can get a connection in time. See `" + ociFieldSnapshotConnBackoff + "`.").
 		LintRule(`root = if this <= 0 { [ "` + ociFieldMaxParallelSnapshotTables + ` must be greater than 0" ] }`),
@@ -320,6 +331,7 @@ type asyncMessage struct {
 type Config struct {
 	ConnectionString     string
 	SnapshotMode         SnapshotMode
+	UnboundedNumbers     replication.UnboundedNumberMode
 	SnapshotMaxBatchSize int
 	SnapshotMaxWorkers   int
 	SnapshotConnBackoff  *backoff.ExponentialBackOff
@@ -370,6 +382,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	var (
 		connectionString     string
 		snapshotMode         SnapshotMode
+		unboundedNumbers     replication.UnboundedNumberMode
 		snapshotMaxWorkers   int
 		snapshotMaxBatchSize int
 
@@ -391,6 +404,9 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		return nil, err
 	}
 	if snapshotMode, err = parseSnapshotMode(conf); err != nil {
+		return nil, err
+	}
+	if unboundedNumbers, err = parseUnboundedNumberMode(conf); err != nil {
 		return nil, err
 	}
 	if snapshotMaxWorkers, err = conf.FieldInt(ociFieldMaxParallelSnapshotTables); err != nil {
@@ -506,6 +522,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		cfg: Config{
 			ConnectionString:     connectionString,
 			SnapshotMode:         snapshotMode,
+			UnboundedNumbers:     unboundedNumbers,
 			SnapshotMaxWorkers:   snapshotMaxWorkers,
 			SnapshotMaxBatchSize: snapshotMaxBatchSize,
 			SnapshotConnBackoff:  snapshotConnBackoff,
@@ -698,7 +715,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	if isCDB {
 		pdbNameForCache = o.cfg.PDBName
 	}
-	schemas := newSchemaCache(o.db, pdbNameForCache, o.log)
+	schemas := newSchemaCache(o.db, pdbNameForCache, o.cfg.UnboundedNumbers, o.log)
 	for _, t := range userTables {
 		if _, _, err := schemas.schemaForEvent(ctx, t, nil); err != nil {
 			o.log.Warnf("Failed to pre-fetch schema for %s.%s: %v", t.Schema, t.Name, err)
@@ -737,7 +754,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	// no cached SCN means we're not recovering from a restart
 	if !o.cfg.SnapshotMode.IsSnapshotNone() && cachedSCN == replication.InvalidSCN {
-		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
+		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, o.cfg.UnboundedNumbers, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
 			return fmt.Errorf("creating database snapshotter: %w", err)
 		}
 		defer func() {

@@ -775,3 +775,69 @@ logminer: {}
 		assert.Equal(t, 30*time.Second, got.MaxElapsedTime)
 	})
 }
+
+func TestParseUnboundedNumberMode(t *testing.T) {
+	const minimalOracleCDCYAML = `connection_string: oracle://user:pass@host:1521/svc
+include:
+  - SCHEMA.TABLE
+logminer: {}
+`
+	tests := []struct {
+		name        string
+		yaml        string
+		want        replication.UnboundedNumberMode
+		errContains string
+	}{
+		{name: "omitted defaults to precise", yaml: minimalOracleCDCYAML, want: replication.UnboundedNumberPrecise},
+		{name: "explicit precise", yaml: minimalOracleCDCYAML + "unbounded_number_handling: precise\n", want: replication.UnboundedNumberPrecise},
+		{name: "float64", yaml: minimalOracleCDCYAML + "unbounded_number_handling: float64\n", want: replication.UnboundedNumberFloat64},
+		{name: "invalid value", yaml: minimalOracleCDCYAML + "unbounded_number_handling: double\n", errContains: "invalid unbounded_number_handling"},
+		{name: "wrong case", yaml: minimalOracleCDCYAML + "unbounded_number_handling: Float64\n", errContains: "invalid unbounded_number_handling"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conf, err := oracleDBStreamConfigSpec.ParseYAML(test.yaml, nil)
+			require.NoError(t, err)
+			got, err := parseUnboundedNumberMode(conf)
+			if test.errContains != "" {
+				require.ErrorContains(t, err, test.errContains)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestUnboundedNumberModeConfigLinting(t *testing.T) {
+	linter := service.NewEnvironment().NewComponentConfigLinter()
+
+	tests := []struct {
+		name    string
+		value   string
+		lintErr string
+	}{
+		{name: "precise", value: "precise"},
+		{name: "float64", value: "float64"},
+		{name: "invalid", value: "double", lintErr: "value double is not a valid option for this field"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			lints, err := linter.LintInputYAML([]byte(`
+oracledb_cdc:
+  connection_string: oracle://user:pass@host:1521/svc
+  include:
+    - SCHEMA.TABLE
+  unbounded_number_handling: ` + test.value + `
+`))
+			require.NoError(t, err)
+			if test.lintErr == "" {
+				assert.Empty(t, lints)
+				return
+			}
+			require.NotEmpty(t, lints)
+			assert.Contains(t, lints[0].Error(), test.lintErr)
+		})
+	}
+}
