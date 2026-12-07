@@ -253,3 +253,95 @@ func TestGRPCOutputPartialSuccess(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPOutputDropOnStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		dropOn  string
+		status  int
+		wantErr string
+		wantLog string
+	}{
+		{name: "listed status is dropped", dropOn: "[ 400, 413 ]", status: 400, wantLog: "Dropped 2 trace messages"},
+		{name: "second listed status is dropped", dropOn: "[ 400, 413 ]", status: 413, wantLog: "Dropped 2 trace messages"},
+		{name: "other status fails", dropOn: "[ 400, 413 ]", status: 503, wantErr: "unexpected HTTP status: 503"},
+		{name: "nothing is dropped by default", status: 400, wantErr: "unexpected HTTP status: 400 Bad Request: bad span"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte("bad span"))
+			}))
+			t.Cleanup(srv.Close)
+
+			conf := fmt.Sprintf("endpoint: %q\n", srv.URL)
+			if tt.dropOn != "" {
+				conf += "drop_on_status: " + tt.dropOn + "\n"
+			}
+			output, logs := newRejectedTestOutput(t, otlp.HTTPOutputSpec(), otlp.HTTPOutputFromParsed, conf)
+
+			var batch service.MessageBatch
+			for range 2 {
+				msg, err := otlp.NewMessageWithSignalType(createTestSpan(), otlp.SignalTypeTrace, otlp.EncodingProtobuf)
+				require.NoError(t, err)
+				batch = append(batch, msg)
+			}
+
+			err := output.WriteBatch(t.Context(), batch)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, logs.String())
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, logs.String(), "level=ERROR")
+			assert.Contains(t, logs.String(), tt.wantLog)
+			// The log says why, with the status and the text of the collector.
+			assert.Contains(t, logs.String(), fmt.Sprintf("%d", tt.status))
+			assert.Contains(t, logs.String(), "bad span")
+		})
+	}
+}
+
+// TestHTTPOutputDropOnStatusKeepsOtherSignalTypes sends one batch of two
+// signal types to a collector that answers each differently.
+func TestHTTPOutputDropOnStatusKeepsOtherSignalTypes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/v1/traces" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+
+	output, _ := newRejectedTestOutput(t, otlp.HTTPOutputSpec(), otlp.HTTPOutputFromParsed,
+		fmt.Sprintf("endpoint: %q\ndrop_on_status: [ 400 ]\n", srv.URL))
+
+	spanMsg, err := otlp.NewMessageWithSignalType(createTestSpan(), otlp.SignalTypeTrace, otlp.EncodingProtobuf)
+	require.NoError(t, err)
+	logMsg, err := otlp.NewMessageWithSignalType(createTestLogRecord(), otlp.SignalTypeLog, otlp.EncodingProtobuf)
+	require.NoError(t, err)
+	batch := service.MessageBatch{spanMsg, logMsg}
+	indexer := batch.Index()
+
+	err = output.WriteBatch(t.Context(), batch)
+	require.Error(t, err)
+	// The dropped span is done with. Only the log record is sent again.
+	assert.Equal(t, []int{1}, failedIndexes(t, batch, indexer, err))
+}
+
+func TestHTTPOutputDropOnStatusValidation(t *testing.T) {
+	for _, code := range []int{0, 200, 299, 600} {
+		conf, err := otlp.HTTPOutputSpec().ParseYAML(fmt.Sprintf("endpoint: http://localhost:4318\ndrop_on_status: [ %d ]\n", code), nil)
+		require.NoError(t, err)
+		res := service.MockResources()
+		license.InjectTestService(res)
+		_, err = otlp.HTTPOutputFromParsed(conf, res)
+		require.ErrorContains(t, err, "drop_on_status")
+	}
+}

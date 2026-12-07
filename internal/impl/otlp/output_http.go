@@ -19,6 +19,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -51,6 +52,7 @@ const (
 	hoFieldFollowRedirects = "follow_redirects"
 	hoFieldDisableHTTP2    = "disable_http2"
 	hoFieldTLS             = "tls"
+	hoFieldDropOnStatus    = "drop_on_status"
 
 	defaultContentType = "protobuf"
 
@@ -64,6 +66,7 @@ type httpOutputConfig struct {
 	// StaticHeaders is set in place of Headers when the header values are
 	// not interpolated.
 	StaticHeaders   http.Header
+	DropOnStatus    []int
 	AuthToken       string
 	Timeout         time.Duration
 	ProxyURL        string
@@ -120,6 +123,8 @@ Any 2xx response means the collector accepted the batch. The response body is on
 
 The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
 
+Any other response fails the batch, and the batch is sent again. A collector answers some requests the same way every time, such as a 400 for a span it cannot accept. The `+"`drop_on_status`"+` field lists the status codes for which the batch is dropped instead.
+
 == Authentication
 
 This output supports the following authentication methods:
@@ -146,6 +151,12 @@ This output supports the following authentication methods:
 				Advanced(),
 			interpolateHeaderValuesField(),
 			partialSuccessField(),
+			service.NewIntListField(hoFieldDropOnStatus).
+				Description("A list of HTTP status codes of the collector for which the messages of the request are dropped. The output logs an error with the status and the message of the collector, and the messages are not sent again. Use this for a status that the collector repeats for the same request, so that one message it cannot accept does not block the ones behind it. The response does not say which messages caused it, so all messages of the request are lost. Do not list 429, 502, 503 or 504: a collector that is busy or down answers with those, and every batch sent meanwhile would be dropped.").
+				Example([]any{400, 413, 422}).
+				Default([]any{}).
+				Advanced().
+				Version("4.122.0"),
 			service.NewDurationField(hoFieldTimeout).
 				Description("Timeout for HTTP requests.").
 				Default("30s").
@@ -228,6 +239,14 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		conf.StaticHeaders = make(http.Header, len(headers))
 		for k, v := range headers {
 			conf.StaticHeaders.Set(k, v)
+		}
+	}
+	if conf.DropOnStatus, err = pConf.FieldIntList(hoFieldDropOnStatus); err != nil {
+		return nil, err
+	}
+	for _, code := range conf.DropOnStatus {
+		if code < 300 || code > 599 {
+			return nil, fmt.Errorf("%s: %d is not a status code from 300 to 599", hoFieldDropOnStatus, code)
 		}
 	}
 	if conf.Timeout, err = pConf.FieldDuration(hoFieldTimeout); err != nil {
@@ -427,7 +446,7 @@ func (o *httpOTLPOutput) sendTraces(ctx context.Context, batch service.MessageBa
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.TracesFromRedpanda(spans), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeTrace, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeTrace, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatch) error {
@@ -441,7 +460,7 @@ func (o *httpOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatc
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.LogsFromRedpanda(logs), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeLog, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeLog, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageBatch) error {
@@ -455,7 +474,7 @@ func (o *httpOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageB
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.MetricsFromRedpanda(metrics), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeMetric, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeMetric, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) headersFrom(batch service.MessageBatch) (http.Header, error) {
@@ -480,6 +499,7 @@ func (o *httpOTLPOutput) headersFrom(batch service.MessageBatch) (http.Header, e
 func (o *httpOTLPOutput) sendHTTPRequest(
 	ctx context.Context,
 	signalType SignalType,
+	messages int,
 	headers http.Header,
 	body []byte,
 ) error {
@@ -517,10 +537,12 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 	if err != nil {
 		return fmt.Errorf("send HTTP request: %w", redact.Error(err, redact.Conns(url)))
 	}
-	return o.handleResponse(signalType, resp)
+	return o.handleResponse(signalType, messages, resp)
 }
 
-func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Response) error {
+// handleResponse returns an error if the collector did not take the request,
+// which held the given number of messages.
+func (o *httpOTLPOutput) handleResponse(signalType SignalType, messages int, resp *http.Response) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -532,10 +554,16 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			o.log.Warnf("Failed to discard response body: %v", err)
 		}
+		err = fmt.Errorf("unexpected HTTP status: %s", resp.Status)
 		if s := errorMessage(msg); s != "" {
-			return fmt.Errorf("unexpected HTTP status: %s: %s", resp.Status, s)
+			err = fmt.Errorf("%w: %s", err, s)
 		}
-		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
+		if slices.Contains(o.conf.DropOnStatus, resp.StatusCode) {
+			o.log.Errorf("Dropped %d %s messages, as %s lists this status: %v",
+				messages, signalType, hoFieldDropOnStatus, err)
+			return nil
+		}
+		return err
 	}
 
 	body, err := io.ReadAll(resp.Body)
