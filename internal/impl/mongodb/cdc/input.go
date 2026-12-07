@@ -333,7 +333,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
 				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
-				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "` and on `" + fieldSignalCollection + "`. Not supported on a sharded cluster. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "`, plus on the collection named in `" + fieldSignalCollection + "` when one is set. Not supported on a sharded cluster. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
 			}).
 				Description("The level the change streams are opened at, which sets the privileges the user needs. In both scopes, `listCollections` on the database lets the input read schemas and, for `incremental_snapshot`, primary keys. Without it, schemas are inferred from the documents, and an incremental snapshot fails. `collStats` and `splitVector` on the collections let a snapshot with `"+fieldSnapshotParallelism+"` above 1 split a collection into chunks. Without them, the snapshot reads each collection in one scan. Both scopes emit the same change events in the same order. They can split them into different message batches. A pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
@@ -1884,22 +1884,6 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 // run is the connection's incremental snapshot, nil when there is none. Its
 // chunks are emitted from this goroutine, between change events, into the same
 // tracker, so acknowledgements resolve in stream order.
-// idlePosition is the time up to which a stream at token, after an empty
-// poll, has returned every change. A post-batch token proves its own time.
-// The token of the last returned event, or of the start, proves only the
-// tick before: the rest of its transaction shares its time, and a merged
-// stream can still hold it back.
-func idlePosition(token, lastEvent bson.Raw) (bson.Timestamp, error) {
-	ts, err := resumeTokenTimestamp(token)
-	if err != nil {
-		return bson.Timestamp{}, err
-	}
-	if lastEvent != nil && bytes.Equal(token, lastEvent) {
-		return prevTimestamp(ts), nil
-	}
-	return ts, nil
-}
-
 func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, from streamStart, run *incSnapshotRun) error {
 	stream, err := m.openChangeStream(ctx, m.signalCollection, opts, from)
 	if err != nil {
@@ -2245,6 +2229,22 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		return loopErr
 	}
 	return stream.Err()
+}
+
+// idlePosition is the time up to which a stream at token, after an empty
+// poll, has returned every change. A post-batch token proves its own time.
+// The token of the last returned event, or of the start, proves only the
+// tick before: the rest of its transaction shares its time, and a merged
+// stream can still hold it back.
+func idlePosition(token, lastEvent bson.Raw) (bson.Timestamp, error) {
+	ts, err := resumeTokenTimestamp(token)
+	if err != nil {
+		return bson.Timestamp{}, err
+	}
+	if lastEvent != nil && bytes.Equal(token, lastEvent) {
+		return prevTimestamp(ts), nil
+	}
+	return ts, nil
 }
 
 // newMongoDBCDCMessage creates a service.Message from a BSON document with
