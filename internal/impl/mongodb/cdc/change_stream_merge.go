@@ -266,6 +266,11 @@ func (m *mergedChangeStream) Close(ctx context.Context) error {
 
 // killCursorsTimeout is how long Close gives the sub-streams to kill their
 // cursors when its ctx is done.
+//
+// It is not a field, because it is only a best-effort grace period after the
+// caller's own deadline, which the caller sets. The closes run in parallel,
+// so they take one round trip, not one for each sub-stream. A cursor that
+// Close does not kill loses no data: it times out on the server.
 const killCursorsTimeout = 5 * time.Second
 
 // subFeed polls one sub-stream on its own goroutine, because an empty poll
