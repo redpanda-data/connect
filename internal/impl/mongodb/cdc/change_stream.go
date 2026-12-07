@@ -59,21 +59,29 @@ func (s driverChangeStream) Current() bson.Raw { return s.ChangeStream.Current }
 func (s driverChangeStream) Closed() bool { return s.ID() == 0 }
 
 // changeStreamFilter is the pipeline of a database-level stream that only
-// returns events of collections and, when signalCollection is set, signal
-// inserts.
+// returns the events of collections and, when signalCollection is set, signal
+// inserts. It also returns the other events that the streams of
+// stream_scope: collection return, which the input skips. A position stored in
+// that scope can be the token of such an event, and a stream cannot resume
+// after the token of an event that it does not return.
 func changeStreamFilter(collections []string, signalCollection string) []bson.M {
-	match := bson.M{"ns.coll": bson.M{"$in": slices.Clone(collections)}}
-	if signalCollection != "" {
-		// Inserts only: nothing else is a signal, and with document_mode
-		// pre_and_post_images the server would fail the whole stream on an
-		// update or delete of a signal document, whose collection has no
-		// reason to keep images.
-		match = bson.M{"$or": bson.A{
-			match,
-			bson.M{"ns.coll": signalCollection, "operationType": "insert"},
-		}}
+	watched := bson.M{"$in": slices.Clone(collections)}
+	match := bson.A{
+		bson.M{"ns.coll": watched},
+		// The stream of a collection also returns a rename into its name.
+		bson.M{"operationType": "rename", "to.coll": watched},
 	}
-	return []bson.M{{"$match": match}}
+	if signalCollection != "" {
+		// Not updates and deletes: with document_mode pre_and_post_images,
+		// the server would fail the whole stream on an update or delete of a
+		// signal document, whose collection has no reason to keep images.
+		// Drop and rename carry no document image.
+		match = append(match, bson.M{
+			"ns.coll":       signalCollection,
+			"operationType": bson.M{"$in": bson.A{"insert", "drop", "rename"}},
+		})
+	}
+	return []bson.M{{"$match": bson.M{"$or": match}}}
 }
 
 // The values of stream_scope.

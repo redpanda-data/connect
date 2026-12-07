@@ -27,17 +27,19 @@ func TestChangeStreamFilter(t *testing.T) {
 		{
 			name:        "collections only",
 			collections: []string{"orders", "users"},
-			want: []bson.M{{"$match": bson.M{
-				"ns.coll": bson.M{"$in": []string{"orders", "users"}},
-			}}},
+			want: []bson.M{{"$match": bson.M{"$or": bson.A{
+				bson.M{"ns.coll": bson.M{"$in": []string{"orders", "users"}}},
+				bson.M{"operationType": "rename", "to.coll": bson.M{"$in": []string{"orders", "users"}}},
+			}}}},
 		},
 		{
-			name:             "signal inserts are matched too",
+			name:             "signal inserts, drops and renames are matched too",
 			collections:      []string{"orders"},
 			signalCollection: "signals",
 			want: []bson.M{{"$match": bson.M{"$or": bson.A{
 				bson.M{"ns.coll": bson.M{"$in": []string{"orders"}}},
-				bson.M{"ns.coll": "signals", "operationType": "insert"},
+				bson.M{"operationType": "rename", "to.coll": bson.M{"$in": []string{"orders"}}},
+				bson.M{"ns.coll": "signals", "operationType": bson.M{"$in": bson.A{"insert", "drop", "rename"}}},
 			}}}},
 		},
 	}
@@ -52,7 +54,8 @@ func TestChangeStreamFilterDoesNotAliasCollections(t *testing.T) {
 	collections := []string{"orders"}
 	filter := changeStreamFilter(collections, "")
 	collections[0] = "changed"
-	assert.Equal(t, []string{"orders"}, filter[0]["$match"].(bson.M)["ns.coll"].(bson.M)["$in"])
+	watched := filter[0]["$match"].(bson.M)["$or"].(bson.A)[0].(bson.M)["ns.coll"].(bson.M)["$in"]
+	assert.Equal(t, []string{"orders"}, watched)
 }
 
 func TestDecodeChangeEventDecodesNestedDocumentsAsMaps(t *testing.T) {

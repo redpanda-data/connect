@@ -15,13 +15,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
@@ -415,4 +418,85 @@ mongodb_cdc:
 		n, err := openCursors(t.Context(), h.db.Database)
 		return err == nil && n == 0
 	}, 10*time.Second, 100*time.Millisecond)
+}
+
+func TestIntegrationMongoCDCDatabaseScopeResumesEventsOfCollectionScope(t *testing.T) {
+	// A pipeline can change from stream_scope: collection to database and
+	// keep its position. The position can be the token of any event that a
+	// collection-level stream returns, also an event that the input skips. A
+	// database-level stream must resume after each of these tokens.
+	rename := func(t *testing.T, db *mongo.Database, from, to string) {
+		t.Helper()
+		require.NoError(t, db.Client().Database("admin").RunCommand(t.Context(), bson.D{
+			{Key: "renameCollection", Value: db.Name() + "." + from},
+			{Key: "to", Value: db.Name() + "." + to},
+		}).Err())
+	}
+	tests := []struct {
+		name          string
+		watched       string
+		setup         func(t *testing.T, db *mongo.Database)
+		change        func(t *testing.T, db *mongo.Database)
+		wantOperation string
+	}{
+		{
+			name:    "drop of the signal collection",
+			watched: "signals",
+			setup: func(t *testing.T, db *mongo.Database) {
+				require.NoError(t, db.CreateCollection(t.Context(), "signals"))
+			},
+			change: func(t *testing.T, db *mongo.Database) {
+				require.NoError(t, db.Collection("signals").Drop(t.Context()))
+			},
+			wantOperation: "drop",
+		},
+		{
+			name:    "rename of the signal collection",
+			watched: "signals",
+			setup: func(t *testing.T, db *mongo.Database) {
+				require.NoError(t, db.CreateCollection(t.Context(), "signals"))
+			},
+			change: func(t *testing.T, db *mongo.Database) {
+				rename(t, db, "signals", "old_signals")
+			},
+			wantOperation: "rename",
+		},
+		{
+			name:    "rename into a watched collection",
+			watched: "bar",
+			setup: func(t *testing.T, db *mongo.Database) {
+				require.NoError(t, db.Collection("bar").Drop(t.Context()))
+				require.NoError(t, db.CreateCollection(t.Context(), "staging"))
+			},
+			change: func(t *testing.T, db *mongo.Database) {
+				rename(t, db, "staging", "bar")
+			},
+			wantOperation: "rename",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := newMergeITDB(t)
+			tt.setup(t, db)
+			watch, err := db.Collection(tt.watched).Watch(t.Context(), mongo.Pipeline{})
+			require.NoError(t, err)
+			defer watch.Close(context.Background())
+			tt.change(t, db)
+			require.Eventually(t, func() bool { return watch.TryNext(t.Context()) }, 10*time.Second, 10*time.Millisecond)
+			require.Equal(t, tt.wantOperation, watch.Current.Lookup("operationType").StringValue())
+			token := slices.Clone(watch.Current.Lookup("_id").Document())
+			_, err = db.Collection("foo").InsertOne(t.Context(), bson.M{"_id": 1})
+			require.NoError(t, err)
+
+			m := &mongoCDC{db: db, collections: mergeITCollections, signalCollection: "signals"}
+			stream, err := m.openChangeStream(t.Context(), m.signalCollection, options.ChangeStream().SetMaxAwaitTime(mergeITMaxAwaitTime), streamStart{after: token})
+			require.NoError(t, err)
+			defer stream.Close(context.Background())
+			require.Eventually(t, func() bool {
+				return stream.TryNext(t.Context()) || stream.Err() != nil
+			}, 10*time.Second, 10*time.Millisecond)
+			require.NoError(t, stream.Err())
+			assert.Equal(t, "foo", stream.Current().Lookup("ns", "coll").StringValue())
+		})
+	}
 }
