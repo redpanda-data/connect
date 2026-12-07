@@ -33,7 +33,7 @@ vars:
 
 env:
   # Read by benchmark_config.yaml.
-  ORACLE_CONNECTION_STRING: 'oracle://c%23%23testdb:testdb123@localhost:{{.PORT}}/FREE'
+  BENCH_ORACLE_DSN: 'oracle://c%23%23testdb:testdb123@localhost:{{.PORT}}/FREE'
   BENCH_VAR_BATCH: '{{.BATCH}}'
 
 tasks:
@@ -64,8 +64,6 @@ tasks:
     desc: Clear what a run leaves behind, so the next run snapshots again
     cmds:
       - task: sqlcl:cdb:drop-cache
-      - cmd: rm -f ./benchmark_results.json ./benchmark_logs.log
-      - cmd: rm -rf ./cache
 
   bench:run:
     desc: Run the snapshot benchmark on the loaded data until the snapshot is done, and write result.json
@@ -87,6 +85,9 @@ tasks:
 
   load:snapshot-wide:
     internal: true
+    preconditions:
+      - sh: '[ "{{.ROW_BYTES}}" -le 4000 ]'
+        msg: 'ROW_BYTES is the length of the info column of cart, at most 4000 (the cap of RPAD in Oracle SQL)'
     cmds:
       - task: sqlcl:pdb:data:cart
         vars: {TOTAL: '{{.ROWS}}', CART_BYTES: '{{.ROW_BYTES}}'}
@@ -128,17 +129,21 @@ tasks:
       - task: rman:setup
 
   oracledb:check-recovery-area:
-    desc: Fail when the recovery area is more than half full, before a load that could fill it
+    desc: Fail when the recovery area is more than 40% full, before a load that could fill it
     # Every row loaded is also written to the archived redo logs, which fill the
     # 20 GB recovery area (retention_setup.sql). Once it is full the database
     # stops with ORA-00257 and the load hangs. The lite image has no RMAN to
     # delete the logs, so start a fresh container instead: bench:start always
-    # does.
+    # does. A default snapshot-wide load writes about 9.4 GB, 47% of the area, so
+    # a second one in the same container is refused.
     internal: true
     cmd: |
-      used=$(printf "SET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / space_limit) FROM v\$recovery_file_dest;\n" \
+      used=$(printf "WHENEVER SQLERROR EXIT FAILURE\nSET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / space_limit) FROM v\$recovery_file_dest;\n" \
         | docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba | tr -d '[:space:]')
-      if [ "${used:-0}" -gt 50 ]; then
+      case "$used" in
+        ''|*[!0-9]*) echo "cannot read how full the Oracle recovery area is: $used" >&2; exit 1;;
+      esac
+      if [ "$used" -gt 40 ]; then
         echo "the Oracle recovery area is ${used}% full, and loading more may fill it: run task bench:up to start a fresh database" >&2
         exit 1
       fi

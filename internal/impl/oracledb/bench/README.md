@@ -25,7 +25,7 @@ task bench:start SUITE=oracledb_cdc SCENARIO=snapshot-wide       # cart: 3M rows
 or from this directory:
 
 ```bash
-task bench:start SCENARIO=snapshot-wide ROW_BYTES=4000 CORES=4
+task bench:start SCENARIO=snapshot-wide ROWS=500000 ROW_BYTES=4000 CORES=4
 ```
 
 Each run starts Oracle Database Free, enables ARCHIVELOG mode, creates the `TESTPDB` pluggable database with its tables and the CDB common users, loads the scenario's table, snapshots it in CDB mode until the input goes idle, writes the result, and removes the container. Starting Oracle takes about 30 seconds.
@@ -37,22 +37,24 @@ Each run starts Oracle Database Free, enables ARCHIVELOG mode, creates the `TEST
 
 | Variable | Meaning |
 |---|---|
-| `ROWS` | Rows to load. A snapshot of fewer than about 1M rows ends within the first second and has no sample to report: use at least 1M for a quick run. |
-| `ROW_BYTES` | Length of the `info` column of `cart`, up to 4,000 (the limit of `RPAD` in Oracle SQL). Ignored by `snapshot-narrow`. |
+| `ROWS` | Rows to load. `ROWS=10000` is a quick check that the suite works, but a run of a few seconds is too short to compare. |
+| `ROW_BYTES` | Length of the `info` column of `cart`, up to 4,000 (the limit of `RPAD` in Oracle SQL); `bench:load` refuses more. Ignored by `snapshot-narrow`. |
 | `CORES` | Sets `GOMAXPROCS` (omit for unbounded). |
 | `BATCH` | Sets `snapshot_max_batch_size` (default 160,000). Recorded with the result. |
-| `CONTAINER`, `PORT` | The container name and host port (default `oracledb`, 1521), to keep several datasets side by side. |
+| `CONTAINER`, `PORT` | The container name and host port (default `oracledb`, 1521), to keep several datasets side by side. See below. |
 | `KEEP` | `KEEP=1` leaves Oracle up and loaded after the run. |
 
-Oracle Database Free holds at most 12 GB of user data, which bounds `ROWS` times the row size. The database runs in ARCHIVELOG mode, as LogMiner needs, so every row loaded is also written to the archived redo logs, in a recovery area capped at 20 GB: 3M `cart` rows of 1 KB write about 9.4 GB of it. The lite image has no RMAN to delete them, so `bench:load` refuses to start once the recovery area is more than half full. Run `task bench:up` for a fresh database (`bench:start` always does).
+Oracle Database Free holds at most 12 GB of user data. `info` is an `NCLOB`, stored at 2 bytes a character, so `snapshot-wide` holds about `ROWS` times `ROW_BYTES` times 2 bytes, and an `info` longer than about 2,000 characters is stored out of the row, in chunks of at least 8 KB. Lower `ROWS` when you raise `ROW_BYTES`: 500,000 rows of 4,000 characters is about 4 GB, with about 4.8 GB of archived redo, and takes about 6 minutes to load. The database runs in ARCHIVELOG mode, as LogMiner needs, so every row loaded is also written to the archived redo logs, in a recovery area capped at 20 GB: 3M `cart` rows of 1 KB write about 9.4 GB of it. The lite image has no RMAN to delete them, so `bench:load` refuses to start once the recovery area is more than 40% full. Run `task bench:up` for a fresh database (`bench:start` always does).
 
 To run again on the same data, without reloading:
 
 ```bash
 task bench:start SUITE=oracledb_cdc KEEP=1
 task bench:rerun SUITE=oracledb_cdc
-task bench:down SUITE=oracledb_cdc
+task -d internal/impl/oracledb/bench bench:down
 ```
+
+Two datasets can live side by side in two containers, for example `CONTAINER=oracledb-big PORT=1533`, with the tasks run one at a time from this directory (`bench:up`, `bench:load`, `bench:rerun`). `bench:start` checks that port 1521 is free whatever `PORT` says, so it needs the default container down. From the repository root, `PORT` and `CONTAINER` are suite knobs and go after `--`: `task bench:rerun SUITE=oracledb_cdc -- PORT=1533 CONTAINER=oracledb-big`.
 
 The tasks can also be run one at a time from this directory: `bench:up`, `bench:load`, `bench:reset`, `bench:run`, `bench:down`. `bench:load` empties the three tables first, so it leaves the same data however many times it runs (`APPEND=1` keeps what is there).
 
@@ -75,7 +77,7 @@ The suite connects through the CDB root. To connect to the `TESTPDB` service dir
 
 ## Benchmarking streaming
 
-To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run`, then load the data from a second terminal with `task bench:load APPEND=1`, so the inserts are streamed as they are committed. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
+To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run`, then load the data from a second terminal with `task bench:load APPEND=1 ROWS=1000000`, so the inserts are streamed as they are committed. LogMiner streams far slower than the snapshot reads, so keep `ROWS` small enough to finish within the scenario's `max_duration` (5 minutes); a run stopped at `max_duration` counts only what it saw. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
 
 ## Debezium comparison
 

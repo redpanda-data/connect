@@ -61,7 +61,7 @@ Snapshot mode benefits from greater concurrency and behaves similarly across SQL
 
 **Environment:** Apple M4 Pro, 14 cores, macOS, Go 1.27.4; Oracle Database Free 26ai (`container-registry.oracle.com/database/free:latest-lite`, arm64) in Docker Desktop (14 CPUs, 7.75 GiB), CDB mode. This is a different database and machine from the section above (Oracle XE 21c), so the numbers are not comparable with it.
 
-Both runs: `snapshot_max_batch_size: 160000`, `max_parallel_snapshot_tables: 8`, all cores, first run after the load, at commit `3d09a9d5c`.
+Both runs: `task bench:start` on a fresh container (up, load, run, down), `snapshot_max_batch_size: 160000`, `max_parallel_snapshot_tables: 8`, all cores, at commit `3d09a9d5c`.
 
 **`snapshot-narrow`** (10,000,000 `users` rows of about 270 B), recorded in [`data/oracledb_cdc/2026-12-07-snapshot-narrow.json`](data/oracledb_cdc/2026-12-07-snapshot-narrow.json):
 
@@ -81,5 +81,5 @@ Both runs: `snapshot_max_batch_size: 160000`, `max_parallel_snapshot_tables: 8`,
 | Peak | 326,561 msg/sec |
 | Active window | 11 one-second samples |
 
-- Reruns on the same data with `task bench:rerun` gave 721,972 msg/sec (narrow) and 291,539 msg/sec (wide), so a run is repeatable to within a few percent here. One run a side is still not a comparison.
-- The windows are short (11 to 14 samples) because the loads are bounded: Oracle Database Free holds 12 GB of user data and the archived redo of a load has to fit in the recovery area. Use `ROW_BYTES=4000` on `snapshot-wide` for heavier rows rather than more of them.
+- Earlier runs with the same pipeline config gave 721,972 msg/sec (narrow, a `bench:rerun` on an uncommitted tree with the same config) and 291,539 msg/sec (wide, a `bench:rerun` at `3d09a9d5c`), so a run is repeatable to within a few percent here. One run a side is still not a comparison.
+- The windows are short (11 to 14 samples) because the loads are bounded: Oracle Database Free holds 12 GB of user data and the archived redo of a load has to fit in the recovery area. For heavier rows, raise `ROW_BYTES` and lower `ROWS` together (for example `ROWS=500000 ROW_BYTES=4000`): `info` is an `NCLOB` at 2 bytes a character, so 3M rows of 4,000 characters would not fit.
