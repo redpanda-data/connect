@@ -34,11 +34,19 @@ const ReserveSize = 10
 // instead, memory would grow with each source, and an even split would
 // shrink the batches of a busy one.
 //
-// Each source also has a reserve that only it can use. So a source with no
-// credit out can always take one, also when the others hold the whole
-// pool. A merge that must wait for the slowest source needs this: without
-// it, the busy sources could hold every credit while the merge waits for
-// work from a source that cannot hand it over.
+// Each source also has a small reserve that only it can use, so a source
+// with no credit out can always take one, also when the others hold the
+// whole pool.
+//
+// A merge that returns work in order needs this. Say source A is busy and
+// source B is quiet:
+//
+//   - The merge holds the work of A until B shows that it is past it.
+//   - For that, B must hand over one more unit of work, with a credit.
+//   - Without a reserve, A can hold every credit, and nothing moves.
+//
+// B has no work in the merge, so it has no credit out, and its reserve is
+// free for that unit.
 //
 // A Pool is a small value. Copies share the same credits.
 type Pool struct {
