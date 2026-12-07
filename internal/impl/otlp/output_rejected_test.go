@@ -345,3 +345,51 @@ func TestHTTPOutputDropOnStatusValidation(t *testing.T) {
 		require.ErrorContains(t, err, "drop_on_status")
 	}
 }
+
+// TestHTTPOutputUnreadableBodyIsAccepted covers a 2xx whose body cannot be
+// used. The status has said the collector took the batch, so it must not be
+// sent again.
+func TestHTTPOutputUnreadableBodyIsAccepted(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{
+			name: "body larger than the limit",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", testPBContentType)
+				_, _ = w.Write(bytes.Repeat([]byte{0}, 4<<20+1))
+			},
+		},
+		{
+			name: "connection dropped inside the body",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", testPBContentType)
+				w.Header().Set("Content-Length", "100")
+				_, _ = w.Write([]byte("short"))
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				tt.handler(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			output, logs := newRejectedTestOutput(t, otlp.HTTPOutputSpec(), otlp.HTTPOutputFromParsed,
+				fmt.Sprintf("endpoint: %q\n", srv.URL))
+
+			msg, err := otlp.NewMessageWithSignalType(createTestSpan(), otlp.SignalTypeTrace, otlp.EncodingProtobuf)
+			require.NoError(t, err)
+			require.NoError(t, output.WriteBatch(t.Context(), service.MessageBatch{msg}))
+			assert.Contains(t, logs.String(), "could not be read")
+		})
+	}
+}

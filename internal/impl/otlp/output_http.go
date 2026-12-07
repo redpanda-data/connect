@@ -57,6 +57,9 @@ const (
 	defaultContentType = "protobuf"
 
 	maxErrorBodySize = 1024
+	// maxResponseBodySize is the most that is read of a 2xx response body.
+	// The OTLP specification recommends this limit.
+	maxResponseBodySize = 4 << 20
 )
 
 type httpOutputConfig struct {
@@ -121,7 +124,7 @@ The `+"`content_type`"+` field supports two content types:
 
 Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points. The `+"`partial_success`"+` field sets whether that fails the batch.
 
-The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
+The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be read, or is larger than 4MiB, is treated as success and logs a warning, at most once a minute. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
 
 Any other response fails the batch, and the batch is sent again. A collector answers some requests the same way every time, such as a 400 for a span it cannot accept. The `+"`drop_on_status`"+` field lists the status codes for which the batch is dropped instead.
 
@@ -566,9 +569,20 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, messages int, res
 		return err
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	// The status code has already said that the collector accepted the batch.
+	// The body is only read for a partial success, so a body that cannot be
+	// read or is too large must not fail the batch: that would redeliver data
+	// the collector already has.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
+	if err == nil && len(body) > maxResponseBodySize {
+		err = fmt.Errorf("the body is larger than %d bytes", maxResponseBodySize)
+	}
 	if err != nil {
-		return fmt.Errorf("read response body: %w", err)
+		o.undecodableLog.Do(func() {
+			o.log.Warnf("Treating %s export as accepted: the collector answered %d with a body that could not be read, so any rejected items it reported are unknown. This is logged at most once a minute: %v",
+				signalType, resp.StatusCode, err)
+		})
+		return nil
 	}
 	var obj interface {
 		json.Unmarshaler
@@ -584,9 +598,6 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, messages int, res
 	default:
 		panic("unreachable")
 	}
-	// The status code has already said that the collector accepted the batch.
-	// The body is only read for a partial success, so an empty body must not
-	// fail the batch: that would redeliver data the collector already has.
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
