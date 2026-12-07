@@ -16,8 +16,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/Jeffail/shutdown"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -28,14 +30,55 @@ type otlpOutput struct {
 	log     *service.Logger
 	mgr     *service.Resources
 	shutSig *shutdown.Signaller
+
+	// acceptPartialSuccess treats a request as delivered when the collector
+	// rejected part of it.
+	acceptPartialSuccess bool
+	// rejectedLog and warningLog limit the two warnings for a partial
+	// success, which a collector would otherwise cause for every batch. They
+	// are separate so that a warning does not hide rejected items.
+	rejectedLog *rate.Sometimes
+	warningLog  *rate.Sometimes
 }
 
-func newOTLPOutput(mgr *service.Resources) otlpOutput {
+func newOTLPOutput(pConf *service.ParsedConfig, mgr *service.Resources) (otlpOutput, error) {
+	partialSuccess, err := pConf.FieldString(fieldPartialSuccess)
+	if err != nil {
+		return otlpOutput{}, err
+	}
 	return otlpOutput{
 		log:     mgr.Logger(),
 		mgr:     mgr,
 		shutSig: shutdown.NewSignaller(),
+
+		acceptPartialSuccess: partialSuccess == partialSuccessAccept,
+		rejectedLog:          &rate.Sometimes{Interval: time.Minute},
+		warningLog:           &rate.Sometimes{Interval: time.Minute},
+	}, nil
+}
+
+// partialSuccess handles the partial success part of an export response:
+// the number of items the collector rejected, and its message. signal and
+// items name what was exported, such as "traces" and "spans".
+func (o *otlpOutput) partialSuccess(signal, items string, rejected int64, message string) error {
+	if rejected <= 0 && message == "" {
+		return nil
 	}
+	if rejected > 0 && !o.acceptPartialSuccess {
+		return fmt.Errorf("export %s: %d %s were rejected by the collector: %s", signal, rejected, items, message)
+	}
+	if rejected > 0 {
+		o.rejectedLog.Do(func() {
+			o.log.Warnf("Treating %s export as delivered: the collector rejected %d %s, which are lost. This is logged at most once a minute: %s",
+				signal, rejected, items, cleanErrorText(message))
+		})
+		return nil
+	}
+	o.warningLog.Do(func() {
+		o.log.Warnf("The collector accepted a %s export with a warning. This is logged at most once a minute: %s",
+			signal, cleanErrorText(message))
+	})
+	return nil
 }
 
 var jsonUnmarshalOptions = protojson.UnmarshalOptions{DiscardUnknown: true}
@@ -144,7 +187,26 @@ func unmarshalBatch[T any, P interface {
 	return results, nil
 }
 
-const fieldInterpolateHeaderValues = "interpolate_header_values"
+const (
+	fieldInterpolateHeaderValues = "interpolate_header_values"
+	fieldPartialSuccess          = "partial_success"
+
+	partialSuccessReject = "reject"
+	partialSuccessAccept = "accept"
+)
+
+// partialSuccessField is the field of the HTTP and gRPC outputs that says
+// what to do when the collector rejects part of a request.
+func partialSuccessField() *service.ConfigField {
+	return service.NewStringAnnotatedEnumField(fieldPartialSuccess, map[string]string{
+		partialSuccessReject: "Fail the messages of the request. They are sent again, including the ones the collector accepted. A rejection that is permanent repeats until another output, such as a `fallback`, takes the messages.",
+		partialSuccessAccept: "Treat the request as delivered, and log a warning with the rejected count and the message of the collector, at most once a minute. The rejected items are lost.",
+	}).
+		Description("What to do when the collector accepts a request but reports that it rejected some of the spans, log records or data points. The response does not say which ones.").
+		Default(partialSuccessReject).
+		Advanced().
+		Version("4.122.0")
+}
 
 // interpolateHeaderValuesField is the field of the HTTP and gRPC outputs that
 // turns interpolation of the `headers` values on or off.

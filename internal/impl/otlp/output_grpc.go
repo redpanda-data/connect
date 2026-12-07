@@ -102,6 +102,7 @@ To send a static bearer token, add an `+"`authorization`"+` header using the `+"
 				Default(map[string]any{}).
 				Advanced(),
 			interpolateHeaderValuesField(),
+			partialSuccessField(),
 			service.NewDurationField(goFieldTimeout).
 				Description("Timeout for gRPC requests.").
 				Default("30s").
@@ -195,8 +196,12 @@ func GRPCOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		}
 	}
 
+	base, err := newOTLPOutput(pConf, mgr)
+	if err != nil {
+		return nil, err
+	}
 	return &grpcOTLPOutput{
-		otlpOutput: newOTLPOutput(mgr),
+		otlpOutput: base,
 		conf:       conf,
 	}, nil
 }
@@ -343,12 +348,8 @@ func (o *grpcOTLPOutput) sendTraces(ctx context.Context, batch service.MessageBa
 	if err != nil {
 		return fmt.Errorf("export traces: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedSpans() > 0 {
-		return fmt.Errorf("export traces: %d spans were rejected by the collector: %s",
-			s.RejectedSpans(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("traces", "spans", s.RejectedSpans(), s.ErrorMessage())
 }
 
 func (o *grpcOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatch) error {
@@ -367,12 +368,8 @@ func (o *grpcOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatc
 	if err != nil {
 		return fmt.Errorf("export logs: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedLogRecords() > 0 {
-		return fmt.Errorf("export logs: %d spans were rejected by the collector: %s",
-			s.RejectedLogRecords(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("logs", "log records", s.RejectedLogRecords(), s.ErrorMessage())
 }
 
 func (o *grpcOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageBatch) error {
@@ -391,12 +388,8 @@ func (o *grpcOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageB
 	if err != nil {
 		return fmt.Errorf("export metrics: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedDataPoints() > 0 {
-		return fmt.Errorf("export metrics: %d spans were rejected by the collector: %s",
-			s.RejectedDataPoints(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("metrics", "data points", s.RejectedDataPoints(), s.ErrorMessage())
 }
 
 // Close closes the gRPC connection.
