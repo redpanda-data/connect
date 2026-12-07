@@ -97,14 +97,6 @@ func waitForStreams(t *testing.T, h *incrementalHarness, n int) {
 	}, 30*time.Second, 50*time.Millisecond)
 }
 
-func waitForMessages(t *testing.T, h *incrementalHarness, n int) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		msgs, err := h.output.messages()
-		return err == nil && len(msgs) >= n
-	}, 30*time.Second, 10*time.Millisecond)
-}
-
 // storedToken returns the resume token in the checkpoint cache, nil when
 // there is none. The file cache keeps each key in a file of that name.
 func (h *incrementalHarness) storedToken(t *testing.T) bson.Raw {
@@ -139,13 +131,13 @@ mongodb_cdc:
     - bar
 `)
 	wait := stream.RunAsync(t)
-	waitForMessages(t, h, 1)
+	h.output.WaitForMessages(t, 1)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "a"})
 	h.db.InsertOne(t, "other", bson.M{"_id": 3, "data": "not watched"})
 	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "b"})
 	h.db.InsertOne(t, "foo", bson.M{"_id": 5, "data": "c"})
 	h.db.InsertOne(t, "signals", bson.M{"type": "log", "data": bson.M{"message": "hello"}})
-	waitForMessages(t, h, 5)
+	h.output.WaitForMessages(t, 5)
 	stream.Stop(t)
 	wait()
 
@@ -156,12 +148,7 @@ mongodb_cdc:
 		map[string]any{"_id": json.Number("4"), "data": "b"},
 		map[string]any{"_id": json.Number("5"), "data": "c"},
 	}, msgs[:4])
-	metas := h.output.Metadata(t)
-	var collections []string
-	for _, meta := range metas {
-		collections = append(collections, meta["collection"].(string))
-	}
-	require.Equal(t, []string{"foo", "foo", "bar", "foo", "signals"}, collections)
+	require.Equal(t, []string{"foo", "foo", "bar", "foo", "signals"}, h.output.Collections(t))
 }
 
 func TestIntegrationMongoCDCStreamScopeSwitchKeepsCheckpoint(t *testing.T) {
@@ -183,7 +170,7 @@ mongodb_cdc:
 	waitForStreams(t, h, 1)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
 	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
-	waitForMessages(t, h, 2)
+	h.output.WaitForMessages(t, 2)
 	database.Stop(t)
 	wait()
 
@@ -194,13 +181,13 @@ mongodb_cdc:
 	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "d"})
 	collection := streamAs(h, scopedAuth(h)+"\n  stream_scope: collection", input)
 	wait = collection.RunAsync(t)
-	waitForMessages(t, h, 4)
+	h.output.WaitForMessages(t, 4)
 	// The token of event 5, to tell it from the position stored after it.
 	watch, err := h.db.Collection("foo").Watch(t.Context(), mongo.Pipeline{})
 	require.NoError(t, err)
 	defer watch.Close(context.Background())
 	h.db.InsertOne(t, "foo", bson.M{"_id": 5, "data": "e"})
-	waitForMessages(t, h, 5)
+	h.output.WaitForMessages(t, 5)
 	require.Eventually(t, func() bool { return watch.TryNext(t.Context()) }, 10*time.Second, 10*time.Millisecond)
 	event5, err := newMergePosition(watch.Current.Lookup("_id").Document())
 	require.NoError(t, err)
@@ -221,7 +208,7 @@ mongodb_cdc:
 	h.db.InsertOne(t, "bar", bson.M{"_id": 6, "data": "f"})
 	database = streamAs(h, rootAuth, input)
 	wait = database.RunAsync(t)
-	waitForMessages(t, h, 6)
+	h.output.WaitForMessages(t, 6)
 	database.Stop(t)
 	wait()
 
@@ -258,10 +245,10 @@ mongodb_cdc:
 	wait := stream.RunAsync(t)
 	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
-	waitForMessages(t, h, 1)
+	h.output.WaitForMessages(t, 1)
 	require.NoError(t, h.db.Collection("foo").Drop(t.Context()))
 	h.db.InsertOne(t, "bar", bson.M{"_id": 2, "data": "b"})
-	waitForMessages(t, h, 2)
+	h.output.WaitForMessages(t, 2)
 	stream.Stop(t)
 	wait()
 
@@ -269,14 +256,14 @@ mongodb_cdc:
 	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
 	stream = streamAs(h, rootAuth, input)
 	wait = stream.RunAsync(t)
-	waitForMessages(t, h, 3)
+	h.output.WaitForMessages(t, 3)
 	stream.Stop(t)
 	wait()
 
 	h.db.InsertOne(t, "bar", bson.M{"_id": 4, "data": "d"})
 	stream = streamAs(h, collectionAuth, input)
 	wait = stream.RunAsync(t)
-	waitForMessages(t, h, 4)
+	h.output.WaitForMessages(t, 4)
 	stream.Stop(t)
 	wait()
 
@@ -309,12 +296,12 @@ mongodb_cdc:
 	wait := stream.RunAsync(t)
 	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
-	waitForMessages(t, h, 1)
+	h.output.WaitForMessages(t, 1)
 	require.NoError(t, h.db.Collection("signals").Drop(t.Context()))
 	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "b"})
 	h.db.InsertOne(t, "signals", bson.M{"type": "log", "data": bson.M{"message": "hello"}})
 	h.db.InsertOne(t, "foo", bson.M{"_id": 3, "data": "c"})
-	waitForMessages(t, h, 4)
+	h.output.WaitForMessages(t, 4)
 	stream.Stop(t)
 	wait()
 
@@ -322,11 +309,7 @@ mongodb_cdc:
 		map[string]any{"_id": json.Number("1"), "data": "a"},
 		map[string]any{"_id": json.Number("2"), "data": "b"},
 	}, h.output.Messages(t)[:2])
-	var collections []string
-	for _, meta := range h.output.Metadata(t) {
-		collections = append(collections, meta["collection"].(string))
-	}
-	require.Equal(t, []string{"foo", "foo", "signals", "foo"}, collections)
+	require.Equal(t, []string{"foo", "foo", "signals", "foo"}, h.output.Collections(t))
 }
 
 func TestIntegrationMongoCDCStreamScopeCollectionRefusesShardedCluster(t *testing.T) {
@@ -375,7 +358,7 @@ mongodb_cdc:
 	// resume token.
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1, "data": "a"})
 	h.db.InsertOne(t, "foo", bson.M{"_id": 2, "data": "b"})
-	waitForMessages(t, h, 2)
+	h.output.WaitForMessages(t, 2)
 	stream.Stop(t)
 	wait()
 
@@ -405,7 +388,7 @@ mongodb_cdc:
 	wait := stream.RunAsync(t)
 	waitForStreams(t, h, 2)
 	h.db.InsertOne(t, "foo", bson.M{"_id": 1})
-	waitForMessages(t, h, 1)
+	h.output.WaitForMessages(t, 1)
 	n, err := openCursors(t.Context(), h.db.Database)
 	require.NoError(t, err)
 	require.Positive(t, n)

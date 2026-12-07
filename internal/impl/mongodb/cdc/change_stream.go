@@ -147,54 +147,61 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 	}
 
 	streams := make([]*collectionChangeStream, 0, len(m.collections)+1)
-	watcher := func(name string, pipeline []bson.M) *collectionChangeStream {
-		coll := m.db.Collection(name)
-		return &collectionChangeStream{name: name, watch: func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
-			stream, err := coll.Watch(ctx, pipeline, opts, start)
-			if err != nil {
-				return nil, err
-			}
-			return driverChangeStream{stream}, nil
-		}}
-	}
 	for _, c := range m.collections {
-		streams = append(streams, watcher(c, []bson.M{}))
+		streams = append(streams, m.newCollectionStream(c, []bson.M{}, opts))
 	}
 	if signalCollection != "" {
 		// Inserts, for the reason given in changeStreamFilter, and the events
 		// of a drop or rename, which carry no document image. A $match that
 		// drops the invalidate event closes the cursor, so the stream could
 		// not reopen after it, and each reconnect would read the drop again.
-		streams = append(streams, watcher(signalCollection, []bson.M{{"$match": bson.M{
+		streams = append(streams, m.newCollectionStream(signalCollection, []bson.M{{"$match": bson.M{
 			"operationType": bson.M{"$in": bson.A{"insert", "drop", "rename", "invalidate"}},
-		}}}))
-	}
-	// In parallel, as each open is a round trip to the server.
-	var g errgroup.Group
-	for _, s := range streams {
-		g.Go(func() error { return s.open(ctx, start) })
+		}}}, opts))
 	}
 	subs := make([]changeStream, len(streams))
+	var g errgroup.Group
 	for i, s := range streams {
 		subs[i] = s
+		// In parallel, as each open is a round trip to the server.
+		g.Go(func() error { return s.open(ctx, start) })
 	}
-	err := g.Wait()
-	var merged *mergedChangeStream
-	if err == nil {
-		merged, err = newMergedChangeStream(subs, from.after, m.readBatchSize, m.streamMaxWait)
+	if err := g.Wait(); err != nil {
+		closeOpened(ctx, streams)
+		return nil, err
 	}
+	merged, err := newMergedChangeStream(subs, from.after, m.readBatchSize, m.streamMaxWait)
 	if err != nil {
-		// ctx can be done already, and the cursors still need a kill.
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeStreamCloseMargin)
-		defer cancel()
-		for _, s := range streams {
-			if s.changeStream != nil {
-				_ = s.Close(closeCtx)
-			}
-		}
+		closeOpened(ctx, streams)
 		return nil, err
 	}
 	return merged, nil
+}
+
+// newCollectionStream returns the stream of the collection name, not open
+// yet.
+func (m *mongoCDC) newCollectionStream(name string, pipeline []bson.M, opts *options.ChangeStreamOptionsBuilder) *collectionChangeStream {
+	coll := m.db.Collection(name)
+	return &collectionChangeStream{name: name, watch: func(ctx context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+		stream, err := coll.Watch(ctx, pipeline, opts, start)
+		if err != nil {
+			return nil, err
+		}
+		return driverChangeStream{stream}, nil
+	}}
+}
+
+// closeOpened closes the streams that opened, after an open or the merge
+// failed.
+func closeOpened(ctx context.Context, streams []*collectionChangeStream) {
+	// ctx can be done already, and the cursors still need a kill.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeStreamCloseMargin)
+	defer cancel()
+	for _, s := range streams {
+		if s.changeStream != nil {
+			_ = s.Close(ctx)
+		}
+	}
 }
 
 // collectionChangeStream is the stream of one collection in a merged stream.
