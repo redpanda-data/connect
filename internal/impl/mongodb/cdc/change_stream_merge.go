@@ -49,6 +49,10 @@ type mergedChangeStream struct {
 	feeds []*subFeed
 	inbox mergeInbox
 	order *mergeOrder
+	// kept[i] are the credits of the events of sub-stream i that order
+	// holds, oldest first. order returns the events of one sub-stream in the
+	// order it got them, so next gives back the oldest. Only TryNext uses it.
+	kept [][]*credit.Credit
 
 	// maxAwaitTime is how long TryNext waits for an event before it returns
 	// false, like one getMore of a single change stream.
@@ -107,6 +111,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	}
 	m := &mergedChangeStream{
 		feeds:        make([]*subFeed, len(subs)),
+		kept:         make([][]*credit.Credit, len(subs)),
 		inbox:        mergeInbox{wake: make(chan struct{}, 1)},
 		order:        order,
 		maxAwaitTime: maxAwaitTime,
@@ -177,7 +182,11 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 func (m *mergedChangeStream) next() bool {
 	sub, ok := m.order.next()
 	if ok {
-		m.feeds[sub].release()
+		kept := m.kept[sub]
+		kept[0].Release()
+		// Clear the slot, so that the array does not keep the credit alive.
+		kept[0] = nil
+		m.kept[sub] = kept[1:]
 	}
 	return ok
 }
@@ -195,8 +204,8 @@ func (m *mergedChangeStream) addInbox() bool {
 	return len(polls) > 0
 }
 
-// add adds p to order. The merge is done with an empty poll or a dropped event
-// at once, so it releases their credits here.
+// add adds p to order. The merge is done with an empty poll, a dropped event
+// or an event that order refuses at once, so it releases their credits here.
 func (m *mergedChangeStream) add(p pollResult) {
 	switch {
 	case p.ended:
@@ -205,12 +214,14 @@ func (m *mergedChangeStream) add(p pollResult) {
 		}
 		m.closed = true
 	case p.event == nil:
-		m.feeds[p.sub].release()
+		p.credit.Release()
 		m.err = m.order.addEmptyPoll(p.sub, p.postBatch)
 	default:
 		dropped, err := m.order.addEvent(p.sub, p.event, p.postBatch)
-		if dropped {
-			m.feeds[p.sub].release()
+		if dropped || err != nil {
+			p.credit.Release()
+		} else {
+			m.kept[p.sub] = append(m.kept[p.sub], p.credit)
 		}
 		m.err = err
 	}
@@ -293,9 +304,11 @@ func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInb
 			inbox.put(p)
 			return
 		}
-		if !f.credits.Acquire(f.sub, stop) {
+		c, ok := f.credits.Acquire(f.sub, stop)
+		if !ok {
 			return
 		}
+		p.credit = c
 		inbox.put(p)
 	}
 }
@@ -322,9 +335,6 @@ func (f *subFeed) read(ctx context.Context) pollResult {
 	}
 }
 
-// release gives back the credit of a poll the merge is done with.
-func (f *subFeed) release() { f.credits.Release(f.sub) }
-
 // pollResult is what a feed puts in inbox for each poll of its sub-stream.
 type pollResult struct {
 	sub int
@@ -337,6 +347,8 @@ type pollResult struct {
 	// ended is set when the sub-stream ended, with err if it failed.
 	ended bool
 	err   error
+	// credit is the credit the feed took for the poll, nil for an end.
+	credit *credit.Credit
 }
 
 // mergeInbox is the queue from the feeds to TryNext. It grows with the polls
