@@ -544,10 +544,9 @@ func TestIntegrationCosmosDB(t *testing.T) {
 	// port 8080.
 	cosmosCtr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest",
 		testcontainers.WithExposedPorts("8081/tcp", "8080/tcp"),
-		testcontainers.WithWaitStrategy(
-			wait.ForHTTP("/ready").WithPort("8080/tcp").WithStatusCodeMatcher(func(status int) bool {
-				return status == http.StatusOK
-			}),
+		// WithWaitStrategy and ForHTTP each stop the wait after 60s. Under CPU load, the emulator can need more time.
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForHTTP("/ready").WithPort("8080/tcp").WithStartupTimeout(2*time.Minute),
 		),
 	)
 	testcontainers.CleanupContainer(t, cosmosCtr)
@@ -754,8 +753,9 @@ enable_content_response_on_write: true
 			assert.True(t, ok)
 			assert.NotEmpty(t, activityID)
 			// The vNext emulator does not count request units, so it reports a request charge of 0.
-			_, ok = m.MetaGetMut("request_charge")
+			requestCharge, ok := m.MetaGetMut("request_charge")
 			assert.True(t, ok)
+			assert.IsType(t, float32(0), requestCharge)
 		}
 
 		var patchBatch service.MessageBatch
