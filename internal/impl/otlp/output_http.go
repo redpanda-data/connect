@@ -21,10 +21,12 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/klauspost/compress/gzip"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -46,6 +48,7 @@ import (
 const (
 	hoFieldEndpoint        = "endpoint"
 	hoFieldContentType     = "content_type"
+	hoFieldCompression     = "compression"
 	hoFieldHeaders         = "headers"
 	hoFieldTimeout         = "timeout"
 	hoFieldProxyURL        = "proxy_url"
@@ -56,6 +59,9 @@ const (
 
 	defaultContentType = "protobuf"
 
+	hoCompressionNone = "none"
+	hoCompressionGzip = "gzip"
+
 	maxErrorBodySize = 1024
 	// maxResponseBodySize is the most that is read of a 2xx response body.
 	// The OTLP specification recommends this limit.
@@ -65,6 +71,7 @@ const (
 type httpOutputConfig struct {
 	Endpoint    string
 	ContentType string
+	Gzip        bool
 	Headers     map[string]*service.InterpolatedString
 	// StaticHeaders is set in place of Headers when the header values are
 	// not interpolated.
@@ -144,6 +151,11 @@ This output supports the following authentication methods:
 				Description("Content type for HTTP requests. Options: 'protobuf' or 'json'. The response is decoded according to its own `Content-Type` header, so a collector can answer in either.").
 				Default(defaultContentType).
 				Advanced(),
+			service.NewStringEnumField(hoFieldCompression, hoCompressionNone, hoCompressionGzip).
+				Description("How to compress the body of each request. With `gzip` the request has the header `Content-Encoding: gzip`, which the collector must support.").
+				Default(hoCompressionNone).
+				Advanced().
+				Version("4.122.0"),
 			service.NewInterpolatedStringMapField(hoFieldHeaders).
 				Description("A map of headers to add to the request.").
 				Example(map[string]any{
@@ -225,6 +237,17 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 
 	if conf.ContentType, err = pConf.FieldString(hoFieldContentType); err != nil {
 		return nil, err
+	}
+	compression, err := pConf.FieldString(hoFieldCompression)
+	if err != nil {
+		return nil, err
+	}
+	switch compression {
+	case hoCompressionNone:
+	case hoCompressionGzip:
+		conf.Gzip = true
+	default:
+		return nil, fmt.Errorf("invalid %s: %s", hoFieldCompression, compression)
 	}
 	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
 	if err != nil {
@@ -518,6 +541,13 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 		panic("unreachable: invalid signal type")
 	}
 
+	if o.conf.Gzip {
+		var err error
+		if body, err = gzipBody(body); err != nil {
+			return fmt.Errorf("compress HTTP request: %w", err)
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create HTTP request: %w", redact.Error(err, redact.Conns(url)))
@@ -528,6 +558,9 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 		}
 	}
 	req.Header.Set("Content-Type", o.contentType)
+	if o.conf.Gzip {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 
 	// Apply authentication
 	if o.conf.AuthSigner != nil {
@@ -541,6 +574,26 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 		return fmt.Errorf("send HTTP request: %w", redact.Error(err, redact.Conns(url)))
 	}
 	return o.handleResponse(signalType, messages, resp)
+}
+
+var gzipWriters = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
+// gzipBody returns body compressed with gzip.
+func gzipBody(body []byte) ([]byte, error) {
+	w := gzipWriters.Get().(*gzip.Writer)
+	defer gzipWriters.Put(w)
+
+	var buf bytes.Buffer
+	w.Reset(&buf)
+	if _, err := w.Write(body); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // handleResponse returns an error if the collector did not take the request,
