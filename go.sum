@@ -1503,8 +1503,8 @@ github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9 h1:bsUq1dX0N8A
 github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9/go.mod h1:bCqnVzQkZxMG4s8nGwiZ5l3QUCyqpo9Y+/ZMZ9VjZe4=
 github.com/redis/go-redis/v9 v9.23.0 h1:/TTVdJa8BRNsybwwGGnmiYktHNlUXtbOQxlWpHBPL3s=
 github.com/redis/go-redis/v9 v9.23.0/go.mod h1:EWP2UUk+XDaI1s5nQB5mablZN6vccXlmBQTyfnF87D0=
-github.com/redpanda-data/benthos/v4 v4.85.0 h1:M5Vsy+rxxhtuO0aDMPz1Af+R5AHnZTojLOKoFhnW7I4=
-github.com/redpanda-data/benthos/v4 v4.85.0/go.mod h1:ugj+dKHulx2TPIaMbrk01ezjy2BIYAHTYFEVLL0n9Ds=
+github.com/redpanda-data/benthos/v4 v4.86.0 h1:D4vx98q9l6M483m4UjQ0VXaJPqaMxBwA54BQaK5A874=
+github.com/redpanda-data/benthos/v4 v4.86.0/go.mod h1:ugj+dKHulx2TPIaMbrk01ezjy2BIYAHTYFEVLL0n9Ds=
 github.com/redpanda-data/common-go/authz v0.3.0 h1:8IolTnjWKGI3XzoOj+V1MylS3+4Gu9LmBYoDcFVVZOQ=
 github.com/redpanda-data/common-go/authz v0.3.0/go.mod h1:VbPEegmc7lky14Ojp6lfO8T5OVVxKHKXX98VRKqMBjQ=
 github.com/redpanda-data/common-go/license v0.0.0-20260318014216-2bbd72bde0a0 h1:xL2THs63tUTZmTiBfBm/mrjFMrwQaHKduvgQ6gIizXg=
