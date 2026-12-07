@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -59,15 +60,99 @@ func decodeWithNumber(t *testing.T, raw string) map[string]any {
 	return m
 }
 
+// numberMode is one run of the data type consistency test: a value for the
+// unbounded_number_handling input field (omitted entirely when empty, so the
+// default is exercised too) and the number of rows seeded for the snapshot.
+type numberMode struct {
+	name string
+	// field is the unbounded_number_handling value; empty omits the field.
+	field string
+	// seedRows is the number of rows inserted before launch. Zero means one.
+	seedRows int
+}
+
+// unboundedColumns are the columns that `replication.NumberToCommon` types
+// BigDecimal by default and that unbounded_number_handling: float64 retypes as
+// Float64. Pinned by name so a silent change in which columns are affected
+// fails the test rather than moving both modes together.
+var unboundedColumns = []string{"ID", "NUM_NEG", "NUM_PLAIN", "FLT"}
+
+// unboundedValues holds, per unbounded column, the numeric value Oracle stores
+// after the INSERT (index 0) and after the UPDATE (index 1). NUM_NEG is
+// NUMBER(5,-2) so Oracle rounds 1234 to 1200 and 8765 to 8800. ID is generated
+// and asserted separately.
+var unboundedValues = map[string][2]float64{
+	"NUM_PLAIN": {12345.678, 100},
+	"NUM_NEG":   {1200, 8800},
+	"FLT":       {3.5, 9},
+}
+
 // TestIntegrationOracleDBCDCDataTypeConsistency verifies that the snapshot
 // (sql.Scan) and streaming (LogMiner) paths agree on both the yielded schema
 // and the Go type of every column value, and that the value is consistent with
 // the schema. In particular decimal columns must surface as canonical string
 // values (never a bare JSON number / json.Number), since downstream Avro
 // encoding rejects json.Number for string-typed fields.
+//
+// It runs once with the default unbounded_number_handling (precise) and once
+// with float64, where every column that is BigDecimal by default must instead
+// be Float64 with numeric values in every phase.
 func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	modes := []numberMode{
+		{name: "precise"},
+		// Too few rows to be split into chunks (see
+		// TestIntegrationOracleDBCDCUnboundedNumberChunkedSnapshot); this only
+		// checks that each is read exactly once.
+		{name: "float64", field: "float64", seedRows: 25},
+	}
+
+	var (
+		mu      sync.Mutex
+		schemas = map[string]map[string]schema.Common{}
+	)
+	// The group subtest returns only once its parallel children have finished,
+	// so the cross-mode comparison below sees both schemas.
+	t.Run("modes", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				t.Parallel()
+				ref := runDataTypeConsistency(t, mode)
+				mu.Lock()
+				defer mu.Unlock()
+				schemas[mode.name] = ref
+			})
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// float64 must differ from precise in exactly the unbounded columns, and
+	// there only by BigDecimal becoming a plain optional Float64.
+	precise, float64Mode := schemas["precise"], schemas["float64"]
+	require.NotEmpty(t, precise)
+	require.Len(t, float64Mode, len(precise))
+	var bigDecimals []string
+	for col, want := range precise {
+		if want.Type == schema.BigDecimal {
+			bigDecimals = append(bigDecimals, col)
+			want = schema.Common{Name: col, Type: schema.Float64, Optional: true}
+		}
+		assert.Equalf(t, want, float64Mode[col], "float64 mode schema for %q", col)
+	}
+	assert.ElementsMatch(t, unboundedColumns, bigDecimals, "columns typed BigDecimal in precise mode")
+}
+
+// runDataTypeConsistency runs the four-phase consistency check against its own
+// schema, table and checkpoint table (so modes are independent and can run in
+// parallel) and returns the snapshot's column schema for cross-mode comparison.
+func runDataTypeConsistency(t *testing.T, mode numberMode) map[string]schema.Common {
+	t.Helper()
+	isFloat64 := mode.field == "float64"
+	seedRows := max(mode.seedRows, 1)
 
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
@@ -138,12 +223,30 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 		flt        = 9,
 		vc         = 'updated'`
 
-	// Seed one row for the snapshot.
-	db.MustExec(insertSQL)
+	// Seed the snapshot rows.
+	for range seedRows {
+		db.MustExec(insertSQL)
+	}
+
+	// The generated IDs the snapshot must return, each exactly once.
+	var seededIDs []float64
+	{
+		rows, err := db.QueryContext(t.Context(), `SELECT id FROM `+fullTable+` ORDER BY id`)
+		require.NoError(t, err)
+		for rows.Next() {
+			var id float64
+			require.NoError(t, rows.Scan(&id))
+			seededIDs = append(seededIDs, id)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Len(t, seededIDs, seedRows)
+	}
 
 	var (
 		mu       sync.Mutex
 		captured []capturedMessage
+		readIDs  []json.Number
 		stream   *service.Stream
 	)
 
@@ -154,8 +257,21 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 			b, aErr := msg.AsBytes()
 			assert.NoError(t, aErr)
 			op, _ := msg.MetaGet("operation")
+			body := decodeWithNumber(t, string(b))
+			if op == "read" {
+				// Tracked apart from captured, which phase waits drain. ID is
+				// a string in precise mode (BigDecimal), a number in float64.
+				switch id := body["ID"].(type) {
+				case json.Number:
+					readIDs = append(readIDs, id)
+				case string:
+					readIDs = append(readIDs, json.Number(id))
+				default:
+					assert.Failf(t, "snapshot ID", "unexpected type %T", id)
+				}
+			}
 			captured = append(captured, capturedMessage{
-				body:      decodeWithNumber(t, string(b)),
+				body:      body,
 				schema:    oracledbtest.ExtractSchema(t, msg),
 				operation: op,
 			})
@@ -204,7 +320,7 @@ oracledb_cdc:
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
   snapshot_max_batch_size: 10
-  logminer:
+` + unboundedNumberField(mode) + `  logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
     backoff_interval: 1s
@@ -218,6 +334,14 @@ oracledb_cdc:
 	phases := map[string]capturedMessage{}
 	phases["snapshot"] = waitForOperation("read")
 
+	// Every seeded row must be read exactly once, whatever the ID type: in
+	// float64 mode the key-range chunking runs over a float64-typed column.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(readIDs) >= seedRows
+	}, time.Minute*5, time.Second, "waiting for %d snapshot rows", seedRows)
+
 	db.MustExec(insertSQL)
 	phases["stream-insert"] = waitForOperation("insert")
 
@@ -225,6 +349,17 @@ oracledb_cdc:
 	phases["stream-update"] = waitForOperation("update")
 
 	require.NoError(t, stream.StopWithin(time.Second*10))
+
+	mu.Lock()
+	var gotIDs []float64
+	for _, id := range readIDs {
+		f, err := id.Float64()
+		require.NoErrorf(t, err, "snapshot ID %q is not numeric", id)
+		gotIDs = append(gotIDs, f)
+	}
+	mu.Unlock()
+	sort.Float64s(gotIDs)
+	require.Equal(t, seededIDs, gotIDs, "snapshot must return each seeded row exactly once")
 
 	// Restart leg: rebuild an identical stream, which resumes from the
 	// persisted SCN checkpoint and therefore SKIPS the snapshot. With no
@@ -295,6 +430,33 @@ oracledb_cdc:
 		t.Log(b.String())
 	}
 
+	// Which columns are unbounded is pinned by name, and the mode decides their
+	// type: BigDecimal by default, Float64 under float64. In float64 mode no
+	// BigDecimal may remain in ANY phase's schema.
+	wantUnboundedType := schema.BigDecimal
+	if isFloat64 {
+		wantUnboundedType = schema.Float64
+	}
+	if isFloat64 {
+		for _, p := range phaseNames {
+			for col, c := range childSchemaMap(phases[p].schema) {
+				assert.NotEqualf(t, schema.BigDecimal, c.Type, "BigDecimal column %q in phase %q under float64", col, p)
+			}
+		}
+	} else {
+		var bigDecimals []string
+		for col, c := range refSchema {
+			if c.Type == schema.BigDecimal {
+				bigDecimals = append(bigDecimals, col)
+			}
+		}
+		assert.ElementsMatch(t, unboundedColumns, bigDecimals, "columns typed BigDecimal in precise mode")
+	}
+	for _, col := range unboundedColumns {
+		assert.Equalf(t, schema.Common{Name: col, Type: wantUnboundedType, Optional: true}, refSchema[col],
+			"unbounded column %q schema (a Float64 child must be optional with no Logical)", col)
+	}
+
 	for _, col := range sortedCols {
 		t.Run(col, func(t *testing.T) {
 			// The FULL column schema — type, optionality, and logical decimal
@@ -342,6 +504,35 @@ oracledb_cdc:
 				}
 			}
 
+			// Under float64 the unbounded columns are numbers, not strings, in
+			// EVERY phase, and carry the value Oracle actually stored.
+			if isFloat64 && slices.Contains(unboundedColumns, col) {
+				for _, p := range phaseNames {
+					v, ok := phases[p].body[col]
+					if !assert.Truef(t, ok && v != nil, "unbounded column %q missing or NULL in phase %q", col, p) {
+						continue
+					}
+					n, isNum := v.(json.Number)
+					if !assert.Truef(t, isNum, "unbounded column %q in phase %q is %T (%v), want json.Number", col, p, v, v) {
+						continue
+					}
+					f, err := n.Float64()
+					require.NoErrorf(t, err, "column %q in phase %q: %q", col, p, n)
+					if col == "ID" {
+						// A generated identity: a positive integer.
+						assert.Truef(t, f > 0 && f == math.Trunc(f), "ID in phase %q is %v, want a positive integer", p, n)
+						continue
+					}
+					want, known := unboundedValues[col]
+					require.Truef(t, known, "no expected values for unbounded column %q", col)
+					idx := 0
+					if p == "stream-update" {
+						idx = 1
+					}
+					assert.Equalf(t, want[idx], f, "column %q in phase %q (%v)", col, p, n)
+				}
+			}
+
 			// Timestamp columns must render as RFC 3339 in EVERY phase.
 			// Matching Go types (%T == string) alone would let the streaming
 			// coercion leave a raw redo rendering ("2024-01-15 10:30:00") in
@@ -361,6 +552,16 @@ oracledb_cdc:
 			}
 		})
 	}
+	return refSchema
+}
+
+// unboundedNumberField renders the unbounded_number_handling config line for a
+// mode, or nothing so the field's default is exercised.
+func unboundedNumberField(mode numberMode) string {
+	if mode.field == "" {
+		return ""
+	}
+	return "  unbounded_number_handling: " + mode.field + "\n"
 }
 
 // childSchemaMap indexes a record schema's children by name, keeping the FULL
