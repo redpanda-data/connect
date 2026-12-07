@@ -1,0 +1,344 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	// resultsDir is where runs write, relative to the repository root. It is
+	// git-ignored.
+	resultsDir = "target/bench"
+	resultFile = "result.json"
+	logFile    = "run.log"
+
+	// stopGrace is how long an interrupted pipeline gets to shut down and log
+	// its total stats before it is killed.
+	stopGrace = 30 * time.Second
+)
+
+// measureOptions describes one run of a suite's pipeline.
+type measureOptions struct {
+	Suite    *Suite
+	Scenario Scenario
+	// OutDir receives result.json and run.log. Empty means a timestamped
+	// directory under target/bench.
+	OutDir string
+	// MaxDuration bounds the run. Zero means the scenario's.
+	MaxDuration time.Duration
+	// IdleSamples, when positive, interrupts the pipeline once it has seen
+	// messages and then this many samples in a row without one. Zero leaves
+	// the pipeline to stop by itself.
+	IdleSamples int
+	// Command is the pipeline, run in Dir with Environ.
+	Command []string
+	Dir     string
+	// Environ is the environment of the pipeline, and where the dataset and
+	// the knobs of the run are read from. Nil means the helper's own.
+	Environ []string
+	// Stderr receives the output of the pipeline as it arrives.
+	Stderr io.Writer
+}
+
+// measure runs the pipeline of a suite, collects the stats its benchmark
+// processor logs, and writes the result document and the log. A pipeline that
+// fails is a result with the status failed, not an error: the error is for
+// what keeps the helper itself from doing its job.
+func measure(ctx context.Context, root string, opts measureOptions) (*Result, error) {
+	if len(opts.Command) == 0 {
+		return nil, errors.New("no command to measure")
+	}
+	if opts.Environ == nil {
+		opts.Environ = os.Environ()
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = io.Discard
+	}
+	maxDuration := opts.MaxDuration
+	if maxDuration <= 0 {
+		maxDuration = opts.Scenario.maxDuration()
+	}
+	outDir := opts.OutDir
+	if outDir == "" {
+		outDir = filepath.Join(root, filepath.FromSlash(resultsDir), opts.Suite.Name, opts.Scenario.Name,
+			time.Now().UTC().Format("20060102T150405Z"))
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(outDir, logFile)
+	resultPath := filepath.Join(outDir, resultFile)
+	logW, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer logW.Close()
+
+	res := &Result{
+		SchemaVersion: resultSchemaVersion,
+		Suite:         opts.Suite.Name,
+		Component:     opts.Suite.Component,
+		Scenario:      opts.Scenario.Name,
+		Host:          hostInfo(),
+		ResultPath:    relPath(root, resultPath),
+		LogPath:       relPath(root, logPath),
+	}
+	res.ConnectVersion, res.BuildSHA, res.GitDirty = gitInfo(root)
+	res.applyEnviron(opts.Environ)
+
+	stats, reason, runErr := runPipeline(ctx, opts, maxDuration, io.MultiWriter(opts.Stderr, logW), res)
+	res.StopReason = reason
+	res.Samples = stats.samples
+	res.Total = stats.total
+	res.Summary = summarise(stats.samples)
+	res.Messages = messageCount(stats.samples)
+	switch {
+	case runErr != nil:
+		res.Status = statusFailed
+		res.Error = runErr.Error()
+	case res.Summary.Samples == 0:
+		res.Status = statusNoSamples
+		if reason == stopMaxDuration {
+			res.Error = fmt.Sprintf("the run was stopped at its maximum duration of %s before the pipeline logged a sample with messages: the source may be slow to start, or the scenario's max_duration too short", maxDuration)
+		} else {
+			res.Error = "the run logged no rolling stats with messages: check that the pipeline has a benchmark processor with interval: 1s and that data was loaded"
+		}
+	default:
+		res.Status = statusOK
+		// A pipeline that drained its source read every row. When the count
+		// is not the one the run was given, the run was not given what was
+		// loaded, and its scenario and dataset labels cannot be trusted.
+		if res.Dataset != nil && res.Dataset.Rows > 0 && reason != stopMaxDuration && res.Messages != res.Dataset.Rows {
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"the pipeline processed %d messages but the run is labelled with %d rows: if the data was loaded with another SCENARIO, ROWS or ROW_BYTES than this run was given, the scenario and the dataset of this result are wrong",
+				res.Messages, res.Dataset.Rows))
+		}
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintln(opts.Stderr, "warning: "+w)
+	}
+
+	raw, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(resultPath, append(raw, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// runPipeline runs the command and feeds its output to the stats collector.
+// It interrupts the command when the run is over for another reason than the
+// command exiting, and returns why the run ended. The error is set when the
+// run is not a measurement: the command failed or the run was interrupted.
+func runPipeline(ctx context.Context, opts measureOptions, maxDuration time.Duration, out io.Writer, res *Result) (*statsCollector, string, error) {
+	stats := &statsCollector{}
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return stats, "", err
+	}
+	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
+	cmd.Dir = opts.Dir
+	cmd.Env = opts.Environ
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	// The pipeline runs in its own process group so that stopping it reaches
+	// the whole tree: go run, the Connect process and anything piped after it.
+	setProcessGroup(cmd)
+
+	res.StartedAt = time.Now().UTC()
+	res.FinishedAt = res.StartedAt
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		pr.Close()
+		return stats, stopExited, fmt.Errorf("starting the pipeline: %w", err)
+	}
+	pw.Close()
+
+	lines := make(chan string, 256)
+	go func() {
+		defer close(lines)
+		br := bufio.NewReader(pr)
+		for {
+			line, err := br.ReadString('\n')
+			if line != "" {
+				lines <- line
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	deadline := time.NewTimer(maxDuration)
+	defer deadline.Stop()
+	var grace <-chan time.Time
+	interrupted := ctx.Done()
+
+	reason := ""
+	stop := func(why string) {
+		if reason != "" {
+			return
+		}
+		reason = why
+		fmt.Fprintf(out, "==> stopping the pipeline: %s\n", why)
+		interruptProcess(cmd)
+		grace = time.After(stopGrace)
+	}
+
+	var waitErr error
+	for lines != nil || exited != nil {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				lines = nil
+				continue
+			}
+			_, _ = io.WriteString(out, line)
+			if stats.add(line) && opts.IdleSamples > 0 && stats.trailingIdle() >= opts.IdleSamples {
+				stop(stopIdle)
+			}
+		case waitErr = <-exited:
+			exited = nil
+			res.FinishedAt = time.Now().UTC()
+			// Whatever still holds the pipe open is a stray child: the
+			// output that matters is in by now.
+			time.AfterFunc(2*time.Second, func() { pr.Close() })
+		case <-deadline.C:
+			stop(stopMaxDuration)
+		case <-interrupted:
+			interrupted = nil
+			stop(stopInterrupted)
+		case <-grace:
+			grace = nil
+			fmt.Fprintf(out, "==> the pipeline did not stop within %s, killing it\n", stopGrace)
+			killProcess(cmd)
+		}
+	}
+	pr.Close()
+	res.DurationSeconds = res.FinishedAt.Sub(res.StartedAt).Seconds()
+
+	switch reason {
+	case "":
+		// The pipeline ended by itself: its exit code is its own.
+		if waitErr != nil {
+			return stats, stopExited, fmt.Errorf("the pipeline failed: %w", waitErr)
+		}
+		return stats, stopExited, nil
+	case stopInterrupted:
+		return stats, reason, errors.New("the run was interrupted before the pipeline finished")
+	default:
+		// Idle or out of time: the pipeline was stopped on purpose, and how
+		// it exits after an interrupt says nothing about the measurement.
+		return stats, reason, nil
+	}
+}
+
+// relPath returns path relative to root with forward slashes, or path itself
+// when it is not under root.
+func relPath(root, path string) string {
+	if rel, err := filepath.Rel(realPath(root), realPath(path)); err == nil && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return path
+}
+
+// runMeasure measures, prints the result without its samples, and fails
+// unless the run is a measurement.
+func runMeasure(ctx context.Context, stdout io.Writer, root string, opts measureOptions) error {
+	res, err := measure(ctx, root, opts)
+	if err != nil {
+		return err
+	}
+	printed := *res
+	printed.Samples = nil
+	if err := writeJSON(stdout, printed); err != nil {
+		return err
+	}
+	if res.Status != statusOK {
+		return fmt.Errorf("benchmark %s %s: %s: %s", res.Suite, res.Scenario, res.Status, res.Error)
+	}
+	return nil
+}
+
+func cmdMeasure(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("measure", flag.ExitOnError)
+	suiteRef := fs.String("suite", "", "Suite to measure: its name or its directory")
+	scenarioName := fs.String("scenario", "", "Scenario that runs (default: the first one of the suite)")
+	outDir := fs.String("out", "", "Directory for result.json and run.log (default: target/bench/<suite>/<scenario>/<timestamp>)")
+	maxDuration := fs.Duration("max-duration", 0, "Interrupt the pipeline after this long (default: the scenario's max_duration, or 10m)")
+	idleSamples := fs.Int("idle-samples", 0, "Interrupt the pipeline after this many samples in a row without a message, once messages have flowed (0: the pipeline stops by itself)")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: bench measure --suite DIR [flags] -- <command> [args...]")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(args)
+	if *suiteRef == "" || fs.NArg() == 0 {
+		fs.Usage()
+		return errors.New("a suite and a command are required")
+	}
+
+	root, suites, err := loadSuites()
+	if err != nil {
+		return err
+	}
+	suite, err := findSuite(root, suites, *suiteRef)
+	if err != nil {
+		return err
+	}
+	if len(suite.Problems) > 0 {
+		return fmt.Errorf("suite %s does not honour the benchmark contract: %s", suite.Dir, strings.Join(suite.Problems, "; "))
+	}
+	scenario, err := suite.scenario(*scenarioName)
+	if err != nil {
+		return err
+	}
+
+	// An interrupt of the helper is passed on to the pipeline, which runs in
+	// a process group of its own, so that the result is still written.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	return runMeasure(ctx, stdout, root, measureOptions{
+		Suite:       suite,
+		Scenario:    scenario,
+		OutDir:      *outDir,
+		MaxDuration: *maxDuration,
+		IdleSamples: *idleSamples,
+		Command:     fs.Args(),
+		// The helper is started from the repository root; the pipeline's
+		// paths are relative to its suite.
+		Dir:    suite.abs,
+		Stderr: stderr,
+	})
+}

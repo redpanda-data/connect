@@ -1,22 +1,14 @@
--- PostgreSQL Benchmark - Cart Data (10M rows, small payloads)
+-- PostgreSQL Benchmark - Cart Data: narrow rows, small payloads.
+-- Run with psql variables, for example:
+--   psql "$PG_DSN" -v rows=10000000 -v row_bytes=520 -f cart.sql
+-- rows is the number of rows, row_bytes the size of the info column.
 -- Prerequisites: Run create.sql first
 
-DO $$
-DECLARE
-    batch_size INT := 10000;
-    total_rows INT := 10000000;
-    inserted   INT := 0;
-BEGIN
-    WHILE inserted < total_rows LOOP
-        INSERT INTO public.cart (user_id, product_id, quantity, price, info)
-        SELECT
-            (n % 10000) + 1,
-            (n % 1000) + 1,
-            (n % 10) + 1,
-            ((n % 1000) + 0.99)::decimal(10,2),
-            repeat('cart ' || n || ' ', 40)
-        FROM generate_series(inserted + 1, inserted + batch_size) AS n;
-
-        inserted := inserted + batch_size;
-    END LOOP;
-END $$;
+INSERT INTO public.cart (user_id, product_id, quantity, price, info)
+SELECT
+    (n % 10000) + 1,
+    (n % 1000) + 1,
+    (n % 10) + 1,
+    ((n % 1000) + 0.99)::decimal(10,2),
+    rpad('', :row_bytes, 'cart ' || n || ' ')
+FROM generate_series(1, :rows) AS n;

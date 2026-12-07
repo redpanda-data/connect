@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "suite": "aws_dynamodb_cdc",
+  "component": "aws_dynamodb_cdc",
+  "scenario": "streams",
+  "status": "ok",
+  "connect_version": "v4.120.0-16-g8940a8547",
+  "build_sha": "8940a8547e18d063921c716c5aa9a480b0c1d4c7",
+  "git_dirty": false,
+  "started_at": "2026-12-02T16:18:36.44207Z",
+  "finished_at": "2026-12-02T16:19:11.907688Z",
+  "duration_seconds": 35.465618,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 450000
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "idle_timeout": "30s"
+  },
+  "messages": 450000,
+  "summary": {
+    "samples": 4,
+    "median_mb_s": 250.333708,
+    "p5_mb_s": 85.98708,
+    "p95_mb_s": 344.879999,
+    "peak_mb_s": 344.879999,
+    "mean_mb_s": 232.88362375,
+    "median_msg_s": 120254,
+    "p5_msg_s": 43203,
+    "p95_msg_s": 166289,
+    "peak_msg_s": 166289,
+    "mean_msg_s": 112500
+  },
+  "total": {
+    "msg_per_sec": 13394.407166775782,
+    "mb_per_sec": 27.727449590948574
+  }
+}
