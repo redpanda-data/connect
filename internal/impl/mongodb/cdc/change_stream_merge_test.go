@@ -238,6 +238,38 @@ func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
 	assert.NoError(t, m.Err())
 }
 
+func TestMergedChangeStreamReturnsReleasedEventsBeforeEnd(t *testing.T) {
+	// A database-level stream returns the events of its batch before the
+	// getMore that fails or finds the cursor closed. The merge must do the
+	// same when the end comes in the same pass as the poll that releases an
+	// event.
+	for name, end := range map[string]fakeStep{
+		"close": {closed: true},
+		"error": {err: errors.New("boom")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			orders := newFakeStream(resumeToken(beforeAll))
+			users := newFakeStream(resumeToken(beforeAll))
+			m := newTestMerge(t, nil, 10, orders, users)
+
+			// The event, then the poll and the end of users, wait in inbox in
+			// this order, so that one pass of TryNext adds them all.
+			orders.lastEvent(eventToken(10), "orders", "8200000FFF000000010004")
+			require.Eventually(t, func() bool { return m.inbox.len() == 1 }, 5*time.Second, time.Millisecond)
+			// Past the event of orders, so it releases it.
+			users.poll("8200000FFF000000010004")
+			users.steps <- end
+			require.Eventually(t, func() bool { return m.inbox.len() == 3 }, 5*time.Second, time.Millisecond)
+
+			require.True(t, m.TryNext(t.Context()), "the released event")
+			assert.Equal(t, eventToken(10), m.Current().Lookup("_id", "_data").StringValue())
+
+			assert.False(t, m.TryNext(t.Context()))
+			assert.True(t, m.Closed() || m.Err() != nil, "the end after the event")
+		})
+	}
+}
+
 func TestMergedChangeStreamTryNextEndsWithContext(t *testing.T) {
 	orders := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders)

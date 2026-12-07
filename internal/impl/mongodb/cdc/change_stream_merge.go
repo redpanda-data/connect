@@ -143,11 +143,12 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 	var deadline <-chan time.Time
 	for {
 		switch {
-		case m.err != nil:
-			return false
 		case m.next():
+			// First, as a database-level stream returns the events of its
+			// batch before the getMore that fails or finds the cursor closed.
+			// After an error in order itself, next releases nothing.
 			return true
-		case m.closed:
+		case m.err != nil, m.closed:
 			return false
 		case m.addInbox():
 			// The polls can release events: look again.
