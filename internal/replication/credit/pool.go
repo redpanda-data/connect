@@ -100,22 +100,20 @@ func NewPool(n, maxPending int) Pool {
 //     whichever frees first, or for stop.
 func (p Pool) Acquire(i int, stop <-chan struct{}) (*Credit, bool) {
 	credit := &Credit{pool: p, source: i}
-	// Once stop is closed, take nothing, also when a credit is free. The
-	// next two steps cannot make sure of that: the first does not look at
-	// stop, and when stop and a credit are both ready, the second picks one
-	// of them at random.
+	// 1. Early exit, so that a free credit cannot win over stop.
 	select {
 	case <-stop:
 		return nil, false
 	default:
 	}
-	// The pool before the reserve, so that the reserve stays free for when
-	// the pool is full.
+	// 2. The pool first, so that the reserve stays free for when the pool
+	// is full.
 	select {
 	case p.pool <- struct{}{}:
 		return credit, true
 	default:
 	}
+	// 3. Wait for whichever comes first.
 	select {
 	case p.pool <- struct{}{}:
 		return credit, true
