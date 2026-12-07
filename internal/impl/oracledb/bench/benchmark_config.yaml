@@ -2,28 +2,35 @@ http:
   debug_endpoints: true
 
 # The pipeline the snapshot scenarios measure: a snapshot of the benchmark
-# tables in CDB mode. In snapshot_only mode the input ends by itself once the
-# snapshot is done, so the run stops without a read_until wrap and the
-# benchmark processor logs its total. See cmd/tools/bench/README.md.
+# tables in CDB mode.
 input:
-  oracledb_cdc:
-    # Set by the Taskfile from PORT. For PDB mode, connect to the TESTPDB
-    # service instead and remove pdb_name:
-    # oracle://testdb:testdb123@localhost:1521/TESTPDB
-    connection_string: ${ORACLE_CONNECTION_STRING:oracle://c%23%23testdb:testdb123@localhost:1521/FREE}
-    pdb_name: TESTPDB
-    snapshot_mode: snapshot_only
-    max_parallel_snapshot_tables: 8
-    snapshot_max_batch_size: ${BENCH_VAR_BATCH:160000}
-    logminer:
-      backoff_interval: 2s
-      mining_interval: 0s
-    include:
-      - TESTDB.USERS
-      - TESTDB.PRODUCTS
-      - TESTDB.CART
-    batching:
-      period: 1s
+  # After the snapshot the input streams from LogMiner and never ends:
+  # read_until closes it once no message has arrived for the idle timeout, so
+  # the run stops by itself and the benchmark processor logs its total. In
+  # snapshot_only mode the input would end right after the last row, before
+  # the benchmark processor samples the last second, and the result would
+  # undercount. See cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      oracledb_cdc:
+        # Set by the Taskfile from PORT. For PDB mode, connect to the TESTPDB
+        # service instead and remove pdb_name:
+        # oracle://testdb:testdb123@localhost:1521/TESTPDB
+        connection_string: ${ORACLE_CONNECTION_STRING:oracle://c%23%23testdb:testdb123@localhost:1521/FREE}
+        pdb_name: TESTPDB
+        snapshot_mode: snapshot_and_stream
+        max_parallel_snapshot_tables: 8
+        snapshot_max_batch_size: ${BENCH_VAR_BATCH:160000}
+        logminer:
+          backoff_interval: 2s
+          mining_interval: 0s
+        include:
+          - TESTDB.USERS
+          - TESTDB.PRODUCTS
+          - TESTDB.CART
+        batching:
+          period: 1s
 
 output:
   processors:

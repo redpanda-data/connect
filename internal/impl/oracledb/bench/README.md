@@ -1,69 +1,70 @@
-# Benchmarking Oracle CDC Component
+# Oracle CDC Benchmark
 
-Benchmark demonstrating throughput of Redpanda's Oracle CDC Connector, with an optional Debezium comparison.
+Snapshot read throughput of the `oracledb_cdc` input on Oracle Database Free in Docker, with an optional Debezium comparison.
+
+The snapshot benchmarks follow the benchmark suite contract described in [`cmd/tools/bench/README.md`](../../../../cmd/tools/bench/README.md): the same `bench:*` tasks as every other suite, and a `result.json` for each run. See [`docs/benchmark-results/oracledb-cdc.md`](../../../../docs/benchmark-results/oracledb-cdc.md) for past results.
 
 ## Prerequisites
 
-- Docker
-- [Task](https://taskfile.dev)
-- Go, to build and run Redpanda Connect from source
-- An Oracle container registry account — accept the terms at https://container-registry.oracle.com before pulling
+- Docker and Go.
+- An Oracle container registry account. Accept the terms at https://container-registry.oracle.com, then `docker login container-registry.oracle.com` once, before the first pull.
+- An enterprise license: `oracledb_cdc` does not start without one. Set `REDPANDA_LICENSE_FILEPATH` (or `REDPANDA_LICENSE`).
+- Port 1521 free.
 
-## Redpanda Connect Benchmark
+`task bench:start` checks the tools, the license and the port before it starts anything.
 
-Two modes are supported. **CDB mode** (preferred) connects via the CDB root and supports multi-tenant databases. **PDB mode** connects directly via the PDB service.
+## Running
 
-`benchmark_config.yaml` runs in `snapshot_only` mode: Redpanda Connect snapshots the tables, writes every row to `benchmark_results.json`, then stops. Load the test data **before** starting it.
-
-### CDB mode (preferred)
-
-#### 1. Set up Oracle
+From the repository root:
 
 ```bash
-task bench:up
+task bench:start SUITE=oracledb_cdc                              # users: 10M small rows
+task bench:start SUITE=oracledb_cdc SCENARIO=snapshot-wide       # cart: 3M rows of about 1 KB
 ```
 
-This starts the Oracle container, enables ARCHIVELOG mode (required for LogMiner), creates the `TESTPDB` pluggable database and its tables, and creates the CDB common users. Follow progress with `task oracledb:logs`. If a step fails because the database wasn't ready yet, wait for `DATABASE IS READY TO USE!` and rerun the remaining steps individually (`task oracledb:archivelog`, `task pdb:create`, `task pdb:setup`, `task cdb:setup`).
-
-#### 2. Load test data
-
-Run one or more of the following. `TOTAL` sets the number of rows to insert; it's optional and defaults to the value shown:
+or from this directory:
 
 ```bash
-task sqlcl:pdb:data:users TOTAL=1000000
-task sqlcl:pdb:data:products TOTAL=50000
-task sqlcl:pdb:data:cart TOTAL=10000000
+task bench:start SCENARIO=snapshot-wide ROW_BYTES=4000 CORES=4
 ```
 
-Each script gathers optimizer statistics on its table once the data is loaded.
+Each run starts Oracle Database Free, enables ARCHIVELOG mode, creates the `TESTPDB` pluggable database with its tables and the CDB common users, loads the scenario's table, snapshots it in CDB mode until the input goes idle, writes the result, and removes the container. Starting Oracle takes about 30 seconds.
 
-#### 3. Run the benchmark
+| Scenario | Table | Default `ROWS` | Default `ROW_BYTES` | Load time |
+|---|---|---|---|---|
+| `snapshot-narrow` (default) | `users` | 10,000,000 | (no sized column, about 270 B a row) | about 1 minute |
+| `snapshot-wide` | `cart` | 3,000,000 | 1,000 (about 1.2 KB a row) | about 2 minutes |
+
+| Variable | Meaning |
+|---|---|
+| `ROWS` | Rows to load. A snapshot of fewer than about 1M rows ends within the first second and has no sample to report: use at least 1M for a quick run. |
+| `ROW_BYTES` | Length of the `info` column of `cart`, up to 4,000 (the limit of `RPAD` in Oracle SQL). Ignored by `snapshot-narrow`. |
+| `CORES` | Sets `GOMAXPROCS` (omit for unbounded). |
+| `BATCH` | Sets `snapshot_max_batch_size` (default 160,000). Recorded with the result. |
+| `CONTAINER`, `PORT` | The container name and host port (default `oracledb`, 1521), to keep several datasets side by side. |
+| `KEEP` | `KEEP=1` leaves Oracle up and loaded after the run. |
+
+Oracle Database Free holds at most 12 GB of user data, which bounds `ROWS` times the row size. The database runs in ARCHIVELOG mode, as LogMiner needs, so every row loaded is also written to the archived redo logs, in a recovery area capped at 20 GB: 3M `cart` rows of 1 KB write about 9.4 GB of it. The lite image has no RMAN to delete them, so `bench:load` refuses to start once the recovery area is more than half full. Run `task bench:up` for a fresh database (`bench:start` always does).
+
+To run again on the same data, without reloading:
 
 ```bash
-task bench:run
+task bench:start SUITE=oracledb_cdc KEEP=1
+task bench:rerun SUITE=oracledb_cdc
+task bench:down SUITE=oracledb_cdc
 ```
 
-Throughput is logged every second as `rolling stats`, followed by a `total stats` line when the snapshot completes. The output is also written to `benchmark_logs.log`.
+The tasks can also be run one at a time from this directory: `bench:up`, `bench:load`, `bench:reset`, `bench:run`, `bench:down`. `bench:load` empties the three tables first, so it leaves the same data however many times it runs (`APPEND=1` keeps what is there).
 
-#### 4. Reset between runs
+## How a run is measured
 
-```bash
-task bench:reset
-```
+`benchmark_config.yaml` snapshots the tables in `snapshot_and_stream` mode, wrapped in `read_until` with an idle timeout, and drops the messages. Once the snapshot is done the input streams from LogMiner, sees no changes, and `read_until` ends the run after `IDLE_TIMEOUT` (30 seconds by default). `snapshot_only` would end the input right after the last row, before the `benchmark` processor samples the last second, and the result would count fewer messages than were read.
 
-This drops the CDC checkpoint cache, so the next run snapshots again, and deletes `benchmark_results.json` and `benchmark_logs.log`. It's safe to run when they don't exist.
+`bench:reset` drops the SCN checkpoint in `C##RPCN.CDC_CHECKPOINT_TESTPDB`, so the next run snapshots again.
 
-#### 5. Tear down
+## PDB mode
 
-```bash
-task bench:down
-```
-
----
-
-### PDB mode
-
-Follow the CDB mode steps with these changes:
+The suite connects through the CDB root. To connect to the `TESTPDB` service directly:
 
 1. In `benchmark_config.yaml`, use the commented-out `TESTPDB` `connection_string` and remove `pdb_name`. The CDB common users that `bench:up` creates are simply unused.
 2. Between runs, also drop the PDB checkpoint cache, since `bench:reset` only drops the CDB one:
@@ -72,28 +73,14 @@ Follow the CDB mode steps with these changes:
    task sqlcl:pdb:drop-cache
    ```
 
----
+## Benchmarking streaming
 
-### Benchmarking streaming
+To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run`, then load the data from a second terminal with `task bench:load APPEND=1`, so the inserts are streamed as they are committed. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
 
-To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none` (stream only) or `snapshot_and_stream`. Start Redpanda Connect with `task bench:run` first, then load the test data in a separate terminal, so the inserts are streamed as they're committed.
+## Debezium comparison
 
-## Expected Output
+`docker-compose.debezium.yaml` runs Debezium Server and Kafka against an Oracle database already running, with its configuration in `debezium-conf/`, and `benchmark_config_debezium.yaml` is the matching Redpanda Connect pipeline. They predate the suite contract and are run by hand, from the comments in those files and the `debezium:*` tasks. They still point at the earlier Oracle XE setup, and have not been checked against this suite's database.
 
-While the snapshot runs, the `benchmark` processor logs throughput every second, and a summary when it completes:
+## Recording results
 
-```
-level=info msg="Starting snapshot of 3 table(s) using 50 configured readers"
-level=info msg="rolling stats: 573852 msg/sec, 152 MB/sec"
-level=info msg="rolling stats: 0 msg/sec, 0 B/sec"
-level=info msg="rolling stats: 624577 msg/sec, 166 MB/sec"
-level=info msg="Table snapshot completed, 5000000 rows processed" src_table=TESTDB.USERS
-level=info msg="Completed running snapshot process"
-level=info msg="total stats: 151325.249406 msg/sec, 40 MB/sec"
-```
-
-These lines are from a 5,000,000-row `USERS` table on a laptop, with `max_parallel_snapshot_tables: 50`. Seconds of `0 msg/sec` between bursts are normal with the `file` output: with `batching.period: 1s`, each batch holds about a second of rows, and the next batch isn't counted until the file output has written the previous one. Swap the output for `drop: {}` to measure the input on its own.
-
-## Recording Results
-
-After running the benchmark, record your results in [`docs/benchmark-results/oracledb-cdc.md`](../../../../docs/benchmark-results/oracledb-cdc.md). Append a new dated section with environment details, dataset, throughput numbers, and observations. See [`docs/benchmarking.md`](../../../../docs/benchmarking.md) for the full guide.
+`task bench:record SUITE=oracledb_cdc` keeps the latest `ok` result in `docs/benchmark-results/data/oracledb_cdc/`. Describe what changed and what limits the number in a new dated section of [`docs/benchmark-results/oracledb-cdc.md`](../../../../docs/benchmark-results/oracledb-cdc.md). See [`docs/benchmarking.md`](../../../../docs/benchmarking.md) for the full guide.

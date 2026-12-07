@@ -24,7 +24,7 @@ vars:
   # Rows to load into the scenario's table. users (snapshot-narrow) has no
   # sized column, so ROW_BYTES applies to cart (snapshot-wide) only: it is the
   # length of its info column, at most 4000 (the cap of RPAD in Oracle SQL).
-  ROWS: '{{.ROWS | default "1000000"}}'
+  ROWS: '{{.ROWS | default (ternary "3000000" "10000000" (eq .SCENARIO "snapshot-wide"))}}'
   ROW_BYTES: '{{.ROW_BYTES | default (ternary "1000" "" (eq .SCENARIO "snapshot-wide"))}}'
   # snapshot_max_batch_size of the input, recorded with the result.
   BATCH: '{{.BATCH | default "160000"}}'
@@ -56,6 +56,7 @@ tasks:
   bench:load:
     desc: Empty the tables and load the scenario's table with ROWS rows (APPEND=1 keeps what is there)
     cmds:
+      - task: oracledb:check-recovery-area
       - task: sqlcl:truncate
       - task: 'load:{{.SCENARIO}}'
 
@@ -125,6 +126,22 @@ tasks:
       - docker exec -i {{.CONTAINER}} sqlplus / as sysdba < archivelog_enable.sql
       - docker exec {{.CONTAINER}} lsnrctl start || true
       - task: rman:setup
+
+  oracledb:check-recovery-area:
+    desc: Fail when the recovery area is more than half full, before a load that could fill it
+    # Every row loaded is also written to the archived redo logs, which fill the
+    # 20 GB recovery area (retention_setup.sql). Once it is full the database
+    # stops with ORA-00257 and the load hangs. The lite image has no RMAN to
+    # delete the logs, so start a fresh container instead: bench:start always
+    # does.
+    internal: true
+    cmd: |
+      used=$(printf "SET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / space_limit) FROM v\$recovery_file_dest;\n" \
+        | docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba | tr -d '[:space:]')
+      if [ "${used:-0}" -gt 50 ]; then
+        echo "the Oracle recovery area is ${used}% full, and loading more may fill it: run task bench:up to start a fresh database" >&2
+        exit 1
+      fi
 
   rman:setup:
     desc: Configure archive log retention for local CDC development (keeps logs available for LogMiner)

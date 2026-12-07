@@ -1,0 +1,17 @@
+name: oracledb_cdc
+component: oracledb_cdc
+kind: input
+summary: Snapshot read throughput of oracledb_cdc in CDB mode on Oracle Database Free in Docker
+results: docs/benchmark-results/oracledb-cdc.md
+requires:
+  tools: [docker, go]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
+  ports: [1521]
+  notes: Pulling the Oracle image needs an Oracle container registry account that has accepted the terms at https://container-registry.oracle.com (docker login container-registry.oracle.com). Oracle Database Free holds at most 12 GB of user data, and every load also writes archived redo into a 20 GB recovery area (3M cart rows write about 9.4 GB), so leave room for both in the Docker VM's disk.
+scenarios:
+  - name: snapshot-narrow
+    description: Snapshot of the users table, 10M rows of about 270 B (about 1 minute to load)
+    max_duration: 5m
+  - name: snapshot-wide
+    description: Snapshot of the cart table, 3M rows of about 1.2 KB (about 2 minutes to load; ROW_BYTES sets the size of its info column, up to 4000)
+    max_duration: 5m
