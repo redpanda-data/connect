@@ -1,19 +1,23 @@
 http:
   debug_endpoints: true
 
+# The pipeline the snapshot scenarios measure: a snapshot of the benchmark
+# tables in CDB mode. In snapshot_only mode the input ends by itself once the
+# snapshot is done, so the run stops without a read_until wrap and the
+# benchmark processor logs its total. See cmd/tools/bench/README.md.
 input:
   oracledb_cdc:
-    # connection_string: oracle://testdb:testdb123@localhost:1521/TESTPDB
-    connection_string: oracle://c%23%23testdb:testdb123@localhost:1521/FREE
+    # Set by the Taskfile from PORT. For PDB mode, connect to the TESTPDB
+    # service instead and remove pdb_name:
+    # oracle://testdb:testdb123@localhost:1521/TESTPDB
+    connection_string: ${ORACLE_CONNECTION_STRING:oracle://c%23%23testdb:testdb123@localhost:1521/FREE}
     pdb_name: TESTPDB
     snapshot_mode: snapshot_only
     max_parallel_snapshot_tables: 8
-    snapshot_max_batch_size: 160000
+    snapshot_max_batch_size: ${BENCH_VAR_BATCH:160000}
     logminer:
       backoff_interval: 2s
       mining_interval: 0s
-      # transaction_cache: testcache
-      # transaction_cache_key: mykey
     include:
       - TESTDB.USERS
       - TESTDB.PRODUCTS
@@ -26,21 +30,10 @@ output:
     - benchmark:
         interval: 1s
         count_bytes: true
-
-  file:
-    path: "./benchmark_results.json"
-    codec: lines
-  # stdout: {}
-  # drop: {}
-
-cache_resources:
-  - label: testcache
-    # memory: {}
-    file:
-      directory: "./cache/"
+  drop: {}
 
 logger:
-  level: DEBUG
+  level: INFO
 
 metrics:
   prometheus:

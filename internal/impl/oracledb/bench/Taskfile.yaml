@@ -1,58 +1,117 @@
 version: '3'
 
-# Running order - Preferred (CDB mode, connect via CDB root):
-# - task bench:up                                   # start Oracle, enable archive logging, create TESTPDB and users
-# - task sqlcl:pdb:data:users [TOTAL=1000000]       # load data (also gathers optimizer statistics)
-# - task sqlcl:pdb:data:products [TOTAL=50000]      # optional
-# - task sqlcl:pdb:data:cart [TOTAL=10000000]       # optional
-# - task bench:run
-# - task bench:reset                                # drop the checkpoint cache and results before the next run
-# - task bench:down
+# The snapshot benchmarks follow the benchmark suite contract, see
+# cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
+# - task bench:start                              # up, load, reset, run, down (users table)
+# - task bench:start SCENARIO=snapshot-wide       # the cart table instead of users
+# The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
+# bench:run, bench:down.
+#
+# The pipeline connects in CDB mode, through the CDB root. For PDB mode, point
+# benchmark_config.yaml at the TESTPDB service (see its comment) and also run
+# sqlcl:pdb:drop-cache between runs, since bench:reset only drops the CDB
+# checkpoint cache.
+includes:
+  std:
+    taskfile: ../../../../taskfiles/bench-suite.yml
+    flatten: true
 
-# Running order (PDB mode, connect via PDB service):
-# As above, but point benchmark_config.yaml at the TESTPDB service (the CDB users that
-# bench:up creates are simply unused), and also run sqlcl:pdb:drop-cache before the next run,
-# since bench:reset only drops the CDB checkpoint cache.
-
-# CONTAINER and PORT select the Oracle container and the host port it listens on, so
-# several datasets can live side by side, e.g. task bench:up CONTAINER=oracledb-big PORT=1533.
-# benchmark_config.yaml connects to localhost:1521; point it at PORT when it differs.
+# CONTAINER and PORT select the Oracle container and the host port it listens
+# on, so several datasets can live side by side, for example
+# task bench:up CONTAINER=oracledb-big PORT=1533.
 vars:
+  SCENARIO: '{{.SCENARIO | default "snapshot-narrow"}}'
+  # Rows to load into the scenario's table. users (snapshot-narrow) has no
+  # sized column, so ROW_BYTES applies to cart (snapshot-wide) only: it is the
+  # length of its info column, at most 4000 (the cap of RPAD in Oracle SQL).
+  ROWS: '{{.ROWS | default "1000000"}}'
+  ROW_BYTES: '{{.ROW_BYTES | default (ternary "1000" "" (eq .SCENARIO "snapshot-wide"))}}'
+  # snapshot_max_batch_size of the input, recorded with the result.
+  BATCH: '{{.BATCH | default "160000"}}'
   CONTAINER: '{{.CONTAINER | default "oracledb"}}'
   PORT: '{{.PORT | default "1521"}}'
+
+env:
+  # Read by benchmark_config.yaml.
+  ORACLE_CONNECTION_STRING: 'oracle://c%23%23testdb:testdb123@localhost:{{.PORT}}/FREE'
+  BENCH_VAR_BATCH: '{{.BATCH}}'
 
 tasks:
 
   bench:up:
-    desc: Full CDB setup (preferred multi-PDB mode)
+    desc: Start Oracle, enable archive logging, create TESTPDB, its tables and the CDB users
     cmds:
+      - task: bench:down
       - docker run -d
           --name {{.CONTAINER}}
           -p {{.PORT}}:1521
           -e ORACLE_PWD=YourPassword123
           container-registry.oracle.com/database/free:latest-lite
-      - cmd: echo "Waiting for OracleDB..." && sleep 10
+      - task: oracledb:wait
       - task: oracledb:archivelog
-      - cmd: echo "Configuring archive log" && sleep 5
       - task: pdb:create
       - task: pdb:setup
       - task: cdb:setup
 
-  bench:down:
-    desc: Teardown benchmark
-    cmd: docker rm -fv {{.CONTAINER}}
+  bench:load:
+    desc: Empty the tables and load the scenario's table with ROWS rows (APPEND=1 keeps what is there)
+    cmds:
+      - task: sqlcl:truncate
+      - task: 'load:{{.SCENARIO}}'
 
   bench:reset:
-    desc: Clear benchmark in preparation for a new run
+    desc: Clear what a run leaves behind, so the next run snapshots again
     cmds:
       - task: sqlcl:cdb:drop-cache
-      - cmd: rm -f ./benchmark_results.json
-      - cmd: rm -f ./benchmark_logs.log
+      - cmd: rm -f ./benchmark_results.json ./benchmark_logs.log
+      - cmd: rm -rf ./cache
 
   bench:run:
-    desc: Run benchmark
+    desc: Run the snapshot benchmark on the loaded data until the snapshot is done, and write result.json
     cmds:
-      - task: connect:run
+      - task: bench:connect
+        vars:
+          CONFIG: ./benchmark_config.yaml
+
+  bench:down:
+    desc: Stop and remove the Oracle container
+    # Quiet and successful when the container does not exist.
+    cmd: docker rm -fv {{.CONTAINER}} >/dev/null 2>&1 || true
+
+  load:snapshot-narrow:
+    internal: true
+    cmds:
+      - task: sqlcl:pdb:data:users
+        vars: {TOTAL: '{{.ROWS}}'}
+
+  load:snapshot-wide:
+    internal: true
+    cmds:
+      - task: sqlcl:pdb:data:cart
+        vars: {TOTAL: '{{.ROWS}}', CART_BYTES: '{{.ROW_BYTES}}'}
+
+  oracledb:wait:
+    desc: Wait until the database in the container is open
+    internal: true
+    cmd: |
+      for i in $(seq 1 150); do
+        if docker logs {{.CONTAINER}} 2>&1 | grep -q 'DATABASE IS READY TO USE'; then exit 0; fi
+        sleep 2
+      done
+      echo "Oracle did not open within 300s, see: task oracledb:logs" >&2
+      exit 1
+
+  sqlcl:truncate:
+    desc: Truncate all benchmark tables in TESTPDB (skipped with APPEND=1)
+    status:
+      - '[ -n "{{.APPEND}}" ]'
+    cmd: |
+      docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB <<'SQL'
+      WHENEVER SQLERROR EXIT FAILURE
+      TRUNCATE TABLE testdb.users;
+      TRUNCATE TABLE testdb.products;
+      TRUNCATE TABLE testdb.cart;
+      SQL
 
   # ── Data setup ───────────────────────────────────────────────────────────────
 
@@ -90,19 +149,20 @@ tasks:
     desc: Insert test users data into TESTPDB (default 1000000 rows, override with TOTAL=...)
     vars:
       TOTAL: '{{.TOTAL | default "1000000"}}'
-    cmd: (echo "DEFINE users_total = {{.TOTAL}}"; cat users.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE users_total = {{.TOTAL}}"; cat users.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:data:products:
     desc: Insert test products data into TESTPDB (default 50000 rows, override with TOTAL=...)
     vars:
       TOTAL: '{{.TOTAL | default "50000"}}'
-    cmd: (echo "DEFINE products_total = {{.TOTAL}}"; cat products.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE products_total = {{.TOTAL}}"; cat products.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:data:cart:
-    desc: Insert test cart data into TESTPDB (default 10000000 rows, override with TOTAL=...)
+    desc: Insert test cart data into TESTPDB (default 1000000 rows of a 1000-character info, override with TOTAL=... CART_BYTES=...)
     vars:
-      TOTAL: '{{.TOTAL | default "10000000"}}'
-    cmd: (echo "DEFINE cart_total = {{.TOTAL}}"; cat cart.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
+      TOTAL: '{{.TOTAL | default "1000000"}}'
+      CART_BYTES: '{{.CART_BYTES | default "1000"}}'
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE cart_total = {{.TOTAL}}"; echo "DEFINE cart_bytes = {{.CART_BYTES}}"; cat cart.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:drop-cache:
     desc: Drop the CDC checkpoint cache table from TESTPDB (PDB mode, connect via PDB service)
@@ -111,10 +171,6 @@ tasks:
   sqlcl:cdb:drop-cache:
     desc: Drop the CDC checkpoint cache table from CDB root (CDB mode, connect via CDB root)
     cmd: docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba <<< "DROP TABLE IF EXISTS C##RPCN.CDC_CHECKPOINT_TESTPDB;"
-
-  connect:run:
-    desc: Run Connect using the benchmark_config.yaml configuration
-    cmd: go run ../../../../cmd/redpanda-connect/main.go run ./benchmark_config.yaml 2>&1 | tee benchmark_logs.log
 
   # ── Debezium Setup ───────────────────────────────────────────────────────────────
 
