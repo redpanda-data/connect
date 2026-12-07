@@ -186,8 +186,7 @@ func (sc scenario) run(t *testing.T) {
 
 	t.Logf("%d events out, a feed waited for a credit: %v", returned, srv.creditWait.Load())
 	synctest.Wait()
-	credits := m.feeds[0].credits // All feeds share it.
-	assert.Equal(t, m.inbox.len(), credits.Out(), "credits: credits out that belong to no poll in the inbox")
+	assert.Equal(t, m.inbox.len(), m.credits.Out(), "credits: credits out that belong to no poll in the inbox")
 }
 
 // scenarioServer is the fake server of a scenario: the oplog, and the
