@@ -98,17 +98,22 @@ func waitForStreams(t *testing.T, h *incrementalHarness, n int) {
 }
 
 // storedToken returns the resume token in the checkpoint cache, nil when
-// there is none. The file cache keeps each key in a file of that name.
-func (h *incrementalHarness) storedToken(t *testing.T) bson.Raw {
-	t.Helper()
+// there is none. The file cache keeps each key in a file of that name. It
+// returns an error, not a test failure, so that a require.Eventually
+// condition can call it.
+func (h *incrementalHarness) storedToken() (bson.Raw, error) {
 	b, err := os.ReadFile(filepath.Join(h.cacheDir, "mongodb_cdc_checkpoint"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	var token bson.Raw
-	require.NoError(t, bson.UnmarshalExtJSON(b, true, &token))
-	return token
+	if err := bson.UnmarshalExtJSON(b, true, &token); err != nil {
+		return nil, err
+	}
+	return token, nil
 }
 
 func TestIntegrationMongoCDCStreamScopeCollection(t *testing.T) {
@@ -194,13 +199,12 @@ mongodb_cdc:
 	// The idle merged stream stores a post-batch position of a
 	// collection-level stream, which the database-level stream resumes next.
 	require.Eventually(t, func() bool {
-		stored := h.storedToken(t)
-		if stored == nil {
+		stored, err := h.storedToken()
+		if err != nil || stored == nil {
 			return false
 		}
 		pos, err := newMergePosition(stored)
-		require.NoError(t, err)
-		return pos.after(event5)
+		return err == nil && pos.after(event5)
 	}, 10*time.Second, 50*time.Millisecond)
 	collection.Stop(t)
 	wait()
@@ -408,6 +412,7 @@ func TestIntegrationMongoCDCDatabaseScopeResumesEventsOfCollectionScope(t *testi
 	// keep its position. The position can be the token of any event that a
 	// collection-level stream returns, also an event that the input skips. A
 	// database-level stream must resume after each of these tokens.
+	t.Parallel()
 	rename := func(t *testing.T, db *mongo.Database, from, to string) {
 		t.Helper()
 		require.NoError(t, db.Client().Database("admin").RunCommand(t.Context(), bson.D{
@@ -445,6 +450,17 @@ func TestIntegrationMongoCDCDatabaseScopeResumesEventsOfCollectionScope(t *testi
 			wantOperation: "rename",
 		},
 		{
+			name:    "rename into the signal collection",
+			watched: "signals",
+			setup: func(t *testing.T, db *mongo.Database) {
+				require.NoError(t, db.CreateCollection(t.Context(), "staging"))
+			},
+			change: func(t *testing.T, db *mongo.Database) {
+				rename(t, db, "staging", "signals")
+			},
+			wantOperation: "rename",
+		},
+		{
 			name:    "rename into a watched collection",
 			watched: "bar",
 			setup: func(t *testing.T, db *mongo.Database) {
@@ -459,6 +475,7 @@ func TestIntegrationMongoCDCDatabaseScopeResumesEventsOfCollectionScope(t *testi
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			db := newMergeITDB(t)
 			tt.setup(t, db)
 			watch, err := db.Collection(tt.watched).Watch(t.Context(), mongo.Pipeline{})

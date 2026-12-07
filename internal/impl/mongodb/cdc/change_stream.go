@@ -65,11 +65,14 @@ func (s driverChangeStream) Closed() bool { return s.ID() == 0 }
 // that scope can be the token of such an event, and a stream cannot resume
 // after the token of an event that it does not return.
 func changeStreamFilter(collections []string, signalCollection string) []bson.M {
-	watched := bson.M{"$in": slices.Clone(collections)}
+	// The stream of a collection also returns a rename into its name.
+	renamedInto := slices.Clone(collections)
+	if signalCollection != "" {
+		renamedInto = append(renamedInto, signalCollection)
+	}
 	match := bson.A{
-		bson.M{"ns.coll": watched},
-		// The stream of a collection also returns a rename into its name.
-		bson.M{"operationType": "rename", "to.coll": watched},
+		bson.M{"ns.coll": bson.M{"$in": slices.Clone(collections)}},
+		bson.M{"operationType": "rename", "to.coll": bson.M{"$in": renamedInto}},
 	}
 	if signalCollection != "" {
 		// Not updates and deletes: with document_mode pre_and_post_images,

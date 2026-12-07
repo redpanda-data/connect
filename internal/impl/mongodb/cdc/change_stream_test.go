@@ -38,7 +38,7 @@ func TestChangeStreamFilter(t *testing.T) {
 			signalCollection: "signals",
 			want: []bson.M{{"$match": bson.M{"$or": bson.A{
 				bson.M{"ns.coll": bson.M{"$in": []string{"orders"}}},
-				bson.M{"operationType": "rename", "to.coll": bson.M{"$in": []string{"orders"}}},
+				bson.M{"operationType": "rename", "to.coll": bson.M{"$in": []string{"orders", "signals"}}},
 				bson.M{"ns.coll": "signals", "operationType": bson.M{"$in": bson.A{"insert", "drop", "rename"}}},
 			}}}},
 		},
