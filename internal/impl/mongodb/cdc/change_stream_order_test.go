@@ -426,3 +426,31 @@ func TestMergeOrderPositionDoesNotKeepEventAlive(t *testing.T) {
 	clear(raw)
 	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(o))
 }
+
+func TestMergeOrderIdlePositionInTransaction(t *testing.T) {
+	// A transaction at T writes foo 1, bar 2 and foo 3. Once bar returned 2
+	// but did not poll again, the merge releases 1 and 2 and holds 3. An idle
+	// position at T would tell the incremental snapshot that every change at
+	// T was emitted, while foo 3 is still to come.
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000000")
+	mustAddEvent(t, o, 1, "820000000A000000012B042C01000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
+	require.Equal(t, "820000000A000000012B042C01000000", nextData(o))
+	require.Equal(t, "820000000A000000012B042C01000001", nextData(o))
+	require.Empty(t, nextData(o))
+
+	pos, err := o.idlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos)
+}
+
+func TestMergeOrderIdlePositionAtStart(t *testing.T) {
+	// Before the merge returns an event, it is at the start, which is the
+	// token of an event. The other events of its transaction can still come.
+	o := newTestOrder(t, resumeToken("820000000A000000012B042C01000000"), 10, beforeAll, beforeAll)
+
+	pos, err := o.idlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos)
+}
