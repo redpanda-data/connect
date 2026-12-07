@@ -15,10 +15,18 @@
 package kafka
 
 import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -199,19 +207,6 @@ redpanda:
 			lintErr: "(3,1) start_timestamp can only be set when start_offset is set to timestamp",
 		},
 		{
-			name: "start_timestamp_not_rfc3339",
-			conf: `
-redpanda:
-  seed_brokers: ["localhost:9092"]
-  topics:
-    - foo
-  consumer_group: test
-  start_offset: timestamp
-  start_timestamp: "2026-12-07"
-`,
-			lintErr: "(3,1) start_timestamp must be an RFC 3339 timestamp",
-		},
-		{
 			name: "empty_start_timestamp_with_start_offset_earliest",
 			conf: `
 redpanda:
@@ -336,4 +331,138 @@ partition_assignment_strategy: [ range, range ]
 			assert.Equal(t, tc.wantProtocols, protocols)
 		})
 	}
+}
+
+func TestRedpandaInputStartsAtTimestamp(t *testing.T) {
+	const (
+		topic        = "foo"
+		pastEndTopic = "past_end"
+		trimmedTopic = "trimmed"
+	)
+
+	cluster, err := kfake.NewCluster(kfake.SeedTopics(1, topic, pastEndTopic, trimmedTopic))
+	require.NoError(t, err)
+	t.Cleanup(cluster.Close)
+	addr := cluster.ListenAddrs()[0]
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(addr))
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	start := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	produce := func(topic, value string, timestamp time.Time) {
+		t.Helper()
+		record := &kgo.Record{Topic: topic, Value: []byte(value), Timestamp: timestamp}
+		require.NoError(t, client.ProduceSync(t.Context(), record).FirstErr())
+	}
+	for _, topic := range []string{topic, pastEndTopic, trimmedTopic} {
+		produce(topic, "a", start.Add(-time.Hour))
+		produce(topic, "b", start)
+		produce(topic, "c", start.Add(time.Hour))
+	}
+
+	// run runs the input until done reports true for the values delivered so
+	// far, then stops it and returns them.
+	run := func(t *testing.T, conf string, done func(got []string) bool) []string {
+		t.Helper()
+
+		builder := service.NewStreamBuilder()
+		require.NoError(t, builder.SetLoggerYAML("level: OFF"))
+		require.NoError(t, builder.AddInputYAML(fmt.Sprintf("redpanda:\n  seed_brokers: [ %q ]\n%s", addr, conf)))
+
+		var mu sync.Mutex
+		var got []string
+		require.NoError(t, builder.AddConsumerFunc(func(_ context.Context, msg *service.Message) error {
+			value, err := msg.AsBytes()
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, string(value))
+			return nil
+		}))
+
+		stream, err := builder.Build()
+		require.NoError(t, err)
+
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			_ = stream.Run(t.Context())
+		}()
+
+		assert.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return done(slices.Clone(got))
+		}, 30*time.Second, 20*time.Millisecond)
+
+		require.NoError(t, stream.Stop(t.Context()))
+		<-stopped
+
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+
+	read := func(t *testing.T, conf string, want ...string) {
+		t.Helper()
+		got := run(t, conf, func(got []string) bool { return len(got) >= len(want) })
+		assert.Equal(t, want, got)
+	}
+
+	const atStart = "  start_offset: timestamp\n  start_timestamp: 2026-12-07T10:00:00Z\n"
+
+	t.Run("group with no commit", func(t *testing.T) {
+		read(t, "  topics: [ foo ]\n  consumer_group: fresh\n"+atStart, "b", "c")
+	})
+
+	t.Run("explicit partition", func(t *testing.T) {
+		read(t, "  topics: [ \"foo:0\" ]\n"+atStart, "b", "c")
+	})
+
+	t.Run("explicit offset wins", func(t *testing.T) {
+		read(t, "  topics: [ \"foo:0:0\" ]\n"+atStart, "a", "b", "c")
+	})
+
+	t.Run("committed offset wins", func(t *testing.T) {
+		const group = "  topics: [ foo ]\n  consumer_group: resumed\n"
+		read(t, group+atStart, "b", "c")
+		produce(topic, "d", start.Add(2*time.Hour))
+		read(t, group+"  start_offset: timestamp\n  start_timestamp: 2026-12-07T09:00:00Z\n", "d")
+	})
+
+	t.Run("timestamp past every record starts at the end", func(t *testing.T) {
+		// A record older than the timestamp is only read if the input is
+		// already at the end of the partition when it is produced.
+		got := run(t, "  topics: [ past_end ]\n  consumer_group: past_end\n  start_offset: timestamp\n  start_timestamp: 2030-01-01T00:00:00Z\n", func(got []string) bool {
+			if len(got) > 0 {
+				return true
+			}
+			produce(pastEndTopic, "late", start)
+			return false
+		})
+		require.NotEmpty(t, got)
+		for _, value := range got {
+			assert.Equal(t, "late", value)
+		}
+	})
+
+	t.Run("committed offset out of range", func(t *testing.T) {
+		const conf = "  topics: [ trimmed ]\n  consumer_group: trimmed\n" + atStart
+		read(t, conf, "b", "c")
+
+		// Trim the log past the committed offset, so the next fetch is out of
+		// range and the input has to reset.
+		produce(trimmedTopic, "d", start.Add(2*time.Hour))
+		produce(trimmedTopic, "e", start.Add(3*time.Hour))
+		var trim kadm.Offsets
+		trim.AddOffset(trimmedTopic, 0, 4, -1)
+		resp, err := kadm.NewClient(client).DeleteRecords(t.Context(), trim)
+		require.NoError(t, err)
+		require.NoError(t, resp.Error())
+
+		read(t, conf, "e")
+	})
 }

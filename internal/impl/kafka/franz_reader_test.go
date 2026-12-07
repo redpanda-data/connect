@@ -188,6 +188,11 @@ func TestFranzConsumerDetailsStartOffset(t *testing.T) {
 			errContains: "start_timestamp must be set when start_offset is set to timestamp",
 		},
 		{
+			name:        "unquoted date only",
+			config:      "topics: [ foo ]\nstart_offset: timestamp\nstart_timestamp: 2026-12-07",
+			errContains: "start_timestamp must be an RFC 3339 timestamp",
+		},
+		{
 			name:       "empty start_timestamp with earliest",
 			config:     "topics: [ foo ]\nstart_offset: earliest\nstart_timestamp: \"\"",
 			wantOffset: kgo.NewOffset().AtStart(),
