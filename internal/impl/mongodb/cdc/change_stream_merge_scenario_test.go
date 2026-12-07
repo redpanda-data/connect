@@ -46,8 +46,10 @@ import (
 //     this only while no feed waited for a credit: such a feed stops
 //     reading, so its position stays behind for longer. A lost post-batch
 //     token also adds at most maxAwaitTime, so this rule does not see it.
-//   - Commit: after each TryNext, ResumeToken is before each event that did
-//     not come out, so a restart from it loses nothing.
+//   - Commit: ResumeToken never moves back. After each TryNext, it is at or
+//     after the last event that came out, so a restart does not return that
+//     event again. It is before each event that did not come out, so a
+//     restart loses nothing.
 //   - Progress: while events wait, one comes out in 3 maxAwaitTime. The
 //     clock starts at the later of two times: the pipeline is done with the
 //     last event out, and the oplog entry after the next event is written,
@@ -151,13 +153,23 @@ func (sc scenario) run(t *testing.T) {
 			key, err := resumeTokenKeyString(resumeToken(want.data()))
 			require.NoError(t, err)
 			require.Negative(t, bytes.Compare(commit, key), "commit: ResumeToken was at or after %v before it came out", want)
-			commit, err = resumeTokenKeyString(m.ResumeToken())
+			after, err := resumeTokenKeyString(m.ResumeToken())
 			require.NoError(t, err)
+			// A restart returns the events after the token, so a token
+			// before the event that came out returns it again.
+			require.GreaterOrEqual(t, bytes.Compare(after, key), 0, "commit: ResumeToken is before %v, which came out", want)
+			require.GreaterOrEqual(t, bytes.Compare(after, commit), 0, "commit: ResumeToken moved back")
+			commit = after
 			returned++
 			held := int(srv.handedOut.Load()) - returned
 			require.LessOrEqual(t, held, maxHeld, "memory: events the sub-streams returned that TryNext did not")
-			if sc.delay == 0 && !srv.creditWait.Load() {
-				require.False(t, time.Now().After(nextEntryAt.Add(sc.maxAwaitTime)),
+			if sc.delay == 0 && time.Now().After(nextEntryAt.Add(sc.maxAwaitTime)) {
+				// A feed sets creditWait at its next poll, after it put the
+				// event that waited in the inbox. So let the feeds run to
+				// their next wait first. The fake clock does not move
+				// meanwhile.
+				synctest.Wait()
+				require.True(t, srv.creditWait.Load(),
 					"latency: %v came out %v after the next oplog entry", want, time.Since(nextEntryAt))
 			}
 			time.Sleep(sc.delay)
@@ -170,9 +182,10 @@ func (sc scenario) run(t *testing.T) {
 		if done {
 			break
 		}
-		var err error
-		commit, err = resumeTokenKeyString(m.ResumeToken())
+		after, err := resumeTokenKeyString(m.ResumeToken())
 		require.NoError(t, err)
+		require.GreaterOrEqual(t, bytes.Compare(after, commit), 0, "commit: ResumeToken moved back")
+		commit = after
 		if next != nil {
 			nextKey, err := resumeTokenKeyString(resumeToken(next.data()))
 			require.NoError(t, err)
