@@ -68,6 +68,24 @@ func TestCollectionChangeStreamReopensAfterInvalidate(t *testing.T) {
 	assert.Equal(t, "8200000014000000010004", s.ResumeToken().Lookup("_data").StringValue())
 }
 
+func TestCollectionChangeStreamStopsWhenReopenFails(t *testing.T) {
+	// After an invalidate event, the stream must reopen. If it cannot, it
+	// must return no more events, and its error must name the collection.
+	dropped := newFakeStream(resumeToken(beforeAll))
+	dropped.steps <- fakeStep{event: operationEvent("820000000A000000012B0404", "invalidate")}
+	s := &collectionChangeStream{
+		changeStream: dropped,
+		name:         "orders",
+		watch: func(context.Context, *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+			return nil, errors.New("unauthorized")
+		},
+	}
+
+	require.False(t, s.TryNext(t.Context()))
+	require.False(t, s.TryNext(t.Context()))
+	require.EqualError(t, s.Err(), "reopening after invalidate: opening change stream on collection orders: unauthorized")
+}
+
 func TestCollectionChangeStreamErrorsNameTheCollection(t *testing.T) {
 	// The merge only knows its sub-streams by index, so the error must say
 	// which collection failed.

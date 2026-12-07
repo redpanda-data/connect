@@ -11,12 +11,17 @@ package cdc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
@@ -97,6 +102,20 @@ func waitForMessages(t *testing.T, h *incrementalHarness, n int) {
 	}, 30*time.Second, 10*time.Millisecond)
 }
 
+// storedToken returns the resume token in the checkpoint cache, nil when
+// there is none. The file cache keeps each key in a file of that name.
+func (h *incrementalHarness) storedToken(t *testing.T) bson.Raw {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(h.cacheDir, "mongodb_cdc_checkpoint"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	var token bson.Raw
+	require.NoError(t, bson.UnmarshalExtJSON(b, true, &token))
+	return token
+}
+
 func TestIntegrationMongoCDCStreamScopeCollection(t *testing.T) {
 	t.Parallel()
 	h := newScopedHarness(t, "foo", "bar", "signals")
@@ -173,11 +192,26 @@ mongodb_cdc:
 	collection := streamAs(h, scopedAuth(h)+"\n  stream_scope: collection", input)
 	wait = collection.RunAsync(t)
 	waitForMessages(t, h, 4)
+	// The token of event 5, to tell it from the position stored after it.
+	watch, err := h.db.Collection("foo").Watch(t.Context(), mongo.Pipeline{})
+	require.NoError(t, err)
+	defer watch.Close(context.Background())
 	h.db.InsertOne(t, "foo", bson.M{"_id": 5, "data": "e"})
 	waitForMessages(t, h, 5)
-	// Let the idle merged stream store a post-batch position of a
+	require.Eventually(t, func() bool { return watch.TryNext(t.Context()) }, 10*time.Second, 10*time.Millisecond)
+	event5, err := newMergePosition(watch.Current.Lookup("_id").Document())
+	require.NoError(t, err)
+	// The idle merged stream stores a post-batch position of a
 	// collection-level stream, which the database-level stream resumes next.
-	time.Sleep(2 * time.Second)
+	require.Eventually(t, func() bool {
+		stored := h.storedToken(t)
+		if stored == nil {
+			return false
+		}
+		pos, err := newMergePosition(stored)
+		require.NoError(t, err)
+		return pos.after(event5)
+	}, 10*time.Second, 50*time.Millisecond)
 	collection.Stop(t)
 	wait()
 

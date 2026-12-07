@@ -150,17 +150,16 @@ const (
 	maxConsecutiveUnresumableRecoveries = 3
 
 	// changeStreamCloseMargin is how long closing a change stream may take on
-	// top of read_max_wait. A merged stream waits for its polls, which can
-	// each wait read_max_wait, and then kills the cursors. If the close times
-	// out first, the cursors stay on the server until they time out.
+	// top of read_max_wait. A merged stream lets its current polls end, which
+	// can each take read_max_wait, and then kills the cursors. If the close
+	// times out first, the merge interrupts the polls instead.
 	changeStreamCloseMargin = 5 * time.Second
 
 	// driverDefaultMaxPoolSize is the maxPoolSize of the driver when the URL
 	// does not set one.
 	driverDefaultMaxPoolSize = 100
-	// poolHeadroom is the pooled connections kept for the input's other
-	// commands, such as checkpoint and schema reads, in stream_scope:
-	// collection.
+	// poolHeadroom is the pooled connections that stream_scope: collection
+	// keeps for the other commands of the input, such as schema reads.
 	poolHeadroom = 10
 )
 
@@ -287,7 +286,11 @@ pipeline:
 
 With the default `+"`stream_scope: database`"+`, all configured collections are consumed through a single database-level change stream. The collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
 
-With `+"`stream_scope: collection`"+`, each collection has its own change stream. Each stream reads the whole oplog on the server, also the writes to the other collections. So server CPU, and the time to catch up after downtime, grow with each collection. Change events can also wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted, because the input orders the events of all collections. Memory also grows with each collection. While one collection holds the others back, the input keeps up to `+"`"+fieldReadBatchSize+"`"+` events, plus `+strconv.Itoa(credit.ReserveSize)+` for each collection. The cursor of each collection can also keep one batch of up to `+"`"+fieldReadBatchSize+"`"+` documents from the server. So on a catch-up, the cursors can keep that many documents for each collection. Lower `+"`"+fieldReadBatchSize+"`"+` when you watch many collections. Use this scope only when the user cannot have privileges on the whole database. As a guide: up to about 10 collections, the extra load on the server is small. From about 100 collections, the streams use an order of magnitude more server CPU than `+"`stream_scope: database`"+`. Most change events also wait about `+"`"+fieldReadMaxWait+"`"+`. The server holds one connection and one cursor for each collection, so check its connection and open file limits. The input sizes its connection pool for this, unless the URL sets `+"`maxPoolSize`"+`: then keep it above the number of collections. For more collections, prefer `+"`stream_scope: database`"+`.
+With `+"`stream_scope: collection`"+`, each collection has its own change stream. Use this scope only when the user cannot have privileges on the whole database. Each stream reads the whole oplog on the server, also the writes to the other collections. So server CPU, and the time to catch up after downtime, grow with each collection. Up to about 10 collections, the extra load on the server is small. From about 100 collections, the streams use an order of magnitude more server CPU than `+"`stream_scope: database`"+`. For that many collections, prefer `+"`stream_scope: database`"+`.
+
+The input orders the events of all collections, so change events can wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted. With many collections, most events wait that long. Memory also grows with each collection. While one collection holds the others back, the input keeps up to `+"`"+fieldReadBatchSize+"`"+` events, plus `+strconv.Itoa(credit.ReserveSize)+` for each stream. On a catch-up, the cursor of each stream can also keep one batch of up to `+"`"+fieldReadBatchSize+"`"+` documents. Lower `+"`"+fieldReadBatchSize+"`"+` when you watch many collections.
+
+The input opens one stream for each collection, and one for `+"`"+fieldSignalCollection+"`"+` when it is set. The server holds one connection and one cursor for each stream, so check its connection and open file limits. The input sizes its connection pool for this. If the URL sets `+"`maxPoolSize`"+`, keep it at or above the number of streams plus `+"`"+fieldSnapshotParallelism+"`"+` plus `+strconv.Itoa(poolHeadroom)+`. Below that, change events are delayed, and the input logs a warning.
 
 Size the oplog for consumer lag: a change stream resumes from a position in the oplog, so if this input falls behind, or is stopped, for longer than the oplog retains data, the resume position is lost and the stream is invalidated. Ensure the oplog window comfortably exceeds the longest expected lag or downtime under peak write load.
 
@@ -333,7 +336,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
 				streamScopeDatabase:   "Opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
-				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "`, plus on the collection named in `" + fieldSignalCollection + "` when one is set. Not supported on a sharded cluster. Server CPU and latency grow with the number of collections, see <<scaling,scaling>>.",
+				streamScopeCollection: "Opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "`, plus on the collection named in `" + fieldSignalCollection + "` when one is set. Not supported on a sharded cluster. Server CPU and latency grow with the number of collections. See <<scaling,scaling>>.",
 			}).
 				Description("The level the change streams are opened at, which sets the privileges the user needs. In both scopes, `listCollections` on the database lets the input read schemas and, for `incremental_snapshot`, primary keys. Without it, schemas are inferred from the documents, and an incremental snapshot fails. `collStats` and `splitVector` on the collections let a snapshot with `"+fieldSnapshotParallelism+"` above 1 split a collection into chunks. Without them, the snapshot reads each collection in one scan. Both scopes emit the same change events in the same order. They can split them into different message batches. A pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
 				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
@@ -482,8 +485,8 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	if len(cdc.collections) == 0 {
 		return nil, errors.New("at least one collection must be specified")
 	}
-	// Without duplicates, which would open a second stream on a collection
-	// in the collection scope, and snapshot it twice in both scopes.
+	// Remove duplicates. In the collection scope, a duplicate opens a second
+	// stream on the collection. In both scopes, the snapshot reads it twice.
 	seen := make(map[string]bool, len(cdc.collections))
 	cdc.collections = slices.DeleteFunc(cdc.collections, func(c string) bool {
 		dup := seen[c]
@@ -699,12 +702,16 @@ type mongoCDC struct {
 	client      *mongo.Client
 	db          *mongo.Database
 	collections []string
-	// collectionScope is stream_scope: collection. openChangeStream then
-	// merges one stream per collection instead of opening one on the
-	// database.
+	// collectionScope is set by stream_scope: collection. The input then
+	// merges one change stream per collection instead of opening one on the
+	// database, sizes its connection pool for those streams, and refuses a
+	// sharded cluster.
 	collectionScope bool
-	logger          *service.Logger
-	metrics         *service.Metrics
+	// poolWarning logs once that maxPoolSize is too small for
+	// collectionScope. Each reconnect can build a new client.
+	poolWarning sync.Once
+	logger      *service.Logger
+	metrics     *service.Metrics
 
 	shutsig   *shutdown.Signaller
 	readChan  chan mongoBatch
@@ -874,26 +881,36 @@ type cachedSchema struct {
 	keys   []string // sorted top-level field names for key-set fingerprinting
 }
 
-// clientOptions configures every client this input builds - both the initial
-// connection and the post-snapshot credential refresh - so the two call sites
-// cannot drift.
+// clientOptions configures every client this input builds: the initial
+// connection and the post-snapshot credential refresh. One function for both
+// keeps them from drifting. In stream_scope: collection, it also sizes the
+// connection pool.
 func (m *mongoCDC) clientOptions(o *options.ClientOptions) {
 	bsonOpts := clientBSONOptions
 	o.SetBSONOptions(&bsonOpts)
 	if !m.collectionScope {
 		return
 	}
-	// Each collection stream holds a pooled connection while it waits for
-	// changes, so the driver's default stalls the merge from about 90
-	// collections on. A maxPoolSize in the URL wins, so warn when it is too
-	// small: the streams then queue for connections, which only shows as
-	// latency. 0 means no limit.
-	need := uint64(len(m.collections) + 1 + m.snapshotParallelism + poolHeadroom)
+	// Each change stream holds a pooled connection while it waits for
+	// changes: one for each collection, and one for the signal collection
+	// when it is set. The snapshot readers and poolHeadroom need more. So the
+	// driver default of 100 stalls the merge from about 90 collections.
+	streams := len(m.collections)
+	if m.signalCollection != "" {
+		streams++
+	}
+	need := uint64(streams + m.snapshotParallelism + poolHeadroom)
 	switch {
 	case o.MaxPoolSize == nil:
 		o.SetMaxPoolSize(max(need, driverDefaultMaxPoolSize))
-	case *o.MaxPoolSize != 0 && *o.MaxPoolSize < need:
-		m.logger.Warnf("maxPoolSize %d is below the %d connections that `%s: %s` needs for %d collections, so change events will be delayed", *o.MaxPoolSize, need, fieldStreamScope, streamScopeCollection, len(m.collections))
+	case *o.MaxPoolSize == 0:
+		// No limit.
+	case *o.MaxPoolSize < need:
+		// A maxPoolSize in the URL wins. The streams then queue for
+		// connections, which shows only as latency, so warn.
+		m.poolWarning.Do(func() {
+			m.logger.Warnf("maxPoolSize %d is below the %d connections that `%s: %s` needs for %d collections, so change events will be delayed", *o.MaxPoolSize, need, fieldStreamScope, streamScopeCollection, len(m.collections))
+		})
 	}
 }
 
@@ -1999,8 +2016,9 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	}
 
 	// lastEvent is the token of the last event the stream returned, or the
-	// start, for idlePosition.
-	lastEvent := from.after
+	// start, for idlePosition. Only an incremental snapshot reads it. It is a
+	// copy, as the append below reuses its buffer.
+	lastEvent := slices.Clone(from.after)
 	var loopErr error
 	// You'd think that this would be the same as just calling stream.Next(ctx), but surprise! It's not
 	// They do something funky where they apply another timeout they probably shouldn't be applying,
@@ -2061,7 +2079,9 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		return nil
 	}
 	for next() {
-		lastEvent = slices.Clone(stream.Current().Lookup("_id").Document())
+		if run != nil {
+			lastEvent = append(lastEvent[:0], stream.Current().Lookup("_id").Document()...)
+		}
 		var data bson.M
 		if err := decodeChangeEvent(stream.Current(), &data); err != nil {
 			return fmt.Errorf("unable to decode document: %w", err)

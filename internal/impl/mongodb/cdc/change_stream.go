@@ -176,9 +176,12 @@ func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection s
 		merged, err = newMergedChangeStream(subs, from.after, m.readBatchSize, m.streamMaxWait)
 	}
 	if err != nil {
+		// ctx can be done already, and the cursors still need a kill.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeStreamCloseMargin)
+		defer cancel()
 		for _, s := range streams {
 			if s.changeStream != nil {
-				_ = s.Close(ctx)
+				_ = s.Close(closeCtx)
 			}
 		}
 		return nil, err
@@ -209,7 +212,9 @@ type collectionChangeStream struct {
 	// further, and resuming after an invalidate token is not allowed. So
 	// ResumeToken reports lastEvent, the drop or rename, instead of it.
 	invalidate bson.Raw
-	err        error
+	// err is the failure to reopen after an invalidate. Once it is set,
+	// TryNext returns no more events, and Err returns it.
+	err error
 }
 
 func (s *collectionChangeStream) open(ctx context.Context, start *options.ChangeStreamOptionsBuilder) error {
