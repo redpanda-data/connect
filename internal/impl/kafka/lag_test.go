@@ -305,7 +305,7 @@ func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
 
 func TestReadsUncommittedFromLogStart(t *testing.T) {
 	spec := service.NewConfigSpec().Fields(FranzConsumerFields()...)
-	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false, "timestamp\nstart_timestamp: 2026-12-07T10:00:00Z": false} {
 		conf, err := spec.ParseYAML("topics: [ foo ]\nstart_offset: "+offset, nil)
 		require.NoError(t, err)
 		assert.Equal(t, want, readsUncommittedFromLogStart(conf), offset)
@@ -334,7 +334,7 @@ func TestReadersTakeStartOffset(t *testing.T) {
 	}
 
 	for _, unordered := range []bool{false, true} {
-		for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+		for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false, "timestamp\nstart_timestamp: 2026-12-07T10:00:00Z": false} {
 			conf, err := redpandaInputConfig().ParseYAML(fmt.Sprintf(`
 seed_brokers: [ localhost:9092 ]
 topics: [ foo ]
@@ -350,7 +350,7 @@ unordered_processing:
 		}
 	}
 
-	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false} {
+	for offset, want := range map[string]bool{"earliest": true, "latest": false, "committed": false, "timestamp\nstart_timestamp: 2026-12-07T10:00:00Z": false} {
 		conf, err := franzKafkaInputConfig().ParseYAML(fmt.Sprintf(`
 seed_brokers: [ localhost:9092 ]
 topics: [ foo ]

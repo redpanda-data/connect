@@ -160,6 +160,82 @@ redpanda:
 `,
 			lintErr: "(3,1) start_from_oldest cannot be set to false when start_offset is set to earliest",
 		},
+		{
+			name: "start_offset_timestamp",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: timestamp
+  start_timestamp: "2026-12-07T10:00:00Z"
+`,
+			lintErr: "",
+		},
+		{
+			name: "start_offset_timestamp_without_start_timestamp",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: timestamp
+`,
+			lintErr: "(3,1) start_timestamp must be set when start_offset is set to timestamp",
+		},
+		{
+			name: "start_timestamp_without_start_offset_timestamp",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: earliest
+  start_timestamp: "2026-12-07T10:00:00Z"
+`,
+			lintErr: "(3,1) start_timestamp can only be set when start_offset is set to timestamp",
+		},
+		{
+			name: "start_timestamp_not_rfc3339",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: timestamp
+  start_timestamp: "2026-12-07"
+`,
+			lintErr: "(3,1) start_timestamp must be an RFC 3339 timestamp",
+		},
+		{
+			name: "empty_start_timestamp_with_start_offset_earliest",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: earliest
+  start_timestamp: ""
+`,
+			lintErr: "",
+		},
+		{
+			name: "start_offset_invalid",
+			conf: `
+redpanda:
+  seed_brokers: ["localhost:9092"]
+  topics:
+    - foo
+  consumer_group: test
+  start_offset: bogus
+`,
+			lintErr: "(7,1) value bogus is not a valid option for this field",
+		},
 	}
 
 	for _, test := range tests {
