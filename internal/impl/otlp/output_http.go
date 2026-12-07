@@ -116,7 +116,7 @@ The `+"`content_type`"+` field supports two content types:
 
 == Responses
 
-Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points, and that fails the batch.
+Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points. The `+"`partial_success`"+` field sets whether that fails the batch.
 
 The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
 
@@ -145,6 +145,7 @@ This output supports the following authentication methods:
 				Default(map[string]any{}).
 				Advanced(),
 			interpolateHeaderValuesField(),
+			partialSuccessField(),
 			service.NewDurationField(hoFieldTimeout).
 				Description("Timeout for HTTP requests.").
 				Default("30s").
@@ -295,8 +296,12 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		return nil, fmt.Errorf("invalid content_type: %s", conf.ContentType)
 	}
 
+	base, err := newOTLPOutput(pConf, mgr)
+	if err != nil {
+		return nil, err
+	}
 	return &httpOTLPOutput{
-		otlpOutput: newOTLPOutput(mgr),
+		otlpOutput: base,
 		conf:       conf,
 
 		tracesURL:   tracesURL,
@@ -584,25 +589,17 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 
 	switch r := obj.(type) {
 	case ptraceotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedSpans() > 0 {
-			return fmt.Errorf("export traces: %d spans were rejected by the collector: %s",
-				s.RejectedSpans(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("traces", "spans", s.RejectedSpans(), s.ErrorMessage())
 	case plogotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedLogRecords() > 0 {
-			return fmt.Errorf("export logs: %d log records were rejected by the collector: %s",
-				s.RejectedLogRecords(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("logs", "log records", s.RejectedLogRecords(), s.ErrorMessage())
 	case pmetricotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedDataPoints() > 0 {
-			return fmt.Errorf("export metrics: %d metrics were rejected by the collector: %s",
-				s.RejectedDataPoints(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("metrics", "data points", s.RejectedDataPoints(), s.ErrorMessage())
 	default:
 		panic("unreachable")
 	}
-
-	return nil
 }
 
 // responseContentType returns the content type to decode a response body
