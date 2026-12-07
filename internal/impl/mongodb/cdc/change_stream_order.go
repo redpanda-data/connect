@@ -15,6 +15,8 @@ import (
 	"slices"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/redpanda-data/connect/v4/internal/replication/credit"
 )
 
 // mergeOrder puts the events of the sub-streams of a mergedChangeStream in
@@ -101,9 +103,12 @@ func newMergeOrder(start bson.Raw, opening []bson.Raw, maxBatch int) (*mergeOrde
 // stream read further and found nothing more for its collection. For an empty
 // poll, use addEmptyPoll.
 //
+// c is the credit of the poll that brought the event, or nil. mergeOrder keeps
+// it with the event and next returns it, but it never releases it.
+//
 // It reports whether the event was dropped because it is at or before the
-// start.
-func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw) (dropped bool, err error) {
+// start. The caller keeps the credit of a dropped event.
+func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw, c *credit.Credit) (dropped bool, err error) {
 	if o.err != nil {
 		return false, o.err
 	}
@@ -133,7 +138,7 @@ func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw) (dropped bool, e
 	o.positions[sub] = pos
 	o.lastEvent[sub] = pos.token
 	if dropped = !pos.after(o.start); !dropped {
-		heap.Push(&o.pending, mergedEvent{sub: sub, pos: pos, raw: raw})
+		heap.Push(&o.pending, mergedEvent{sub: sub, pos: pos, raw: raw, credit: c})
 	}
 	// The post-batch token is often the token of the event itself.
 	o.raise(sub, batchEnd)
@@ -215,17 +220,16 @@ func (o *mergeOrder) drained() bool {
 	return len(o.ready) == 0 && !o.released()
 }
 
-// next makes the next released event current, if any, and returns its
-// sub-stream.
-func (o *mergeOrder) next() (sub int, ok bool) {
+// next makes the next released event current, if any, and returns its credit.
+func (o *mergeOrder) next() (c *credit.Credit, ok bool) {
 	if o.err != nil {
-		return 0, false
+		return nil, false
 	}
 	if len(o.ready) == 0 {
 		o.fillBatch()
 	}
 	if len(o.ready) == 0 {
-		return 0, false
+		return nil, false
 	}
 	o.last = o.ready[0]
 	// Clear the slot and drop a drained array, so that the array does not
@@ -235,7 +239,10 @@ func (o *mergeOrder) next() (sub int, ok bool) {
 	if len(o.ready) == 0 {
 		o.ready = nil
 	}
-	return o.last.sub, true
+	// last keeps the event for current and resumeToken, but the credit
+	// is the caller's now.
+	c, o.last.credit = o.last.credit, nil
+	return c, true
 }
 
 // fillBatch moves up to maxBatch released events from pending to ready.
@@ -350,6 +357,9 @@ type mergedEvent struct {
 	sub int
 	pos mergePosition
 	raw bson.Raw
+	// credit is the credit of the poll that brought the event, nil in the
+	// tests of mergeOrder alone.
+	credit *credit.Credit
 }
 
 // mergeHeap is a container/heap of the pending events of a mergeOrder, lowest

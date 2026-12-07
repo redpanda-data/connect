@@ -49,10 +49,6 @@ type mergedChangeStream struct {
 	feeds []*subFeed
 	inbox mergeInbox
 	order *mergeOrder
-	// kept[i] are the credits of the events of sub-stream i that order
-	// holds, oldest first. order returns the events of one sub-stream in the
-	// order it got them, so next gives back the oldest.
-	kept [][]*credit.Credit
 	// credits limits how far the feeds read ahead of the merge. A feed does
 	// not wait for TryNext, and the merge can hold an event for up to
 	// maxAwaitTime. With the limit, the feeds stop at maxPending polls in the
@@ -117,7 +113,6 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	}
 	m := &mergedChangeStream{
 		feeds:        make([]*subFeed, len(subs)),
-		kept:         make([][]*credit.Credit, len(subs)),
 		inbox:        mergeInbox{wake: make(chan struct{}, 1)},
 		order:        order,
 		credits:      credit.NewPool(len(subs), maxPending),
@@ -181,13 +176,9 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 // next makes the next released event Current, if any. The merge is then done
 // with the event, so it releases its credit.
 func (m *mergedChangeStream) next() bool {
-	sub, ok := m.order.next()
+	c, ok := m.order.next()
 	if ok {
-		kept := m.kept[sub]
-		kept[0].Release()
-		// Clear the slot, so that the array does not keep the credit alive.
-		kept[0] = nil
-		m.kept[sub] = kept[1:]
+		c.Release()
 	}
 	return ok
 }
@@ -219,11 +210,10 @@ func (m *mergedChangeStream) add(p pollResult) {
 		p.credit.Release()
 		m.err = m.order.addEmptyPoll(p.sub, p.postBatch)
 	default:
-		dropped, err := m.order.addEvent(p.sub, p.event, p.postBatch)
+		// order keeps the credit with the event, and next gives it back.
+		dropped, err := m.order.addEvent(p.sub, p.event, p.postBatch, p.credit)
 		if dropped || err != nil {
 			p.credit.Release()
-		} else {
-			m.kept[p.sub] = append(m.kept[p.sub], p.credit)
 		}
 		m.err = err
 	}

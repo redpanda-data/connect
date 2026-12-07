@@ -324,7 +324,7 @@ func (r *orderFuzzRun) poll(stream, batch int) {
 		if i == len(events)-1 {
 			batchEnd = r.token(postBatch)
 		}
-		if _, err := r.merge.addEvent(stream, changeEvent(r.data(e.fuzzPos), "coll"), batchEnd); err != nil {
+		if _, err := r.merge.addEvent(stream, changeEvent(r.data(e.fuzzPos), "coll"), batchEnd, nil); err != nil {
 			r.t.Fatal(err)
 		}
 	}
