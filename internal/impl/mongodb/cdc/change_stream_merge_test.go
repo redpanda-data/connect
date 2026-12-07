@@ -20,6 +20,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/redpanda-data/connect/v4/internal/replication/credit"
 )
 
 // fakeStep is one result of fakeStream.TryNext: an event, an empty poll that
@@ -283,7 +285,7 @@ func TestMergedChangeStreamBoundsEventsHeldBackInAll(t *testing.T) {
 	}
 	// The shared maxPending, the reserve of each busy collection, and one
 	// event each poll holds while it waits for a credit.
-	want := maxPending + len(busy)*subStreamReserve + len(busy)
+	want := maxPending + len(busy)*min(credit.ReserveSize, maxPending) + len(busy)
 	require.Eventually(t, func() bool { return consumed(sent, busy...) == want }, 5*time.Second, time.Millisecond)
 	require.Never(t, func() bool { return consumed(sent, busy...) > want }, 50*time.Millisecond, time.Millisecond)
 
@@ -308,14 +310,14 @@ func TestMergedChangeStreamMovesWhileOthersHoldAllCredits(t *testing.T) {
 	for i := range 40 {
 		orders.event(eventToken(100+i), "orders")
 	}
-	want := maxPending + subStreamReserve + 1
+	want := maxPending + min(credit.ReserveSize, maxPending) + 1
 	require.Eventually(t, func() bool { return consumed(40, orders) == want }, 5*time.Second, time.Millisecond)
 
 	// More events than users has credits of its own.
-	for i := range 3 * subStreamReserve {
+	for i := range 3 * credit.ReserveSize {
 		users.event(eventToken(2+i), "users")
 	}
-	for i := range 3 * subStreamReserve {
+	for i := range 3 * credit.ReserveSize {
 		require.Equal(t, eventToken(2+i), nextEvent(t, m))
 	}
 	users.poll("8200000FFF000000010004")

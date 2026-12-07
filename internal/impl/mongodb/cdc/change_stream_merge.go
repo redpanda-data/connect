@@ -18,6 +18,8 @@ import (
 
 	"github.com/Jeffail/shutdown"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/redpanda-data/connect/v4/internal/replication/credit"
 )
 
 // mergedChangeStream is one changeStream made of one sub-stream per
@@ -91,8 +93,8 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 	if len(subs) == 0 {
 		return nil, errors.New("merging change streams: no change stream to merge")
 	}
-	// At least 1: a poll takes a credit before it goes to inbox, so with none
-	// it would block on its first event.
+	// At least 1, as in credit.NewPool: the batch of order has the size of
+	// the pool.
 	maxPending = max(maxPending, 1)
 	opening := make([]bson.Raw, len(subs))
 	for i, s := range subs {
@@ -110,7 +112,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int, 
 		maxAwaitTime: maxAwaitTime,
 		shutSig:      shutdown.NewSignaller(),
 	}
-	credits := newMergeCredits(len(subs), maxPending)
+	credits := credit.NewPool(len(subs), maxPending)
 	for i, s := range subs {
 		m.feeds[i] = &subFeed{sub: i, stream: s, credits: credits}
 	}
@@ -271,7 +273,7 @@ type subFeed struct {
 	// TryNext waits, so it has no credit out, and its reserve lets it hand
 	// over the poll that moves the merge. Without the reserve, the other
 	// feeds could hold the whole pool, and the merge would deadlock.
-	credits mergeCredits
+	credits credit.Pool
 }
 
 // run polls the sub-stream and puts each poll in inbox, until the sub-stream
@@ -290,7 +292,7 @@ func (f *subFeed) run(ctx context.Context, stop <-chan struct{}, inbox *mergeInb
 			inbox.put(p)
 			return
 		}
-		if !f.credits.acquire(f.sub, stop) {
+		if !f.credits.Acquire(f.sub, stop) {
 			return
 		}
 		inbox.put(p)
@@ -320,7 +322,7 @@ func (f *subFeed) read(ctx context.Context) pollResult {
 }
 
 // release gives back the credit of a poll the merge is done with.
-func (f *subFeed) release() { f.credits.release(f.sub) }
+func (f *subFeed) release() { f.credits.Release(f.sub) }
 
 // pollResult is what a feed puts in inbox for each poll of its sub-stream.
 type pollResult struct {
