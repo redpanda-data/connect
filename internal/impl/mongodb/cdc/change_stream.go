@@ -48,7 +48,9 @@ type changeStream interface {
 }
 
 // inputStream is the change stream that readFromStream reads: a
-// database-level stream, or the merge of the collection-level streams.
+// database-level stream, or the merge of the collection-level streams. The
+// sub-streams of a merge are not inputStreams: only the merge knows how far
+// all of them have returned every change.
 type inputStream interface {
 	changeStream
 	// IdlePosition is the cluster time up to which the stream has returned
