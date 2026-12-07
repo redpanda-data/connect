@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/redpanda-data/connect/v4/internal/replication/credit"
 )
 
 // FuzzMergedChangeStreamScenario runs mergedChangeStream against a fake
@@ -141,7 +143,7 @@ func (sc scenario) run(t *testing.T) {
 	lastOut := time.Now()
 	// commit is the ResumeToken after the last TryNext, as a key string.
 	var commit []byte
-	maxHeld := sc.maxPending + sc.colls*min(subStreamReserve, sc.maxPending) + sc.colls
+	maxHeld := sc.maxPending + sc.colls*min(credit.ReserveSize, sc.maxPending) + sc.colls
 	for {
 		if m.TryNext(t.Context()) {
 			want, nextEntryAt := srv.event(t, &entry, &op)
@@ -185,11 +187,7 @@ func (sc scenario) run(t *testing.T) {
 	t.Logf("%d events out, a feed waited for a credit: %v", returned, srv.creditWait.Load())
 	synctest.Wait()
 	credits := m.feeds[0].credits // All feeds share it.
-	out := len(credits.pool)
-	for _, r := range credits.reserve {
-		out += len(r)
-	}
-	assert.Equal(t, m.inbox.len(), out, "credits: credits out that belong to no poll in the inbox")
+	assert.Equal(t, m.inbox.len(), credits.Out(), "credits: credits out that belong to no poll in the inbox")
 }
 
 // scenarioServer is the fake server of a scenario: the oplog, and the
