@@ -235,7 +235,7 @@ Finally, add another colon after the partition to set an explicit offset to cons
 			Advanced(),
 		service.NewStringField(kfrFieldStartTimestamp).
 			Description("An RFC 3339 timestamp. It is used, and required, when `start_offset` is `timestamp`. It must be empty otherwise.").
-			Version("4.121.0").
+			Version("4.122.0").
 			Default("").
 			Example("2026-12-07T10:00:00Z").
 			Advanced(),
