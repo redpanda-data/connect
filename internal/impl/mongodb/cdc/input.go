@@ -886,7 +886,8 @@ func (p *positionStore) storeLocked(ctx context.Context, rewrite bool) error {
 // beginTokenEpoch abandons every position currently in flight and installs
 // token as the position this generation starts from, returning the new epoch.
 // Callers pass the token they intend to resume from, or nil to start with no
-// position at all.
+// position at all. A token must be the one the cache holds: flush does not
+// write it again until it changes.
 func (p *positionStore) beginTokenEpoch(token bson.Raw) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -898,6 +899,9 @@ func (p *positionStore) beginTokenEpoch(token bson.Raw) uint64 {
 // critical section.
 func (p *positionStore) beginTokenEpochLocked(token bson.Raw) uint64 {
 	p.token = token
+	// The cache can have changed outside the store, for example by the delete
+	// of a corrupt checkpoint in Connect.
+	p.storedToken = token
 	p.incState = nil
 	// A start can remove the progress entry, so the first progress of each
 	// generation is always written.
@@ -940,10 +944,12 @@ func (p *positionStore) beginRecoveryEpoch() (recoveries int, ok bool) {
 // input for one more start. Nothing here is on the happy path, so the bounded
 // wait cannot slow an ordinary shutdown.
 func (p *positionStore) clear(ctx context.Context) {
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.writeTimeout)
-	defer cancel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// The timeout starts after the lock, so a slow flush that holds the lock
+	// does not use up the time of the deletes.
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.writeTimeout)
+	defer cancel()
 	// The cache does not hold it after the delete, so flush must write the
 	// same token again.
 	p.storedToken = nil

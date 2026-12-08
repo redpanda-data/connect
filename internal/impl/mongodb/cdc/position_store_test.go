@@ -10,11 +10,15 @@ package cdc
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -205,4 +209,115 @@ func TestPositionStoreClear(t *testing.T) {
 	require.NoError(t, p.commitPosition(t.Context(), epoch, streamPosition{token: token}))
 	require.NoError(t, p.flush(t.Context()))
 	assert.Equal(t, token, storedTokenOf(t, p))
+}
+
+// TestPositionStoreClearWaitsForTheLockOutsideItsTimeout pins that time spent
+// waiting for a slow flush does not shorten the deletes of clear.
+func TestPositionStoreClearWaitsForTheLockOutsideItsTimeout(t *testing.T) {
+	p := newTestPositionStore(t)
+	p.tokens.resources = newContextCacheResources(t)
+	p.progress = nil
+	p.writeTimeout = 20 * time.Millisecond
+	require.NoError(t, p.commitPosition(t.Context(), p.beginTokenEpoch(nil), streamPosition{token: testToken(t, "a")}))
+
+	// A flush in a slow cache write holds the lock longer than writeTimeout.
+	p.mu.Lock()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		p.mu.Unlock()
+	}()
+	p.clear(t.Context())
+	assert.Nil(t, storedTokenOf(t, p))
+}
+
+// TestPositionStoreWritesTheLoadedTokenAgainAfterADelete pins that a token
+// deleted from the cache outside the store is written again when the stream
+// commits it.
+func TestPositionStoreWritesTheLoadedTokenAgainAfterADelete(t *testing.T) {
+	p := newTestPositionStore(t)
+	p.deferWrites = true
+	token := testToken(t, "a")
+	require.NoError(t, p.commitPosition(t.Context(), p.beginTokenEpoch(nil), streamPosition{token: token}))
+	require.NoError(t, p.flush(t.Context()))
+	require.Equal(t, token, storedTokenOf(t, p))
+
+	// Connect deletes a corrupt checkpoint and starts with no position.
+	require.NoError(t, p.tokens.Delete(t.Context()))
+	epoch := p.beginTokenEpoch(nil)
+
+	require.NoError(t, p.commitPosition(t.Context(), epoch, streamPosition{token: token}))
+	require.NoError(t, p.flush(t.Context()))
+	assert.Equal(t, token, storedTokenOf(t, p))
+}
+
+// contextCache is a memory cache that fails a call whose ctx is done, as a
+// remote cache does. The mock cache ignores ctx.
+type contextCache struct {
+	mu     sync.Mutex
+	values map[string][]byte
+}
+
+func (c *contextCache) Get(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.values[key]
+	if !ok {
+		return nil, service.ErrKeyNotFound
+	}
+	return v, nil
+}
+
+func (c *contextCache) Set(ctx context.Context, key string, value []byte, _ *time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.values[key] = value
+	return nil
+}
+
+func (c *contextCache) Add(ctx context.Context, key string, value []byte, ttl *time.Duration) error {
+	return c.Set(ctx, key, value, ttl)
+}
+
+func (c *contextCache) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.values, key)
+	return nil
+}
+
+func (*contextCache) Close(context.Context) error { return nil }
+
+// newContextCacheResources returns resources with a contextCache named
+// testCheckpointCache.
+func newContextCacheResources(t *testing.T) *service.Resources {
+	t.Helper()
+	env := service.NewEmptyEnvironment()
+	require.NoError(t, env.RegisterCache("context_memory", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Resources) (service.Cache, error) {
+			return &contextCache{values: map[string][]byte{}}, nil
+		}))
+	// The resource builder defaults to the "none" metrics and tracer, which
+	// live in plugin packages this test binary does not import.
+	require.NoError(t, env.RegisterMetricsExporter("recording", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
+			return &recordingMetrics{values: map[string]int64{}}, nil
+		}))
+	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
+		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
+	builder := env.NewResourceBuilder()
+	require.NoError(t, builder.SetMetricsYAML("recording: {}"))
+	require.NoError(t, builder.AddCacheYAML("label: "+testCheckpointCache+"\ncontext_memory: {}"))
+	res, closeFn, err := builder.Build()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closeFn(context.Background()) })
+	return res
 }
