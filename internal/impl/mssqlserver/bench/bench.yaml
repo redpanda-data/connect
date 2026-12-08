@@ -7,7 +7,7 @@ requires:
   tools: [docker, go]
   env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
   ports: [1433]
-  notes: The SQL Server image is amd64 only, so on Apple silicon it runs under emulation. sqlcmd runs inside the container.
+  notes: The SQL Server image is amd64 only, so on Apple silicon it runs under emulation. sqlcmd runs inside the container. Either scenario at its default size takes about 19 GB of Docker disk, since every row is stored in the table and in its change table.
 scenarios:
   - name: stream-narrow
     description: Replay of the change table of cart, 2M rows of about 1.2 KB

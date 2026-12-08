@@ -27,14 +27,14 @@ or from this directory:
 task bench:start SCENARIO=stream-wide ROWS=50000 CORES=4
 ```
 
-Each run starts SQL Server 2025 with its agent, creates `testdb` with CDC enabled on its tables, loads the scenario's table, waits until the CDC capture job has copied every row into the table's change table, replays the change tables until the input goes idle, writes the result, and removes the container. Starting SQL Server takes a few seconds.
+Each run starts SQL Server 2025 with its agent, creates `testdb` with CDC enabled on its tables, loads the scenario's table, waits until the CDC capture job has copied every row into the table's change table, replays the change tables until the input goes idle, writes the result, and removes the container. Starting SQL Server takes about 20 seconds.
 
 The image is `mcr.microsoft.com/mssql/server:2025-latest`, the one the integration tests use. It is amd64 only, so on Apple silicon it runs under emulation, and SQL Server is slower there than on an amd64 host.
 
 | Scenario | Table | Default `ROWS` | Default `ROW_BYTES` | Load time |
 |---|---|---|---|---|
-| `stream-narrow` (default) | `cart` | 2,000,000 | 1,000 (about 1.2 KB a row) | under a minute |
-| `stream-wide` | `users` | 150,000 | 8,000 (about 8 KB a row) | under a minute |
+| `stream-narrow` (default) | `cart` | 2,000,000 | 1,000 (about 1.2 KB a row) | about 70 seconds |
+| `stream-wide` | `users` | 150,000 | 8,000 (about 8 KB a row) | about 95 seconds |
 
 | Variable | Meaning |
 |---|---|
@@ -44,6 +44,9 @@ The image is `mcr.microsoft.com/mssql/server:2025-latest`, the one the integrati
 | `BATCH` | Sets `batching.count` of the input (default 1,000). Recorded with the result. |
 | `CONTAINER`, `PORT` | The container name and host port (default `mssqlserver`, 1433), to keep several datasets side by side. See below. |
 | `KEEP` | `KEEP=1` leaves SQL Server up and loaded after the run. |
+| `CAPTURE_TIMEOUT` | Seconds `bench:load` waits for the capture job to copy every row (default 600). Raise it for a large `ROWS`. |
+
+The load times include the wait for the capture job. SQL Server stores the rows twice, in the table and in its change table, and the database grows to about 19 GB of Docker disk (10.6 GB of data, 7.9 GB of log) at either scenario's default size; it is removed with the container.
 
 To run again on the same data, without reloading:
 

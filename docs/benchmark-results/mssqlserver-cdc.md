@@ -7,7 +7,7 @@ Benchmark suite: `internal/impl/mssqlserver/bench/`
 The suite now follows the benchmark suite contract (`cmd/tools/bench/README.md`): `task bench:start SUITE=microsoft_sql_server_cdc` starts SQL Server, loads the data, replays the change tables until the input goes idle, writes `result.json` and removes the container. The results are in `data/microsoft_sql_server_cdc/`.
 
 **What changed from the runs below:**
-- SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`, the integration-test image) instead of Azure SQL Edge. It is amd64 only, so on this Mac it runs under emulation, where the 2025-10 runs used SQL Edge natively on ARM.
+- SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`, the integration-test image) instead of Azure SQL Edge. It is amd64 only, so on this Mac it runs under emulation, where the 2025-10-17 run used SQL Edge natively on ARM.
 - One table per scenario instead of a 21M-row dataset: 2M `cart` rows of 1,000 characters (narrow), 150k `users` rows of 8,000 characters (wide).
 - The pipeline is wrapped in `read_until`, so a run ends by itself 30 seconds after the last change, and `messages` counts every change: both runs counted exactly the rows loaded.
 - `bench:load` waits until the capture job has copied every row into the change table, so the run measures the input, not the capture job.

@@ -26,6 +26,8 @@ vars:
   BATCH: '{{.BATCH | default "1000"}}'
   CONTAINER: '{{.CONTAINER | default "mssqlserver"}}'
   PORT: '{{.PORT | default "1433"}}'
+  # Seconds bench:load waits for the CDC capture job to copy every row.
+  CAPTURE_TIMEOUT: '{{.CAPTURE_TIMEOUT | default "600"}}'
   PASSWORD: 'YourStrong!Passw0rd'
 
 env:
@@ -106,14 +108,15 @@ tasks:
     requires:
       vars: [TABLE]
     cmd: |
-      for i in $(seq 1 300); do
+      deadline=$(( $(date +%s) + {{.CAPTURE_TIMEOUT}} ))
+      while [ "$(date +%s)" -lt "$deadline" ]; do
         counts=$(docker exec {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -b -h -1 -W -S localhost -U sa -P '{{.PASSWORD}}' \
           -Q "SET NOCOUNT ON; SELECT CONCAT((SELECT COUNT_BIG(*) FROM testdb.dbo.{{.TABLE}}), ' ', (SELECT COUNT_BIG(*) FROM testdb.cdc.dbo_{{.TABLE}}_CT))")
         set -- $counts
         if [ -n "$1" ] && [ "$1" = "$2" ]; then echo "change table of dbo.{{.TABLE}} holds all $1 rows"; exit 0; fi
         sleep 2
       done
-      echo "the change table of dbo.{{.TABLE}} did not catch up within 600s (rows, changes: $counts); is the SQL Server Agent running?" >&2
+      echo "the change table of dbo.{{.TABLE}} did not catch up within {{.CAPTURE_TIMEOUT}}s (rows, changes: $counts); is the SQL Server Agent running? Raise CAPTURE_TIMEOUT for a large ROWS." >&2
       exit 1
 
   sqlserver:logs:
@@ -158,12 +161,6 @@ tasks:
     desc: Insert ROWS rows of ROW_BYTES characters into dbo.users
     cmds:
       - task: load:stream-wide
-
-  sqlcmd:data:products:
-    desc: Insert 150k rows into dbo.products
-    cmds:
-      - task: sqlcmd
-        vars: {EXTRA_ARGS: '< products.sql'}
 
   sqlcmd:data:cart:
     desc: Insert ROWS rows of ROW_BYTES characters into dbo.cart
