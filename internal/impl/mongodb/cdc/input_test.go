@@ -52,7 +52,7 @@ func TestIsUnresumableTokenError(t *testing.T) {
 	// the type these cases are built from.
 	//
 	// opening() reproduces how a rejected start position reaches the classifier:
-	// readFromStream tags the Watch failure with errOpeningChangeStream and the
+	// watchStream tags the Watch failure with errOpeningChangeStream and the
 	// caller wraps that again on its way to errorChan.
 	opening := func(err error) error {
 		return fmt.Errorf("error watching MongoDB change stream: %w", fmt.Errorf("%w: %w", errOpeningChangeStream, err))

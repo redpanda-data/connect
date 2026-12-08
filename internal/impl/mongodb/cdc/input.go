@@ -1295,7 +1295,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				}
 			}
 		}
-		if err := m.readFromStream(ctx, tokenEpoch, cp, opts, from, incRun); err != nil {
+		if err := m.watchStream(ctx, tokenEpoch, cp, opts, from, incRun); err != nil {
 			if isUnresumableTokenError(err) {
 				m.recoverFromUnresumablePosition(ctx, err)
 			}
@@ -1925,18 +1925,9 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 	return nil, errors.New("unable to determine start position prior to snapshot phase")
 }
 
-// readFromStream streams changes until the stream fails or ctx ends. epoch is the
-// checkpoint generation every position it records belongs to; it is captured once
-// for the whole run rather than per batch, because the generation can only change
-// in Connect (before this is called) or in the unresumable-token recovery (after
-// it returns), so every token this run produces shares one generation. Acks
-// carrying it can still be resolved much later, which is exactly when the check
-// earns its keep.
-//
-// run is the connection's incremental snapshot, nil when there is none. Its
-// chunks are emitted from this goroutine, between change events, into the same
-// tracker, so acknowledgements resolve in stream order.
-func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, from streamStart, run *incSnapshotRun) error {
+// watchStream opens the change stream at from, reads it with readFromStream
+// until that returns, then closes it.
+func (m *mongoCDC) watchStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, from streamStart, run *incSnapshotRun) error {
 	stream, err := m.openChangeStream(ctx, m.signalCollection, opts, from)
 	if err != nil {
 		// Tagged with errOpeningChangeStream so the recovery classifier can tell
@@ -1953,6 +1944,24 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 			m.logger.Debugf("Unable to close the change stream: %v", err)
 		}
 	}()
+	return m.readFromStream(ctx, stream, epoch, cp, run)
+}
+
+// readFromStream streams changes until the stream fails or ctx ends. epoch is the
+// checkpoint generation every position it records belongs to; it is captured once
+// for the whole run rather than per batch, because the generation can only change
+// in Connect (before this is called) or in the unresumable-token recovery (after
+// it returns), so every token this run produces shares one generation. Acks
+// carrying it can still be resolved much later, which is exactly when the check
+// earns its keep.
+//
+// run is the connection's incremental snapshot, nil when there is none. Its
+// chunks are emitted from this goroutine, between change events, into the same
+// tracker, so acknowledgements resolve in stream order.
+//
+// stream is open, and the caller closes it. A test passes a stream that needs
+// no server.
+func (m *mongoCDC) readFromStream(ctx context.Context, stream inputStream, epoch uint64, cp *checkpoint.Capped[streamPosition], run *incSnapshotRun) error {
 	if run != nil {
 		// After the stream opens, so nothing the first chunk read misses can
 		// predate the stream's start.
