@@ -23,8 +23,10 @@ The three Redpanda Connect suites now follow the benchmark suite contract (`cmd/
 
 **Observations:**
 - `mysql_cdc` reads far faster than the 191K msg/sec peak below, which was measured on the Intel machine.
-- `sql_insert_mysql` samples are bursty, probably because the `benchmark` processor sees a batch of 10,000 events whenever `sql_insert` takes one, so a second holds either several batches or none (not investigated). Its median (58,500 msg/s) is close to the 60 to 64K msg/sec below, which were measured by polling the row count; the active-window mean is 125,000 msg/s (5M events in 40 samples). Compare medians between runs of this suite, and read the mean with care.
-- Two earlier runs of the same code gave medians of 363,232 msg/s (`mysql_cdc`), 41,000 msg/s (`mysql_cdc_kafka`) and 62,535 msg/s (`sql_insert_mysql`).
+- `sql_insert_mysql` samples are on or off (p5 0, p95 480,000 msg/s), so its median is not a throughput. The `benchmark` processor runs ahead of `sql_insert`, which keeps up to 64 batches of 10,000 in flight by default, so it counts events in bursts before they are written (a likely cause, not investigated). Read this suite by its end-to-end rate instead: all 5,000,000 rows were in MySQL (`delivered`) after a run of 72.9 s, 30 s of it the idle timeout, so about 116,000 msg/s; the active-window mean is 125,000 msg/s. That is about twice the 60 to 64K msg/sec below, which were measured on the Intel machine with `GOMAXPROCS=1` to 8.
+- Two earlier runs of the same code gave medians of 363,232 msg/s (`mysql_cdc`) and 41,000 msg/s (`mysql_cdc_kafka`).
+
+The sections below predate the suite contract. Their commands (`bench:load:cart COUNT=`, `bench:run CORES= BATCH=` and the like) belong to the Taskfiles of the time; today's are in each suite's README.
 
 ---
 

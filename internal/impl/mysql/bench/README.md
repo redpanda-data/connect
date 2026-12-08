@@ -69,7 +69,7 @@ The tasks can also be run one at a time from this directory: `bench:up`, `bench:
 
 ## Benchmarking streaming
 
-To benchmark the binlog stream instead of the snapshot, set `stream_snapshot` in `benchmark_config.yaml` to `false`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run`, then load the data from a second terminal with `task bench:load ROWS=1000000`, within `IDLE_TIMEOUT` of the start, so the inserts are streamed as they are committed.
+To benchmark the binlog stream instead of the snapshot, set `stream_snapshot` in `benchmark_config.yaml` to `false`, start the suite with `task bench:up` and clear the checkpoint with `task bench:reset` (it lives in `/tmp` and outlives the container), start Redpanda Connect with `task bench:run ROWS=1000000`, then load the data from a second terminal with `task bench:load ROWS=1000000`, within `IDLE_TIMEOUT` of the start, so the inserts are streamed as they are committed.
 
 ## Recording results
 

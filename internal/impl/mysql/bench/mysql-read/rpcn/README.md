@@ -1,6 +1,6 @@
 # MySQL to Kafka with Redpanda Connect
 
-Snapshot throughput of the `mysql_cdc` input reading MySQL 8.0 into a Kafka topic with `kafka_franz`. It is the counterpart of the Debezium comparison in [`../debezium`](../debezium/README.md), and loads the same rows.
+Snapshot throughput of the `mysql_cdc` input reading MySQL 8.0 into a Kafka topic with `kafka_franz`. It is the counterpart of the Debezium comparison in [`../debezium`](../debezium/README.md), and loads its rows with the same loader (random values, so the same shape, not the same rows).
 
 The suite follows the benchmark suite contract described in [`cmd/tools/bench/README.md`](../../../../../../cmd/tools/bench/README.md). See [`docs/benchmark-results/mysql-cdc.md`](../../../../../../docs/benchmark-results/mysql-cdc.md) for past results.
 
@@ -30,7 +30,7 @@ Each run starts MySQL and Kafka with Docker Compose, creates the `cart` table, l
 |---|---|---|---|
 | `snapshot` | 10,000,000 | about 230 B as JSON | about 2 minutes |
 
-`ROWS` is the number of `cart` rows. The loader is the one the Debezium comparison uses, with random values, so the rows have no `ROW_BYTES` knob. `CORES` sets `GOMAXPROCS`, `BATCH` sets `batching.count` of the input (default 1,000), and `KEEP=1` leaves the containers up after the run, for `task bench:rerun SUITE=mysql_cdc_kafka`, then `task -d internal/impl/mysql/bench/mysql-read/rpcn bench:down`.
+`ROWS` is the number of `cart` rows. The loader is the one the Debezium comparison uses, with random values, so the rows have no `ROW_BYTES` knob and `bench:load` rejects one. `CORES` sets `GOMAXPROCS`, `BATCH` sets `batching.count` of the input (default 1,000), and `KEEP=1` leaves the containers up after the run, for `task bench:rerun SUITE=mysql_cdc_kafka`, then `task -d internal/impl/mysql/bench/mysql-read/rpcn bench:down`.
 
 ## How a run is measured
 
@@ -46,7 +46,7 @@ The `cdc:*` tasks run the CDC benchmark the way the suite did before the contrac
 task bench:up
 task cdc:build
 task cdc:load
-task cdc:run CORES=4 BATCH=5000 COUNT=1000000
+task cdc:run CORES=4 CDC_BATCH=5000 COUNT=1000000
 task cdc:all COUNT=1000000 OUT=results.txt   # cores 1, 2, 4, 8 x batch 1000, 5000, 10000
 task bench:down
 ```

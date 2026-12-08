@@ -10,5 +10,5 @@ requires:
   notes: Runs MySQL and Kafka (cp-kafka 7.7.8) with Docker Compose. The rows are the ones the Debezium comparison loads.
 scenarios:
   - name: snapshot
-    description: Snapshot of the cart table, 10M rows of about 200 B, into Kafka
+    description: Snapshot of the cart table, 10M rows of about 230 B, into Kafka
     max_duration: 10m

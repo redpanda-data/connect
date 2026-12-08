@@ -34,15 +34,18 @@ env:
 tasks:
 
   bench:up:
-    desc: Start Kafka and MySQL, and create the topic and the bench_events table
+    desc: Start Kafka and MySQL, and create the bench_events table (bench:load creates the topic)
     cmds:
       - task: bench:down
-      - docker compose up -d --wait kafka mysql
-      # One-shot setup containers: up without --wait, then wait for them to exit.
-      - docker compose up kafka-setup mysql-setup
+      - docker compose up -d --wait
+      - '{{.MYSQL}} -e "CREATE TABLE IF NOT EXISTS bench_events (id BIGINT, category VARCHAR(50), value DOUBLE, ts BIGINT);"'
+
 
   bench:load:
     desc: Recreate the topic and produce ROWS events to it
+    preconditions:
+      - sh: '[ -z "{{.ROW_BYTES}}" ]'
+        msg: ROW_BYTES does not apply to this suite, whose events have a fixed shape
     cmds:
       - '{{.KAFKA_TOPICS}} --delete --if-exists --topic {{.TOPIC}} >/dev/null'
       - |
@@ -59,9 +62,10 @@ tasks:
     desc: Empty bench_events and rewind the consumer group, so the next run writes every event again
     cmds:
       - '{{.MYSQL}} -e "TRUNCATE bench_events;"'
-      # Fails when the group does not exist yet, before the first run.
+      # Fails while a consumer of the group is still connected, for example
+      # just after a killed run, rather than leave the next run to resume.
       - docker exec myrpc-kafka kafka-consumer-groups --bootstrap-server localhost:29092
-          --group {{.CONSUMER_GROUP}} --reset-offsets --to-earliest --topic {{.TOPIC}} --execute >/dev/null 2>&1 || true
+          --group {{.CONSUMER_GROUP}} --reset-offsets --to-earliest --topic {{.TOPIC}} --execute >/dev/null
 
   bench:run:
     desc: Write the topic into MySQL until the input goes idle, count the table, and write result.json

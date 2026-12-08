@@ -44,6 +44,9 @@ const (
 	stopGrace = 30 * time.Second
 )
 
+// verifyTimeout bounds the suite's verify command. A variable for the tests.
+var verifyTimeout = 2 * time.Minute
+
 // measureOptions describes one run of a suite's pipeline.
 type measureOptions struct {
 	Suite    *Suite
@@ -144,7 +147,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 				"the pipeline processed %d messages but the run is labelled with %d rows: if the data was loaded with another SCENARIO, ROWS or ROW_BYTES than this run was given, the scenario and the dataset of this result are wrong",
 				res.Messages, res.Dataset.Rows))
 		}
-		verifyDelivered(ctx, opts, res)
+		verifyDelivered(ctx, opts, res, reason)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(opts.Stderr, "warning: "+w)
@@ -162,14 +165,21 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 
 // verifyDelivered runs the suite's verify command, records the count it
 // prints, and warns when it is not what the run should have delivered: the
-// rows loaded, or the messages processed when the suite has no dataset. A
+// rows loaded when the pipeline drained exactly them, otherwise the messages
+// it processed (a run stopped at max_duration, a run already warned about
+// for other rows than it was labelled with, a suite without a dataset). A
 // count that cannot be read is a warning too, since the result then says
 // nothing about what arrived.
-func verifyDelivered(ctx context.Context, opts measureOptions, res *Result) {
+func verifyDelivered(ctx context.Context, opts measureOptions, res *Result, reason string) {
 	if opts.Verify == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", opts.Verify)
+	// A killed sh can leave children holding stdout open: stop waiting for
+	// them shortly after.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = opts.Dir
 	cmd.Env = opts.Environ
 	var stderr strings.Builder
@@ -191,7 +201,7 @@ func verifyDelivered(ctx context.Context, opts measureOptions, res *Result) {
 		return
 	}
 	want, what := res.Messages, "messages the pipeline processed"
-	if res.Dataset != nil && res.Dataset.Rows > 0 {
+	if res.Dataset != nil && res.Dataset.Rows > 0 && reason != stopMaxDuration && res.Messages == res.Dataset.Rows {
 		want, what = res.Dataset.Rows, "rows loaded"
 	}
 	if *res.Delivered != want {

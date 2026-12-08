@@ -26,8 +26,8 @@ vars:
   # Counts the records in the topic after a run: the sum of the end offsets of
   # its partitions. The topic is recreated by bench:reset, so they start at 0.
   VERIFY: >-
-    docker exec rpcns-kafka kafka-get-offsets --bootstrap-server localhost:29092 --topic rpcns-bench-cart
-    | awk -F: '{sum += $3} END {print sum+0}'
+    out=$(docker exec rpcns-kafka kafka-get-offsets --bootstrap-server localhost:29092 --topic {{.TOPIC}})
+    && printf '%s\n' "$out" | awk -F: '{sum += $3} END {print sum+0}'
 
 env:
   # Read by benchmark_config.yaml.
@@ -45,7 +45,10 @@ tasks:
       - '{{.MYSQL}} < setup.sql'
 
   bench:load:
-    desc: Empty cart and load ROWS rows (the same rows as the Debezium comparison)
+    desc: Empty cart and load ROWS rows with the loader of the Debezium comparison
+    preconditions:
+      - sh: '[ -z "{{.ROW_BYTES}}" ]'
+        msg: ROW_BYTES does not apply to this suite, whose loader is the Debezium comparison's
     cmds:
       - '{{.MYSQL}} -e "TRUNCATE TABLE cart;"'
       - '{{.MYSQL}} < setup.sql'
@@ -88,15 +91,15 @@ tasks:
       - docker exec -i rpcns-mysql mysql -u root -ppassword benchdb < setup.sql
 
   cdc:run:
-    desc: "Run the CDC benchmark by hand (run cdc:build and cdc:load first). The connector starts first, then rows are inserted (e.g. task cdc:run CORES=4 BATCH=5000 COUNT=1000000)"
+    desc: "Run the CDC benchmark by hand (run cdc:build and cdc:load first). The connector starts first, then rows are inserted (e.g. task cdc:run CORES=4 CDC_BATCH=5000 COUNT=1000000)"
     vars:
-      BATCH: '{{.BATCH | default "5000"}}'
+      CDC_BATCH: '{{.CDC_BATCH | default "5000"}}'
       CORES: '{{.CORES | default "4"}}'
       COUNT: '{{.COUNT | default "1000000"}}'
       INTERVAL: '{{.INTERVAL | default "5"}}'
     cmds:
       - |
-        BATCH={{.BATCH}}
+        BATCH={{.CDC_BATCH}}
         CORES={{.CORES}}
         COUNT={{.COUNT}}
         INTERVAL={{.INTERVAL}}
@@ -231,9 +234,9 @@ tasks:
         for cores in 1 2 4 8; do
           for batch in 1000 5000 10000; do
             if [ -n "{{.OUT}}" ]; then
-              task cdc:run CORES=$cores BATCH=$batch COUNT={{.COUNT}} 2>&1 | tee -a {{.OUT}}
+              task cdc:run CORES=$cores CDC_BATCH=$batch COUNT={{.COUNT}} 2>&1 | tee -a {{.OUT}}
             else
-              task cdc:run CORES=$cores BATCH=$batch COUNT={{.COUNT}}
+              task cdc:run CORES=$cores CDC_BATCH=$batch COUNT={{.COUNT}}
             fi
           done
         done
