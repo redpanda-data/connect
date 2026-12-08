@@ -1,13 +1,24 @@
+# The pipeline the insert scenario measures: the events of a Kafka topic
+# written into MySQL with sql_insert, the counterpart of the JDBC sink
+# comparison in ../jdbc-sink.
 input:
-  kafka_franz:
-    seed_brokers:
-      - ${KAFKA_BOOTSTRAP:localhost:9092}
-    topics: [bench-events]
-    consumer_group: rpc-bench-group
-    batching:
-      count: ${BATCH:10000}
-      period: 1s
+  # The input never ends: read_until closes it once no message has arrived
+  # for the idle timeout, so the run stops by itself and the benchmark
+  # processor logs its total. See cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      kafka_franz:
+        seed_brokers:
+          - localhost:9092
+        topics: [${BENCH_KAFKA_TOPIC:bench-events}]
+        consumer_group: ${BENCH_CONSUMER_GROUP:rpc-bench-group}
+        batching:
+          count: ${BENCH_VAR_BATCH:10000}
+          period: 1s
 
+# The benchmark processor counts what the pipeline hands to the output; the
+# Taskfile's VERIFY counts the rows that reached MySQL.
 pipeline:
   processors:
     - benchmark:
@@ -17,7 +28,7 @@ pipeline:
 output:
   sql_insert:
     driver: mysql
-    dsn: ${MYSQL_DSN:root:password@tcp(localhost:3306)/benchdb}
+    dsn: root:password@tcp(localhost:3306)/benchdb
     table: bench_events
     columns: [id, category, value, ts]
     args_mapping: root = [this.id, this.category, this.value, this.ts]

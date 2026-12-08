@@ -1,0 +1,14 @@
+name: mysql_cdc_kafka
+component: mysql_cdc
+kind: pipeline
+summary: Snapshot throughput of mysql_cdc on MySQL 8.0 into a Kafka topic, the counterpart of the Debezium comparison
+results: docs/benchmark-results/mysql-cdc.md
+requires:
+  tools: [docker, go]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
+  ports: [3306, 9092]
+  notes: Runs MySQL and Kafka (cp-kafka 7.7.8) with Docker Compose. The rows are the ones the Debezium comparison loads.
+scenarios:
+  - name: snapshot
+    description: Snapshot of the cart table, 10M rows of about 200 B, into Kafka
+    max_duration: 10m
