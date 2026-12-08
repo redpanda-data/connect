@@ -101,6 +101,23 @@ type changeTableRowIter struct {
 	userColTypes []*sql.ColumnType
 }
 
+// changeTableQuery returns the query, and its arguments, reading the rows of
+// changeTable in (fromLSN, toLSN] in commit order. An empty fromLSN means no
+// lower bound, so the change table is read from its first row.
+func changeTableQuery(changeTable UserDefinedTable, fromLSN, toLSN LSN) (string, []any) {
+	var (
+		lowerBound string
+		args       []any
+	)
+	if len(fromLSN) != 0 {
+		lowerBound = "[__$start_lsn] > ? AND "
+		args = append(args, fromLSN)
+	}
+	args = append(args, toLSN, toLSN)
+	q := fmt.Sprintf("SELECT * FROM %s WITH (NOLOCK) WHERE %s(? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", changeTable.ToChangeTable(), lowerBound)
+	return q, args
+}
+
 // newChangeTableRowIter returns an custom row iterator for the given changeTable.
 func newChangeTableRowIter(
 	ctx context.Context,
@@ -114,8 +131,8 @@ func newChangeTableRowIter(
 
 	// "Sequence of the operation as represented in the transaction log. Should not be used for ordering. Instead, use the __$command_id column"
 	// source: https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/cdc-capture-instance-ct-transact-sql?view=sql-server-ver17
-	q := fmt.Sprintf("SELECT * FROM %s WITH (NOLOCK) WHERE (? IS NULL OR [__$start_lsn] > ?) AND (? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", changeTable.ToChangeTable())
-	rows, err := db.QueryContext(ctx, q, fromLSN, fromLSN, toLSN, toLSN) //nolint:rowserrcheck
+	q, args := changeTableQuery(changeTable, fromLSN, toLSN)
+	rows, err := db.QueryContext(ctx, q, args...) //nolint:rowserrcheck
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +412,7 @@ func NewChangeTableStream(tables []UserDefinedTable, publisher ChangePublisher, 
 func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, startPos LSN) error {
 	r.log.Infof("Starting streaming %d change table(s)", len(r.tables))
 	var (
-		startLSN LSN // load last checkpoint; nil means start from beginning in tables
+		startLSN LSN // load last checkpoint; nil means every table is read from its first change
 		endLSN   LSN // often set to fn_cdc_get_max_lsn(); nil means no upper bound
 		lastLSN  LSN
 		// boundary computes each row's CheckpointLSN: the last transaction
@@ -422,11 +439,9 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 
 		iters := make([]*changeTableRowIter, 0, len(r.tables))
 		for _, changeTable := range r.tables {
-			if len(startLSN) == 0 {
-				// if no previous LSN is set, start from beginning dictated by tracking table
-				startLSN = changeTable.startLSN
-			}
-
+			// Without a previous LSN each table is read from the first row of
+			// its own change table. Capture instances are created at different
+			// LSNs, so one table's start position must never bound another's.
 			it, err := newChangeTableRowIter(ctx, db, changeTable, startLSN, endLSN, r.log)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -487,18 +502,20 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 			}
 		}
 
-		if len(lastLSN) != 0 {
-			if !bytes.Equal(startLSN, lastLSN) {
-				// The window is drained: every transaction <= lastLSN is fully
-				// published, so the exact end position may be checkpointed once
-				// the window's batches are acked.
-				if err := r.publisher.CheckpointWindow(ctx, lastLSN); err != nil {
-					return fmt.Errorf("checkpointing window end: %w", err)
-				}
-				startLSN = lastLSN
-			} else {
-				r.log.Debug("No more changes across all change tables, backing off...")
-				time.Sleep(r.backoffInterval)
+		if len(lastLSN) != 0 && !bytes.Equal(startLSN, lastLSN) {
+			// The window is drained: every transaction <= lastLSN is fully
+			// published, so the exact end position may be checkpointed once
+			// the window's batches are acked.
+			if err := r.publisher.CheckpointWindow(ctx, lastLSN); err != nil {
+				return fmt.Errorf("checkpointing window end: %w", err)
+			}
+			startLSN = lastLSN
+		} else {
+			r.log.Debug("No more changes across all change tables, backing off...")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(r.backoffInterval):
 			}
 		}
 	}
@@ -506,9 +523,8 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 
 // UserDefinedTable represents a found user's SQL Server table (called a user-defined table) in SQL.
 type UserDefinedTable struct {
-	Schema   string
-	Name     string
-	startLSN LSN
+	Schema string
+	Name   string
 }
 
 // ToChangeTable returns a string in the SQL Server change table format of cdc.<schema>_<tablename>_CT.
@@ -553,18 +569,18 @@ func VerifyUserDefinedTables(ctx context.Context, db *sql.DB, tableFilter *confx
 		return nil, errors.New("no user defined tables found for given include and exclude filters")
 	}
 
-	for i, tbl := range userTables {
+	for _, tbl := range userTables {
+		var startLSN LSN
 		q := "SELECT TOP 1 start_lsn FROM cdc.change_tables WHERE capture_instance = ?"
-		if err := db.QueryRowContext(ctx, q, fmt.Sprintf("%s_%s", tbl.Schema, tbl.Name)).Scan(&tbl.startLSN); err != nil {
+		if err := db.QueryRowContext(ctx, q, fmt.Sprintf("%s_%s", tbl.Schema, tbl.Name)).Scan(&startLSN); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("no change table found for table '%s'", tbl.FullName())
 			}
 			return nil, fmt.Errorf("fetching change tables: %w", err)
 		}
-		if len(tbl.startLSN) == 0 {
+		if len(startLSN) == 0 {
 			return nil, fmt.Errorf("field 'start_lsn' in change table '%s' expected to be set but was not", tbl.ToChangeTable())
 		}
-		userTables[i] = tbl
 	}
 
 	for _, t := range userTables {
