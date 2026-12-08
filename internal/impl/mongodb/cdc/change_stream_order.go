@@ -39,10 +39,9 @@ type mergeOrder struct {
 	// are dropped. The sub-streams start at its cluster time, which is
 	// inclusive, so they return it and its transaction peers again.
 	start mergePosition
-	// lastEvent[i] is the token of the last event of sub-stream i, or the
-	// token it opened at until its first event. An empty poll that repeats it
-	// shows nothing new, so addEmptyPoll keeps the position as is.
-	lastEvent []bson.Raw
+	// opening[i] is the token sub-stream i opened at, until its first event.
+	// An empty poll that repeats it keeps the position as is.
+	opening []bson.Raw
 	// maxBatch is the most events one batch in ready holds. It is at least 1.
 	maxBatch int
 
@@ -72,7 +71,7 @@ type mergeOrder struct {
 // most events one batch holds.
 func newMergeOrder(start bson.Raw, opening []bson.Raw, maxBatch int) (*mergeOrder, error) {
 	o := &mergeOrder{
-		lastEvent: make([]bson.Raw, len(opening)),
+		opening:   make([]bson.Raw, len(opening)),
 		maxBatch:  max(maxBatch, 1),
 		positions: make([]mergePosition, len(opening)),
 	}
@@ -86,8 +85,8 @@ func newMergeOrder(start bson.Raw, opening []bson.Raw, maxBatch int) (*mergeOrde
 		if token == nil {
 			continue
 		}
-		o.lastEvent[i] = slices.Clone(token)
-		pos, err := parseStreamPosition(i, o.lastEvent[i])
+		o.opening[i] = slices.Clone(token)
+		pos, err := parseStreamPosition(i, o.opening[i])
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +135,7 @@ func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw, c *credit.Credit
 	}
 
 	o.positions[sub] = pos
-	o.lastEvent[sub] = pos.token
+	o.opening[sub] = nil
 	if dropped = !pos.after(o.start); !dropped {
 		heap.Push(&o.pending, mergedEvent{sub: sub, pos: pos, raw: raw, credit: c})
 	}
@@ -147,20 +146,11 @@ func (o *mergeOrder) addEvent(sub int, raw, postBatch bson.Raw, c *credit.Credit
 }
 
 // addEmptyPoll adds the post-batch resume token of an empty poll of
-// sub-stream sub. That token is a high-water mark at the time of the last
-// oplog entry the stream read, and the stream has returned every event at
-// that time:
-// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/pipeline/plan_executor_pipeline.cpp#L185-L196
-// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/exec/collection_scan.cpp#L302-L304
-// But the token sorts before the events at its time. So the position is the
-// end of its cluster time, or the event of another sub-stream at that time
-// would wait for a later oplog entry, 10 s or more on a quiet database.
+// sub-stream sub. The stream has returned every event at the cluster time
+// of that token, so the position is the end of that time.
 //
-// A token that repeats the stream's last event or opening token keeps the
-// position as is. After an event, the stream may still return the rest of
-// its transaction, for example when the driver resumes after that event and
-// the first batch is empty. Before the first event, the stream has not read
-// the oplog at the opening time yet.
+// A token that repeats the opening token of the stream, before its first
+// event, keeps the position as is.
 func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
 	if o.err != nil {
 		return o.err
@@ -169,7 +159,21 @@ func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
 	if err != nil {
 		return o.fail(err)
 	}
-	if !bytes.Equal(token, o.lastEvent[sub]) {
+	// With a batchSize of 1 or more, the server sends an empty batch only
+	// when the stream read the oplog to its end, also in the first batch
+	// after a driver resume:
+	// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/commands/run_aggregate.cpp#L199-L249
+	// The token is then a high-water mark at the last oplog time it read, or
+	// the token of its last event if it read no later time:
+	// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/db/pipeline/plan_executor_pipeline.cpp#L181-L196
+	// Both sort before other events at their time, so the position is the
+	// end of that time. Else the rest of a transaction in another sub-stream
+	// would wait for a later oplog entry, up to 20 s on a quiet database.
+	//
+	// The opening token is a high-water mark at the time the stream opened
+	// at, and that time can still get events: the server can give it to the
+	// next write.
+	if !bytes.Equal(token, o.opening[sub]) {
 		pos = pos.endOfClusterTime()
 	}
 	o.raise(sub, pos)

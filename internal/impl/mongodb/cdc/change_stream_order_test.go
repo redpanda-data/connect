@@ -100,21 +100,19 @@ func TestMergeOrderKeepsOpeningTokenOfEmptyPoll(t *testing.T) {
 	assert.Empty(t, nextData(o))
 }
 
-func TestMergeOrderKeepsPositionOfEmptyPollAtLastEvent(t *testing.T) {
+func TestMergeOrderReleasesTransactionAtEmptyPollOfLastEvent(t *testing.T) {
 	// An empty poll that repeats the token of the stream's last event shows
-	// nothing new: after T10#1, the stream may still return T10#2 of the
-	// same transaction. So T10#3 of the other stream must wait, and T10#2
-	// must not fail the read.
+	// that the stream read the oplog to its end, so it has returned every
+	// event at T10: the server sends an empty batch only at EOF, and keeps
+	// the token when no later time was read. So T10#3 of the other stream
+	// must not wait for a later oplog entry.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
 	mustAddEvent(t, o, 0, "820000000A000000012B042C01000001")
-	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
-	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000003", "820000000B000000012B0429")
+	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000003", "820000000A000000012B042C01000003")
 	assert.Equal(t, "820000000A000000012B042C01000001", nextData(o))
-	assert.Empty(t, nextData(o), "T10#3 came out before T10#2")
+	assert.Empty(t, nextData(o), "T10#3 came out before stream 0 read past T10#1")
 
-	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
-	mustAddEmptyPoll(t, o, 0, "820000000B000000012B0429")
-	assert.Equal(t, "820000000A000000012B042C01000002", nextData(o))
+	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
 	assert.Equal(t, "820000000A000000012B042C01000003", nextData(o))
 }
 
