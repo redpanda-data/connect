@@ -2,6 +2,29 @@
 
 Benchmark suite: `internal/impl/mssqlserver/bench/`
 
+## 2026-12-08: suite contract (CON-649)
+
+The suite now follows the benchmark suite contract (`cmd/tools/bench/README.md`): `task bench:start SUITE=microsoft_sql_server_cdc` starts SQL Server, loads the data, replays the change tables until the input goes idle, writes `result.json` and removes the container. The results are in `data/microsoft_sql_server_cdc/`.
+
+**What changed from the runs below:**
+- SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`, the integration-test image) instead of Azure SQL Edge. It is amd64 only, so on this Mac it runs under emulation, where the 2025-10 runs used SQL Edge natively on ARM.
+- One table per scenario instead of a 21M-row dataset: 2M `cart` rows of 1,000 characters (narrow), 150k `users` rows of 8,000 characters (wide).
+- The pipeline is wrapped in `read_until`, so a run ends by itself 30 seconds after the last change, and `messages` counts every change: both runs counted exactly the rows loaded.
+- `bench:load` waits until the capture job has copied every row into the change table, so the run measures the input, not the capture job.
+- The old `users.sql` asked for about 500 KB rows, but `REPLICATE` of a non-`MAX` type stops at 8,000 bytes, so its rows were about 8 KB. The wide scenario keeps 8,000 characters.
+
+**Environment:** Apple M4 Pro, 14 cores, 48 GB; Docker Desktop 29.4.0 with 14 CPUs and 8 GB; Go 1.27.4; `GOMAXPROCS` unset; build `4146cb5b2`.
+
+| Scenario | Rows | Messages | Median | Peak | Samples |
+|---|---|---|---|---|---|
+| `stream-narrow` (cart) | 2,000,000 | 2,000,000 | 99,500 msg/s, 121 MB/s | 139,000 msg/s | 22 |
+| `stream-wide` (users) | 150,000 | 150,000 | 11,000 msg/s, 91 MB/s | 23,000 msg/s | 12 |
+
+**Observations:**
+- Runs vary by about 20%: two earlier 1M-row narrow runs gave medians of 103,000 and 124,000 msg/s, and two earlier wide runs 12,500 and 14,500 msg/s. Only 9 to 12 samples at 1M rows is why the narrow default is 2M.
+- The wide samples swing from 2,600 to 23,000 msg/s within a run. This was not investigated.
+- The narrow median is close to the 105,000 to 119,000 msg/s of the 2025-10-17 run, even though SQL Server now runs under emulation.
+
 ## 2025-10-17 — Michal's Run (Native ARM MSSQL)
 
 **PR:** https://github.com/redpanda-data/connect/pull/3696
