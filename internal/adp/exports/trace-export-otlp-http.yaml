@@ -143,28 +143,61 @@ output:
   label: otlp
   reject_errored:
     # The broker is here for its batching: otlp_http sends one request per
-    # batch and has no batching of its own.
+    # batch and has no batching of its own. It also sends a batch that failed
+    # again, until the target takes it.
     broker:
       outputs:
-        - otlp_http:
-            # The output appends /v1/traces. Langfuse Cloud EU: https://cloud.langfuse.com/api/public/otel
-            endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
-            # json or protobuf. Some targets take only protobuf.
-            content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
-            # none or gzip.
-            compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
-            # Spans the target reports as rejected in a 2xx answer are lost,
-            # with a warning. Failing the batch would send the spans it took
-            # again, without end.
-            partial_success: accept
-            headers:
-              Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
-              x-langfuse-ingestion-version: "4"
-            # The Authorization value is text a customer sets, so it is sent as
-            # it is and never run as an interpolation.
-            interpolate_header_values: false
-            timeout: 30s
-            max_in_flight: 4
+        - fallback:
+            # First try: the whole batch in one request.
+            - otlp_http:
+                # The output appends /v1/traces. Langfuse Cloud EU: https://cloud.langfuse.com/api/public/otel
+                endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
+                # json or protobuf. Some targets take only protobuf.
+                content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
+                # none or gzip.
+                compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
+                # Spans the target reports as rejected in a 2xx answer are
+                # lost, with a warning. Failing the batch would send the
+                # spans it took again, without end.
+                partial_success: accept
+                headers:
+                  Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
+                  x-langfuse-ingestion-version: "4"
+                # The Authorization value is text a customer sets, so it is sent as
+                # it is and never run as an interpolation.
+                interpolate_header_values: false
+                timeout: 30s
+                max_in_flight: 4
+            # Second try, only for a batch the target rejected for what is in
+            # it: one request per span, and a span it rejects again is
+            # dropped. Any other failure, such as an outage or a bad key,
+            # fails the batch, and the broker sends it again. The check reads
+            # the error text of otlp_http.
+            - switch:
+                cases:
+                  - check: '@fallback_error.or("").re_match("unexpected HTTP status: (400|413|422)\\b")'
+                    output:
+                      # A span that fails for another reason is sent again on
+                      # its own, not with the rest of its batch.
+                      retry:
+                        output:
+                          # Keep these settings the same as in the first try.
+                          otlp_http:
+                            endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
+                            content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
+                            compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
+                            partial_success: accept
+                            headers:
+                              Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
+                              x-langfuse-ingestion-version: "4"
+                            interpolate_header_values: false
+                            timeout: 30s
+                            max_in_flight: 4
+                            drop_on_status: [ 400, 413, 422 ]
+                      processors:
+                        - split: {}
+                  - output:
+                      reject: '${! @fallback_error.or("export failed") }'
       batching:
         count: ${secrets.TRACE_EXPORT_HTTP_BATCH_COUNT:500}
         byte_size: 1048576
