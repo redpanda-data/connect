@@ -151,6 +151,8 @@ output:
             endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
             # json or protobuf. Some targets take only protobuf.
             content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
+            # none or gzip.
+            compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
             headers:
               Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
               x-langfuse-ingestion-version: "4"
