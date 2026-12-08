@@ -31,11 +31,11 @@ their proper Go types using column metadata from the schema cache.
 | `NUMBER(p≤18, 0)` | Int64 | `int64` | `int64` ¹ | `42` |
 | `NUMBER(p>18, 0)` | Decimal(p,0) | `string` | `string` ¹ | `"99999999999999999999"` |
 | `NUMBER(p, 0<s≤p)` | Decimal(p,s) | `string` | `string` ¹ | `"123.456"` |
-| `NUMBER(p, s>p)` | BigDecimal ⁵ | `string` | `string` ¹ | `"0.00042"` |
-| `NUMBER(p, s<0)` | BigDecimal ⁵ | `string` | `string` ¹ | `"1200"` |
-| `NUMBER` (bare) | BigDecimal | `string` | `string` ¹ | `"42"` |
+| `NUMBER(p, s>p)` | BigDecimal ⁵ ⁶ | `string` | `string` ¹ | `"0.00042"` |
+| `NUMBER(p, s<0)` | BigDecimal ⁵ ⁶ | `string` | `string` ¹ | `"1200"` |
+| `NUMBER` (bare) | BigDecimal ⁶ | `string` | `string` ¹ | `"42"` |
 | `INTEGER` / `INT` / `SMALLINT` | Decimal(38,0) ² | `string` | `string` ¹ | `"42"` |
-| `FLOAT` | BigDecimal ² | `string` | `string` ¹ | `"1.5"` |
+| `FLOAT` | BigDecimal ² ⁶ | `string` | `string` ¹ | `"1.5"` |
 | `BINARY_FLOAT` | Float32 | `float64` | `float64` ¹ | `1.5` |
 | `BINARY_DOUBLE` | Float64 | `float64` | `float64` ¹ | `3.14` |
 | `DATE` | Timestamp (millis) | `time.Time` | `time.Time` ³ | `"2024-01-15T10:30:00Z"` |
@@ -87,6 +87,25 @@ the scale-greater-than-precision branch in `NumberToCommon`, so the catalog side
 maps to BigDecimal as well to keep the two sources in agreement. A declared
 scale greater than precision (e.g. `NUMBER(2,5)`, legal in Oracle) reaches the
 same branch directly from both sources.
+
+⁶ **`unbounded_number_handling: float64`.** The table shows the default,
+`precise`. With `unbounded_number_handling: float64`, every column that
+`NumberToCommon` maps to BigDecimal is mapped to Float64 instead, and its
+value is a Go `float64` in both snapshot and streaming, emitted as a bare JSON
+number:
+
+| Oracle Type | Schema Type | Snapshot Go Type | Streaming Go Type | JSON Wire Format |
+|---|---|---|---|---|
+| `NUMBER(p, s>p)` | Float64 | `float64` | `float64` ¹ | `0.00042` |
+| `NUMBER(p, s<0)` | Float64 | `float64` | `float64` ¹ | `1200` |
+| `NUMBER` (bare) | Float64 | `float64` | `float64` ¹ | `42` |
+| `FLOAT` | Float64 | `float64` | `float64` ¹ | `1.5` |
+
+The same applies to a `NUMBER` whose precision exceeds the bounded Decimal
+limit. Int64 and bounded Decimal columns are unaffected. This mode is lossy:
+`float64` holds roughly 15–17 significant digits, so longer values are rounded.
+Snapshot key-range planning (`queryKeyspace`) always reads keys in `precise`
+mode, whatever the setting.
 
 ## Value Coercion
 
