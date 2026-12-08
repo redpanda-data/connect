@@ -28,7 +28,7 @@ Each run starts MySQL and Kafka with Docker Compose, creates the `cart` table, l
 
 | Scenario | Default `ROWS` | Row size | Load time |
 |---|---|---|---|
-| `snapshot` | 10,000,000 | about 230 B as JSON | about 75 seconds |
+| `snapshot` | 10,000,000 | about 230 B as JSON | about 2 minutes |
 
 `ROWS` is the number of `cart` rows. The loader is the one the Debezium comparison uses, with random values, so the rows have no `ROW_BYTES` knob. `CORES` sets `GOMAXPROCS`, `BATCH` sets `batching.count` of the input (default 1,000), and `KEEP=1` leaves the containers up after the run, for `task bench:rerun SUITE=mysql_cdc_kafka`, then `task -d internal/impl/mysql/bench/mysql-read/rpcn bench:down`.
 

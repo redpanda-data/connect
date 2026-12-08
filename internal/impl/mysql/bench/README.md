@@ -38,7 +38,7 @@ Each run starts MySQL 8.0 with the binlog enabled, creates the `users`, `product
 
 | Scenario | Table | Default `ROWS` | Default `ROW_BYTES` | Load time |
 |---|---|---|---|---|
-| `snapshot` | `cart` | 10,000,000 | 500 (about 600 B a row as JSON) | about 1 minute |
+| `snapshot` | `cart` | 10,000,000 | 500 (about 600 B a row as JSON) | about 80 seconds |
 
 | Variable | Meaning |
 |---|---|

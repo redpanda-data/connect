@@ -1,6 +1,30 @@
 # MySQL CDC Benchmark Results
 
-**Environment:** Intel Core i7-10850H @ 2.70GHz, 32 GB RAM, WSL2 (Linux 6.6.87.2), x86_64
+**Environment of the runs before 2026-12-08:** Intel Core i7-10850H @ 2.70GHz, 32 GB RAM, WSL2 (Linux 6.6.87.2), x86_64
+
+---
+
+## 2026-12-08: suite contract (CON-649)
+
+The three Redpanda Connect suites now follow the benchmark suite contract (`cmd/tools/bench/README.md`): `task bench:start SUITE=<name>` starts the containers, loads the data, runs until the input goes idle, writes `result.json` and removes the containers. The results are in `data/mysql_cdc/`, `data/mysql_cdc_kafka/` and `data/sql_insert_mysql/`. The two suites that write somewhere also count what arrived at the destination (`delivered`), with the new `VERIFY` step.
+
+**Environment:** Apple M4 Pro, 14 cores, 48 GB; Docker Desktop 29.4.0 with 14 CPUs and 8 GB; MySQL 8.0 and cp-kafka 7.7.8 in Docker; Go 1.27.4; `GOMAXPROCS` unset; build `f6eebb77e`. This is a different machine from the runs below (an Intel i7 under WSL2), so compare the shapes, not the numbers.
+
+| Suite | Data | Messages | Delivered | Median | p5 to p95 | Samples |
+|---|---|---|---|---|---|---|
+| `mysql_cdc` (into `drop`) | 10M `cart` rows of 500 characters | 10,000,000 | | 364,502 msg/s, 214 MB/s | 328k to 371k msg/s | 28 |
+| `mysql_cdc_kafka` (into Kafka) | 10M `cart` rows, the Debezium loader | 10,000,000 | 10,000,000 in the topic | 43,000 msg/s, 10 MB/s | 39k to 47k msg/s | 235 |
+| `sql_insert_mysql` (Kafka into MySQL) | 5M events | 5,000,000 | 5,000,000 rows | 58,500 msg/s, 4.1 MB/s | 0 to 480k msg/s | 40 |
+
+**What changed from the runs below:**
+- `mysql_cdc` loads with a set-based procedure that takes `ROWS` and `ROW_BYTES`; 10M rows load in about 80 seconds.
+- Each run ends by itself 30 seconds after the last message (`read_until`), and is measured by the `benchmark` processor instead of Prometheus metrics or polling Kafka offsets and table counts.
+- `sql_insert_mysql` runs with `GOMAXPROCS` unbounded; it used to default to 1.
+
+**Observations:**
+- `mysql_cdc` reads far faster than the 191K msg/sec peak below, which was measured on the Intel machine.
+- `sql_insert_mysql` samples are bursty, probably because the `benchmark` processor sees a batch of 10,000 events whenever `sql_insert` takes one, so a second holds either several batches or none (not investigated). Its median (58,500 msg/s) is close to the 60 to 64K msg/sec below, which were measured by polling the row count; the active-window mean is 125,000 msg/s (5M events in 40 samples). Compare medians between runs of this suite, and read the mean with care.
+- Two earlier runs of the same code gave medians of 363,232 msg/s (`mysql_cdc`), 41,000 msg/s (`mysql_cdc_kafka`) and 62,535 msg/s (`sql_insert_mysql`).
 
 ---
 

@@ -27,7 +27,7 @@ Each run starts Kafka and MySQL with Docker Compose, creates the `bench_events` 
 
 | Scenario | Default `ROWS` | Event size | Load time |
 |---|---|---|---|
-| `insert` | 5,000,000 | about 70 B as JSON | about 30 seconds |
+| `insert` | 5,000,000 | about 70 B as JSON | under a minute |
 
 `ROWS` is the number of events, and so of rows written. `CORES` sets `GOMAXPROCS` (the suite used to default to 1; it is now unbounded, like every suite). `BATCH` sets `batching.count` of the Kafka input, so the rows of each `INSERT` (default 10,000). `KEEP=1` leaves the containers up after the run, for `task bench:rerun SUITE=sql_insert_mysql`, then `task -d internal/impl/mysql/bench/mysql-write/rpcn bench:down`.
 
