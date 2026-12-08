@@ -2015,10 +2015,6 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		return run.advance(ctx, pos, emit)
 	}
 
-	// lastEvent is the token of the last event the stream returned, or the
-	// start, for idlePosition. Only an incremental snapshot reads it. It is a
-	// copy, as the append below reuses its buffer.
-	lastEvent := slices.Clone(from.after)
 	var loopErr error
 	// You'd think that this would be the same as just calling stream.Next(ctx), but surprise! It's not
 	// They do something funky where they apply another timeout they probably shouldn't be applying,
@@ -2034,7 +2030,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 			if run != nil {
 				// An empty poll's token is the stream's position, which is
 				// what lets a quiet collection's chunks be released.
-				if ts, err := idlePosition(stream.ResumeToken(), lastEvent); err != nil {
+				if ts, err := stream.IdlePosition(); err != nil {
 					m.logger.Debugf("Unable to read a position from the post-batch resume token, the incremental snapshot waits for the next change: %v", err)
 				} else if err := advance(ts); err != nil {
 					loopErr = err
@@ -2079,9 +2075,6 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		return nil
 	}
 	for next() {
-		if run != nil {
-			lastEvent = append(lastEvent[:0], stream.Current().Lookup("_id").Document()...)
-		}
 		var data bson.M
 		if err := decodeChangeEvent(stream.Current(), &data); err != nil {
 			return fmt.Errorf("unable to decode document: %w", err)
@@ -2249,22 +2242,6 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		return loopErr
 	}
 	return stream.Err()
-}
-
-// idlePosition is the time up to which a stream at token, after an empty
-// poll, has returned every change. A post-batch token proves its own time.
-// The token of the last returned event, or of the start, proves only the
-// tick before: the rest of its transaction shares its time, and a merged
-// stream can still hold it back.
-func idlePosition(token, lastEvent bson.Raw) (bson.Timestamp, error) {
-	ts, err := resumeTokenTimestamp(token)
-	if err != nil {
-		return bson.Timestamp{}, err
-	}
-	if lastEvent != nil && bytes.Equal(token, lastEvent) {
-		return prevTimestamp(ts), nil
-	}
-	return ts, nil
 }
 
 // newMongoDBCDCMessage creates a service.Message from a BSON document with

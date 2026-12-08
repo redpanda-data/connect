@@ -77,3 +77,72 @@ func TestDecodeChangeEventAppliesEveryClientBSONOption(t *testing.T) {
 	// events, so the two would decode differently.
 	assert.Equal(t, options.BSONOptions{DefaultDocumentM: true}, clientBSONOptions)
 }
+
+func TestIdlePosition(t *testing.T) {
+	tests := []struct {
+		name      string
+		token     bson.Raw
+		lastEvent bson.Raw
+		want      bson.Timestamp
+		wantErr   bool
+	}{
+		{
+			name:  "post-batch token after a start without position",
+			token: resumeToken("820000000A000000012B0429"),
+			want:  bson.Timestamp{T: 10, I: 1},
+		},
+		{
+			name:      "post-batch token after an event",
+			token:     resumeToken("8200000014000000012B0429"),
+			lastEvent: resumeToken("820000000A000000012B042C01000000"),
+			want:      bson.Timestamp{T: 20, I: 1},
+		},
+		{
+			// The rest of its transaction shares its time.
+			name:      "token of the last event",
+			token:     resumeToken("820000000A000000012B042C01000000"),
+			lastEvent: resumeToken("820000000A000000012B042C01000000"),
+			want:      bson.Timestamp{T: 10, I: 0},
+		},
+		{
+			name:    "token that does not parse",
+			token:   resumeToken("not hex"),
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := idlePosition(tt.token, tt.lastEvent)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestDatabaseChangeStreamIdlePosition(t *testing.T) {
+	// A database-level stream at the token of its last event, or of its
+	// start, can still return the other events of that transaction. Past
+	// them, its post-batch token covers its own time.
+	inner := newFakeStream(resumeToken("820000000A000000012B042C01000000"))
+	s := newDatabaseChangeStream(inner, resumeToken("820000000A000000012B042C01000000"))
+
+	pos, err := s.IdlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos, "at the start")
+
+	inner.event("8200000014000000012B042C01000000", "orders")
+	require.True(t, s.TryNext(t.Context()))
+	pos, err = s.IdlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 20, I: 0}, pos, "at the last event")
+
+	inner.poll("8200000014000000012B0429")
+	require.False(t, s.TryNext(t.Context()))
+	pos, err = s.IdlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 20, I: 1}, pos, "at a post-batch token")
+}

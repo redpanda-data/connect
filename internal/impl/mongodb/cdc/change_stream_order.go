@@ -272,6 +272,18 @@ func (o *mergeOrder) resumeToken() bson.Raw {
 	return pos.token
 }
 
+// idlePosition is the cluster time up to which the merge has returned every
+// change, after an empty poll. The merge can still hold back the other
+// events of the transaction of the current event, so like the start, that
+// event does not cover its own time.
+func (o *mergeOrder) idlePosition() (bson.Timestamp, error) {
+	last := o.start.token
+	if !o.last.pos.isZero() {
+		last = o.last.pos.token
+	}
+	return idlePosition(o.resumeToken(), last)
+}
+
 // remaining is the number of events left in the current batch.
 func (o *mergeOrder) remaining() int { return len(o.ready) }
 

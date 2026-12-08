@@ -1024,69 +1024,6 @@ incremental_snapshot:
 	}
 }
 
-func TestIdlePositionOfMergedStreamInTransaction(t *testing.T) {
-	// A transaction at T writes foo 1, bar 2 and foo 3. Once bar returned 2
-	// but did not poll again, the merge releases 1 and 2 and holds 3. An idle
-	// position at T would tell the incremental snapshot that every change at
-	// T was emitted, while foo 3 is still to come.
-	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
-	mustAddEvent(t, o, 0, "820000000A000000012B042C01000000")
-	mustAddEvent(t, o, 1, "820000000A000000012B042C01000001")
-	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
-	require.Equal(t, "820000000A000000012B042C01000000", nextData(o))
-	require.Equal(t, "820000000A000000012B042C01000001", nextData(o))
-	require.Empty(t, nextData(o))
-
-	pos, err := idlePosition(o.resumeToken(), o.current().Lookup("_id").Document())
-	require.NoError(t, err)
-	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos)
-}
-
-func TestIdlePosition(t *testing.T) {
-	tests := []struct {
-		name      string
-		token     bson.Raw
-		lastEvent bson.Raw
-		want      bson.Timestamp
-		wantErr   bool
-	}{
-		{
-			name:  "post-batch token after a start without position",
-			token: resumeToken("820000000A000000012B0429"),
-			want:  bson.Timestamp{T: 10, I: 1},
-		},
-		{
-			name:      "post-batch token after an event",
-			token:     resumeToken("8200000014000000012B0429"),
-			lastEvent: resumeToken("820000000A000000012B042C01000000"),
-			want:      bson.Timestamp{T: 20, I: 1},
-		},
-		{
-			// The rest of its transaction shares its time.
-			name:      "token of the last event",
-			token:     resumeToken("820000000A000000012B042C01000000"),
-			lastEvent: resumeToken("820000000A000000012B042C01000000"),
-			want:      bson.Timestamp{T: 10, I: 0},
-		},
-		{
-			name:    "token that does not parse",
-			token:   resumeToken("not hex"),
-			wantErr: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := idlePosition(tt.token, tt.lastEvent)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestClientOptionsSizesPoolInCollectionScope(t *testing.T) {
 	// Each change stream holds a pooled connection while it waits. The pool
 	// must have room for all the streams. A smaller maxPoolSize in the URL

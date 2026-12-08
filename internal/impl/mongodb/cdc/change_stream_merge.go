@@ -228,6 +228,8 @@ func (m *mergedChangeStream) ResumeToken() bson.Raw { return m.order.resumeToken
 
 func (m *mergedChangeStream) RemainingBatchLength() int { return m.order.remaining() }
 
+func (m *mergedChangeStream) IdlePosition() (bson.Timestamp, error) { return m.order.idlePosition() }
+
 func (m *mergedChangeStream) Err() error { return m.err }
 
 // Closed reports whether a sub-stream ended.

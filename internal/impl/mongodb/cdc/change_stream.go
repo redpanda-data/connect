@@ -47,6 +47,62 @@ type changeStream interface {
 	Close(ctx context.Context) error
 }
 
+// inputStream is the change stream that readFromStream reads: a
+// database-level stream, or the merge of the collection-level streams. The
+// sub-streams of a merge are not inputStreams: only the merge knows how far
+// all of them have returned every change.
+type inputStream interface {
+	changeStream
+	// IdlePosition is the cluster time up to which the stream has returned
+	// every change. Call it after an empty poll. Only the stream knows if a
+	// change at the time of its ResumeToken can still come.
+	IdlePosition() (bson.Timestamp, error)
+}
+
+// databaseChangeStream is the database-level stream of stream_scope:
+// database, as an inputStream.
+type databaseChangeStream struct {
+	changeStream
+	// last is the token of the last event TryNext returned, or the start
+	// until the first event. The other events of its transaction can still
+	// come, so it does not cover its own time.
+	last bson.Raw
+}
+
+// newDatabaseChangeStream wraps s, which opened after the event at start. A
+// nil start is a stream that opened at a time, not after an event.
+func newDatabaseChangeStream(s changeStream, start bson.Raw) *databaseChangeStream {
+	return &databaseChangeStream{changeStream: s, last: slices.Clone(start)}
+}
+
+func (s *databaseChangeStream) TryNext(ctx context.Context) bool {
+	if !s.changeStream.TryNext(ctx) {
+		return false
+	}
+	s.last = append(s.last[:0], s.Current().Lookup("_id").Document()...)
+	return true
+}
+
+func (s *databaseChangeStream) IdlePosition() (bson.Timestamp, error) {
+	return idlePosition(s.ResumeToken(), s.last)
+}
+
+// idlePosition is the time up to which a stream at token, after an empty
+// poll, has returned every change. A post-batch token proves its own time.
+// The token of the last returned event, or of the start, proves only the
+// tick before: the rest of its transaction shares its time, and a merged
+// stream can still hold it back.
+func idlePosition(token, lastEvent bson.Raw) (bson.Timestamp, error) {
+	ts, err := resumeTokenTimestamp(token)
+	if err != nil {
+		return bson.Timestamp{}, err
+	}
+	if lastEvent != nil && bytes.Equal(token, lastEvent) {
+		return prevTimestamp(ts), nil
+	}
+	return ts, nil
+}
+
 // driverChangeStream adapts *mongo.ChangeStream to changeStream.
 type driverChangeStream struct {
 	*mongo.ChangeStream
@@ -103,7 +159,7 @@ type streamStart struct {
 // openChangeStream opens the stream over the watched collections. With
 // signalCollection set it also returns inserts into that collection, which
 // only the stream phase reads. opts must not set a start: from does.
-func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (changeStream, error) {
+func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (inputStream, error) {
 	if m.collectionScope {
 		return m.openCollectionStreams(ctx, signalCollection, opts, from)
 	}
@@ -118,7 +174,7 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 	if err != nil {
 		return nil, err
 	}
-	return driverChangeStream{stream}, nil
+	return newDatabaseChangeStream(driverChangeStream{stream}, from.after), nil
 }
 
 // openCollectionStreams opens one stream per collection and merges them.
@@ -136,7 +192,7 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 // between two opens can reach only some of the streams. Only
 // getCurrentResumeToken does that, and it keeps only the merged ResumeToken:
 // the earliest opening token, from which every stream returns all of it.
-func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (changeStream, error) {
+func (m *mongoCDC) openCollectionStreams(ctx context.Context, signalCollection string, opts *options.ChangeStreamOptionsBuilder, from streamStart) (inputStream, error) {
 	start := options.ChangeStream()
 	switch {
 	case from.after != nil:
