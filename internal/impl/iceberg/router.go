@@ -249,8 +249,8 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		g, ok := groups[key]
-		if !ok {
+		g, exists := groups[key]
+		if !exists {
 			g = &group{}
 			groups[key] = g
 		}
