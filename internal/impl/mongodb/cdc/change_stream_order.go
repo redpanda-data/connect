@@ -170,6 +170,14 @@ func (o *mergeOrder) addEmptyPoll(sub int, token bson.Raw) error {
 	// end of that time. Else the rest of a transaction in another sub-stream
 	// would wait for a later oplog entry, up to 20 s on a quiet database.
 	//
+	// A probe that resumed inside a transaction saw this on MongoDB 4.4,
+	// the oldest server the driver supports, and on 8.0.
+	//
+	// One empty poll does not come from an empty batch: after an invalidate,
+	// collectionChangeStream reopens and reports the token of the drop or
+	// rename. That is also the end of its time, because a drop or a rename
+	// cannot run in a transaction, so it is the only oplog entry at its time.
+	//
 	// The opening token is a high-water mark at the time the stream opened
 	// at, and that time can still get events: the server can give it to the
 	// next write.

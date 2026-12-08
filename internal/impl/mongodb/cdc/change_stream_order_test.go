@@ -114,6 +114,11 @@ func TestMergeOrderReleasesTransactionAtEmptyPollOfLastEvent(t *testing.T) {
 
 	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
 	assert.Equal(t, "820000000A000000012B042C01000003", nextData(o))
+
+	// So T10#2 of stream 0 can no longer come. If it did, it must fail the
+	// read: T10#3 is already out, so it would come out of order.
+	_, err := o.addEvent(0, changeEvent("820000000A000000012B042C01000002", "coll"), nil, nil)
+	assert.Error(t, err)
 }
 
 func TestMergeOrderReleasesEventAtTimeOfRepeatedBatchEnd(t *testing.T) {
