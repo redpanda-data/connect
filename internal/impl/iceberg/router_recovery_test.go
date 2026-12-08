@@ -377,3 +377,44 @@ func TestRouterKeepsLearnedProhibitedKeysAcrossWriters(t *testing.T) {
 	require.True(t, ok, "precondition: the second batch evolved the schema")
 	assert.Equal(t, 2, countTableRows(t, t.Context(), cat.current(t)))
 }
+
+// TestRouterFailedTableFailsOnlyItsMessages sends one batch to two tables,
+// where writes to one table always fail. The error must mark only the
+// messages of the failed table. If it marks the whole batch, the input sends
+// the whole batch again, and the other table writes its rows a second time.
+// The other table must also get its rows when the failed table is written
+// first.
+func TestRouterFailedTableFailsOnlyItsMessages(t *testing.T) {
+	cat := newHadoopTestCatalog(t)
+	cat.createTable(t, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64})
+	ns, err := service.NewInterpolatedString(recoveryNamespace)
+	require.NoError(t, err)
+	tbl, err := service.NewInterpolatedString(`${! meta("table") }`)
+	require.NoError(t, err)
+	// Schema evolution is off, so writes to the missing table "missing"
+	// always fail.
+	r := NewRouter(catalogx.Config{}, ns, tbl, true, SchemaEvolutionConfig{},
+		CommitConfig{MaxRetries: 3}, RowOpConfig{}, nil, service.MockResources().Logger())
+	r.loadCatalog = func(context.Context) (catalog.Catalog, error) { return cat, nil }
+	t.Cleanup(r.Close)
+
+	batch := recoveryBatch(`{"id":1}`, `{"id":2}`, `{"id":3}`)
+	batch[0].MetaSetMut("table", recoveryTable)
+	batch[1].MetaSetMut("table", "missing")
+	batch[2].MetaSetMut("table", recoveryTable)
+	indexer := batch.Index()
+
+	err = r.Route(t.Context(), batch)
+
+	var batchErr *service.BatchError
+	require.ErrorAs(t, err, &batchErr)
+	var failed []int
+	batchErr.WalkMessagesIndexedBy(indexer, func(i int, _ *service.Message, err error) bool {
+		if err != nil {
+			failed = append(failed, i)
+		}
+		return true
+	})
+	assert.Equal(t, []int{1}, failed)
+	assert.Equal(t, 2, countTableRows(t, t.Context(), cat.current(t)))
+}

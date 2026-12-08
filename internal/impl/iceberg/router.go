@@ -227,8 +227,13 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 	}
 
-	// Group messages by table key
-	groups := make(map[tableKey]service.MessageBatch)
+	// Group messages by table key. A group keeps the index in batch of each of
+	// its messages, so that an error marks only the messages of its group.
+	type group struct {
+		batch   service.MessageBatch
+		indexes []int
+	}
+	groups := make(map[tableKey]*group)
 
 	nsExec := batch.InterpolationExecutor(r.namespaceStr)
 	tableExec := batch.InterpolationExecutor(r.tableStr)
@@ -244,17 +249,40 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		groups[key] = append(groups[key], msg)
+		g, ok := groups[key]
+		if !ok {
+			g = &group{}
+			groups[key] = g
+		}
+		g.batch = append(g.batch, msg)
+		g.indexes = append(g.indexes, i)
 	}
 
-	// Write each group to its writer with retry loop
-	for key, groupBatch := range groups {
-		if err := r.writeWithRetry(ctx, key, groupBatch); err != nil {
-			return err
+	// Each group is a separate commit to a separate table, so a group can
+	// commit when another group fails. Thus write every group, and mark only
+	// the messages of the failed groups. If the error marks the whole batch,
+	// the input sends the whole batch again, and the groups that committed
+	// write their rows a second time.
+	var errs []error
+	failed := make(map[int]error)
+	for key, g := range groups {
+		err := r.writeWithRetry(ctx, key, g.batch)
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for _, i := range g.indexes {
+			failed[i] = err
 		}
 	}
-
-	return nil
+	if len(errs) == 0 {
+		return nil
+	}
+	batchErr := service.NewBatchError(batch, errors.Join(errs...))
+	for i, err := range failed {
+		batchErr.Failed(i, err)
+	}
+	return batchErr
 }
 
 // writeWithRetry writes a batch to a table with retry loop for schema evolution.
