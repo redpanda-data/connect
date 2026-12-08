@@ -960,6 +960,53 @@ incremental_snapshot:
 	}
 }
 
+func TestReadBatchSizeBelowOneInCollectionScope(t *testing.T) {
+	// The merge of stream_scope: collection trusts an empty batch to show
+	// that the stream read the whole oplog. A batchSize of 0 sends the first
+	// batch after a resume without a read, so the merge could release an
+	// event before the rest of its transaction.
+	tests := []struct {
+		name        string
+		extra       string
+		errContains string
+	}{
+		{
+			name: "zero",
+			extra: `stream_scope: collection
+read_batch_size: 0
+`,
+			errContains: "field read_batch_size must be greater or equal to 1 with stream_scope: collection",
+		},
+		{
+			name: "negative",
+			extra: `stream_scope: collection
+read_batch_size: -1
+`,
+			errContains: "field read_batch_size must be greater or equal to 1 with stream_scope: collection",
+		},
+		{
+			name: "database scope accepts zero",
+			extra: `stream_scope: database
+read_batch_size: 0
+`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := spec().ParseYAML(incSnapshotTestConfig+tc.extra, nil)
+			require.NoError(t, err)
+			res := service.MockResources(service.MockResourcesOptAddCache("baz"))
+			license.InjectTestService(res)
+			_, err = newMongoCDC(parsed, res)
+			if tc.errContains == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.errContains)
+		})
+	}
+}
+
 func TestClientOptionsSizesPoolInCollectionScope(t *testing.T) {
 	// Each change stream holds a pooled connection while it waits. The pool
 	// must have room for all the streams. A smaller maxPoolSize in the URL

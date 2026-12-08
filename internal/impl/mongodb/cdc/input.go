@@ -366,7 +366,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Default(onUnresumablePositionFail).
 				Advanced(),
 			service.NewIntField(fieldReadBatchSize).
-				Description("The number of documents to fetch in each message batch from MongoDB.").
+				Description("The number of documents to fetch in each message batch from MongoDB. With `"+fieldStreamScope+": "+streamScopeCollection+"`, it must be at least 1.").
 				Default(1000),
 			service.NewDurationField(fieldReadMaxWait).
 				Description("The maximum duration MongoDB waits to accumulate `read_batch_size` documents on a change stream before returning the batch to Redpanda Connect.").
@@ -513,6 +513,12 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	}
 	if cdc.readBatchSize, err = conf.FieldInt(fieldReadBatchSize); err != nil {
 		return
+	}
+	// The merge trusts an empty batch to show that the stream read the
+	// oplog to its end. With a batchSize of 0, the first batch after a
+	// resume is sent without a read.
+	if cdc.collectionScope && cdc.readBatchSize < 1 {
+		return nil, fmt.Errorf("field %s must be greater or equal to 1 with %s: %s", fieldReadBatchSize, fieldStreamScope, streamScopeCollection)
 	}
 	if cdc.streamMaxWait, err = conf.FieldDuration(fieldReadMaxWait); err != nil {
 		return
