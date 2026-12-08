@@ -478,6 +478,9 @@ func (p *chatProcessor) Process(ctx context.Context, msg *service.Message) (serv
 		if err != nil {
 			return nil, fmt.Errorf("error calling Cohere API: %w", err)
 		}
+		if resp == nil || resp.Message == nil {
+			return nil, errors.New("the Cohere API response has no message")
+		}
 		if len(resp.Message.ToolCalls) == 0 {
 			break
 		}

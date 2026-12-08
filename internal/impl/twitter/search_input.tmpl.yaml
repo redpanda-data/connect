@@ -124,7 +124,9 @@ mapping: |
     },
   ]
 
-  root.processors."-".bloblang = "root = if (this.data | []).length() > 0 { this.data } else { deleted() }"
+  root.processors."-".bloblang = """meta tweet_newest_id = this.meta.newest_id | this.data.index(0).id | ""
+  root = if (this.data | []).length() > 0 { this.data } else { deleted() }
+  """
 
   root.processors."-".unarchive = {
     "format": "json_array"
@@ -134,7 +136,7 @@ mapping: |
     "resource": this.cache,
     "operator": "set",
     "key": this.cache_key,
-    "value": """${! json("id") }""",
+    "value": """${! meta("tweet_newest_id") }""",
   }
 
   root.processors."-".catch = [
@@ -145,6 +147,8 @@ mapping: |
       }
     }
   ]
+
+  root.processors."-".bloblang = """meta tweet_newest_id = deleted()"""
 
   root.processors."-".split = {}
 
@@ -218,7 +222,9 @@ tests:
                   value: ""
               - bloblang: root = deleted()
 
-        - bloblang: root = if (this.data | []).length() > 0 { this.data } else { deleted() }
+        - bloblang: |
+            meta tweet_newest_id = this.meta.newest_id | this.data.index(0).id | ""
+            root = if (this.data | []).length() > 0 { this.data } else { deleted() }
 
         - unarchive:
             format: json_array
@@ -227,12 +233,14 @@ tests:
             resource: foocache
             operator: set
             key: last_tweet_id
-            value: ${! json("id") }
+            value: ${! meta("tweet_newest_id") }
 
         - catch:
           - log:
               level: ERROR
               message: "Failed to write latest tweet ID to cache: ${! error() }"
+
+        - bloblang: meta tweet_newest_id = deleted()
 
         - split: {}
 
@@ -288,7 +296,9 @@ tests:
                   value: ""
               - bloblang: root = deleted()
 
-        - bloblang: root = if (this.data | []).length() > 0 { this.data } else { deleted() }
+        - bloblang: |
+            meta tweet_newest_id = this.meta.newest_id | this.data.index(0).id | ""
+            root = if (this.data | []).length() > 0 { this.data } else { deleted() }
 
         - unarchive:
             format: json_array
@@ -297,11 +307,13 @@ tests:
             resource: barcache
             operator: set
             key: last_tweet_id
-            value: ${! json("id") }
+            value: ${! meta("tweet_newest_id") }
 
         - catch:
           - log:
               level: ERROR
               message: "Failed to write latest tweet ID to cache: ${! error() }"
+
+        - bloblang: meta tweet_newest_id = deleted()
 
         - split: {}

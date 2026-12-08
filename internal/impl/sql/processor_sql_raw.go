@@ -209,14 +209,7 @@ func NewSQLRawProcessorFromConfig(conf *service.ParsedConfig, mgr *service.Resou
 		return nil, err
 	}
 
-	var argsConverter argsConverter
-	if driverStr == "postgres" {
-		argsConverter = bloblValuesToPgSQLValues
-	} else {
-		argsConverter = func(v []any) []any { return v }
-	}
-
-	return newSQLRawProcessor(mgr.Logger(), driverStr, dsnStr, queries, argsConverter, connSettings)
+	return newSQLRawProcessor(mgr.Logger(), driverStr, dsnStr, queries, rawArgsConverter(driverStr), connSettings)
 }
 
 func newSQLRawProcessor(

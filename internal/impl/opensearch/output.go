@@ -396,10 +396,18 @@ func buildBulkableRequest(p *pendingBulkIndex, onError func(err error)) (r *open
 		err error,
 	) {
 		if err == nil {
-			if biri.Error.Type == "" {
-				biri.Error.Type = fmt.Sprintf("status %v", biri.Status)
+			switch {
+			case biri.Error == nil && p.Action == "delete" && biri.Status == http.StatusNotFound:
+				// The document is not there: the delete is done.
+				return
+			case biri.Error == nil:
+				err = fmt.Errorf("status %v", biri.Status)
+			default:
+				if biri.Error.Type == "" {
+					biri.Error.Type = fmt.Sprintf("status %v", biri.Status)
+				}
+				err = fmt.Errorf("%v: %v", biri.Error.Type, biri.Error.Reason)
 			}
-			err = fmt.Errorf("%v: %v", biri.Error.Type, biri.Error.Reason)
 		}
 		onError(err)
 	}

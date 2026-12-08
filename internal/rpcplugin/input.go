@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc"
@@ -47,6 +48,7 @@ type InputConfig struct {
 type input struct {
 	cfgValue any
 	proc     *subprocess.Subprocess
+	sockDir  string
 	client   runtimepb.BatchInputServiceClient
 }
 
@@ -65,11 +67,11 @@ func RegisterInputPlugin(env *service.Environment, spec InputConfig) error {
 		if spec.Env == nil {
 			spec.Env = make(map[string]string)
 		}
-		socketPath, err := newUnixSocketAddr()
+		socketPath, sockDir, err := newUnixSocketAddr()
 		if err != nil {
 			return nil, err
 		}
-		var cleanup []func() error
+		cleanup := []func() error{func() error { return os.RemoveAll(sockDir) }}
 		defer func() {
 			for _, fn := range cleanup {
 				err := fn()
@@ -108,6 +110,7 @@ func RegisterInputPlugin(env *service.Environment, spec InputConfig) error {
 		i := &input{
 			cfgValue: cfgValue,
 			proc:     proc,
+			sockDir:  sockDir,
 			client:   client,
 		}
 		cleanup = nil // Prevent cleanup from running.
@@ -215,17 +218,9 @@ func (i *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 	}, nil
 }
 
-// Close implements service.BatchInput.
+// Close implements service.BatchInput. The plugin process is closed also when
+// the Close call fails.
 func (i *input) Close(ctx context.Context) error {
 	resp, err := i.client.Close(ctx, &runtimepb.BatchInputCloseRequest{})
-	if err != nil {
-		return fmt.Errorf("unable to close plugin: %w", err)
-	}
-	if err := runtimepb.ProtoToError(resp.Error); err != nil {
-		return fmt.Errorf("plugin close error: %w", err)
-	}
-	if err := i.proc.Close(ctx); err != nil {
-		return fmt.Errorf("unable to close plugin process: %w", err)
-	}
-	return nil
+	return closePlugin(ctx, i.proc, i.sockDir, err, func() *runtimepb.Error { return resp.Error })
 }

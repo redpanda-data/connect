@@ -36,6 +36,7 @@ import (
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/elastic/go-elasticsearch/v8/typedapi/core/bulk"
 	"github.com/elastic/go-elasticsearch/v8/typedapi/types"
+	"github.com/elastic/go-elasticsearch/v8/typedapi/types/enums/operationtype"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/utils/redact"
@@ -349,19 +350,7 @@ func (e *esOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) e
 	}
 
 	if result.Errors {
-		var batchErr *service.BatchError
-		for i, item := range result.Items {
-			for _, responseItem := range item {
-				if responseItem.Error != nil {
-					err := errors.New(*responseItem.Error.Reason)
-					if batchErr == nil {
-						batchErr = service.NewBatchError(batch, err)
-					}
-					batchErr.Failed(i, err)
-				}
-			}
-		}
-		return batchErr
+		return bulkItemErrors(batch, result.Items)
 	}
 
 	// result.Took is an int64 counting milliseconds
@@ -375,6 +364,28 @@ func (e *esOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) e
 	)
 
 	return nil
+}
+
+// bulkItemErrors gives the batch error of the error items of a bulk
+// response: item i is the result of the operation of message i.
+func bulkItemErrors(batch service.MessageBatch, items []map[operationtype.OperationType]types.ResponseItem) *service.BatchError {
+	var batchErr *service.BatchError
+	for i, item := range items {
+		for _, responseItem := range item {
+			if responseItem.Error != nil {
+				reason := responseItem.Error.Type
+				if responseItem.Error.Reason != nil {
+					reason = *responseItem.Error.Reason
+				}
+				err := errors.New(reason)
+				if batchErr == nil {
+					batchErr = service.NewBatchError(batch, err)
+				}
+				batchErr.Failed(i, err)
+			}
+		}
+	}
+	return batchErr
 }
 
 func (e *esOutput) newBatchInterpolator(batch service.MessageBatch) *batchInterpolator {
