@@ -42,10 +42,11 @@ import (
 //   - Latency: with a pipeline that takes no time, an event comes out at
 //     most maxAwaitTime after the next oplog entry. A stream shows that it is
 //     past an event only with a later position, so the last event before a
-//     quiet time waits for the next entry, as on the server. A run checks
-//     this only while no feed waited for a credit: such a feed stops
-//     reading, so its position stays behind for longer. A lost post-batch
-//     token also adds at most maxAwaitTime, so this rule does not see it.
+//     quiet time waits for the next entry, as on the server. An event is
+//     not checked if a feed waited for a credit after that entry: such a
+//     feed stops reading, so its position stays behind for longer. A lost
+//     post-batch token also adds at most maxAwaitTime, so this rule does
+//     not see it.
 //   - Commit: ResumeToken never moves back. After each TryNext, it is at or
 //     after the last event that came out, so a restart does not return that
 //     event again. It is before each event that did not come out, so a
@@ -77,6 +78,9 @@ func FuzzMergedChangeStreamScenario(f *testing.F) {
 	f.Add(uint64(5), uint8(2), uint8(20), uint8(20), uint8(50), uint8(63), uint8(0), uint8(99), uint16(950))
 	// Six collections, a pool of one credit, batches of one event.
 	f.Add(uint64(6), uint8(4), uint8(100), uint8(30), uint8(20), uint8(0), uint8(0), uint8(0), uint16(0))
+	// Low rates and a large pool: no feed waits for a credit, so Latency
+	// checks every event.
+	f.Add(uint64(7), uint8(0), uint8(30), uint8(10), uint8(0), uint8(255), uint8(0), uint8(99), uint16(950))
 	f.Fuzz(func(t *testing.T, seed uint64, colls, hot, quiet, txn, pending, delay, batch uint8, await uint16) {
 		sc := scenario{
 			seed:         seed,
@@ -122,7 +126,9 @@ func (sc scenario) run(t *testing.T) {
 	for c := range subs {
 		model := openFuzzStream(c, &srv.oplog, nil)
 		srv.streams = append(srv.streams, model)
-		subs[c] = &scenarioStream{server: srv, coll: c, token: resumeToken(model.token.data())}
+		st := &scenarioStream{server: srv, coll: c, token: resumeToken(model.token.data())}
+		srv.subs = append(srv.subs, st)
+		subs[c] = st
 	}
 	m, err := newMergedChangeStream(subs, nil, sc.maxPending, sc.maxAwaitTime)
 	require.NoError(t, err)
@@ -164,12 +170,11 @@ func (sc scenario) run(t *testing.T) {
 			held := int(srv.handedOut.Load()) - returned
 			require.LessOrEqual(t, held, maxHeld, "memory: events the sub-streams returned that TryNext did not")
 			if sc.delay == 0 && time.Now().After(nextEntryAt.Add(sc.maxAwaitTime)) {
-				// A feed sets creditWait at its next poll, after it put the
-				// event that waited in the inbox. So let the feeds run to
-				// their next wait first. The fake clock does not move
-				// meanwhile.
+				// Let the feeds run to their next wait first, so that a
+				// feed that waits for a credit now is out of TryNext. The
+				// fake clock does not move meanwhile.
 				synctest.Wait()
-				require.True(t, srv.creditWait.Load(),
+				require.True(t, srv.creditWaitSince(nextEntryAt),
 					"latency: %v came out %v after the next oplog entry", want, time.Since(nextEntryAt))
 			}
 			time.Sleep(sc.delay)
@@ -197,7 +202,7 @@ func (sc scenario) run(t *testing.T) {
 		}
 	}
 
-	t.Logf("%d events out, a feed waited for a credit: %v", returned, srv.creditWait.Load())
+	t.Logf("%d events out, a feed waited for a credit: %v", returned, srv.creditWaitEnd.Load() != 0)
 	synctest.Wait()
 	assert.Equal(t, m.inbox.len(), m.credits.Out(), "credits: credits out that belong to no poll in the inbox")
 }
@@ -209,6 +214,8 @@ type scenarioServer struct {
 	mu      sync.Mutex
 	oplog   fuzzOplog
 	streams []*fuzzStream
+	// subs are the streams the feeds read, one for each collection.
+	subs []*scenarioStream
 	// writtenAt[i] is the time of oplog entry i.
 	writtenAt []time.Time
 	// written is closed at each write, so that each waiting getMore looks
@@ -216,8 +223,27 @@ type scenarioServer struct {
 	written chan struct{}
 	// handedOut is the number of events the streams returned to the feeds.
 	handedOut atomic.Int64
-	// creditWait is set once a feed waited for a credit.
-	creditWait atomic.Bool
+	// creditWaitEnd is the fake time, in Unix nanoseconds, at which a feed
+	// last came back from a wait for a credit. Zero if no feed waited.
+	creditWaitEnd atomic.Int64
+}
+
+// creditWaitSince reports whether a feed waited for a credit at a time after
+// since, or waits for one now. A Latency check uses it only for the event it
+// checks, so a wait does not turn off the checks of later events. Call it
+// when every feed is blocked.
+func (s *scenarioServer) creditWaitSince(since time.Time) bool {
+	if s.creditWaitEnd.Load() > since.UnixNano() {
+		return true
+	}
+	// A feed is blocked in TryNext, in a getMore, or out of it, for a
+	// credit.
+	for _, st := range s.subs {
+		if !st.inTryNext.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // write writes to the oplog for scenarioWriteTime, then writes one entry with
@@ -345,13 +371,20 @@ type scenarioStream struct {
 	// returnedAt is when TryNext last returned. On the fake clock, only a
 	// wait for a credit makes the feed call TryNext again later.
 	returnedAt time.Time
+	// inTryNext is set while the feed is in TryNext. A feed that is out of
+	// it and blocked waits for a credit.
+	inTryNext atomic.Bool
 }
 
 func (s *scenarioStream) TryNext(ctx context.Context) bool {
+	s.inTryNext.Store(true)
 	if !s.returnedAt.IsZero() && time.Now().After(s.returnedAt) {
-		s.server.creditWait.Store(true)
+		s.server.creditWaitEnd.Store(time.Now().UnixNano())
 	}
-	defer func() { s.returnedAt = time.Now() }()
+	defer func() {
+		s.returnedAt = time.Now()
+		s.inTryNext.Store(false)
+	}()
 	if len(s.batch) == 0 {
 		events, postBatch, err := s.server.getMore(ctx, s.coll)
 		if err != nil {
