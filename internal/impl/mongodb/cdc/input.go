@@ -1912,7 +1912,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	defer func() {
 		// A merged stream polls its collections until it is closed, and each
 		// stream holds a server-side cursor. ctx can already be done here.
-		closeCtx, cancel := context.WithTimeout(context.Background(), m.streamMaxWait+changeStreamCloseMargin)
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.streamMaxWait+changeStreamCloseMargin)
 		defer cancel()
 		if err := stream.Close(closeCtx); err != nil {
 			m.logger.Debugf("Unable to close the change stream: %v", err)
