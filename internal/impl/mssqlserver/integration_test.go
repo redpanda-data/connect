@@ -764,9 +764,10 @@ microsoft_sql_server_cdc:
 }
 
 // A first start without a snapshot must read every change table from its own
-// beginning. The tables are streamed in schema and name order, so "test.early"
+// start_lsn. The tables are streamed in schema and name order, so "test.early"
 // (enabled second, with the higher capture instance start LSN) comes first and
 // must not bound "test.late_sorted", whose changes were all captured before it.
+// A restart then resumes both tables from the checkpoint without replaying.
 func TestIntegration_MicrosoftSQLServerCDC_PerTableStartLSN(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -790,53 +791,67 @@ func TestIntegration_MicrosoftSQLServerCDC_PerTableStartLSN(t *testing.T) {
 microsoft_sql_server_cdc:
   connection_string: %s
   stream_snapshot: false
-  include: ["test.early", "test.late_sorted"]`
-
-	streamBuilder := service.NewStreamBuilder()
-	require.NoError(t, streamBuilder.AddInputYAML(fmt.Sprintf(cfg, connStr)))
+  include: ["test.early", "test.late_sorted"]
+  checkpoint_cache_table_name: dbo.checkpoint_cache`
 
 	var (
 		out   []string
 		outMu sync.Mutex
 	)
-	require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
-		outMu.Lock()
-		defer outMu.Unlock()
-		for _, msg := range mb {
-			msgBytes, err := msg.AsBytes()
-			if err != nil {
-				return err
+	runUntil := func(want int) {
+		t.Helper()
+		streamBuilder := service.NewStreamBuilder()
+		require.NoError(t, streamBuilder.AddInputYAML(fmt.Sprintf(cfg, connStr)))
+		require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+			outMu.Lock()
+			defer outMu.Unlock()
+			for _, msg := range mb {
+				msgBytes, err := msg.AsBytes()
+				if err != nil {
+					return err
+				}
+				out = append(out, string(msgBytes))
 			}
-			out = append(out, string(msgBytes))
-		}
-		return nil
-	}))
+			return nil
+		}))
 
-	stream, err := streamBuilder.Build()
-	require.NoError(t, err)
-	license.InjectTestService(stream.Resources())
+		stream, err := streamBuilder.Build()
+		require.NoError(t, err)
+		license.InjectTestService(stream.Resources())
 
-	streamErr := make(chan error, 1)
-	go func() {
-		streamErr <- stream.Run(t.Context())
-	}()
-	t.Cleanup(func() {
-		_ = stream.StopWithin(time.Second * 10)
+		streamErr := make(chan error, 1)
+		go func() {
+			streamErr <- stream.Run(t.Context())
+		}()
+
+		assert.Eventually(t, func() bool {
+			outMu.Lock()
+			defer outMu.Unlock()
+			return len(out) >= want
+		}, time.Minute*5, time.Millisecond*100)
+
+		require.NoError(t, stream.StopWithin(time.Second*10))
 		if err := <-streamErr; err != nil && !errors.Is(err, context.Canceled) {
 			t.Errorf("stream.Run: %v", err)
 		}
-	})
+	}
 
-	assert.Eventually(t, func() bool {
-		outMu.Lock()
-		defer outMu.Unlock()
-		return len(out) >= olderRows+1
-	}, time.Minute, time.Millisecond*100)
+	t.Log("First start: every table is read from its own start_lsn")
+	runUntil(olderRows + 1)
+	outMu.Lock()
+	require.Equal(t, []string{`{"b":1}`, `{"b":2}`, `{"b":3}`, `{"b":4}`, `{"b":5}`, `{"a":1}`}, out)
+	outMu.Unlock()
 
-	want := []string{`{"b":1}`, `{"b":2}`, `{"b":3}`, `{"b":4}`, `{"b":5}`, `{"a":1}`}
+	t.Log("Restart: both tables resume from the checkpoint without replaying")
+	db.MustExec("INSERT INTO test.late_sorted (b) VALUES (?)", olderRows+1)
+	db.MustExec("INSERT INTO test.early (a) VALUES (2)")
+	db.WaitForCDCChanges(t.Context(), olderRows+1, "test.late_sorted")
+	db.WaitForCDCChanges(t.Context(), 2, "test.early")
+
+	runUntil(olderRows + 3)
 	outMu.Lock()
 	defer outMu.Unlock()
-	require.Equal(t, want, out)
+	require.Equal(t, []string{`{"b":1}`, `{"b":2}`, `{"b":3}`, `{"b":4}`, `{"b":5}`, `{"a":1}`, `{"b":6}`, `{"a":2}`}, out)
 }
 
 func TestIntegration_MicrosoftSQLServerCDC_OrderingOfIterator(t *testing.T) {

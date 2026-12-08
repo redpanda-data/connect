@@ -27,47 +27,107 @@ func (noopPublisher) Publish(context.Context, MessageEvent) error { return nil }
 func (noopPublisher) CheckpointWindow(context.Context, LSN) error { return nil }
 
 func TestChangeTableQuery(t *testing.T) {
-	tbl := UserDefinedTable{Schema: "dbo", Name: "foo"}
-	to := LSN{0x02}
+	tbl := UserDefinedTable{Schema: "dbo", Name: "foo", startLSN: LSN{0x01}}
+	to := LSN{0x05}
 
-	t.Run("no start position reads from the first change", func(t *testing.T) {
+	t.Run("no position read yet starts at the table's own start_lsn", func(t *testing.T) {
 		q, args := changeTableQuery(tbl, nil, to)
-		require.Equal(t, "SELECT * FROM cdc.dbo_foo_CT WITH (NOLOCK) WHERE (? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", q)
-		require.Equal(t, []any{to, to}, args)
+		require.Equal(t, "SELECT * FROM cdc.dbo_foo_CT WITH (NOLOCK) WHERE [__$start_lsn] >= ? AND (? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", q)
+		require.Equal(t, []any{tbl.startLSN, to, to}, args)
 	})
 
-	t.Run("start position is an exclusive lower bound", func(t *testing.T) {
-		from := LSN{0x01}
+	t.Run("position read is an exclusive lower bound", func(t *testing.T) {
+		from := LSN{0x03}
 		q, args := changeTableQuery(tbl, from, to)
 		require.Equal(t, "SELECT * FROM cdc.dbo_foo_CT WITH (NOLOCK) WHERE [__$start_lsn] > ? AND (? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", q)
 		require.Equal(t, []any{from, to, to}, args)
 	})
 }
 
+type recordingPublisher struct {
+	published   []MessageEvent
+	checkpoints []LSN
+}
+
+func (p *recordingPublisher) Publish(_ context.Context, m MessageEvent) error {
+	p.published = append(p.published, m)
+	return nil
+}
+
+func (p *recordingPublisher) CheckpointWindow(_ context.Context, lsn LSN) error {
+	p.checkpoints = append(p.checkpoints, lsn)
+	return nil
+}
+
+func changeRows(lsns ...LSN) *sqlmock.Rows {
+	rows := sqlmock.NewRows([]string{"__$start_lsn", "__$seqval", "__$operation", "__$command_id"})
+	for _, lsn := range lsns {
+		rows.AddRow([]byte(lsn), []byte{0x00}, int64(MessageOperationInsert), int64(1))
+	}
+	return rows
+}
+
 // With no recorded position every change table must be read from its own
-// first row: no table's lower bound may come from another table.
+// start_lsn, even when an earlier table in the same window returned rows: no
+// table's lower bound may come from another table. Once a window is drained,
+// every table resumes after the last LSN read.
 func TestReadChangeTablesFirstStartHasNoSharedLowerBound(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)
 	defer db.Close()
 
-	maxLSN := []byte{0x09}
-	tables := []UserDefinedTable{{Schema: "dbo", Name: "enabled_late"}, {Schema: "dbo", Name: "enabled_early"}}
+	var (
+		lateStart  = LSN{0x05}
+		earlyStart = LSN{0x01}
+		maxLSN     = LSN{0x09}
+		rowLSN     = LSN{0x06}
+	)
+	// Sorted first, but enabled for CDC after enabled_early.
+	late := UserDefinedTable{Schema: "dbo", Name: "enabled_late", startLSN: lateStart}
+	early := UserDefinedTable{Schema: "dbo", Name: "enabled_early", startLSN: earlyStart}
+	tables := []UserDefinedTable{late, early}
 
-	mock.ExpectQuery("SELECT sys.fn_cdc_get_max_lsn()").
-		WillReturnRows(sqlmock.NewRows([]string{"lsn"}).AddRow(maxLSN))
-	for _, tbl := range tables {
+	firstWindow := func(tbl UserDefinedTable) string {
 		q, _ := changeTableQuery(tbl, nil, maxLSN)
-		mock.ExpectQuery(q).
-			WithArgs(maxLSN, maxLSN).
-			WillReturnRows(sqlmock.NewRows([]string{"__$start_lsn"}))
+		return q
 	}
+	nextWindow := func(tbl UserDefinedTable) string {
+		q, _ := changeTableQuery(tbl, rowLSN, maxLSN)
+		return q
+	}
+
+	// First window: enabled_late returns a row, and enabled_early is still
+	// bounded by its own start_lsn rather than enabled_late's or the row's.
+	mock.ExpectQuery("SELECT sys.fn_cdc_get_max_lsn()").
+		WillReturnRows(sqlmock.NewRows([]string{"lsn"}).AddRow([]byte(maxLSN)))
+	mock.ExpectQuery(firstWindow(late)).
+		WithArgs(lateStart, maxLSN, maxLSN).
+		WillReturnRows(changeRows(rowLSN))
+	mock.ExpectQuery(firstWindow(early)).
+		WithArgs(earlyStart, maxLSN, maxLSN).
+		WillReturnRows(changeRows())
+
+	// Second window: both tables resume after the last LSN read.
+	mock.ExpectQuery("SELECT sys.fn_cdc_get_max_lsn()").
+		WillReturnRows(sqlmock.NewRows([]string{"lsn"}).AddRow([]byte(maxLSN)))
+	mock.ExpectQuery(nextWindow(late)).
+		WithArgs(rowLSN, maxLSN, maxLSN).
+		WillReturnRows(changeRows())
+	mock.ExpectQuery(nextWindow(early)).
+		WithArgs(rowLSN, maxLSN, maxLSN).
+		WillReturnRows(changeRows())
+
 	errStop := errors.New("stop")
 	mock.ExpectQuery("SELECT sys.fn_cdc_get_max_lsn()").WillReturnError(errStop)
 
-	stream := NewChangeTableStream(tables, noopPublisher{}, time.Millisecond, service.MockResources().Logger())
+	pub := &recordingPublisher{}
+	stream := NewChangeTableStream(tables, pub, time.Millisecond, service.MockResources().Logger())
 	require.ErrorIs(t, stream.ReadChangeTables(t.Context(), db, nil), errStop)
 	require.NoError(t, mock.ExpectationsWereMet())
+
+	require.Len(t, pub.published, 1)
+	require.Equal(t, "enabled_late", pub.published[0].Table)
+	require.Equal(t, []LSN{rowLSN}, pub.checkpoints)
 }
 
 func TestTxnBoundaryObserve(t *testing.T) {

@@ -102,16 +102,23 @@ type changeTableRowIter struct {
 }
 
 // changeTableQuery returns the query, and its arguments, reading the rows of
-// changeTable in (fromLSN, toLSN] in commit order. An empty fromLSN means no
-// lower bound, so the change table is read from its first row.
+// changeTable up to toLSN in commit order. A non-empty fromLSN is an exclusive
+// lower bound, the position already read. An empty fromLSN means nothing was
+// read yet, so the change table is read from its own start_lsn (inclusive): the
+// low end of its capture instance's validity range. Rows below it are expired
+// and may be part way through deletion by the cleanup job.
 func changeTableQuery(changeTable UserDefinedTable, fromLSN, toLSN LSN) (string, []any) {
 	var (
 		lowerBound string
 		args       []any
 	)
-	if len(fromLSN) != 0 {
+	switch {
+	case len(fromLSN) != 0:
 		lowerBound = "[__$start_lsn] > ? AND "
 		args = append(args, fromLSN)
+	case len(changeTable.startLSN) != 0:
+		lowerBound = "[__$start_lsn] >= ? AND "
+		args = append(args, changeTable.startLSN)
 	}
 	args = append(args, toLSN, toLSN)
 	q := fmt.Sprintf("SELECT * FROM %s WITH (NOLOCK) WHERE %s(? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", changeTable.ToChangeTable(), lowerBound)
@@ -126,8 +133,9 @@ func newChangeTableRowIter(
 	fromLSN, toLSN LSN,
 	logger *service.Logger,
 ) (*changeTableRowIter, error) {
-	// Note: LSN is varbinary type so can sort correctly for LSNs
-	// Inspired by Debezium https://github.com/debezium/debezium/blob/main/debezium-connector-sqlserver/src/main/java/io/debezium/connector/sqlserver/SqlServerConnection.java?plain=1#L177
+	// Note: LSN is varbinary type so can sort correctly for LSNs.
+	// Like Debezium, a table with no position read yet starts at its own
+	// change table's start_lsn: https://github.com/debezium/debezium/blob/main/debezium-connector-sqlserver/src/main/java/io/debezium/connector/sqlserver/SqlServerConnection.java
 
 	// "Sequence of the operation as represented in the transaction log. Should not be used for ordering. Instead, use the __$command_id column"
 	// source: https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/cdc-capture-instance-ct-transact-sql?view=sql-server-ver17
@@ -412,7 +420,7 @@ func NewChangeTableStream(tables []UserDefinedTable, publisher ChangePublisher, 
 func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, startPos LSN) error {
 	r.log.Infof("Starting streaming %d change table(s)", len(r.tables))
 	var (
-		startLSN LSN // load last checkpoint; nil means every table is read from its first change
+		startLSN LSN // load last checkpoint; nil means every table is read from its own start_lsn
 		endLSN   LSN // often set to fn_cdc_get_max_lsn(); nil means no upper bound
 		lastLSN  LSN
 		// boundary computes each row's CheckpointLSN: the last transaction
@@ -439,8 +447,8 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 
 		iters := make([]*changeTableRowIter, 0, len(r.tables))
 		for _, changeTable := range r.tables {
-			// Without a previous LSN each table is read from the first row of
-			// its own change table. Capture instances are created at different
+			// Without a previous LSN each table is read from its own change
+			// table's start_lsn. Capture instances are created at different
 			// LSNs, so one table's start position must never bound another's.
 			it, err := newChangeTableRowIter(ctx, db, changeTable, startLSN, endLSN, r.log)
 			if err != nil {
@@ -525,6 +533,9 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 type UserDefinedTable struct {
 	Schema string
 	Name   string
+	// startLSN is the start_lsn of the table's capture instance, the low end
+	// of its validity range, read when the table is verified.
+	startLSN LSN
 }
 
 // ToChangeTable returns a string in the SQL Server change table format of cdc.<schema>_<tablename>_CT.
@@ -569,18 +580,18 @@ func VerifyUserDefinedTables(ctx context.Context, db *sql.DB, tableFilter *confx
 		return nil, errors.New("no user defined tables found for given include and exclude filters")
 	}
 
-	for _, tbl := range userTables {
-		var startLSN LSN
+	for i, tbl := range userTables {
 		q := "SELECT TOP 1 start_lsn FROM cdc.change_tables WHERE capture_instance = ?"
-		if err := db.QueryRowContext(ctx, q, fmt.Sprintf("%s_%s", tbl.Schema, tbl.Name)).Scan(&startLSN); err != nil {
+		if err := db.QueryRowContext(ctx, q, fmt.Sprintf("%s_%s", tbl.Schema, tbl.Name)).Scan(&tbl.startLSN); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("no change table found for table '%s'", tbl.FullName())
 			}
 			return nil, fmt.Errorf("fetching change tables: %w", err)
 		}
-		if len(startLSN) == 0 {
+		if len(tbl.startLSN) == 0 {
 			return nil, fmt.Errorf("field 'start_lsn' in change table '%s' expected to be set but was not", tbl.ToChangeTable())
 		}
+		userTables[i] = tbl
 	}
 
 	for _, t := range userTables {
