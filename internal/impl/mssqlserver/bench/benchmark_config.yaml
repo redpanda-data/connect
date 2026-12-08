@@ -1,16 +1,26 @@
 http:
   debug_endpoints: true
 
+# The pipeline the stream scenarios measure: a replay of the change tables.
+# With stream_snapshot off, the input starts from the beginning of each change
+# table, so it reads one change per row that bench:load inserted.
 input:
-  microsoft_sql_server_cdc:
-    connection_string: sqlserver://sa:YourStrong!Passw0rd@localhost:1433?database=testdb&encrypt=disable
-    stream_snapshot: false
-    include:
-      - dbo.users
-      - dbo.products
-      - dbo.cart
-    batching:
-      count: 1000
+  # The input streams forever: read_until closes it once no message has
+  # arrived for the idle timeout, so the run stops by itself and the benchmark
+  # processor logs its total. See cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      microsoft_sql_server_cdc:
+        # Set by the Taskfile from PORT.
+        connection_string: ${BENCH_MSSQL_DSN:sqlserver://sa:YourStrong!Passw0rd@localhost:1433?database=testdb&encrypt=disable}
+        stream_snapshot: false
+        include:
+          - ^dbo\.users$
+          - ^dbo\.products$
+          - ^dbo\.cart$
+        batching:
+          count: ${BENCH_VAR_BATCH:1000}
 
 output:
   processors:
@@ -20,7 +30,7 @@ output:
   drop: {}
 
 logger:
-  level: DEBUG
+  level: INFO
 
 metrics:
   prometheus:

@@ -1,36 +1,177 @@
 version: '3'
 
-tasks:
-  sqlserver:up:
-    cmd: |
-      docker run -d \
-      --name sqlserver \
-      -e ACCEPT_EULA=Y \
-      -e MSSQL_SA_PASSWORD='YourStrong!Passw0rd' \
-      -e MSSQL_AGENT_ENABLED=true \
-      -p 1433:1433 \
-      mcr.microsoft.com/azure-sql-edge
+# The stream benchmarks follow the benchmark suite contract, see
+# cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
+# - task bench:start                          # up, load, reset, run, down (cart table)
+# - task bench:start SCENARIO=stream-wide     # the users table instead of cart
+# The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
+# bench:run, bench:down.
+#
+# sqlcmd runs inside the container, so nothing needs installing on the host.
+includes:
+  std:
+    taskfile: ../../../../taskfiles/bench-suite.yml
+    flatten: true
 
-  sqlserver:down:
-    cmd: docker rm -fv sqlserver
+# CONTAINER and PORT select the SQL Server container and the host port it
+# listens on, so several datasets can live side by side, for example
+# task bench:up CONTAINER=mssqlserver-big PORT=1434.
+vars:
+  SCENARIO: '{{.SCENARIO | default "stream-narrow"}}'
+  # Rows to load into the scenario's table, and the length in characters of
+  # its text column (cart.info for stream-narrow, users.about for stream-wide).
+  ROWS: '{{.ROWS | default (ternary "150000" "2000000" (eq .SCENARIO "stream-wide"))}}'
+  ROW_BYTES: '{{.ROW_BYTES | default (ternary "8000" "1000" (eq .SCENARIO "stream-wide"))}}'
+  # batching.count of the input, recorded with the result.
+  BATCH: '{{.BATCH | default "1000"}}'
+  CONTAINER: '{{.CONTAINER | default "mssqlserver"}}'
+  PORT: '{{.PORT | default "1433"}}'
+  PASSWORD: 'YourStrong!Passw0rd'
+
+env:
+  # Read by benchmark_config.yaml.
+  BENCH_MSSQL_DSN: 'sqlserver://sa:{{.PASSWORD}}@localhost:{{.PORT}}?database=testdb&encrypt=disable'
+  BENCH_VAR_BATCH: '{{.BATCH}}'
+
+tasks:
+
+  bench:up:
+    desc: Start SQL Server with its agent, and create testdb and its CDC-enabled tables
+    cmds:
+      - task: bench:down
+      # The image is amd64 only; on Apple silicon it runs under emulation.
+      # It is the image the integration tests use.
+      - docker run -d
+          --name {{.CONTAINER}}
+          --platform linux/amd64
+          -e ACCEPT_EULA=Y
+          -e 'MSSQL_SA_PASSWORD={{.PASSWORD}}'
+          -e MSSQL_AGENT_ENABLED=true
+          -p {{.PORT}}:1433
+          mcr.microsoft.com/mssql/server:2025-latest
+      - task: sqlserver:wait
+      - task: sqlcmd:create
+
+  bench:load:
+    desc: Empty the tables and their change tables, load the scenario's table with ROWS rows, and wait for CDC to capture them
+    cmds:
+      - task: sqlcmd:empty
+      - task: 'load:{{.SCENARIO}}'
+      - task: sqlserver:wait-capture
+        vars: {TABLE: '{{if eq .SCENARIO "stream-wide"}}users{{else}}cart{{end}}'}
+
+  bench:reset:
+    desc: Drop the checkpoint cache, so the next run replays the change tables from the start
+    cmds:
+      - task: sqlcmd:drop-cache
+
+  bench:run:
+    desc: Replay the change tables until no change has arrived for IDLE_TIMEOUT, and write result.json
+    cmds:
+      - task: bench:connect
+        vars:
+          CONFIG: ./benchmark_config.yaml
+
+  bench:down:
+    desc: Stop and remove the SQL Server container
+    # Quiet and successful when the container does not exist.
+    cmd: docker rm -fv {{.CONTAINER}} >/dev/null 2>&1 || true
+
+  load:stream-narrow:
+    internal: true
+    cmds:
+      - task: sqlcmd
+        vars: {EXTRA_ARGS: '-v ROWS={{.ROWS}} ROW_BYTES={{.ROW_BYTES}} < cart.sql'}
+
+  load:stream-wide:
+    internal: true
+    cmds:
+      - task: sqlcmd
+        vars: {EXTRA_ARGS: '-v ROWS={{.ROWS}} ROW_BYTES={{.ROW_BYTES}} < users.sql'}
+
+  sqlserver:wait:
+    desc: Wait until SQL Server accepts connections
+    internal: true
+    cmd: |
+      for i in $(seq 1 90); do
+        if docker exec {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P '{{.PASSWORD}}' -Q 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
+        sleep 2
+      done
+      echo "SQL Server did not accept connections within 180s, see: task sqlserver:logs" >&2
+      exit 1
+
+  sqlserver:wait-capture:
+    desc: Wait until the CDC capture job has copied every row of TABLE into its change table
+    internal: true
+    requires:
+      vars: [TABLE]
+    cmd: |
+      for i in $(seq 1 300); do
+        counts=$(docker exec {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -b -h -1 -W -S localhost -U sa -P '{{.PASSWORD}}' \
+          -Q "SET NOCOUNT ON; SELECT CONCAT((SELECT COUNT_BIG(*) FROM testdb.dbo.{{.TABLE}}), ' ', (SELECT COUNT_BIG(*) FROM testdb.cdc.dbo_{{.TABLE}}_CT))")
+        set -- $counts
+        if [ -n "$1" ] && [ "$1" = "$2" ]; then echo "change table of dbo.{{.TABLE}} holds all $1 rows"; exit 0; fi
+        sleep 2
+      done
+      echo "the change table of dbo.{{.TABLE}} did not catch up within 600s (rows, changes: $counts); is the SQL Server Agent running?" >&2
+      exit 1
 
   sqlserver:logs:
-    cmd: docker logs -f sqlserver
+    desc: Follow the SQL Server logs
+    cmd: docker logs -f {{.CONTAINER}}
 
   sqlcmd:
-    cmd: sqlcmd -S localhost -U sa -P 'YourStrong!Passw0rd' {{.EXTRA_ARGS}}
+    desc: Run sqlcmd in the container, with EXTRA_ARGS
+    cmd: docker exec -i {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P '{{.PASSWORD}}' {{.EXTRA_ARGS}}
 
   sqlcmd:create:
-    cmd: task sqlcmd EXTRA_ARGS="-i create.sql"
+    desc: Create testdb, enable CDC, and create the CDC-enabled tables
+    cmds:
+      - task: sqlcmd
+        vars: {EXTRA_ARGS: '< create.sql'}
+
+  sqlcmd:empty:
+    desc: Empty the benchmark tables and their change tables
+    # TRUNCATE TABLE is rejected on a CDC-enabled table, and deleting the rows
+    # would leave their changes in the change table. Disabling CDC on a table
+    # drops its change table; enabling it again starts an empty one.
+    cmd: |
+      docker exec -i {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P '{{.PASSWORD}}' <<'SQL'
+      SET NOCOUNT ON;
+      USE testdb;
+      DECLARE @t sysname;
+      DECLARE tables CURSOR LOCAL FOR SELECT name FROM (VALUES ('users'), ('products'), ('cart')) AS t(name);
+      OPEN tables;
+      FETCH NEXT FROM tables INTO @t;
+      WHILE @@FETCH_STATUS = 0
+      BEGIN
+          IF EXISTS (SELECT 1 FROM cdc.change_tables WHERE capture_instance = 'dbo_' + @t)
+              EXEC sys.sp_cdc_disable_table @source_schema = 'dbo', @source_name = @t, @capture_instance = 'all';
+          EXEC ('TRUNCATE TABLE dbo.' + @t);
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = @t, @role_name = NULL;
+          FETCH NEXT FROM tables INTO @t;
+      END
+      PRINT 'Emptied dbo.users, dbo.products and dbo.cart and their change tables';
+      SQL
 
   sqlcmd:data:users:
-    cmd: task sqlcmd EXTRA_ARGS="-i users.sql"
+    desc: Insert ROWS rows of ROW_BYTES characters into dbo.users
+    cmds:
+      - task: load:stream-wide
 
   sqlcmd:data:products:
-    cmd: task sqlcmd EXTRA_ARGS="-i products.sql"
+    desc: Insert 150k rows into dbo.products
+    cmds:
+      - task: sqlcmd
+        vars: {EXTRA_ARGS: '< products.sql'}
 
   sqlcmd:data:cart:
-    cmd: task sqlcmd EXTRA_ARGS="-i cart.sql"
+    desc: Insert ROWS rows of ROW_BYTES characters into dbo.cart
+    cmds:
+      - task: load:stream-narrow
 
   sqlcmd:drop-cache:
-    cmd: task sqlcmd EXTRA_ARGS="-Q 'USE testdb; DROP TABLE rpcn.CdcCheckpointCache;'"
+    desc: Drop the checkpoint cache table, so the next run starts from the beginning of the change tables
+    cmd: |
+      docker exec -i {{.CONTAINER}} /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P '{{.PASSWORD}}' \
+        -Q "USE testdb; DROP TABLE IF EXISTS rpcn.CdcCheckpointCache;"
