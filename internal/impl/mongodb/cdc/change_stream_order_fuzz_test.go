@@ -11,6 +11,7 @@ package cdc
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // FuzzMergeOrder checks that mergeOrder returns the same events, in the same
@@ -53,8 +55,14 @@ import (
 // only if its scenario hits such a pair, so TestFuzzPosDataSortsLikeCompare
 // checks every pair at small times.
 //
-// The test does not check invalidate events, or token versions other than
-// version 2.
+// A step can drop a watched collection. The stream of that collection then
+// returns the drop and an invalidate, and the real collectionChangeStream
+// reopens it, so the checks also cover the drop, the empty poll after the
+// invalidate, and a restart near the drop. Later writes create the
+// collection again.
+//
+// The test does not check renames, a drop of the database, or token versions
+// other than version 2.
 //
 // CI runs only the seeds. To fuzz:
 //
@@ -62,7 +70,7 @@ import (
 func FuzzMergeOrder(f *testing.F) {
 	addFuzzMergeSeeds(f)
 	f.Fuzz(func(t *testing.T, input []byte) {
-		sc := decodeFuzzScenario(input)
+		sc := decodeFuzzScenario(input, true)
 		r := newOrderFuzzRun(t, sc)
 		for _, s := range sc.steps {
 			r.step(s)
@@ -102,6 +110,16 @@ func addFuzzMergeSeeds(f *testing.F) {
 	// write if an empty poll that repeats the last event token of c0 keeps
 	// c0 at T1#0.
 	f.Add([]byte{1, 0, 0, 0, 0, 1, 0, 1})
+	// One stream, a write of 4 events to c0, then a drop of c0 and nothing
+	// after. The last ResumeToken is the position of the reopened stream. It
+	// is the invalidate token, which the server does not resume after, if
+	// collectionChangeStream does not report the drop in its place.
+	f.Add([]byte("0000070000\xf1"))
+	// Two streams. A write to c0 and c1, a drop of c0, a write to c0 that
+	// creates it again, and a read after each poll. If the stream of c0
+	// reopens after the drop event, not after the invalidate, it reads the
+	// invalidate again at each poll and never reaches the new write.
+	f.Add([]byte{1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 3, 2, 2, 0xF0, 0, 1, 0, 3, 2, 2, 0, 0, 0, 1, 0, 3, 1, 1, 3, 2, 2})
 }
 
 // fuzzScenario is one history that FuzzMergeOrder plays: what is written to
@@ -133,6 +151,8 @@ type fuzzStep struct {
 	stream, batch int
 	// consume is the most events to read from the merge.
 	consume int
+	// drop is the watched collection that a fuzzDrop drops.
+	drop int
 }
 
 type fuzzStepKind int
@@ -144,16 +164,25 @@ const (
 	fuzzPoll
 	// fuzzConsume reads events from the merge, as the input does.
 	fuzzConsume
+	// fuzzDrop appends the drop of one watched collection to the oplog.
+	fuzzDrop
 )
+
+// fuzzDropChoice is the first byte value of a step that chooses fuzzDrop.
+// Lower values choose the other steps, modulo 3, so that the seeds keep their
+// meaning.
+const fuzzDropChoice = 0xF0
 
 // decodeFuzzScenario reads a scenario from the fuzz input. Each byte is one
 // choice, taken modulo the number of options, so that every input is a valid
 // scenario. The order is: the number of collections, maxBatch, the history,
 // the start, then the steps. Once the input is used up, every choice is 0.
 //
+// With drops, a step byte of fuzzDropChoice or more chooses a fuzzDrop.
+//
 // The seeds of FuzzMergeOrder depend on this order. If you change it, check
 // that each seed still catches its bug.
-func decodeFuzzScenario(input []byte) fuzzScenario {
+func decodeFuzzScenario(input []byte, drops bool) fuzzScenario {
 	in := fuzzBytes(input)
 	sc := fuzzScenario{colls: 1 + in.next(4), maxBatch: 1 + in.next(5)}
 	for range in.next(6) {
@@ -179,6 +208,11 @@ func decodeFuzzScenario(input []byte) fuzzScenario {
 	}
 
 	for len(in) > 0 {
+		if drops && in[0] >= fuzzDropChoice {
+			in = in[1:]
+			sc.steps = append(sc.steps, fuzzStep{kind: fuzzDrop, drop: in.next(sc.colls)})
+			continue
+		}
 		switch in.next(3) {
 		case 0:
 			sc.steps = append(sc.steps, fuzzStep{kind: fuzzWrite, write: sc.decodeWrite(&in)})
@@ -309,18 +343,54 @@ func (r *fuzzRun) check() {
 
 // orderFuzzRun plays a fuzzScenario against a mergeOrder, which it calls
 // directly, in place of the goroutines of mergedChangeStream.
+//
+// Each stream goes through a collectionChangeStream, as in production, so
+// that a drop runs the real reopen after the invalidate.
 type orderFuzzRun struct {
 	*fuzzRun
 	merge *mergeOrder
+	// subs[i] reads streams[i]. After an invalidate, it reopens and replaces
+	// streams[i].
+	subs []*collectionChangeStream
+	// batch is the most events of the next getMore of a sub-stream.
+	batch int
 }
 
 func newOrderFuzzRun(t *testing.T, sc fuzzScenario) *orderFuzzRun {
 	r := &orderFuzzRun{fuzzRun: newFuzzRun(t, sc)}
+	r.openSubs()
 	var err error
 	if r.merge, err = newMergeOrder(r.startToken(), r.openingTokens(), sc.maxBatch); err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// openSubs wraps each stream in a collectionChangeStream.
+func (r *orderFuzzRun) openSubs() {
+	r.subs = nil
+	for i, s := range r.streams {
+		r.subs = append(r.subs, &collectionChangeStream{
+			changeStream: &fuzzCursor{run: r, stream: s},
+			name:         fmt.Sprintf("c%d", i),
+			watch: func(_ context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+				var opts options.ChangeStreamOptions
+				for _, set := range start.Opts {
+					if err := set(&opts); err != nil {
+						return nil, err
+					}
+				}
+				after, ok := opts.StartAfter.(bson.Raw)
+				if !ok {
+					r.t.Fatalf("c%d reopened without startAfter", i)
+				}
+				reopened := reopenFuzzStream(i, &r.oplog, r.parse(after.Lookup("_data").StringValue()))
+				r.t.Logf("reopen %d after %v", i, reopened.token)
+				r.streams[i] = reopened
+				return &fuzzCursor{run: r, stream: reopened}, nil
+			},
+		})
+	}
 }
 
 func (r *orderFuzzRun) step(s fuzzStep) {
@@ -333,35 +403,99 @@ func (r *orderFuzzRun) step(s fuzzStep) {
 	case fuzzConsume:
 		r.t.Logf("consume %d", s.consume)
 		r.consume(s.consume)
+	case fuzzDrop:
+		r.t.Logf("drop c%d", s.drop)
+		r.oplog.drop(s.drop)
 	}
 }
 
 // poll runs a getMore on a stream and feeds the result to the merge, as
-// mergedChangeStream does. The merge learns from each call how far the
-// stream is:
+// subFeed.read does. The merge learns from each call how far the stream is:
 //
-//   - addEvent for each event, with the post-batch token for the last one:
-//     it can be past the event, when the stream read further and found
-//     nothing more for its collection.
-//   - addEmptyPoll when the batch is empty.
+//   - addEvent for each event, with the post-batch token for the last one of
+//     its batch: it can be past the event, when the stream read further and
+//     found nothing more for its collection.
+//   - addEmptyPoll when TryNext returns false: after an empty batch, or after
+//     an invalidate, when collectionChangeStream reopened the stream.
 func (r *orderFuzzRun) poll(stream, batch int) {
-	events, postBatch := r.streams[stream].getMore(&r.oplog, batch)
-	r.t.Logf("poll %d: %v, post-batch %v", stream, events, postBatch)
-	for i, e := range events {
+	sub := r.subs[stream]
+	r.batch = batch
+	for sub.TryNext(r.t.Context()) {
 		var batchEnd bson.Raw
-		if i == len(events)-1 {
-			batchEnd = r.token(postBatch)
+		if sub.RemainingBatchLength() == 0 {
+			batchEnd = slices.Clone(sub.ResumeToken())
 		}
-		if _, err := r.merge.addEvent(stream, changeEvent(r.data(e.fuzzPos), "coll"), batchEnd, nil); err != nil {
+		r.t.Logf("poll %d: %v, post-batch %v", stream, r.parse(sub.Current().Lookup("_id", "_data").StringValue()), batchEnd)
+		if _, err := r.merge.addEvent(stream, slices.Clone(sub.Current()), batchEnd, nil); err != nil {
 			r.t.Fatal(err)
+		}
+		if batchEnd != nil {
+			return
 		}
 	}
-	if len(events) == 0 {
-		if err := r.merge.addEmptyPoll(stream, r.token(postBatch)); err != nil {
-			r.t.Fatal(err)
-		}
+	require.NoError(r.t, sub.Err())
+	token := sub.ResumeToken()
+	r.t.Logf("poll %d: empty at %v", stream, r.parse(token.Lookup("_data").StringValue()))
+	if err := r.merge.addEmptyPoll(stream, token); err != nil {
+		r.t.Fatal(err)
 	}
 }
+
+// fuzzCursor is the driver cursor of a fuzzStream: TryNext runs a getMore of
+// run.batch events when the batch is used up, and ResumeToken is the token of
+// the current event, or the post-batch token at the end of the batch.
+type fuzzCursor struct {
+	run    *orderFuzzRun
+	stream *fuzzStream
+	batch  []fuzzEvent
+	// current is the event TryNext returned, and postBatch the post-batch
+	// token of the last getMore.
+	current   fuzzEvent
+	postBatch fuzzPos
+	// got is set once the cursor ran its first getMore. Before it, the
+	// cursor reports the token the stream opened at.
+	got bool
+}
+
+func (c *fuzzCursor) TryNext(context.Context) bool {
+	if len(c.batch) == 0 {
+		c.batch, c.postBatch = c.stream.getMore(&c.run.oplog, c.run.batch)
+		c.got = true
+		if len(c.batch) == 0 {
+			return false
+		}
+	}
+	c.current, c.batch = c.batch[0], c.batch[1:]
+	return true
+}
+
+func (c *fuzzCursor) Current() bson.Raw {
+	data := c.run.data(c.current.fuzzPos)
+	switch {
+	case c.current.invalidate:
+		return operationEvent(data, "invalidate")
+	case c.current.drop:
+		return operationEvent(data, "drop")
+	}
+	return changeEvent(data, "coll")
+}
+
+func (c *fuzzCursor) ResumeToken() bson.Raw {
+	switch {
+	case len(c.batch) > 0:
+		return c.run.token(c.current.fuzzPos)
+	case c.got:
+		return c.run.token(c.postBatch)
+	}
+	// Before its first getMore, the driver reports the token the stream
+	// opened at.
+	return c.run.token(c.stream.token)
+}
+
+func (c *fuzzCursor) RemainingBatchLength() int { return len(c.batch) }
+func (*fuzzCursor) Err() error                  { return nil }
+func (*fuzzCursor) Closed() bool                { return false }
+func (*fuzzCursor) Close(context.Context) error { return nil }
 
 // consume reads up to n events from the merge, and the ResumeToken after each
 // one. It also reads the token once the batch is empty, because the merge can
@@ -382,8 +516,18 @@ func (r *orderFuzzRun) consume(n int) {
 // settle lets every stream read to the end of the oplog and poll empty once,
 // as the streams of a quiet database do, and then reads the merge to the end.
 func (r *orderFuzzRun) settle() {
-	for i, s := range r.streams {
-		for !s.caughtUp(&r.oplog) {
+	// Each poll returns an event, an invalidate, or the end of the oplog, so
+	// a stream that takes more polls than that does not move.
+	maxPolls := 2
+	for _, entry := range r.oplog.entries {
+		maxPolls += 2 * len(entry)
+	}
+	// A drop replaces a stream, so read r.streams[i] at each poll.
+	for i := range r.streams {
+		for polls := 0; !r.streams[i].caughtUp(&r.oplog); polls++ {
+			if polls > maxPolls {
+				r.t.Fatalf("stream %d does not read to the end of the oplog", i)
+			}
 			r.poll(i, 1)
 		}
 		r.poll(i, 1)
@@ -466,6 +610,9 @@ func (r *fuzzRun) watchedEventsAfterStart() []fuzzPos {
 // and before the next one, or that event is lost.
 func (r *fuzzRun) checkResumeTokens(want []fuzzPos) {
 	for _, c := range r.resumes {
+		if c.pos.invalidate {
+			r.t.Fatalf("ResumeToken %v after %d events is an invalidate token, and the server does not resume after one", c.pos, c.returned)
+		}
 		if c.returned > 0 && c.pos.compare(want[c.returned-1]) < 0 {
 			r.t.Fatalf("ResumeToken %v after %d events is before the last returned event %v", c.pos, c.returned, want[c.returned-1])
 		}
@@ -502,6 +649,7 @@ func (r *orderFuzzRun) restart(c fuzzResume) *orderFuzzRun {
 		tokens: r.tokens,
 	}}
 	restart.openStreams()
+	restart.openSubs()
 	var err error
 	if restart.merge, err = newMergeOrder(c.raw, restart.openingTokens(), sc.maxBatch); err != nil {
 		r.t.Fatal(err)
@@ -541,6 +689,9 @@ type fuzzPos struct {
 	// op is the index of the event in its oplog entry, 0 for a high-water
 	// mark.
 	op int
+	// invalidate is true for the invalidate after the drop at op - 1. Like on
+	// the server, it sorts after the drop and before the next oplog entry.
+	invalidate bool
 }
 
 // data is the token _data of p, in the layout of a real version 2 token: 82
@@ -551,6 +702,9 @@ type fuzzPos struct {
 //	T3#1   82 00000003 000000012B04 2C0100 0001
 //	T3hwm  82 00000003 000000012B04 29
 func (p fuzzPos) data() string {
+	if p.invalidate {
+		return fmt.Sprintf("82%08X000000012B042C0100%04X01", p.ts, p.op)
+	}
 	if p.hwm {
 		return fmt.Sprintf("82%08X000000012B0429", p.ts)
 	}
@@ -569,7 +723,16 @@ func (p fuzzPos) compare(q fuzzPos) int {
 		}
 		return 1
 	}
-	return cmp.Compare(p.op, q.op)
+	if c := cmp.Compare(p.op, q.op); c != 0 {
+		return c
+	}
+	if p.invalidate != q.invalidate {
+		if p.invalidate {
+			return 1
+		}
+		return -1
+	}
+	return 0
 }
 
 // TestFuzzPosDataSortsLikeCompare checks that the token bytes, which
@@ -583,6 +746,7 @@ func TestFuzzPosDataSortsLikeCompare(t *testing.T) {
 		for op := range 4 {
 			all = append(all, fuzzPos{ts: ts, op: op})
 		}
+		all = append(all, fuzzPos{ts: ts, op: 1, invalidate: true})
 	}
 	for _, p := range all {
 		for _, q := range all {
@@ -596,6 +760,9 @@ func TestFuzzPosDataSortsLikeCompare(t *testing.T) {
 }
 
 func (p fuzzPos) String() string {
+	if p.invalidate {
+		return fmt.Sprintf("T%dinv", p.ts)
+	}
 	if p.hwm {
 		return fmt.Sprintf("T%dhwm", p.ts)
 	}
@@ -606,9 +773,16 @@ func (p fuzzPos) String() string {
 type fuzzEvent struct {
 	fuzzPos
 	coll int
+	// drop is true for the drop of coll.
+	drop bool
 }
 
-func (e fuzzEvent) String() string { return fmt.Sprintf("%v@c%d", e.fuzzPos, e.coll) }
+func (e fuzzEvent) String() string {
+	if e.drop {
+		return fmt.Sprintf("%v@c%d drop", e.fuzzPos, e.coll)
+	}
+	return fmt.Sprintf("%v@c%d", e.fuzzPos, e.coll)
+}
 
 // fuzzOplog is the oplog the fuzzed streams read. Entry i is at cluster time
 // i+1, and holds the events of one write or one transaction.
@@ -625,6 +799,13 @@ func (l *fuzzOplog) write(colls []int) {
 		entry[i] = fuzzEvent{ts: ts, op: i, coll: c}
 	}
 	l.entries = append(l.entries, entry)
+}
+
+// drop appends an entry with the drop of coll. A drop does not run in a
+// transaction, so it is the only event of its entry.
+func (l *fuzzOplog) drop(coll int) {
+	ts := uint32(len(l.entries) + 1)
+	l.entries = append(l.entries, []fuzzEvent{{ts: ts, coll: coll, drop: true}})
 }
 
 // fuzzStream reads the events of one collection from the oplog, as a
@@ -644,6 +825,9 @@ type fuzzStream struct {
 	pending []fuzzEvent
 	// token is the post-batch token.
 	token fuzzPos
+	// closed is set once the stream returned an invalidate: the server
+	// closes the cursor after it.
+	closed bool
 }
 
 // openFuzzStream opens a stream on coll as the merged stream does: at the
@@ -661,6 +845,16 @@ func openFuzzStream(coll int, l *fuzzOplog, start *fuzzPos) *fuzzStream {
 	return &fuzzStream{coll: coll, read: int(start.ts) - 1, token: fuzzPos{ts: start.ts, hwm: true}}
 }
 
+// reopenFuzzStream opens a stream on coll with startAfter at a token of that
+// collection. It returns the events after the token. Until it reads further,
+// its token is the startAfter token, as with the driver.
+func reopenFuzzStream(coll int, l *fuzzOplog, after fuzzPos) *fuzzStream {
+	s := &fuzzStream{coll: coll, read: int(after.ts) - 1, token: after}
+	s.readEntry(l)
+	s.pending = slices.DeleteFunc(s.pending, func(e fuzzEvent) bool { return e.compare(after) <= 0 })
+	return s
+}
+
 // caughtUp reports whether the stream read every entry of the oplog and
 // returned every event it read.
 func (s *fuzzStream) caughtUp(l *fuzzOplog) bool {
@@ -676,7 +870,13 @@ func (s *fuzzStream) getMore(l *fuzzOplog, batch int) ([]fuzzEvent, fuzzPos) {
 			s.pending = s.pending[1:]
 			events = append(events, e)
 			s.token = e.fuzzPos
+			if e.invalidate {
+				s.closed = true
+			}
 			continue
+		}
+		if s.closed {
+			break
 		}
 		if s.read == len(l.entries) {
 			// The end of the oplog: a high-water mark if the stream read
@@ -686,12 +886,22 @@ func (s *fuzzStream) getMore(l *fuzzOplog, batch int) ([]fuzzEvent, fuzzPos) {
 			}
 			break
 		}
-		for _, e := range l.entries[s.read] {
-			if e.coll == s.coll {
-				s.pending = append(s.pending, e)
-			}
-		}
-		s.read++
+		s.readEntry(l)
 	}
 	return events, s.token
+}
+
+// readEntry reads the next oplog entry into pending: the events of coll,
+// and an invalidate after its drop.
+func (s *fuzzStream) readEntry(l *fuzzOplog) {
+	for _, e := range l.entries[s.read] {
+		if e.coll != s.coll {
+			continue
+		}
+		s.pending = append(s.pending, e)
+		if e.drop {
+			s.pending = append(s.pending, fuzzEvent{ts: e.ts, op: e.op + 1, invalidate: true, coll: s.coll})
+		}
+	}
+	s.read++
 }
