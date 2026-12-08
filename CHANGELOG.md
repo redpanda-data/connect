@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.5 - 2026-12-08
+
+### Added
+
+- oracledb_cdc: New `unbounded_number_handling` field. Set it to `float64` to emit `NUMBER` columns with no exact bounded representation (no declared precision or scale, including `FLOAT`, a negative scale, a scale greater than the precision, or a precision above the bounded decimal limit) as `FLOAT64` values in both snapshot and streaming, instead of `BIG_DECIMAL` decimal strings. The default, `precise`, keeps the existing lossless behaviour. ([@josephwoodward](https://github.com/josephwoodward), [#5348](https://github.com/redpanda-data/connect/pull/5348))
+
 ## 4.115.4 - 2026-12-08
 
 - oracledb_cdc: A transaction is no longer delivered without its first rows when the reader is caught up. Mining now stops below the redo the log writer has written, read from `V$THREAD`, instead of at the current SCN. The Connect user must be able to read `V$THREAD`: `SELECT_CATALOG_ROLE` and `SELECT ANY DICTIONARY` both cover it, otherwise run `GRANT SELECT ON V_$THREAD TO <user>`. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
