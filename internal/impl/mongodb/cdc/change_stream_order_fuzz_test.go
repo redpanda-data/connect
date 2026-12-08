@@ -33,7 +33,12 @@ import (
 //
 // At the end, the merge must have returned every watched event after the
 // start once, in oplog order. A restart from each ResumeToken must neither
-// lose nor repeat an event.
+// lose nor repeat an event, and a merge restarted from some of them must
+// return the rest of the events.
+//
+// Before the end, every stream reads to the end of the oplog and polls empty
+// once, with no later write. The merge may then hold an event only while a
+// stream is still at its opening token at the time of that event.
 //
 // Positions print as T3#1, event 1 of the oplog entry at cluster time 3, and
 // T3hwm, a high-water mark at time 3. For example, with 2 watched collections,
@@ -48,8 +53,8 @@ import (
 // only if its scenario hits such a pair, so TestFuzzPosDataSortsLikeCompare
 // checks every pair at small times.
 //
-// The test does not check latency, invalidate events, or token versions other
-// than version 2.
+// The test does not check invalidate events, or token versions other than
+// version 2.
 //
 // CI runs only the seeds. To fuzz:
 //
@@ -62,8 +67,11 @@ func FuzzMergeOrder(f *testing.F) {
 		for _, s := range sc.steps {
 			r.step(s)
 		}
+		r.settle()
+		r.checkHeld()
 		r.catchUp()
 		r.check()
+		r.checkRestarts()
 	})
 }
 
@@ -89,6 +97,11 @@ func addFuzzMergeSeeds(f *testing.F) {
 	// returns without an event. FuzzMergedChangeStream fails here if the
 	// merge keeps that credit.
 	f.Add([]byte("02001001"))
+	// Two streams and a transaction T1 to c0 and c1, then nothing. Once
+	// both streams poll empty, T1#1 must come out. It waits for a later
+	// write if an empty poll that repeats the last event token of c0 keeps
+	// c0 at T1#0.
+	f.Add([]byte{1, 0, 0, 0, 0, 1, 0, 1})
 }
 
 // fuzzScenario is one history that FuzzMergeOrder plays: what is written to
@@ -209,6 +222,8 @@ type fuzzRun struct {
 	sc      fuzzScenario
 	oplog   fuzzOplog
 	streams []*fuzzStream
+	// opening is the token each stream opened at.
+	opening []fuzzPos
 	// out is the events the merge returned, in order.
 	out []fuzzPos
 	// tokens maps each token _data the run gave the merge to its position, so
@@ -222,6 +237,8 @@ type fuzzRun struct {
 // fuzzResume is a ResumeToken, read after the merge returned some events.
 type fuzzResume struct {
 	pos fuzzPos
+	// raw is the token as the merge returned it.
+	raw bson.Raw
 	// returned is the number of events the merge returned before the token
 	// was read.
 	returned int
@@ -235,10 +252,17 @@ func newFuzzRun(t *testing.T, sc fuzzScenario) *fuzzRun {
 	for _, entry := range sc.history {
 		r.oplog.write(entry)
 	}
-	for i := range sc.colls {
-		r.streams = append(r.streams, openFuzzStream(i, &r.oplog, sc.start))
-	}
+	r.openStreams()
 	return r
+}
+
+// openStreams opens one stream per watched collection, at the start.
+func (r *fuzzRun) openStreams() {
+	for i := range r.sc.colls {
+		s := openFuzzStream(i, &r.oplog, r.sc.start)
+		r.streams = append(r.streams, s)
+		r.opening = append(r.opening, s.token)
+	}
 }
 
 // startToken is the token the merge resumes after, nil on a first start.
@@ -265,7 +289,11 @@ func (r *fuzzRun) returned(event bson.Raw) {
 
 // readResumeToken records a ResumeToken of the merge.
 func (r *fuzzRun) readResumeToken(token bson.Raw) {
-	r.resumes = append(r.resumes, fuzzResume{pos: r.parse(token.Lookup("_data").StringValue()), returned: len(r.out)})
+	r.resumes = append(r.resumes, fuzzResume{
+		pos:      r.parse(token.Lookup("_data").StringValue()),
+		raw:      slices.Clone(token),
+		returned: len(r.out),
+	})
 }
 
 // check checks that the merge returned every watched event after the start
@@ -351,21 +379,59 @@ func (r *orderFuzzRun) consume(n int) {
 	}
 }
 
-// catchUp lets the merge return every event it holds. The merge holds an
-// event until every stream is past it, so the random steps alone can end with
-// events still held.
-//
-// It writes to the unwatched collection, as the server's periodic no-op
-// writes do. Then every stream reads to the end of the oplog and polls empty,
-// and the merge is read to the end.
-func (r *orderFuzzRun) catchUp() {
-	r.oplog.write([]int{r.sc.colls})
+// settle lets every stream read to the end of the oplog and poll empty once,
+// as the streams of a quiet database do, and then reads the merge to the end.
+func (r *orderFuzzRun) settle() {
 	for i, s := range r.streams {
 		for !s.caughtUp(&r.oplog) {
 			r.poll(i, 1)
 		}
 		r.poll(i, 1)
 	}
+	r.drain()
+}
+
+// checkHeld checks the events that the merge still holds after settle. Every
+// stream has polled empty at the end of the oplog, so the merge may hold an
+// event only while a stream is still at its opening token at the time of
+// that event: a later write can still get that time.
+func (r *orderFuzzRun) checkHeld() {
+	want := r.watchedEventsAfterStart()
+	if len(r.out) > len(want) || !slices.Equal(r.out, want[:len(r.out)]) {
+		r.t.Fatalf("merged %v\nwant   %v", r.out, want)
+	}
+	for _, e := range want[len(r.out):] {
+		if !r.atOpening(e.ts) {
+			r.t.Fatalf("the merge holds %v after every stream polled empty, and no stream is at its opening token at T%d", e, e.ts)
+		}
+	}
+}
+
+// atOpening reports whether a stream is still at its opening token, at
+// cluster time ts.
+func (r *fuzzRun) atOpening(ts uint32) bool {
+	for i, s := range r.streams {
+		if s.token == r.opening[i] && s.token.ts == ts {
+			return true
+		}
+	}
+	return false
+}
+
+// catchUp lets the merge return every event it holds. The merge can hold an
+// event at the opening time of a stream, which a later write can still get,
+// so the random steps alone can end with events still held.
+//
+// It writes to the unwatched collection, as the server's periodic no-op
+// writes do. Then every stream reads to the end of the oplog and polls empty,
+// and the merge is read to the end.
+func (r *orderFuzzRun) catchUp() {
+	r.oplog.write([]int{r.sc.colls})
+	r.settle()
+}
+
+// drain reads the merge until it returns no more events.
+func (r *orderFuzzRun) drain() {
 	for {
 		n := len(r.out)
 		r.consume(1)
@@ -407,6 +473,41 @@ func (r *fuzzRun) checkResumeTokens(want []fuzzPos) {
 			r.t.Fatalf("ResumeToken %v after %d events is not before the next event %v", c.pos, c.returned, want[c.returned])
 		}
 	}
+}
+
+// checkRestarts restarts a merge from up to 4 of the ResumeTokens the merge
+// returned, as the input does from its checkpoint, on the same oplog. Each
+// restart must return the events after the token, once, in oplog order.
+func (r *orderFuzzRun) checkRestarts() {
+	want := r.watchedEventsAfterStart()
+	step := max(1, len(r.resumes)/4)
+	for i := 0; i < len(r.resumes); i += step {
+		c := r.resumes[i]
+		restart := r.restart(c)
+		if got := restart.out; !slices.Equal(got, want[c.returned:]) {
+			r.t.Fatalf("restart from ResumeToken %v after %d events merged %v\nwant   %v", c.pos, c.returned, got, want[c.returned:])
+		}
+	}
+}
+
+// restart plays a merge that starts at ResumeToken c on a copy of the oplog,
+// and reads it to the end.
+func (r *orderFuzzRun) restart(c fuzzResume) *orderFuzzRun {
+	sc := r.sc
+	sc.start = &c.pos
+	restart := &orderFuzzRun{fuzzRun: &fuzzRun{
+		t:      r.t,
+		sc:     sc,
+		oplog:  fuzzOplog{entries: slices.Clone(r.oplog.entries)},
+		tokens: r.tokens,
+	}}
+	restart.openStreams()
+	var err error
+	if restart.merge, err = newMergeOrder(c.raw, restart.openingTokens(), sc.maxBatch); err != nil {
+		r.t.Fatal(err)
+	}
+	restart.catchUp()
+	return restart
 }
 
 // data returns the token _data of p, and records it for parse.
@@ -549,11 +650,13 @@ type fuzzStream struct {
 // cluster time of the start, inclusive. So the stream returns the events at
 // that time again, and the merge must drop those at or before the start.
 // With no start, the stream opens after the last entry. Its opening token is
-// a high-water mark at the time it opened at.
+// a high-water mark at the time it opened at. With no start, that is the time
+// of the next entry, as on the server: it opens at the current cluster time,
+// and the next write can get that time.
 func openFuzzStream(coll int, l *fuzzOplog, start *fuzzPos) *fuzzStream {
 	if start == nil {
 		at := len(l.entries)
-		return &fuzzStream{coll: coll, read: at, token: fuzzPos{ts: uint32(at), hwm: true}}
+		return &fuzzStream{coll: coll, read: at, token: fuzzPos{ts: uint32(at + 1), hwm: true}}
 	}
 	return &fuzzStream{coll: coll, read: int(start.ts) - 1, token: fuzzPos{ts: start.ts, hwm: true}}
 }
