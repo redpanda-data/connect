@@ -130,6 +130,44 @@ func TestReadChangeTablesFirstStartHasNoSharedLowerBound(t *testing.T) {
 	require.Equal(t, []LSN{rowLSN}, pub.checkpoints)
 }
 
+// An idle poll waits for the backoff interval between windows and returns as
+// soon as the context is cancelled, rather than spinning or finishing a sleep.
+func TestReadChangeTablesIdleBackoffReturnsOnCancel(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	defer db.Close()
+
+	maxLSN := LSN{0x09}
+	tbl := UserDefinedTable{Schema: "dbo", Name: "foo", startLSN: LSN{0x01}}
+	q, _ := changeTableQuery(tbl, nil, maxLSN)
+
+	// Exactly one window: a second fn_cdc_get_max_lsn call would be unexpected
+	// and fail the test, so this also proves the loop does not spin.
+	mock.ExpectQuery("SELECT sys.fn_cdc_get_max_lsn()").
+		WillReturnRows(sqlmock.NewRows([]string{"lsn"}).AddRow([]byte(maxLSN)))
+	mock.ExpectQuery(q).
+		WithArgs(tbl.startLSN, maxLSN, maxLSN).
+		WillReturnRows(changeRows())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stream := NewChangeTableStream([]UserDefinedTable{tbl}, noopPublisher{}, time.Hour, service.MockResources().Logger())
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- stream.ReadChangeTables(ctx, db, nil) }()
+
+	// Let the first window drain, so the loop is parked in its backoff.
+	require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, 5*time.Second, time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadChangeTables did not return after the context was cancelled")
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestTxnBoundaryObserve(t *testing.T) {
 	var b txnBoundary
 
