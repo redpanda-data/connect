@@ -177,9 +177,9 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 	).
 	Field(service.NewStringAnnotatedEnumField(ociFieldUnboundedNumberHandling, map[string]string{
 		string(replication.UnboundedNumberPrecise): "Emit these columns as arbitrary-precision decimals: schema type `BIG_DECIMAL` and canonical decimal string values. Lossless.",
-		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits.",
+		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits. Integer values above 2^53 are rounded, so distinct keys can become equal.",
 	}).
-		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), `NUMBER` with a negative scale, `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
+		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), and `NUMBER` with a negative scale. They also include `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
 		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
 		Default(string(replication.UnboundedNumberPrecise)).
 		Advanced().

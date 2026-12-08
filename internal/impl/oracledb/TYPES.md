@@ -138,6 +138,14 @@ from `sql.Scan`.
    original string value is preserved. This ensures data is never silently
    dropped.
 
+   With `unbounded_number_handling: float64` this means a value that fails
+   conversion is emitted as its original string under a `Float64` schema, so
+   the value no longer matches the schema. In `precise` mode the preserved
+   string still matches the BigDecimal schema. Oracle `NUMBER` cannot hold NaN
+   or infinity and its range fits in `float64`, so real data is not expected
+   to hit this. In a snapshot the same failure is returned as an error
+   instead.
+
 ### Why numericCols?
 
 Both `NUMBER(20,5)` and `VARCHAR2` columns map to `schema.String` in the
