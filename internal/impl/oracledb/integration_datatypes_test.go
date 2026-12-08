@@ -103,9 +103,8 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 
 	modes := []numberMode{
 		{name: "precise"},
-		// Too few rows to be split into chunks (see
-		// TestIntegrationOracleDBCDCUnboundedNumberChunkedSnapshot); this only
-		// checks that each is read exactly once.
+		// Too few rows to be split into chunks; this only checks that each
+		// is read exactly once.
 		{name: "float64", field: "float64", seedRows: 25},
 	}
 
@@ -335,7 +334,7 @@ oracledb_cdc:
 	phases["snapshot"] = waitForOperation("read")
 
 	// Every seeded row must be read exactly once, whatever the ID type: in
-	// float64 mode the key-range chunking runs over a float64-typed column.
+	// float64 mode the primary key is emitted as a float64.
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
