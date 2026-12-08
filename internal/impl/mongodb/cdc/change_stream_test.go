@@ -128,7 +128,7 @@ func TestDatabaseChangeStreamIdlePosition(t *testing.T) {
 	// start, can still return the other events of that transaction. Past
 	// them, its post-batch token covers its own time.
 	inner := newFakeStream(resumeToken("820000000A000000012B042C01000000"))
-	s := &databaseChangeStream{changeStream: inner, last: resumeToken("820000000A000000012B042C01000000")}
+	s := newDatabaseChangeStream(inner, resumeToken("820000000A000000012B042C01000000"))
 
 	pos, err := s.IdlePosition()
 	require.NoError(t, err)

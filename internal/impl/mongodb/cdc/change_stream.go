@@ -69,6 +69,12 @@ type databaseChangeStream struct {
 	last bson.Raw
 }
 
+// newDatabaseChangeStream wraps s, which opened after the event at start. A
+// nil start is a stream that opened at a time, not after an event.
+func newDatabaseChangeStream(s changeStream, start bson.Raw) *databaseChangeStream {
+	return &databaseChangeStream{changeStream: s, last: slices.Clone(start)}
+}
+
 func (s *databaseChangeStream) TryNext(ctx context.Context) bool {
 	if !s.changeStream.TryNext(ctx) {
 		return false
@@ -168,7 +174,7 @@ func (m *mongoCDC) openChangeStream(ctx context.Context, signalCollection string
 	if err != nil {
 		return nil, err
 	}
-	return &databaseChangeStream{changeStream: driverChangeStream{stream}, last: slices.Clone(from.after)}, nil
+	return newDatabaseChangeStream(driverChangeStream{stream}, from.after), nil
 }
 
 // openCollectionStreams opens one stream per collection and merges them.
