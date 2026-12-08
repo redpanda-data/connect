@@ -72,7 +72,7 @@ digest itself and the stored user key is null. The bins are produced by the
 
 This output deliberately has no transform language of its own — use Bloblang, either in a
 ` + "`mapping`" + ` processor upstream or in the ` + "`bins`" + ` field. Aerospike bin names are
-capped at 15 characters, so any source field with a longer name must be renamed in the
+capped at 15 bytes, so any source field with a longer name must be renamed in the
 mapping rather than passed through.
 
 ### Record model
@@ -94,6 +94,8 @@ concurrency limits per record and does not apply the entries of one batch comman
 so messages for the same key inside one batch are coalesced into one write where that gives
 the same result as writing them in order (see ` + "`coalesce_batch_keys`" + `). A message that
 cannot be folded is sent in a later batch command, after the earlier one for its key completes.
+If the earlier command fails for that message only, the later command is still sent. The failed
+message is then retried after it, so the record can end with the older value.
 
 Coalescing and that ordering apply **within a single batch only**. ` + "`max_in_flight`" + `
 defaults to ` + "`1`" + `, so batches are written one at a time and writes to one key land in stream
@@ -105,7 +107,10 @@ throughput.
 ### Delivery guarantees
 
 Redpanda Connect delivers at least once, so a message may be written more than once after a
-retry. Full-record writes are naturally idempotent.
+retry. Writing the same message again puts the same bin values. It can change the expiration of
+the record: a positive ` + "`ttl`" + `, or a ` + "`ttl`" + ` of ` + "`0`" + ` (the namespace default), restarts the
+expiration from the time of the later write. The default ` + "`ttl`" + ` of ` + "`keep`" + ` leaves the
+expiration of an existing record unchanged.
 
 A resolved namespace that is not declared on the cluster is rejected with code 20
 (` + "`INVALID_NAMESPACE`" + `) for that message only. The other messages in the batch are still
@@ -144,7 +149,7 @@ Interpolation allows routing per message, for example from a CDC operation field
 			Default(true),
 
 		service.NewBloblangField(aoFieldBins).
-			Description("A Bloblang mapping producing an object whose keys are bin names and whose values are bin values. Bin names must be 1-15 characters. Nested objects and arrays become Aerospike maps and lists. Bound collection size here — this output cannot append or trim on the server, and an unbounded list makes every subsequent write rewrite a larger record.\n\n"+
+			Description("A Bloblang mapping producing an object whose keys are bin names and whose values are bin values. Bin names must be 1-15 bytes. Nested objects and arrays become Aerospike maps and lists. Bound collection size here — this output cannot append or trim on the server, and an unbounded list makes every subsequent write rewrite a larger record.\n\n"+
 				"A `null` value depends on the operation:\n\n"+
 				"- `write` and `update_only` delete that bin from the record.\n"+
 				"- `replace` and `replace_only` leave that bin out of the write, because those operations already delete bins they do not name.\n"+
@@ -196,7 +201,7 @@ The default is `+"`keep`"+` so a stream of updates does not reset or shorten voi
 
 		service.NewBoolField(aoFieldCoalesceBatchKeys).
 			Description("Collapse multiple messages for the same record key within a batch into a single write. Strongly recommended: sending them separately contends on one record, which surfaces as `KEY_BUSY` or as latency inflation with no error at all.\n\n"+
-				"Two messages fold only when one command leaves the same record and fails the same messages as writing them in order, whether the key exists or not. Otherwise the later message is sent in a later batch command, after the earlier one completes. Disabling this sends every message on its own, in that order.\n\n"+
+				"Two messages fold only when one command leaves the same record and fails the same messages as writing them in order, whether the key exists or not. Otherwise the later message is sent in a later batch command, after the earlier one completes. Disabling this sends every message on its own, in that order. In both cases the later command is still sent when the earlier one fails for its message. The failed message is then retried after it, so the record can end with the older value.\n\n"+
 				"- A `write`, `replace`, or `delete` folds into an earlier `write`, `replace`, or `delete`. After a `delete`, a `write` becomes a `replace`, so bins the delete removed do not come back.\n"+
 				"- An `update_only` or `replace_only` folds into an earlier `write` or `replace`, which leaves the record in place, so the existence check is dropped. It also folds into an earlier `update_only` or `replace_only`, and the folded command keeps the check.\n"+
 				"- A `create_only` folds only into an earlier `delete`, and becomes a `replace`.\n"+
