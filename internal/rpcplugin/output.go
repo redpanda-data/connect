@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc"
@@ -47,6 +48,7 @@ type OutputConfig struct {
 type output struct {
 	cfgValue any
 	proc     *subprocess.Subprocess
+	sockDir  string
 	client   runtimepb.BatchOutputServiceClient
 }
 
@@ -65,11 +67,11 @@ func RegisterOutputPlugin(env *service.Environment, spec OutputConfig) error {
 		if spec.Env == nil {
 			spec.Env = make(map[string]string)
 		}
-		socketPath, err := newUnixSocketAddr()
+		socketPath, sockDir, err := newUnixSocketAddr()
 		if err != nil {
 			return nil, service.BatchPolicy{}, 0, err
 		}
-		var cleanup []func() error
+		cleanup := []func() error{func() error { return os.RemoveAll(sockDir) }}
 		defer func() {
 			for _, fn := range cleanup {
 				err := fn()
@@ -110,6 +112,7 @@ func RegisterOutputPlugin(env *service.Environment, spec OutputConfig) error {
 		o := &output{
 			cfgValue: cfgValue,
 			proc:     proc,
+			sockDir:  sockDir,
 			client:   client,
 		}
 		cleanup = nil // Prevent cleanup from running.
@@ -208,17 +211,9 @@ func (o *output) WriteBatch(ctx context.Context, batch service.MessageBatch) err
 	return runtimepb.ProtoToError(resp.Error)
 }
 
-// Close implements service.BatchOutput.
+// Close implements service.BatchOutput. The plugin process is closed also when
+// the Close call fails.
 func (o *output) Close(ctx context.Context) error {
 	resp, err := o.client.Close(ctx, &runtimepb.BatchOutputCloseRequest{})
-	if err != nil {
-		return fmt.Errorf("unable to close plugin: %w", err)
-	}
-	if err := runtimepb.ProtoToError(resp.Error); err != nil {
-		return fmt.Errorf("plugin close error: %w", err)
-	}
-	if err := o.proc.Close(ctx); err != nil {
-		return fmt.Errorf("unable to close plugin process: %w", err)
-	}
-	return nil
+	return closePlugin(ctx, o.proc, o.sockDir, err, func() *runtimepb.Error { return resp.Error })
 }

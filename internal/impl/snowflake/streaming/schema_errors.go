@@ -102,7 +102,7 @@ func (e *MissingColumnError) Message() *service.Message {
 // NOTE this is escaped, so it's valid to use this directly in a SQL statement
 // but I wish that Snowflake would just allow `identifier` for ALTER column.
 func (e *MissingColumnError) ColumnName() string {
-	return quoteColumnName(e.columnName)
+	return quoteIdentifier(normalizeColumnName(e.columnName))
 }
 
 // RawName is the unquoted name of the new column - DO NOT USE IN SQL!

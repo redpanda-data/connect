@@ -215,6 +215,12 @@ func fromStringSlow(v string, prec, scale int32) (n Num, err error) {
 	if err != nil {
 		return
 	}
+	// |out| < 2^MantExp, so an exponent over 128 is out of range for each
+	// scale. The check comes before Int, which allocates all the bits.
+	if out.IsInf() || out.MantExp(nil) > 128 {
+		err = fmt.Errorf("value out of range: %s", v)
+		return
+	}
 
 	var ok bool
 	if scale < 0 {

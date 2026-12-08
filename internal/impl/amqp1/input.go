@@ -394,6 +394,14 @@ func randomString(n int) string {
 func (a *amqp1Reader) startRenewJob(amqpMsg *amqp.Message) chan struct{} {
 	done := make(chan struct{})
 	go func() {
+		defer func() {
+			// A panic of the renew (a field of a hostile message) must not
+			// stop the process: the lock then expires, and the broker sends
+			// the message again.
+			if r := recover(); r != nil {
+				a.log.Errorf("Lock renew stopped: %v", r)
+			}
+		}()
 		ctx := context.Background()
 
 		lockedUntil, ok := amqpMsg.Annotations["x-opt-locked-until"].(time.Time)
@@ -443,6 +451,27 @@ func uuidFromLockTokenBytes(bytes []byte) (*amqp.UUID, error) {
 	return &amqpUUID, nil
 }
 
+// amqp1RenewRequest gives the renew-lock request of the Service Bus lock of
+// msg.
+func amqp1RenewRequest(msg *amqp.Message, replyTo string, lockToken amqp.UUID) *amqp.Message {
+	var messageID any
+	if msg.Properties != nil {
+		messageID = msg.Properties.MessageID
+	}
+	return &amqp.Message{
+		Properties: &amqp.MessageProperties{
+			MessageID: messageID,
+			ReplyTo:   &replyTo,
+		},
+		ApplicationProperties: map[string]any{
+			"operation": "com.microsoft:renew-lock",
+		},
+		Value: map[string]any{
+			"lock-tokens": []amqp.UUID{lockToken},
+		},
+	}
+}
+
 func (a *amqp1Reader) renewWithContext(ctx context.Context, msg *amqp.Message) (time.Time, error) {
 	a.m.RLock()
 	conn := a.conn
@@ -457,19 +486,7 @@ func (a *amqp1Reader) renewWithContext(ctx context.Context, msg *amqp.Message) (
 		return time.Time{}, err
 	}
 
-	replyTo := conn.lockRenewAddressPrefix + lockRenewResponseSuffix
-	renewMsg := &amqp.Message{
-		Properties: &amqp.MessageProperties{
-			MessageID: msg.Properties.MessageID,
-			ReplyTo:   &replyTo,
-		},
-		ApplicationProperties: map[string]any{
-			"operation": "com.microsoft:renew-lock",
-		},
-		Value: map[string]any{
-			"lock-tokens": []amqp.UUID{*lockToken},
-		},
-	}
+	renewMsg := amqp1RenewRequest(msg, conn.lockRenewAddressPrefix+lockRenewResponseSuffix, *lockToken)
 
 	err = conn.renewLockSender.Send(ctx, renewMsg, nil)
 	if err != nil {

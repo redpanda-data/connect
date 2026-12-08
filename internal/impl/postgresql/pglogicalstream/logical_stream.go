@@ -488,7 +488,9 @@ func (s *Stream) AckLSN(_ context.Context, lsn string) error {
 	if s.shutSig.IsHardStopSignalled() {
 		return fmt.Errorf("unable to ack LSN %s stream shutting down", lsn)
 	}
-	s.ackedLSN = parsed
+	// Acknowledgements resolve the checkpoint and call AckLSN in two steps,
+	// and they run concurrently, so a lower position can arrive last.
+	s.ackedLSN = max(s.ackedLSN, parsed)
 	return nil
 }
 
