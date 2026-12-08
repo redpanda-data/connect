@@ -143,7 +143,7 @@ tasks:
       SET NOCOUNT ON;
       USE testdb;
       DECLARE @t sysname;
-      DECLARE tables CURSOR LOCAL FOR SELECT name FROM (VALUES ('users'), ('products'), ('cart')) AS t(name);
+      DECLARE tables CURSOR LOCAL FOR SELECT name FROM (VALUES ('users'), ('cart')) AS t(name);
       OPEN tables;
       FETCH NEXT FROM tables INTO @t;
       WHILE @@FETCH_STATUS = 0
@@ -154,7 +154,7 @@ tasks:
           EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = @t, @role_name = NULL;
           FETCH NEXT FROM tables INTO @t;
       END
-      PRINT 'Emptied dbo.users, dbo.products and dbo.cart and their change tables';
+      PRINT 'Emptied dbo.users and dbo.cart and their change tables';
       SQL
 
   sqlcmd:data:users:

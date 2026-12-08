@@ -17,7 +17,6 @@ input:
         stream_snapshot: false
         include:
           - ^dbo\.users$
-          - ^dbo\.products$
           - ^dbo\.cart$
         batching:
           count: ${BENCH_VAR_BATCH:1000}

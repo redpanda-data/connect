@@ -83,39 +83,6 @@ BEGIN
 END
 GO
 
--- Create dbo.products table
-PRINT 'Creating table dbo.products...'
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'products' AND schema_id = SCHEMA_ID('dbo'))
-BEGIN
-    CREATE TABLE dbo.products (
-        id INT IDENTITY(1,1) PRIMARY KEY,
-        name NVARCHAR(100) NOT NULL,
-        info NVARCHAR(100) NOT NULL,
-        description NVARCHAR(MAX) NOT NULL,
-        email NVARCHAR(255) NOT NULL,
-        date_added DATE NULL,
-        join_date DATE NULL,
-        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
-        is_active BIT NOT NULL DEFAULT 1,
-        basket_count INT NOT NULL DEFAULT 0,
-        price DECIMAL(10,2) NOT NULL DEFAULT 0.00
-    );
-    
-    EXEC sys.sp_cdc_enable_table
-        @source_schema = 'dbo',
-        @source_name   = 'products',
-        @role_name     = NULL;
-    
-    PRINT 'Table dbo.products created and CDC enabled'
-END
-ELSE
-BEGIN
-    PRINT 'Table dbo.products already exists'
-END
-GO
-
 -- Create dbo.cart table
 PRINT 'Creating table dbo.cart...'
 GO

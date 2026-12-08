@@ -48,6 +48,8 @@ The image is `mcr.microsoft.com/mssql/server:2025-latest`, the one the integrati
 
 The load times include the wait for the capture job. SQL Server stores the rows twice, in the table and in its change table, and the database grows to about 19 GB of Docker disk (10.6 GB of data, 7.9 GB of log) at either scenario's default size; it is removed with the container.
 
+Disk is what limits the `stream-wide` default. At 150,000 rows a run gives only about 12 one-second samples, and the wide samples are noisy, so a larger `ROWS` gives a steadier median if you have the disk. The disk grows with `ROWS`: 300,000 rows needs about twice as much.
+
 To run again on the same data, without reloading:
 
 ```bash
@@ -58,7 +60,7 @@ task -d internal/impl/mssqlserver/bench bench:down
 
 Two datasets can live side by side in two containers, for example `CONTAINER=mssqlserver-big PORT=1434`, with the tasks run one at a time from this directory (`bench:up`, `bench:load`, `bench:rerun`). `bench:start` checks that port 1433 is free whatever `PORT` says, so it needs the default container down. From the repository root, `PORT` and `CONTAINER` are suite knobs and go after `--`: `task bench:rerun SUITE=microsoft_sql_server_cdc -- PORT=1434 CONTAINER=mssqlserver-big`.
 
-The tasks can also be run one at a time from this directory: `bench:up`, `bench:load`, `bench:reset`, `bench:run`, `bench:down`. `bench:load` empties the three tables and their change tables first, so it leaves the same data however many times it runs. SQL Server rejects `TRUNCATE TABLE` on a CDC-enabled table, so it disables CDC on each table, truncates it, and enables CDC again, which starts an empty change table.
+The tasks can also be run one at a time from this directory: `bench:up`, `bench:load`, `bench:reset`, `bench:run`, `bench:down`. `bench:load` empties both tables and their change tables first, so it leaves the same data however many times it runs. SQL Server rejects `TRUNCATE TABLE` on a CDC-enabled table, so it disables CDC on each table, truncates it, and enables CDC again, which starts an empty change table.
 
 ## How a run is measured
 

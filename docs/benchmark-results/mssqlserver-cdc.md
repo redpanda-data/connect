@@ -13,7 +13,7 @@ The suite now follows the benchmark suite contract (`cmd/tools/bench/README.md`)
 - `bench:load` waits until the capture job has copied every row into the change table, so the run measures the input, not the capture job.
 - The old `users.sql` asked for about 500 KB rows, but `REPLICATE` of a non-`MAX` type stops at 8,000 bytes, so its rows were about 8 KB. The wide scenario keeps 8,000 characters.
 
-**Environment:** Apple M4 Pro, 14 cores, 48 GB; Docker Desktop 29.4.0 with 14 CPUs and 8 GB; Go 1.27.4; `GOMAXPROCS` unset; build `4146cb5b2`.
+**Environment:** Apple M4 Pro, 14 cores, 48 GB; Docker Desktop 29.4.0 with 14 CPUs and 8 GB; Go 1.27.4; `GOMAXPROCS` unset; build `4146cb5b2`, the first commit of the PR before it was rebased onto main. That commit is no longer on any branch. The rebase changed no file under `internal/impl/mssqlserver/` or the bench tooling, and the later review fixes only removed tables the runs did not load (`dbo.cart2`, and `dbo.products`, which was in `include` but empty).
 
 | Scenario | Rows | Messages | Median | Peak | Samples |
 |---|---|---|---|---|---|
