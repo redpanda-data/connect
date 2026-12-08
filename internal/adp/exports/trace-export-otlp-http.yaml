@@ -153,6 +153,10 @@ output:
             content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
             # none or gzip.
             compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
+            # Spans the target reports as rejected in a 2xx answer are lost,
+            # with a warning. Failing the batch would send the spans it took
+            # again, without end.
+            partial_success: accept
             headers:
               Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
               x-langfuse-ingestion-version: "4"
