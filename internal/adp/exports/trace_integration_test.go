@@ -316,6 +316,42 @@ func TestIntegrationTraceExport(t *testing.T) {
 		return spans
 	}
 
+	t.Run("otlp http rejected span", func(t *testing.T) {
+		// One span the target answers 400 to. It must be dropped alone:
+		// every other span arrives, and the pipeline commits past it.
+		marked := withAttribute(t, withNewSpanIDs(t, fixtures[0]), rejectAttribute, "1")
+		rec := marked.record(encoders[marked.topic])
+		rec.Partition = 0
+		require.NoError(t, manual.ProduceSync(t.Context(), rec).FirstErr())
+		maps.Copy(all, expectedSpans(t, md, []traceFixture{marked}))
+
+		target := newScriptedTarget(t, rejectMarked)
+		delivered := func() int {
+			target.mu.Lock()
+			defer target.mu.Unlock()
+			return len(target.deliveries)
+		}
+		// Linger past the commit period so the offsets checked below have
+		// been committed.
+		logs, stopErr := env.runTraceHTTPWithEndpointUntil(t, "http-reject", target.server.URL, nil, func() bool {
+			return delivered() >= len(all)-1
+		}, 12*time.Second)
+		require.NoError(t, stopErr)
+
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		require.Len(t, target.rejects, 1)
+		for id := range all {
+			if _, rejected := target.rejects[id]; rejected {
+				assert.NotContains(t, target.deliveries, id, "the rejected span was accepted")
+				continue
+			}
+			assert.Equal(t, 1, target.deliveries[id], "span %s", id)
+		}
+		assert.Equal(t, 1, strings.Count(logs, "Dropped 1 trace messages"), "the rejected span is logged once")
+		env.assertCommittedToEnd(t, "trace-export-http-http-reject")
+	})
+
 	t.Run("s3 resume", func(t *testing.T) {
 		const prefix = "traces-run3"
 		// Linger past the commit period so the first run's offsets are
@@ -494,6 +530,26 @@ func TestIntegrationTraceExport(t *testing.T) {
 		assert.Regexp(t, fmt.Sprintf(`kafka_offset="?%d"?`, poison.Offset), logs, "poison record not logged with its offset")
 		env.assertStalledAt(t, "trace-export-http-http-4", poison)
 	})
+}
+
+// assertCommittedToEnd checks a consumer group has committed every partition
+// of both topics to the end.
+func (e *testEnv) assertCommittedToEnd(t *testing.T, group string) {
+	t.Helper()
+	admin := kadm.NewClient(e.kafka)
+	committed, err := admin.FetchOffsets(t.Context(), group)
+	require.NoError(t, err)
+	ends, err := admin.ListEndOffsets(t.Context(), gatewayTopic, agentTopic)
+	require.NoError(t, err)
+	for _, topic := range []string{gatewayTopic, agentTopic} {
+		for _, p := range []int32{0, 1, 2} {
+			c, ok := committed.Lookup(topic, p)
+			end, _ := ends.Lookup(topic, p)
+			if assert.True(t, ok, "%s partition %d: no committed offset", topic, p) {
+				assert.Equal(t, end.Offset, c.At, "%s partition %d: not committed to the end", topic, p)
+			}
+		}
+	}
 }
 
 // assertStalledAt checks a consumer group has not committed past the poison
