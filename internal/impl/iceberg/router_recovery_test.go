@@ -265,7 +265,8 @@ func TestRouterSchemaEvolutionOffLeavesTableUnchanged(t *testing.T) {
 		cat := newHadoopTestCatalog(t)
 		r := newHadoopRouter(t, cat, false, RowOpConfig{})
 
-		require.Error(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)))
+		// The hadoop catalog reports a missing namespace as a missing table.
+		require.ErrorIs(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)), catalog.ErrNoSuchTable)
 
 		exists, err := cat.CheckNamespaceExists(t.Context(), table.Identifier{recoveryNamespace})
 		require.NoError(t, err)
@@ -282,6 +283,9 @@ func TestRouterRetriesTransientErrorOnce(t *testing.T) {
 
 		require.NoError(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)))
 
+		// A load count does not show this: a write without the error also
+		// loads the table more than one time.
+		assert.Empty(t, cat.loadErrs, "the first load must get the injected error")
 		assert.Equal(t, 1, countTableRows(t, t.Context(), cat.current(t)))
 	})
 
