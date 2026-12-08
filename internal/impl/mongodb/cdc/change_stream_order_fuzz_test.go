@@ -114,12 +114,13 @@ func addFuzzMergeSeeds(f *testing.F) {
 	// after. The last ResumeToken is the position of the reopened stream. It
 	// is the invalidate token, which the server does not resume after, if
 	// collectionChangeStream does not report the drop in its place.
-	f.Add([]byte("0000070000\xf1"))
+	// FuzzMergedChangeStream has no drops and reads the last byte as a poll.
+	f.Add(append([]byte("0000070000"), fuzzDropChoice+1))
 	// Two streams. A write to c0 and c1, a drop of c0, a write to c0 that
 	// creates it again, and a read after each poll. If the stream of c0
 	// reopens after the drop event, not after the invalidate, it reads the
 	// invalidate again at each poll and never reaches the new write.
-	f.Add([]byte{1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 3, 2, 2, 0xF0, 0, 1, 0, 3, 2, 2, 0, 0, 0, 1, 0, 3, 1, 1, 3, 2, 2})
+	f.Add([]byte{1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 3, 2, 2, fuzzDropChoice, 0, 1, 0, 3, 2, 2, 0, 0, 0, 1, 0, 3, 1, 1, 3, 2, 2})
 }
 
 // fuzzScenario is one history that FuzzMergeOrder plays: what is written to
@@ -179,6 +180,8 @@ const fuzzDropChoice = 0xF0
 // the start, then the steps. Once the input is used up, every choice is 0.
 //
 // With drops, a step byte of fuzzDropChoice or more chooses a fuzzDrop.
+// FuzzMergedChangeStream decodes without drops: its fake streams have no
+// invalidate, and its inputs keep the scenarios they had.
 //
 // The seeds of FuzzMergeOrder depend on this order. If you change it, check
 // that each seed still catches its bug.
@@ -318,13 +321,13 @@ func (r *fuzzRun) openingTokens() []bson.Raw {
 
 // returned records an event the merge returned.
 func (r *fuzzRun) returned(event bson.Raw) {
-	r.out = append(r.out, r.parse(event.Lookup("_id", "_data").StringValue()))
+	r.out = append(r.out, r.position(event.Lookup("_id").Document()))
 }
 
 // readResumeToken records a ResumeToken of the merge.
 func (r *fuzzRun) readResumeToken(token bson.Raw) {
 	r.resumes = append(r.resumes, fuzzResume{
-		pos:      r.parse(token.Lookup("_data").StringValue()),
+		pos:      r.position(token),
 		raw:      slices.Clone(token),
 		returned: len(r.out),
 	})
@@ -352,8 +355,10 @@ type orderFuzzRun struct {
 	// subs[i] reads streams[i]. After an invalidate, it reopens and replaces
 	// streams[i].
 	subs []*collectionChangeStream
-	// batch is the most events of the next getMore of a sub-stream.
-	batch int
+	// getMoreSize is the most events of the next getMore of a sub-stream.
+	// poll sets it before each read. It is on the run, not on a cursor,
+	// because a reopen replaces the cursor in the middle of a poll.
+	getMoreSize int
 }
 
 func newOrderFuzzRun(t *testing.T, sc fuzzScenario) *orderFuzzRun {
@@ -368,29 +373,32 @@ func newOrderFuzzRun(t *testing.T, sc fuzzScenario) *orderFuzzRun {
 
 // openSubs wraps each stream in a collectionChangeStream.
 func (r *orderFuzzRun) openSubs() {
-	r.subs = nil
 	for i, s := range r.streams {
 		r.subs = append(r.subs, &collectionChangeStream{
-			changeStream: &fuzzCursor{run: r, stream: s},
+			changeStream: newFuzzCursor(r, s),
 			name:         fmt.Sprintf("c%d", i),
 			watch: func(_ context.Context, start *options.ChangeStreamOptionsBuilder) (changeStream, error) {
-				var opts options.ChangeStreamOptions
-				for _, set := range start.Opts {
-					if err := set(&opts); err != nil {
-						return nil, err
-					}
-				}
-				after, ok := opts.StartAfter.(bson.Raw)
-				if !ok {
-					r.t.Fatalf("c%d reopened without startAfter", i)
-				}
-				reopened := reopenFuzzStream(i, &r.oplog, r.parse(after.Lookup("_data").StringValue()))
-				r.t.Logf("reopen %d after %v", i, reopened.token)
-				r.streams[i] = reopened
-				return &fuzzCursor{run: r, stream: reopened}, nil
+				return r.reopen(i, start), nil
 			},
 		})
 	}
+}
+
+// reopen opens stream i again after the startAfter token of start, as
+// collectionChangeStream does after an invalidate, and replaces streams[i].
+func (r *orderFuzzRun) reopen(i int, start *options.ChangeStreamOptionsBuilder) changeStream {
+	var opts options.ChangeStreamOptions
+	for _, set := range start.Opts {
+		require.NoError(r.t, set(&opts))
+	}
+	after, ok := opts.StartAfter.(bson.Raw)
+	if !ok {
+		r.t.Fatalf("c%d reopened without startAfter", i)
+	}
+	reopened := reopenFuzzStream(i, &r.oplog, r.position(after))
+	r.t.Logf("reopen %d after %v", i, reopened.token)
+	r.streams[i] = reopened
+	return newFuzzCursor(r, reopened)
 }
 
 func (r *orderFuzzRun) step(s fuzzStep) {
@@ -406,6 +414,8 @@ func (r *orderFuzzRun) step(s fuzzStep) {
 	case fuzzDrop:
 		r.t.Logf("drop c%d", s.drop)
 		r.oplog.drop(s.drop)
+	default:
+		r.t.Fatalf("unknown step %v", s.kind)
 	}
 }
 
@@ -419,13 +429,13 @@ func (r *orderFuzzRun) step(s fuzzStep) {
 //     an invalidate, when collectionChangeStream reopened the stream.
 func (r *orderFuzzRun) poll(stream, batch int) {
 	sub := r.subs[stream]
-	r.batch = batch
+	r.getMoreSize = batch
 	for sub.TryNext(r.t.Context()) {
 		var batchEnd bson.Raw
 		if sub.RemainingBatchLength() == 0 {
 			batchEnd = slices.Clone(sub.ResumeToken())
 		}
-		r.t.Logf("poll %d: %v, post-batch %v", stream, r.parse(sub.Current().Lookup("_id", "_data").StringValue()), batchEnd)
+		r.t.Logf("poll %d: %v, post-batch %v", stream, r.position(sub.Current().Lookup("_id").Document()), batchEnd)
 		if _, err := r.merge.addEvent(stream, slices.Clone(sub.Current()), batchEnd, nil); err != nil {
 			r.t.Fatal(err)
 		}
@@ -435,32 +445,33 @@ func (r *orderFuzzRun) poll(stream, batch int) {
 	}
 	require.NoError(r.t, sub.Err())
 	token := sub.ResumeToken()
-	r.t.Logf("poll %d: empty at %v", stream, r.parse(token.Lookup("_data").StringValue()))
+	r.t.Logf("poll %d: empty at %v", stream, r.position(token))
 	if err := r.merge.addEmptyPoll(stream, token); err != nil {
 		r.t.Fatal(err)
 	}
 }
 
 // fuzzCursor is the driver cursor of a fuzzStream: TryNext runs a getMore of
-// run.batch events when the batch is used up, and ResumeToken is the token of
+// run.getMoreSize events when the batch is used up, and ResumeToken is the token of
 // the current event, or the post-batch token at the end of the batch.
 type fuzzCursor struct {
 	run    *orderFuzzRun
 	stream *fuzzStream
 	batch  []fuzzEvent
 	// current is the event TryNext returned, and postBatch the post-batch
-	// token of the last getMore.
+	// token of the last getMore. Before the first getMore, postBatch is the
+	// token the stream opened at, which the driver then reports.
 	current   fuzzEvent
 	postBatch fuzzPos
-	// got is set once the cursor ran its first getMore. Before it, the
-	// cursor reports the token the stream opened at.
-	got bool
+}
+
+func newFuzzCursor(run *orderFuzzRun, stream *fuzzStream) *fuzzCursor {
+	return &fuzzCursor{run: run, stream: stream, postBatch: stream.token}
 }
 
 func (c *fuzzCursor) TryNext(context.Context) bool {
 	if len(c.batch) == 0 {
-		c.batch, c.postBatch = c.stream.getMore(&c.run.oplog, c.run.batch)
-		c.got = true
+		c.batch, c.postBatch = c.stream.getMore(&c.run.oplog, c.run.getMoreSize)
 		if len(c.batch) == 0 {
 			return false
 		}
@@ -481,15 +492,10 @@ func (c *fuzzCursor) Current() bson.Raw {
 }
 
 func (c *fuzzCursor) ResumeToken() bson.Raw {
-	switch {
-	case len(c.batch) > 0:
+	if len(c.batch) > 0 {
 		return c.run.token(c.current.fuzzPos)
-	case c.got:
-		return c.run.token(c.postBatch)
 	}
-	// Before its first getMore, the driver reports the token the stream
-	// opened at.
-	return c.run.token(c.stream.token)
+	return c.run.token(c.postBatch)
 }
 
 func (c *fuzzCursor) RemainingBatchLength() int { return len(c.batch) }
@@ -666,6 +672,11 @@ func (r *fuzzRun) data(p fuzzPos) string {
 }
 
 func (r *fuzzRun) token(p fuzzPos) bson.Raw { return resumeToken(r.data(p)) }
+
+// position returns the position of a token the run gave the merge.
+func (r *fuzzRun) position(token bson.Raw) fuzzPos {
+	return r.parse(token.Lookup("_data").StringValue())
+}
 
 // parse returns the position of a token _data the run gave the merge.
 func (r *fuzzRun) parse(data string) fuzzPos {

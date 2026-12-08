@@ -106,6 +106,8 @@ func (r *mergedFuzzRun) step(s fuzzStep) {
 	case fuzzConsume:
 		r.t.Logf("consume %d", s.consume)
 		r.consume(s.consume)
+	default:
+		r.t.Fatalf("unknown step %v", s.kind)
 	}
 }
 
