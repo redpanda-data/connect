@@ -519,6 +519,64 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
 	"__source_ts_ms": null
 }`,
 		},
+		{
+			name: "micro timestamp before 1677",
+			input: `{
+  "id": 1002,
+	"inserted_d": 14558,
+	"inserted_y": 2024,
+	"inserted_dt": 1257894000000,
+	"inserted_dt2": 1257894000000000000,
+	"inserted_dt3": -62135596800000000,
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+			output: `{
+  "id": 1002,
+	"inserted_d": "2009-11-10T00:00:00Z",
+	"inserted_y": "2024-01-01T00:00:00Z",
+	"inserted_dt": "2009-11-10T23:00:00Z",
+	"inserted_dt2": "2009-11-10T23:00:00Z",
+	"inserted_dt3": "0001-01-01T00:00:00Z",
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+		},
+		{
+			name: "micro timestamp with microseconds",
+			input: `{
+  "id": 1003,
+	"inserted_d": 14558,
+	"inserted_y": 2024,
+	"inserted_dt": 1257894000000,
+	"inserted_dt2": 1257894000000000000,
+	"inserted_dt3": 1257894000123456,
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+			output: `{
+  "id": 1003,
+	"inserted_d": "2009-11-10T00:00:00Z",
+	"inserted_y": "2024-01-01T00:00:00Z",
+	"inserted_dt": "2009-11-10T23:00:00Z",
+	"inserted_dt2": "2009-11-10T23:00:00Z",
+	"inserted_dt3": "2009-11-10T23:00:00.123456Z",
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+		},
 	}
 
 	for _, test := range tests {
