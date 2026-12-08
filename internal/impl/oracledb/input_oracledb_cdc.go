@@ -166,7 +166,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
 		Default(string(replication.UnboundedNumberPrecise)).
 		Advanced().
-		Version("4.122.0"),
+		Version("4.115.5"),
 	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField()).
 	Field(service.NewIntField(ociFieldSnapshotMaxBatchSize).
