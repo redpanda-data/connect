@@ -212,8 +212,14 @@ func TestReadFromStreamReadsCollectionOnSignal(t *testing.T) {
 		require.NoError(t, ack(t.Context(), nil))
 		progress, err := m.position.progress.Load(t.Context())
 		require.NoError(t, err)
-		require.NotNil(t, progress, "the progress is stored with the position of the chunk")
-		require.Contains(t, progress.Tables, incrementalsnapshot.TableID{Schema: "db", Table: "foo"})
+		require.NotNil(t, progress)
+		// The ack of the signal batch and the empty polls also store a
+		// progress, with foo still to read. Only the ack of the chunk
+		// stores foo as the current table, at the key of its last document.
+		require.NotNil(t, progress.CurrentTable, "the progress is stored with the position of the chunk")
+		require.Equal(t, incrementalsnapshot.TableID{Schema: "db", Table: "foo"}, *progress.CurrentTable)
+		require.NotEmpty(t, progress.LastSentPK)
+		require.Empty(t, progress.RemainingTables)
 	})
 }
 
