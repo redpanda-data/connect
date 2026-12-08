@@ -3,6 +3,10 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.4 - 2026-12-08
+
+- oracledb_cdc: A transaction is no longer delivered without its first rows when the reader is caught up. Mining now stops below the redo the log writer has written, read from `V$THREAD`, instead of at the current SCN. The Connect user must be able to read `V$THREAD`: `SELECT_CATALOG_ROLE` and `SELECT ANY DICTIONARY` both cover it, otherwise run `GRANT SELECT ON V_$THREAD TO <user>`. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
+
 ## 4.115.3 - 2026-11-29
 
 ### Fixed
