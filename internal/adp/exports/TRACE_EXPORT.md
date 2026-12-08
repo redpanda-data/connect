@@ -47,6 +47,7 @@ Secrets both configs read:
 | `TRACE_EXPORT_HTTP_ENDPOINT` | required | base URL; the output appends `/v1/traces` |
 | `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value, sent as text. Malformed `${!` syntax in it stops the pipeline from starting |
 | `TRACE_EXPORT_HTTP_CONTENT_TYPE` | `json` | `json` or `protobuf` |
+| `TRACE_EXPORT_HTTP_COMPRESSION` | `none` | `none` or `gzip`. The target must accept `Content-Encoding: gzip` |
 | `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
 | `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
 | `TRACE_EXPORT_RESOURCE_ATTRIBUTES` | empty | resource attributes to set on every span, as `key=value` pairs separated by commas |
@@ -77,10 +78,10 @@ Both:
   end, and nothing behind it on its partition is committed. That covers a
   record that cannot be decoded, one that is not an export request, one
   holding a span without a `trace_id` or `span_id`, and a write the
-  destination rejects. The retry is the `redpanda` input's, so a restart
-  exports the records behind it again. Delivery is at least once per span:
-  a record's spans can go out in different batches, and if one batch fails
-  the whole record is retried.
+  destination rejects, apart from the cases below for OTLP/HTTP. The retry
+  is the `redpanda` input's, so a restart exports the records behind it
+  again. Delivery is at least once per span: a record's spans can go out in
+  different batches, and if one batch fails the whole record is retried.
 - The input has no batching, and must not be given any. With input batching
   a rejected record is not the one retried, and the pipeline commits past it.
 - A request with no spans exports nothing.
@@ -93,8 +94,19 @@ Both:
 `trace-export-otlp-http.yaml`:
 
 - The `otlp_http` output turns each batch of spans into one OTLP request. It
-  needs an enterprise license and cannot compress the request body. It has
-  no batching of its own, so it sits inside a `broker` output that has.
+  needs an enterprise license. It has no batching of its own, so it sits
+  inside a `broker` output that has.
+- A batch the target answers with 400, 413 or 422 is sent again as one
+  request per span. A span that gets one of those answers again is dropped
+  and logged at ERROR with the target's message, and the rest are exported.
+  A target that answers 400 to everything, such as one that cannot read the
+  requests, therefore loses every span. The check for the status reads the
+  error text of `otlp_http`.
+- Any other failure, such as an outage, a timeout, 401 or 429, drops
+  nothing. The batch is sent again about once a second until the target
+  takes it.
+- A 2xx answer that reports rejected spans (a partial success) is not sent
+  again. Those spans are lost, with a warning at most once a minute.
 - A request holds up to 500 spans or 1 MiB of spans, or whatever arrived in
   5 s. A span larger than that goes in a request of its own.
 - It sends two headers: `Authorization` and `x-langfuse-ingestion-version: 4`.
@@ -169,11 +181,13 @@ unless stated:
 | S3 | 400 of 1 MB, 1,228 spans | 329 MiB | 13 spans/s |
 | OTLP/HTTP | 400 of 1 MB, 1,228 spans | 374 MiB | 16 spans/s |
 | OTLP/HTTP, `GOMEMLIMIT=300MiB` | 400 of 1 MB, 1,228 spans | 304 MiB | 16 spans/s |
+| OTLP/HTTP, gzip | 8,000 of 30 KB, 24,762 spans | 205 MiB | 193 spans/s |
+| OTLP/HTTP, gzip, `GOMEMLIMIT=300MiB` | 400 of 1 MB, 1,228 spans | 303 MiB | 7 to 10 spans/s |
 
-None was OOM killed. Set `GOMEMLIMIT` to about `300MiB` on the pod: with
-1 MB records the OTLP/HTTP pipeline otherwise peaks within 2% of the limit.
-Most of what it holds at the peak is garbage the Go runtime has not collected
-yet.
+Set `GOMEMLIMIT` to about `300MiB` on the pod. Without it the OTLP/HTTP
+pipeline is sometimes OOM killed on 1 MB records, and with gzip it was
+every time. Most of what it holds at the peak is garbage the Go runtime has
+not collected yet.
 
 Memory also depends on how well the records compress. `fetch_max_bytes` is a
 compressed size, and what a fetch decompresses to is held on the heap.
@@ -199,6 +213,14 @@ SATURATE=1 SATURATE_TARGET=http go test ./internal/adp/exports -run '^TestSatura
   duplicate and keyless pairs, percent-encoded keys and values, metadata
   mode, and values holding quotes, backslashes, interpolation syntax and
   mapping code, which must arrive as text.
+- `TestTraceHTTPRejectedSpans`: the OTLP/HTTP config's processors and
+  output against a target that rejects requests. A span answered 400 or 422
+  is dropped alone and every other span arrives once, with and without
+  gzip. A batch answered 413 arrives span by span. A single span that fails
+  is retried without the batch being sent again. A 503 is retried as a
+  batch, 401 and 429 drop nothing, and a partial success is not sent again.
+- `TestTraceHTTPBothTriesHaveTheSameSettings`: the two `otlp_http` outputs
+  of the OTLP/HTTP config differ only in `drop_on_status`.
 - `TestTraceProcessors`: each config's processors in-process, with an
   in-memory schema registry, in full and metadata mode. Every fixture span
   comes out as the fixtures say it should. Also: a span with nothing optional
@@ -224,6 +246,8 @@ SATURATE=1 SATURATE_TARGET=http go test ./internal/adp/exports -run '^TestSatura
     named by `openinference.project.name` and none under its default;
   - with the target answering 503 to its first requests, every span still
     arrives;
+  - a span the target answers 400 to is dropped alone: every other span
+    arrives once and the pipeline commits past it;
   - a pipeline stopped and started again under the same id exports only what
     is new;
   - with the start offset set to `latest`, a new pipeline exports only what
