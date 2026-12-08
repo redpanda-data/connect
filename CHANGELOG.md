@@ -7,13 +7,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- general: Added benchmark suite framework with manifest discovery, prerequisite checks, and JSON result reporting. ([@squiidz](https://github.com/squiidz), [#5326](https://github.com/redpanda-data/connect/pull/5326))
 - general: Added gzip compression support and proper partial success handling to OTLP/HTTP trace exports with per-span error handling. ([@Jeffail](https://github.com/Jeffail), [#5361](https://github.com/redpanda-data/connect/pull/5361))
 - kafka: Added timestamp-based start offset support allowing Kafka inputs to start consumption from a specific RFC 3339 timestamp. ([@alenkacz](https://github.com/alenkacz), [#5343](https://github.com/redpanda-data/connect/pull/5343))
 - mongodb_cdc: Added merged change stream from collection-level streams with configurable credit-based flow control and deterministic ordering. ([@Leward](https://github.com/Leward), [#5310](https://github.com/redpanda-data/connect/pull/5310))
 - mongodb_cdc: Added stream_scope configuration option to open one change stream per collection for improved least-privilege security. ([@Leward](https://github.com/Leward), [#5312](https://github.com/redpanda-data/connect/pull/5312))
 - mongodb_cdc: Added mergeOrder to correctly order events from multiple collection-level change streams matching database-level stream behavior. ([@Leward](https://github.com/Leward), [#5328](https://github.com/redpanda-data/connect/pull/5328))
-- mongodb_cdc: Added credit.Pool package for managing shared credit pools with per-collection reserves to bound memory usage. ([@Leward](https://github.com/Leward), [#5339](https://github.com/redpanda-data/connect/pull/5339))
 - oracledb_cdc: Added unbounded_number_handling option to emit Oracle NUMBER columns with unlimited precision as float64 values for performance. ([@josephwoodward](https://github.com/josephwoodward), [#5348](https://github.com/redpanda-data/connect/pull/5348))
 - otlp: Added interpolate_header_values option to OTLP outputs to control whether header values are interpolated as expressions. ([@Jeffail](https://github.com/Jeffail), [#5337](https://github.com/redpanda-data/connect/pull/5337))
 - otlp: Added partial_success handling and drop_on_status option to OTLP outputs to properly handle partial rejections from collectors. ([@Jeffail](https://github.com/Jeffail), [#5345](https://github.com/redpanda-data/connect/pull/5345))
@@ -22,19 +20,16 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - confluent: Fixed Debezium Year and MicroTimestamp type decoding to correctly handle dates and timestamps across the full range. ([@Leward](https://github.com/Leward), [#5296](https://github.com/redpanda-data/connect/pull/5296))
+- oracledb_cdc: Do not mine past redo the log writer has not written. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
 
 ### Changed
 
-- azure: Cosmos DB tests now run on the vNext emulator which starts faster and provides better stability under CPU load. ([@Leward](https://github.com/Leward), [#5227](https://github.com/redpanda-data/connect/pull/5227))
-- general: Changed connect-fips to use native Go FIPS module instead of relying on bundled OpenSSL, making it a static standalone binary. ([@StephanDollberg](https://github.com/StephanDollberg), [#5347](https://github.com/redpanda-data/connect/pull/5347))
 - general: Upgraded Benthos to v4.86.0 with significant error handling improvements for strict mode and batch message processing. ([@Jeffail](https://github.com/Jeffail), [#5349](https://github.com/redpanda-data/connect/pull/5349))
 - mongodb_cdc: Change streams now use a stream interface internally, enabling future optimizations for collection-level streams. ([@Leward](https://github.com/Leward), [#5309](https://github.com/redpanda-data/connect/pull/5309))
-- mongodb_cdc: Added real-time fuzzing of merged change streams against a fake server to verify order, memory, latency, and progress guarantees. ([@Leward](https://github.com/Leward), [#5341](https://github.com/redpanda-data/connect/pull/5341))
 - mongodb_cdc: Change streams now report their own idle position, enabling accurate resumption for merged collection-level streams. ([@Leward](https://github.com/Leward), [#5351](https://github.com/redpanda-data/connect/pull/5351))
 - mongodb_cdc: Centralized position storage through positionStore to ensure consistent ordering of progress and resume token writes to cache. ([@Leward](https://github.com/Leward), [#5353](https://github.com/redpanda-data/connect/pull/5353))
 - mongodb_cdc: Read loop now accepts an open stream from watchStream, enabling testability without requiring a database server. ([@Leward](https://github.com/Leward), [#5354](https://github.com/redpanda-data/connect/pull/5354))
 - mongodb_cdc: Fixed transaction event release in collection-scoped streams to prevent events from being held indefinitely on quiet databases. ([@Leward](https://github.com/Leward), [#5356](https://github.com/redpanda-data/connect/pull/5356))
-- mongodb_cdc: Enhanced merge order fuzzing to verify liveness and correct resumption from any returned checkpoint. ([@Leward](https://github.com/Leward), [#5357](https://github.com/redpanda-data/connect/pull/5357))
 - snowflake: Updated snowflake_streaming_pipe connector description to emphasize its high-performance architecture. ([@prakhargarg105](https://github.com/prakhargarg105), [#5355](https://github.com/redpanda-data/connect/pull/5355))
 
 ## 4.121.0 - 2026-12-04
