@@ -259,6 +259,21 @@ func TestSharedIncludeSuiteIdleSamplesDefault(t *testing.T) {
 	assert.Equal(t, statusOK, res.Status)
 }
 
+// A suite that writes somewhere declares VERIFY, a command that counts what
+// reached the destination; the helper records the count with the result. The
+// command has quotes and a pipe, as a real one would.
+func TestSharedIncludeSuiteVerify(t *testing.T) {
+	f := newE2EFixture(t, "e2e_verify", fakeOK)
+	f.addTaskfileVar(t, `VERIFY: 'echo "3000 rows" | cut -d" " -f1'`)
+
+	out, err := runTaskIn(t, f.dir, "bench:rerun", "ROWS=3000")
+	require.NoError(t, err, out)
+	res := f.result(t)
+	require.NotNil(t, res.Delivered, out)
+	assert.Equal(t, int64(3000), *res.Delivered)
+	assert.Empty(t, res.Warnings)
+}
+
 func TestSharedIncludeInterrupt(t *testing.T) {
 	f := newE2EFixture(t, "e2e_interrupt", fakeForever)
 

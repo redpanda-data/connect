@@ -12,6 +12,8 @@ vars:
   # IDLE_TIMEOUT (default 30s) and IDLE_SAMPLES (default 0) are not declared
   # here on purpose: a variable of this file would win over the one a suite
   # declares in its own Taskfile, and a suite must be able to set its default.
+  # The same goes for VERIFY, the command a suite that writes somewhere sets to
+  # count what reached the destination after a run.
 
 tasks:
   bench:start:
@@ -51,7 +53,7 @@ tasks:
       BENCH_CORES: '{{.CORES}}'
       BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
     cmds:
-      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}} -- {{.CMD}}'
+      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}}{{if .VERIFY}} --verify {{shellQuote .VERIFY}}{{end}} -- {{.CMD}}'
 
   # Runs Redpanda Connect on CONFIG, with the optional ARGS, under the helper.
   # Connect is built first, outside the measured run: on a cold build cache the

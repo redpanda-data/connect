@@ -338,3 +338,86 @@ func TestRunMeasureExitCode(t *testing.T) {
 	stdout.Reset()
 	require.ErrorContains(t, runMeasure(t.Context(), &stdout, root, opts), statusFailed)
 }
+
+func TestMeasureVerifyRecordsDelivered(t *testing.T) {
+	root, opts := measureFixture(t, strings.Join([]string{echoBusy, echoBusy, echoBusy}, "; "))
+	opts.Environ = append(opts.Environ, "BENCH_ROWS=3000")
+	opts.Verify = "echo ' 3000 '"
+
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusOK, res.Status)
+	require.NotNil(t, res.Delivered)
+	assert.Equal(t, int64(3000), *res.Delivered)
+	assert.Empty(t, res.Warnings)
+}
+
+func TestMeasureVerifyRunsInTheSuiteDirectoryWithTheEnvironment(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy)
+	opts.Environ = append(opts.Environ, "WHO=verify")
+	opts.Verify = `pwd > verified.txt; echo "$WHO" >> verified.txt; echo 1000`
+
+	_, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(filepath.Join(opts.Suite.abs, "verified.txt"))
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "verify")
+}
+
+func TestMeasureVerifyMismatchWarns(t *testing.T) {
+	root, opts := measureFixture(t, strings.Join([]string{echoBusy, echoBusy, echoBusy}, "; "))
+	opts.Environ = append(opts.Environ, "BENCH_ROWS=3000")
+	opts.Verify = "echo 2500"
+
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusOK, res.Status)
+	require.NotNil(t, res.Delivered)
+	assert.Equal(t, int64(2500), *res.Delivered)
+	require.Len(t, res.Warnings, 1)
+	assert.Contains(t, res.Warnings[0], "2500")
+	assert.Contains(t, res.Warnings[0], "3000")
+}
+
+func TestMeasureVerifyWithoutDatasetComparesMessages(t *testing.T) {
+	root, opts := measureFixture(t, strings.Join([]string{echoBusy, echoBusy}, "; "))
+	opts.Verify = "echo 1500"
+
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	require.Len(t, res.Warnings, 1)
+	assert.Contains(t, res.Warnings[0], "1500")
+	assert.Contains(t, res.Warnings[0], "2000")
+}
+
+func TestMeasureVerifyFailureWarns(t *testing.T) {
+	for name, verify := range map[string]string{
+		"exit code":   "echo 3000; exit 3",
+		"not a count": "echo lots",
+		"empty":       "true",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, opts := measureFixture(t, strings.Join([]string{echoBusy, echoBusy, echoBusy}, "; "))
+			opts.Environ = append(opts.Environ, "BENCH_ROWS=3000")
+			opts.Verify = verify
+
+			res, err := measure(t.Context(), root, opts)
+			require.NoError(t, err)
+			assert.Equal(t, statusOK, res.Status)
+			assert.Nil(t, res.Delivered)
+			require.Len(t, res.Warnings, 1)
+			assert.Contains(t, res.Warnings[0], "could not count what the pipeline delivered")
+		})
+	}
+}
+
+func TestMeasureVerifySkippedWhenNotOK(t *testing.T) {
+	root, opts := measureFixture(t, "exit 1")
+	opts.Verify = "echo 1 > verify-ran.txt; echo 1"
+
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusFailed, res.Status)
+	assert.Nil(t, res.Delivered)
+	assert.NoFileExists(t, filepath.Join(opts.Suite.abs, "verify-ran.txt"))
+}
