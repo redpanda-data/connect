@@ -147,7 +147,7 @@ The rule throughout is **conformance to the existing fleet**: mirror the shape t
 - **5.4.3** A `ConnectionTest` validating connectivity, auth, and minimum privilege before the input starts.
 - **5.4.4** Tracing spans around the snapshot, stream, and checkpoint-commit paths.
 - **5.4.5** TLS + auth, with IAM where the endpoint supports it; on connection loss, reconnect with freshly-resolved credentials.
-- **5.4.6** Deterministic type mapping; emit `DECIMAL`/`NUMERIC` as canonical decimal strings via `sqlutil.CanonicaliseDecimal`, never `float64`. Reference: `mysql_cdc`.
+- **5.4.6** Deterministic type mapping; emit `DECIMAL`/`NUMERIC` as canonical decimal strings via `sqlutil.CanonicaliseDecimal`, never `float64` by default. An opt-in mode may emit `float64` when the default stays lossless and the field docs state the precision loss. Reference: `mysql_cdc`; opt-in mode: `oracledb_cdc` (`unbounded_number_handling`).
 - **5.4.7** Benchmarking per §1.3.4–1.3.5.
 
 ### 5.5 Relational requirements (snapshot + change-log connectors)

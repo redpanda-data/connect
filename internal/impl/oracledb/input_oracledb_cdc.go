@@ -50,6 +50,7 @@ const (
 	ociFieldBatching                  = "batching"
 	ociFieldPDBName                   = "pdb_name"
 	ociFieldSnapshotMode              = "snapshot_mode"
+	ociFieldUnboundedNumberHandling   = "unbounded_number_handling"
 
 	shutdownTimeout = 5 * time.Second
 
@@ -156,6 +157,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		ShortDescription("Controls snapshot behaviour, from skipping it entirely to a full snapshot before streaming.").
 		Optional().
 		Version("4.99.0"),
+	).
+	Field(service.NewStringAnnotatedEnumField(ociFieldUnboundedNumberHandling, map[string]string{
+		string(replication.UnboundedNumberPrecise): "Emit these columns as arbitrary-precision decimals: schema type `BIG_DECIMAL` and canonical decimal string values. Lossless.",
+		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits. Integer values above 2^53 are rounded, so distinct keys can become equal.",
+	}).
+		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), and `NUMBER` with a negative scale. They also include `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
+		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
+		Default(string(replication.UnboundedNumberPrecise)).
+		Advanced().
+		Version("4.122.0"),
 	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField()).
 	Field(service.NewIntField(ociFieldSnapshotMaxBatchSize).
@@ -293,6 +304,7 @@ type asyncMessage struct {
 type Config struct {
 	ConnectionString     string
 	SnapshotMode         SnapshotMode
+	UnboundedNumbers     replication.UnboundedNumberMode
 	SnapshotMaxBatchSize int
 	SnapshotMaxWorkers   int
 	SnapshotFilters      map[string]string
@@ -338,6 +350,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	var (
 		connectionString     string
 		snapshotMode         SnapshotMode
+		unboundedNumbers     replication.UnboundedNumberMode
 		snapshotMaxWorkers   int
 		snapshotMaxBatchSize int
 
@@ -359,6 +372,9 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		return nil, err
 	}
 	if snapshotMode, err = parseSnapshotMode(conf); err != nil {
+		return nil, err
+	}
+	if unboundedNumbers, err = parseUnboundedNumberMode(conf); err != nil {
 		return nil, err
 	}
 	if snapshotMaxWorkers, err = conf.FieldInt(ociFieldMaxParallelSnapshotTables); err != nil {
@@ -465,6 +481,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		cfg: Config{
 			ConnectionString:     connectionString,
 			SnapshotMode:         snapshotMode,
+			UnboundedNumbers:     unboundedNumbers,
 			SnapshotMaxWorkers:   snapshotMaxWorkers,
 			SnapshotMaxBatchSize: snapshotMaxBatchSize,
 			SnapshotFilters:      snapshotFilters,
@@ -641,7 +658,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	if isCDB {
 		pdbNameForCache = o.cfg.PDBName
 	}
-	schemas := newSchemaCache(o.db, pdbNameForCache, o.log)
+	schemas := newSchemaCache(o.db, pdbNameForCache, o.cfg.UnboundedNumbers, o.log)
 	for _, t := range userTables {
 		if _, _, err := schemas.schemaForEvent(ctx, t, nil); err != nil {
 			o.log.Warnf("Failed to pre-fetch schema for %s.%s: %v", t.Schema, t.Name, err)
@@ -681,7 +698,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	// no cached SCN means we're not recovering from a restart
 	if !o.cfg.SnapshotMode.IsSnapshotNone() && cachedSCN == replication.InvalidSCN {
-		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, pdbNameForCache, o.log, o.metrics); err != nil {
+		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, o.cfg.UnboundedNumbers, pdbNameForCache, o.log, o.metrics); err != nil {
 			return fmt.Errorf("creating database snapshotter: %w", err)
 		}
 		defer func() {

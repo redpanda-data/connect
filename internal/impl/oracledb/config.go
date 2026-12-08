@@ -18,6 +18,8 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	go_ora "github.com/sijms/go-ora/v2"
+
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
 )
 
 const (
@@ -164,6 +166,19 @@ func (s SnapshotMode) IsSnapshotOnly() bool {
 // IsSnapshotNone returns true if the snapshot_mode config is none, otherwise false.
 func (s SnapshotMode) IsSnapshotNone() bool {
 	return s == SnapshotModeNone
+}
+
+func parseUnboundedNumberMode(conf *service.ParsedConfig) (replication.UnboundedNumberMode, error) {
+	raw, err := conf.FieldString(ociFieldUnboundedNumberHandling)
+	if err != nil {
+		return replication.UnboundedNumberPrecise, err
+	}
+	switch mode := replication.UnboundedNumberMode(raw); mode {
+	case replication.UnboundedNumberPrecise, replication.UnboundedNumberFloat64:
+		return mode, nil
+	default:
+		return replication.UnboundedNumberPrecise, fmt.Errorf("invalid %s %q", ociFieldUnboundedNumberHandling, raw)
+	}
 }
 
 func parseSnapshotMode(conf *service.ParsedConfig) (SnapshotMode, error) {

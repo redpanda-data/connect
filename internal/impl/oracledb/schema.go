@@ -99,9 +99,9 @@ func catalogNumberInfo(precision, scale sql.NullInt64) (p, s int64, hasDecimalIn
 // TestOracleSchemaSourceParity and TestSnapshotScannerSchemaParity. Divergence
 // here is what caused snapshot and streaming messages to register conflicting
 // Schema Registry schemas.
-func columnToCommon(name, typeName string, precision, scale int64, hasDecimalInfo bool) schema.Common {
+func columnToCommon(name, typeName string, precision, scale int64, hasDecimalInfo bool, mode replication.UnboundedNumberMode) schema.Common {
 	if isNumberType(typeName) {
-		return replication.NumberToCommon(name, precision, scale, hasDecimalInfo)
+		return replication.NumberToCommon(name, precision, scale, hasDecimalInfo, mode)
 	}
 	c := schema.Common{
 		Name:     name,
@@ -156,6 +156,7 @@ type schemaCache struct {
 	db         *sql.DB
 	pdbName    string // non-empty in CDB mode; triggers ALTER SESSION SET CONTAINER per refresh
 	log        *service.Logger
+	numberMode replication.UnboundedNumberMode // typing of unbounded NUMBER columns, shared by catalog refresh and snapshot seeding
 }
 
 type cachedSchema struct {
@@ -167,13 +168,14 @@ type cachedSchema struct {
 // newSchemaCache creates a schemaCache. db is used for on-demand cache-miss refreshes.
 // pdbName is non-empty when connected to CDB$ROOT and monitoring a specific PDB; the cache
 // will switch the session to that PDB for each catalog query.
-func newSchemaCache(db *sql.DB, pdbName string, log *service.Logger) *schemaCache {
+func newSchemaCache(db *sql.DB, pdbName string, numberMode replication.UnboundedNumberMode, log *service.Logger) *schemaCache {
 	return &schemaCache{
 		schemas:    make(map[string]*cachedSchema),
 		seededMeta: make(map[string][]replication.ColumnMeta),
 		db:         db,
 		pdbName:    pdbName,
 		log:        log,
+		numberMode: numberMode,
 	}
 }
 
@@ -181,7 +183,7 @@ func newSchemaCache(db *sql.DB, pdbName string, log *service.Logger) *schemaCach
 // The caller is responsible for ensuring the db/conn is in the correct container context.
 func fetchTableSchema(ctx context.Context, db interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, table replication.UserTable,
+}, table replication.UserTable, mode replication.UnboundedNumberMode,
 ) (*cachedSchema, error) {
 	query := `SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE
 FROM ALL_TAB_COLUMNS
@@ -211,7 +213,7 @@ ORDER BY COLUMN_ID`
 		}
 
 		p, s, hasInfo := catalogNumberInfo(precision, scale)
-		common := columnToCommon(colName, dataType, p, s, hasInfo)
+		common := columnToCommon(colName, dataType, p, s, hasInfo, mode)
 
 		children = append(children, common)
 		keySet[colName] = struct{}{}
@@ -295,9 +297,9 @@ func (sc *schemaCache) schemaForEvent(ctx context.Context, table replication.Use
 				sc.log.Errorf("Failed to reset session back to CDB$ROOT after schema refresh: %v", resetErr)
 			}
 		}()
-		fresh, err = fetchTableSchema(ctx, conn, table)
+		fresh, err = fetchTableSchema(ctx, conn, table, sc.numberMode)
 	} else {
-		fresh, err = fetchTableSchema(ctx, sc.db, table)
+		fresh, err = fetchTableSchema(ctx, sc.db, table, sc.numberMode)
 	}
 	if err != nil {
 		if existing, exists := sc.schemas[tableKey]; exists {
@@ -334,7 +336,7 @@ func (sc *schemaCache) seedFromColumnMeta(table replication.UserTable, meta []re
 	keySet := make(map[string]struct{}, len(meta))
 	colTypes := make(map[string]schema.Common, len(meta))
 	for _, m := range meta {
-		common := columnToCommon(m.Name, m.TypeName, m.Precision, m.Scale, m.HasDecimalSize)
+		common := columnToCommon(m.Name, m.TypeName, m.Precision, m.Scale, m.HasDecimalSize, sc.numberMode)
 		children = append(children, common)
 		keySet[m.Name] = struct{}{}
 		colTypes[m.Name] = common

@@ -43,6 +43,7 @@ type Snapshot struct {
 	snapshotRowsTotalMetric *service.MetricCounter
 	lobEnabled              bool
 	pdbName                 string
+	unboundedNumbers        UnboundedNumberMode
 	scn                     SCN       // published as part of snapshot read metadata
 	commitTimestamp         time.Time // Oracle server time at snapshot prepare
 }
@@ -56,6 +57,7 @@ func NewSnapshot(ctx context.Context,
 	filters map[string]string,
 	publisher ChangePublisher,
 	lobEnabled bool,
+	unboundedNumbers UnboundedNumberMode,
 	pdbName string,
 	logger *service.Logger,
 	metrics *service.Metrics,
@@ -77,6 +79,7 @@ func NewSnapshot(ctx context.Context,
 		publisher:               publisher,
 		lobEnabled:              lobEnabled,
 		pdbName:                 pdbName,
+		unboundedNumbers:        unboundedNumbers,
 		snapshotStatusMetric:    metrics.NewGauge("oracledb_cdc_snapshot_status", "table"),
 		snapshotRowsTotalMetric: metrics.NewCounter("oracledb_cdc_snapshot_rows_total", "table"),
 		log:                     logger,
@@ -267,7 +270,7 @@ func (s *Snapshot) processBatch(ctx context.Context, tx *sql.Tx, table UserTable
 		return 0, fmt.Errorf("fetch column types: %w", err)
 	}
 
-	values, mappers := prepSnapshotScannerAndMappers(types)
+	values, mappers := prepSnapshotScannerAndMappers(types, s.unboundedNumbers)
 
 	columns, err := batchRows.Columns()
 	if err != nil {
@@ -350,7 +353,7 @@ func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table 
 		return 0, fmt.Errorf("fetch column types: %w", err)
 	}
 
-	values, mappers := prepSnapshotScannerAndMappers(types)
+	values, mappers := prepSnapshotScannerAndMappers(types, s.unboundedNumbers)
 
 	columns, err := rows.Columns()
 	if err != nil {
@@ -516,10 +519,10 @@ func (s *Snapshot) Close() error {
 	return nil
 }
 
-func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mappers []func(any) (any, error)) {
+func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, mode UnboundedNumberMode) (values []any, mappers []func(any) (any, error)) {
 	for _, col := range cols {
 		precision, scale, ok := col.DecimalSize()
-		val, mapper := SnapshotScanDest(col.DatabaseTypeName(), col.Name(), precision, scale, ok)
+		val, mapper := SnapshotScanDest(col.DatabaseTypeName(), col.Name(), precision, scale, ok, mode)
 		values = append(values, val)
 		mappers = append(mappers, mapper)
 	}
@@ -532,7 +535,7 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 // every driver type-name spelling against the schema mapping's — the two are
 // separate case-sensitive enumerations of the same fact and have drifted
 // before (see TestSnapshotScannerSchemaParity).
-func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDecimalSize bool) (val any, mapper func(any) (any, error)) {
+func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDecimalSize bool, mode UnboundedNumberMode) (val any, mapper func(any) (any, error)) {
 	stringMapping := func(mapper func(s string) (any, error)) func(any) (any, error) {
 		return func(v any) (any, error) {
 			s, ok := v.(*sql.NullString)
@@ -567,7 +570,7 @@ func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDec
 		// schema cache uses, so snapshot and streaming agree on whether a
 		// NUMBER is an Int64, a bounded Decimal, or a BigDecimal — and so
 		// the emitted value type matches the schema in both modes.
-		common := NumberToCommon(colName, precision, scale, hasDecimalSize)
+		common := NumberToCommon(colName, precision, scale, hasDecimalSize, mode)
 		if common.Type == schema.Int64 {
 			// Scan integer-width columns natively; go-ora handles the
 			// NUMBER → int64 conversion robustly without a string round-trip.
