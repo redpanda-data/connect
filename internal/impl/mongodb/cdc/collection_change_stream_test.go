@@ -116,3 +116,39 @@ func TestDriverRefusesServersOlderThanTheCollectionScopeSupports(t *testing.T) {
 	minimum := semver.MustParse(topology.MinSupportedMongoDBVersion)
 	assert.False(t, minimum.LessThan(semver.MustParse("4.4.0")), "driver minimum %s", minimum)
 }
+
+func TestMergeOrderTakesTheInvalidatePollAsTheEndOfTheDrop(t *testing.T) {
+	// After an invalidate, TryNext returns false and the position is the
+	// drop. The merge takes that empty poll like one at the end of the oplog,
+	// so it moves stream 0 to the end of the drop's time. A drop is the only
+	// oplog entry at its time, so no event is lost. The first event of the
+	// reopened stream comes after it.
+	dropped := newFakeStream(resumeToken(beforeAll))
+	dropped.steps <- fakeStep{event: operationEvent("820000000A000000012B0204", "drop")}
+	dropped.steps <- fakeStep{event: operationEvent("820000000A000000012B0404", "invalidate")}
+	reopened := newFakeStream(resumeToken("820000000A000000012B0404"))
+	s := &collectionChangeStream{
+		changeStream: dropped,
+		watch: func(context.Context, *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+			return reopened, nil
+		},
+	}
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	ctx := t.Context()
+	mustAddEvent(t, o, 1, "820000000C000000012B0204")
+
+	require.True(t, s.TryNext(ctx))
+	_, err := o.addEvent(0, s.Current(), nil, nil)
+	require.NoError(t, err)
+	require.False(t, s.TryNext(ctx), "the invalidate is not returned")
+	require.NoError(t, o.addEmptyPoll(0, s.ResumeToken()))
+	assert.Equal(t, "820000000A000000012B0204", nextData(o), "the drop")
+	assert.Empty(t, nextData(o), "T12 came out before stream 0 read past it")
+
+	reopened.lastEvent("820000000B000000012B0204", "orders", "820000000D00000001")
+	require.True(t, s.TryNext(ctx))
+	_, err = o.addEvent(0, s.Current(), s.ResumeToken(), nil)
+	require.NoError(t, err, "the first event of the reopened stream is after the drop")
+	assert.Equal(t, "820000000B000000012B0204", nextData(o))
+	assert.Equal(t, "820000000C000000012B0204", nextData(o))
+}
