@@ -39,11 +39,14 @@ var (
 
 const (
 	// currentSCNQuery returns the current SCN, the database's UTC offset in
-	// seconds, and the lowest LAST_REDO_CHANGE# across open redo threads: the
-	// newest SCN every log writer has recorded in the online redo log. Private
-	// threads are included: an instance writes its normal redo to one, and that
-	// redo is mined too. The last column is NULL when no thread is open.
-	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN') FROM V$DATABASE`
+	// seconds, the lowest LAST_REDO_CHANGE# across open redo threads: the
+	// newest SCN every log writer has recorded in the online redo log, and the
+	// database's current time. Private threads are included: an instance writes
+	// its normal redo to one, and that redo is mined too. The third column is
+	// NULL when no thread is open. SYSDATE is a DATE in the database's local
+	// time, like V$LOGMNR_CONTENTS.TIMESTAMP, so both take the same conversion
+	// (see wallClockIn).
+	currentSCNQuery = `SELECT CURRENT_SCN, EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60, (SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN'), SYSDATE FROM V$DATABASE`
 	// capStallWarnAfter is how long the capped tip may stay at one SCN, while
 	// CURRENT_SCN grows, before a warning is logged. Warnings repeat at this
 	// interval. LAST_REDO_CHANGE# normally advances every few seconds.
@@ -62,6 +65,19 @@ type dbPosition struct {
 	// It is only meaningful when hasWrittenRedo is set.
 	writtenRedoSCN uint64
 	hasWrittenRedo bool
+	// dbNow is the database's current time, converted like redo timestamps
+	// so the two can be compared. It is zero if unknown. It was read in the
+	// same row as currentSCN, so all redo committed before it is at or below
+	// currentSCN. It is not safe to use as a clock until the reader has
+	// reached currentSCN (see clockSample).
+	dbNow time.Time
+}
+
+// clockSample pairs a database time with the CURRENT_SCN read in the same row
+// of currentSCNQuery.
+type clockSample struct {
+	dbNow time.Time
+	scn   uint64
 }
 
 // Publisher is the ChangePublisher that LogMiner sends change events and
@@ -85,9 +101,10 @@ type LogMiner struct {
 	currentSCN   uint64
 	windowSize   int
 	redoVolume   *redoVolumeStrategy
-	sessionMgr   *SessionManager
-	db           *sql.DB
-	dmlParser    *sqlredo.Parser
+
+	sessionMgr *SessionManager
+	db         *sql.DB
+	dmlParser  *sqlredo.Parser
 
 	// Pre-built query string for LogMiner contents
 	logMinerQuery string
@@ -109,9 +126,34 @@ type LogMiner struct {
 	// (BASICFILE DISABLE STORAGE IN ROW ordering from Oracle LogMiner). They are
 	// replayed after the INSERT is buffered so inferLOBLocator can find it.
 	pendingLOBWrites map[sqlredo.TransactionID][]*sqlredo.RedoEvent
-	// lobReplay is the in-flight window that re-mines open LOB transactions.
+	// lobReplay is the in-flight window that re-mines every open transaction.
 	// It stays set until the window succeeds, so a retry resets them again.
 	lobReplay *lobReplay
+	// openTxns is what the reader remembers about open transactions (see
+	// openTxn). Entries are removed on commit and rollback.
+	openTxns map[sqlredo.TransactionID]*openTxn
+	// rowlessAcc and rowlessVisit let the checkpoint path scan row-less
+	// transactions without allocating (see minRowlessSCN).
+	rowlessAcc   *rowlessMin
+	rowlessVisit func(sqlredo.TransactionID, uint64)
+	// minedAt is the clock transaction ages are measured against. It only
+	// reaches a time once all redo generated up to that time is read: it
+	// advances to a mined row's redo timestamp, and to a database time only
+	// through clockSample. A COMMIT in unread redo is then never made to look
+	// later than it was.
+	minedAt time.Time
+	// clockSample is the oldest database time not yet applied to minedAt, with
+	// the CURRENT_SCN read in the same row. Every COMMIT made before the time
+	// has an SCN at or below it, so minedAt may take the time once currentSCN
+	// reaches the SCN. A newer sample is not taken until then, as a reader
+	// trailing the tip would never reach a moving target.
+	clockSample *clockSample
+	// rowlessCountedSCN is the position at which row-less transactions last
+	// used up a replay window.
+	rowlessCountedSCN uint64
+	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
+	// transaction that is replayed or holds the checkpoint.
+	oldestAgeMetric *service.MetricGauge
 	// lobWarner warns once when one transaction has been re-mined for too long.
 	lobWarner lobReplayWarner
 	// suppresses repeated "caught up" log lines within a single idle stretch
@@ -163,6 +205,7 @@ func NewMiner(db *sql.DB, userTables []replication.UserTable, publisher Publishe
 		db:                   db,
 		tables:               userTables,
 		publisher:            publisher,
+		oldestAgeMetric:      metrics.NewGauge("oracledb_cdc_transactions_oldest_age_seconds"),
 		publishLagMetric:     metrics.NewTimer(publishLatencyMetric),
 		timeToFirstRowMetric: metrics.NewTimer(timeToFirstRowMetric),
 		log:                  logger,
@@ -227,6 +270,8 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}
 
 	lm.currentSCN = uint64(startPos)
+	// A sample from an earlier connection says nothing about this position.
+	lm.clockSample = nil
 	lm.log.Infof("Starting streaming change events for %d table(s) beginning from SCN: %d", len(lm.tables), lm.currentSCN)
 
 	defer func() {
@@ -330,10 +375,13 @@ func (lm *LogMiner) endExpiredIdleSession(ctx context.Context, conn *sql.Conn) {
 	}
 }
 
-// miningCycle mines one window of redo. caughtUp reports that the window
-// reached the tip observed at the start of the cycle: the database's current
-// SCN, capped to the redo its log writer has written (see cappedTip).
+// miningCycle mines one window of redo. The contents query covers
+// (currentSCN, queryEnd] and currentSCN advances to queryEnd. The LogMiner
+// session ends at queryEnd too. caughtUp reports that queryEnd reached the tip
+// observed at the start of the cycle (see cappedTip).
 func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp bool, err error) {
+	defer lm.updateOldestAgeMetric()
+
 	// Stored before the early returns below so idle cycles keep the UTC offset
 	// current.
 	pos, err := lm.queryPosition(ctx, conn)
@@ -345,18 +393,25 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		return false, err
 	}
 
-	if lm.currentSCN >= dbCurrentSCN {
-		lm.endExpiredIdleSession(ctx, conn)
-		return true, nil
-	}
+	// Apply a sample the position has reached before taking a new one, so a
+	// quiet database, where no rows pass the filter, still moves the clock.
+	lm.applyReachedClockSample()
+	lm.takeClockSample(pos)
 
-	if deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize) {
+	// Nothing new to mine, or too little to bother. The clock may have just
+	// moved from a reached sample, so a transaction left open in a quiet
+	// database ages and is discarded. Unread redo cannot have moved the clock,
+	// so this never discards a transaction whose COMMIT is still unread.
+	if lm.currentSCN >= dbCurrentSCN || deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize) {
 		lm.endExpiredIdleSession(ctx, conn)
+		if err := lm.discardOverAgeTransactions(ctx); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
 
 	var (
-		endSCN   uint64
+		queryEnd uint64
 		logFiles []*LogFile
 
 		hitCap bool // scn_window specific
@@ -365,7 +420,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	switch lm.cfg.WindowStrategy {
 	case WindowStrategyRedoVolume:
 		var consecutiveStalls int
-		if logFiles, endSCN, consecutiveStalls, err = lm.redoVolume.selectSession(ctx, conn, lm.logCollector, lm.currentSCN, dbCurrentSCN); err != nil {
+		if logFiles, queryEnd, consecutiveStalls, err = lm.redoVolume.selectSession(ctx, conn, lm.logCollector, lm.currentSCN, dbCurrentSCN); err != nil {
 			return false, err
 		}
 		// Proven unreachable for the known failure modes (see
@@ -375,9 +430,9 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			lm.log.Warnf("redo_volume selector has made no forward progress for %d consecutive cycles at SCN %d - this should not happen and likely indicates a bug; please report it", consecutiveStalls, lm.currentSCN)
 		}
 	default:
-		endSCN = dbCurrentSCN
+		queryEnd = dbCurrentSCN
 		if maxRange := uint64(lm.windowSize); lm.currentSCN+maxRange < dbCurrentSCN {
-			endSCN = lm.currentSCN + maxRange
+			queryEnd = lm.currentSCN + maxRange
 			hitCap = true
 		}
 	}
@@ -386,35 +441,35 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		sessionStart = lm.currentSCN
 		processEvent = lm.processRedoEvent
 	)
-	if lm.cfg.LOBEnabled {
-		replay, err := lm.planLOBReplay(ctx)
-		if err != nil {
-			return false, err
-		}
+	replay, err := lm.planLOBReplay(ctx)
+	if err != nil {
+		return false, err
+	}
 
-		lm.lobReplay = replay
-		warn, age := lm.lobWarner.observe(replay, time.Now())
-		if replay != nil {
-			sessionStart = replay.fromSCN - 1
-			// The preselected files start at currentSCN and may not cover fromSCN.
-			if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, sessionStart, endSCN); err != nil {
-				return false, fmt.Errorf("collecting redo logs for LOB replay: %w", err)
+	lm.lobReplay = replay
+	warn, age := lm.lobWarner.observe(replay, time.Now())
+	if replay != nil {
+		sessionStart = replay.fromSCN - 1
+		// The preselected files start at currentSCN and may not cover fromSCN.
+		if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, sessionStart, queryEnd); err != nil {
+			return false, fmt.Errorf("collecting redo logs for LOB replay: %w", err)
+		}
+		remined := replay.processedSCN - replay.fromSCN + 1
+		lm.log.Debugf("Re-mining %d open transaction(s) (%d with LOB changes, %d with events, %d without events yet) from SCN %d (%d SCNs re-mined); rows of other transactions up to SCN %d are skipped", len(replay.txns), replay.lobTxnCount(), replay.withEventsCount(), len(replay.rowless), replay.fromSCN, remined, replay.processedSCN)
+		if warnSCN, _ := replay.warnFromSCN(); warn {
+			lm.log.Warnf("An open transaction with LOB changes since SCN %d has been re-mined in every mining window for %s so its LOB data is complete (%d SCNs re-read this window). Long-running transactions with LOB changes increase mining work and can increase lag until they commit or roll back", warnSCN, age.Round(time.Second), remined)
+		}
+		processEvent = func(ctx context.Context, ev *sqlredo.RedoEvent) error {
+			if replay.skip(ev) {
+				return nil
 			}
-			remined := replay.processedSCN - replay.fromSCN + 1
-			lm.log.Debugf("Re-mining %d open transaction(s) with LOB changes from SCN %d (%d SCNs re-mined); rows of other transactions up to SCN %d are skipped", len(replay.txns), replay.fromSCN, remined, replay.processedSCN)
-			if warn {
-				lm.log.Warnf("An open transaction with LOB changes since SCN %d has been re-mined in every mining window for %s so its LOB data is complete (%d SCNs re-read this window). Long-running transactions with LOB changes increase mining work and can increase lag until they commit or roll back", replay.fromSCN, age.Round(time.Second), remined)
-			}
-			processEvent = func(ctx context.Context, ev *sqlredo.RedoEvent) error {
-				if replay.skip(ev) {
-					return nil
-				}
-				return lm.processRedoEvent(ctx, ev)
-			}
+			return lm.processRedoEvent(ctx, ev)
 		}
 	}
 
-	if err := lm.prepareLogsAndStartSession(ctx, conn, sessionStart, endSCN, logFiles); err != nil {
+	lm.logReplayCycle(replay, sessionStart)
+
+	if err := lm.prepareLogsAndStartSession(ctx, conn, sessionStart, queryEnd, logFiles); err != nil {
 		var oraErr *goora.OracleError
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeMissingLogFile {
 			var reduceWindowHint string
@@ -425,7 +480,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 				reduceWindowHint = fmt.Sprintf("Reduce logminer.scn_window_size (current: %d SCN units)", lm.cfg.SCNWindowSize)
 			}
 			//nolint:staticcheck
-			return false, fmt.Errorf("preparing logs and starting session at position %d: %w\n\n"+
+			return false, fmt.Errorf("preparing logs and starting session at position %d: %w%s\n\n"+
 				"This error indicates archived redo logs have been purged before LogMiner could process them.\n"+
 				"This typically happens when processing takes longer than Oracle's log retention period.\n\n"+
 				"This can also happen after a flashback and OPEN RESETLOGS on the source database: if this\n"+
@@ -448,10 +503,10 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 				"   - This loses events between the last checkpoint and the restart. To avoid that, delete the\n"+
 				"     checkpoint and set snapshot_mode to snapshot_and_stream at the same time — snapshot_mode\n"+
 				"     alone has no effect, since a checkpoint that is still present skips snapshotting entirely.",
-				lm.currentSCN, err, reduceWindowHint, lm.cfg.MiningBackoffInterval)
+				lm.currentSCN, err, lm.replayStartHint(replay, sessionStart), reduceWindowHint, lm.cfg.MiningBackoffInterval)
 		}
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeRedoLogHeaderMismatch {
-			lm.log.Debugf("ORA-01368: redo log sequence recycled before session could start (SCN range %d–%d); the log will be available as an archived log on next cycle", lm.currentSCN, endSCN)
+			lm.log.Debugf("ORA-01368: redo log sequence recycled before session could start (SCN range %d–%d); the log will be available as an archived log on next cycle", lm.currentSCN, queryEnd)
 			return false, nil
 		}
 		return false, fmt.Errorf("preparing logs and starting session at position %d: %w", lm.currentSCN, err)
@@ -459,7 +514,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 
 	// Query and process redoEvents from V$LOGMNR_CONTENTS
 	// The session is already active, just query it
-	if lastSCN, err := lm.queryLogMinerContents(ctx, conn, sessionStart, endSCN, len(logFiles), processEvent); err != nil {
+	if lastSCN, err := lm.queryLogMinerContents(ctx, conn, sessionStart, queryEnd, len(logFiles), processEvent); err != nil {
 		var oraErr *goora.OracleError
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeRedoLogHeaderMismatch {
 			// Resume just before the last processed SCN rather than from the start
@@ -469,10 +524,10 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			if lastSCN > startSCN {
 				lm.currentSCN = lastSCN - 1 // last row may have stopped part way through
 			}
-			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, endSCN, lm.currentSCN)
+			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, queryEnd, lm.currentSCN)
 			return false, nil
 		}
-		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, endSCN, err)
+		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, queryEnd, err)
 	}
 
 	switch lm.cfg.WindowStrategy {
@@ -482,8 +537,33 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		lm.windowSize = adaptWindowSize(lm.windowSize, hitCap, lm.cfg.MinSCNWindowSize, lm.cfg.MaxSCNWindowSize, lm.cfg.SCNWindowSize)
 	}
 	lm.lobReplay = nil
-	lm.currentSCN = endSCN
-	return endSCN >= dbCurrentSCN, nil
+	lm.currentSCN = queryEnd
+	caughtUp = queryEnd >= dbCurrentSCN
+	// Redo up to queryEnd is read, which may complete a sample taken at an
+	// earlier cycle. The tip can be capped below CURRENT_SCN, so reaching it
+	// does not say anything about a sample taken in this cycle. The next cycle
+	// discards what the clock makes over age.
+	lm.applyReachedClockSample()
+	return caughtUp, nil
+}
+
+// takeClockSample stores the position's database time as the pending sample
+// unless one is already pending.
+func (lm *LogMiner) takeClockSample(pos dbPosition) {
+	if lm.clockSample != nil || pos.dbNow.IsZero() {
+		return
+	}
+	lm.clockSample = &clockSample{dbNow: pos.dbNow, scn: pos.currentSCN}
+}
+
+// applyReachedClockSample moves the clock to the pending sample's time once
+// the reader has read all redo up to the sample's SCN.
+func (lm *LogMiner) applyReachedClockSample() {
+	if lm.clockSample == nil || lm.currentSCN < lm.clockSample.scn {
+		return
+	}
+	lm.advanceMinedAt(lm.clockSample.dbNow)
+	lm.clockSample = nil
 }
 
 // queryPosition reads the database's current SCN and the redo written so far,
@@ -499,12 +579,16 @@ func (lm *LogMiner) queryPosition(ctx context.Context, conn *sql.Conn) (pos dbPo
 	var (
 		offsetSecs int
 		written    sql.NullInt64
+		dbNow      sql.NullTime
 	)
-	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&pos.currentSCN, &offsetSecs, &written); err != nil {
-		return pos, wrapThreadViewError(fmt.Errorf("fetching current SCN, UTC offset and written redo SCN: %w", err))
+	if err := lm.currentSCNStmt.QueryRowContext(ctx).Scan(&pos.currentSCN, &offsetSecs, &written, &dbNow); err != nil {
+		return pos, wrapThreadViewError(fmt.Errorf("fetching current SCN, UTC offset, written redo SCN and time: %w", err))
 	}
 	if lm.dbZone.setOffset(offsetSecs) {
 		lm.log.Infof("Database UTC offset is %s; LogMiner timestamps are converted from it", lm.dbZone)
+	}
+	if dbNow.Valid {
+		pos.dbNow = wallClockIn(dbNow.Time, lm.dbZone.zone)
 	}
 	if written.Valid && written.Int64 > 0 {
 		pos.writtenRedoSCN, pos.hasWrittenRedo = uint64(written.Int64), true
@@ -644,6 +728,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 	// This check is before the switch because each LOB case has early returns,
 	// and it must run before the case creates the LOB state.
 	op := redoEvent.Operation
+	// COMMIT and ROLLBACK rows move the clock too, so a database whose only
+	// remaining rows are for other PDBs or tables still ages open transactions.
+	lm.advanceMinedAt(redoEvent.Timestamp)
+	if lm.skipDiscardedRow(redoEvent) {
+		return nil
+	}
 	isLOBEvent := op == sqlredo.OpSelectLobLocator || op == sqlredo.OpLobTrim || op == sqlredo.OpLobWrite
 	_, hasState := lm.lobStates[redoEvent.TransactionID]
 	if lm.cfg.LOBEnabled && isLOBEvent && !hasState && len(lm.pendingLOBWrites[redoEvent.TransactionID]) == 0 {
@@ -655,6 +745,11 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if err := lm.txnCache.IncludeInLowWatermark(ctx, redoEvent.TransactionID); err != nil {
 			return fmt.Errorf("holding checkpoint for transaction %s on LOB event: %w", redoEvent.TransactionID, err)
 		}
+	}
+
+	switch op {
+	case sqlredo.OpStart, sqlredo.OpInsert, sqlredo.OpUpdate, sqlredo.OpDelete, sqlredo.OpSelectLobLocator, sqlredo.OpLobWrite, sqlredo.OpLobTrim:
+		lm.trackTxnRow(redoEvent)
 	}
 
 	switch redoEvent.Operation {
@@ -683,6 +778,11 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 
 		if err := lm.txnCache.AddEvent(ctx, redoEvent.TransactionID, redoEvent.SCN, &event); err != nil {
 			return fmt.Errorf("adding event to transaction %s: %w", redoEvent.TransactionID, err)
+		}
+		// AddEvent discards the transaction when it exceeds
+		// max_transaction_events. Drop the reader state of the rows before.
+		if lm.txnCache.IsDiscarded(redoEvent.TransactionID) {
+			lm.dropTxnState(redoEvent.TransactionID)
 		}
 
 	case sqlredo.OpSelectLobLocator:
@@ -827,6 +927,13 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if err != nil {
 			return fmt.Errorf("fetching transaction %s on commit: %w", redoEvent.TransactionID, err)
 		}
+		// A discarded transaction has no cache entry, so the commit below
+		// would not reach the cache and its discarded mark would leak.
+		if txn == nil && lm.txnCache.IsDiscarded(redoEvent.TransactionID) {
+			if err := lm.txnCache.CommitTransaction(ctx, redoEvent.TransactionID); err != nil {
+				return fmt.Errorf("clearing discarded transaction %s on commit: %w", redoEvent.TransactionID, err)
+			}
+		}
 		if txn != nil {
 			// If other transactions are still open, we must not advance the
 			// checkpoint past their start SCN - 1.
@@ -966,16 +1073,17 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				}
 				delete(lm.pendingLOBWrites, redoEvent.TransactionID)
 			}
-			lm.lobReplay.end(redoEvent.TransactionID)
 		}
+		// Transactions are replayed with lob_enabled off too.
+		lm.endTxn(redoEvent.TransactionID)
 
 	case sqlredo.OpRollback:
 		// Discard all buffered events for this transaction
 		if lm.cfg.LOBEnabled {
 			delete(lm.lobStates, redoEvent.TransactionID)
 			delete(lm.pendingLOBWrites, redoEvent.TransactionID)
-			lm.lobReplay.end(redoEvent.TransactionID)
 		}
+		lm.endTxn(redoEvent.TransactionID)
 		if err := lm.txnCache.RollbackTransaction(ctx, redoEvent.TransactionID); err != nil {
 			return fmt.Errorf("rolling back transaction %s: %w", redoEvent.TransactionID, err)
 		}
@@ -1322,17 +1430,17 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	stmt, queryArgs := lm.contentStmt, []any{startSCN, endSCN}
 	if replay := lm.lobReplay; replay != nil {
-		// The replay set changes per window, so this statement is not cached.
-		if pred, ok := replay.queryFilter(); ok {
+		// The statement text changes only with the padded size of the replay set.
+		if pred, xidArgs, ok := replay.queryFilter(); ok {
 			query := strings.Replace(lm.logMinerQuery, logMinerRangeClause, logMinerRangeClause+pred, 1)
 			replayStmt, err := conn.PrepareContext(ctx, query)
 			if err != nil {
 				return lastSCN, fmt.Errorf("preparing logminer LOB replay query: %w", err)
 			}
 			defer replayStmt.Close()
-			stmt, queryArgs = replayStmt, append(queryArgs, replay.processedSCN)
+			stmt, queryArgs = replayStmt, append(append(queryArgs, replay.processedSCN), xidArgs...)
 		} else {
-			lm.log.Debugf("Unparseable transaction ID in LOB replay set, querying without a transaction filter")
+			lm.log.Debugf("Replay set of %d transaction(s) can't be sent as a transaction filter (unparseable ID or over %d), querying without one", len(replay.txns), maxReplayTxnFilter)
 		}
 	}
 	if stmt == nil {

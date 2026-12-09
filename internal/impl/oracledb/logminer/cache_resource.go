@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"time"
@@ -42,6 +43,11 @@ type ConnectCacheResource struct {
 	// and is easier to apply to all caches than making them cache specific (given users can
 	// configure in-memory cache as part of a cache_resource).
 	startSCNs map[sqlredo.TransactionID]uint64
+	// eventless tracks the start SCN of each open transaction that has no
+	// events yet, for RangeEventless. A transaction whose metadata survived a
+	// restart is adopted when its START is mined again. Entries are removed on
+	// the first event, commit, rollback or discard.
+	eventless map[sqlredo.TransactionID]uint64
 }
 
 // NewConnectCacheResource creates a ConnectCacheResource backed by the named
@@ -54,6 +60,7 @@ func NewConnectCacheResource(resources *service.Resources, cfg TransactionCacheC
 		maxEvents:          cfg.MaxEvents,
 		discarded:          make(map[sqlredo.TransactionID]struct{}),
 		startSCNs:          make(map[sqlredo.TransactionID]uint64),
+		eventless:          make(map[sqlredo.TransactionID]uint64),
 		log:                log,
 		transactionsMetric: metrics.NewGauge("oracledb_cdc_transactions_active"),
 		eventsMetric:       metrics.NewGauge("oracledb_cdc_transactions_events_inflight"),
@@ -74,8 +81,19 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	if existing, err = c.readMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("checking for existing transaction %s: %w", txnID, err)
 	} else if existing != nil {
-		if _, tracked := c.startSCNs[txnID]; !tracked && existing.EventCount > 0 {
+		if _, tracked := c.startSCNs[txnID]; tracked {
+			return nil
+		}
+		if existing.EventCount > 0 {
 			c.startSCNs[txnID] = existing.SCN
+			return nil
+		}
+		// Metadata that predates this process, as after a restart with a
+		// durable cache: track it so it is replayed and holds the checkpoint.
+		// The gauge counts it here because the commit or rollback decrements it.
+		if _, tracked := c.eventless[txnID]; !tracked {
+			c.eventless[txnID] = existing.SCN
+			c.transactionsMetric.Incr(1)
 		}
 		return nil
 	}
@@ -95,6 +113,7 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	if setErr != nil {
 		return fmt.Errorf("storing transaction metadata %s: %w", txnID, setErr)
 	}
+	c.eventless[txnID] = scn
 	c.transactionsMetric.Incr(1)
 	return nil
 }
@@ -144,14 +163,11 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 
 	m.EventCount++
 	c.eventsMetric.Incr(1)
+	delete(c.eventless, txnID)
 
 	if c.maxEvents > 0 && m.EventCount > c.maxEvents {
 		c.log.Warnf("Transaction %s exceeded max event buffer of %d events, discarding", txnID, c.maxEvents)
-		c.eventsMetric.Decr(int64(m.EventCount))
-		c.deleteTransactionKeys(ctx, txnID, m.EventCount)
-		delete(c.startSCNs, txnID)
-		c.transactionsMetric.Decr(1)
-		c.discarded[txnID] = struct{}{}
+		c.discard(ctx, txnID, m.EventCount)
 		return nil
 	}
 
@@ -218,10 +234,47 @@ func (c *ConnectCacheResource) GetTransaction(ctx context.Context, txnID sqlredo
 	return &Transaction{ID: m.ID, SCN: m.SCN, Events: events}, nil
 }
 
+// DiscardTransaction deletes the stored events of the transaction and ignores
+// its later events until it commits or rolls back. Like the event limit, the
+// discard is remembered in memory only.
+func (c *ConnectCacheResource) DiscardTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
+	m, err := c.readMetadata(ctx, txnID)
+	if err != nil {
+		return fmt.Errorf("reading metadata for discarding transaction %s: %w", txnID, err)
+	}
+	if m == nil {
+		delete(c.startSCNs, txnID)
+		delete(c.eventless, txnID)
+		c.discarded[txnID] = struct{}{}
+		return nil
+	}
+	c.discard(ctx, txnID, m.EventCount)
+	return nil
+}
+
+// IsDiscarded reports whether the transaction was discarded and has not yet
+// committed or rolled back. It does no I/O.
+func (c *ConnectCacheResource) IsDiscarded(txnID sqlredo.TransactionID) bool {
+	_, discarded := c.discarded[txnID]
+	return discarded
+}
+
+func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) {
+	c.eventsMetric.Decr(int64(eventCount))
+	if err := c.deleteTransactionKeys(ctx, txnID, eventCount); err != nil {
+		c.log.Errorf("Failed to delete keys of discarded transaction %s: %v", txnID, err)
+	}
+	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
+	c.transactionsMetric.Decr(1)
+	c.discarded[txnID] = struct{}{}
+}
+
 // CommitTransaction removes the committed transaction from the cache.
 func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	delete(c.discarded, txnID)
 	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
 
 	var (
 		m   *serializedTransactionMetadata
@@ -233,31 +286,36 @@ func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlr
 		return nil
 	}
 	c.eventsMetric.Decr(int64(m.EventCount))
-	c.deleteTransactionKeys(ctx, txnID, m.EventCount)
+	if err := c.deleteTransactionKeys(ctx, txnID, m.EventCount); err != nil {
+		c.log.Errorf("Failed to delete keys of committed transaction %s: %v", txnID, err)
+	}
 	c.transactionsMetric.Decr(1)
 
 	return nil
 }
 
 // RollbackTransaction removes the rolled-back transaction from the cache,
-// discarding all buffered events.
+// discarding all buffered events. It returns an error if the keys cannot be
+// deleted. The in-memory state and gauges are then left as they were, so a
+// retry deletes the same keys.
 func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
-	delete(c.discarded, txnID)
-	delete(c.startSCNs, txnID)
-
 	var (
 		meta *serializedTransactionMetadata
 		err  error
 	)
 	if meta, err = c.readMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("reading metadata for rolling back transaction %s: %w", txnID, err)
-	} else if meta == nil {
-		return nil
 	}
-	c.eventsMetric.Decr(int64(meta.EventCount))
-	c.deleteTransactionKeys(ctx, txnID, meta.EventCount)
-	c.transactionsMetric.Decr(1)
-
+	if meta != nil {
+		if err := c.deleteTransactionKeys(ctx, txnID, meta.EventCount); err != nil {
+			return fmt.Errorf("deleting keys for rolling back transaction %s: %w", txnID, err)
+		}
+		c.eventsMetric.Decr(int64(meta.EventCount))
+		c.transactionsMetric.Decr(1)
+	}
+	delete(c.discarded, txnID)
+	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
 	return nil
 }
 
@@ -272,6 +330,21 @@ func (c *ConnectCacheResource) LowWatermarkSCN(excludeTxnID sqlredo.TransactionI
 		}
 	}
 	return lowestOpenSCN
+}
+
+// OpenTransactions returns the start SCNs of the transactions that
+// LowWatermarkSCN counts.
+func (c *ConnectCacheResource) OpenTransactions() map[sqlredo.TransactionID]uint64 {
+	return maps.Clone(c.startSCNs)
+}
+
+// RangeEventless calls fn for each open transaction with no events. After a
+// restart, a transaction is tracked again once its START is mined, which the
+// checkpoint held below it makes happen.
+func (c *ConnectCacheResource) RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64)) {
+	for id, scn := range c.eventless {
+		fn(id, scn)
+	}
 }
 
 // IncludeInLowWatermark starts tracking the start SCN of an open transaction
@@ -329,20 +402,25 @@ func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.T
 }
 
 // deleteTransactionKeys deletes all event keys (0..eventCount-1) plus the
-// metadata key for txnID in a single AccessCache call.
-func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) {
+// metadata key for txnID in a single AccessCache call. The metadata key goes
+// last, so after a partial failure a retry still knows the event count. A
+// missing key is not an error.
+func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) error {
+	var delErr error
 	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
 		for i := range eventCount {
 			if err := cache.Delete(ctx, c.toEventKey(txnID, i)); err != nil && !errors.Is(err, service.ErrKeyNotFound) {
-				c.log.Errorf("Failed to delete event key %d for transaction %s: %v", i, txnID, err)
+				delErr = fmt.Errorf("deleting event key %d: %w", i, err)
+				return
 			}
 		}
 		if err := cache.Delete(ctx, c.toMetaKey(txnID)); err != nil && !errors.Is(err, service.ErrKeyNotFound) {
-			c.log.Errorf("Failed to delete metadata key for transaction %s: %v", txnID, err)
+			delErr = fmt.Errorf("deleting metadata key: %w", err)
 		}
 	}); err != nil {
-		c.log.Errorf("Failed to access cache to delete transaction %s keys: %v", txnID, err)
+		return fmt.Errorf("accessing cache: %w", err)
 	}
+	return delErr
 }
 
 // Serialise DLMEvent.Data and OldValues to ensure the types survive

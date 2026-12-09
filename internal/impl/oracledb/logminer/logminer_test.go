@@ -105,10 +105,11 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
 	})
 
-	// A transaction that receives OpStart but no DML events (e.g. a read-only
-	// or DDL transaction on an unsubscribed table) must not hold back the
-	// checkpoint watermark — it has nothing to replay on restart.
-	t.Run("open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+	// A transaction that receives OpStart but no DML events holds the
+	// checkpoint below its START until it has been replayed for
+	// rowlessReplayWindows windows, because LogMiner may have withheld its first
+	// row. No window has been planned here, so it still holds.
+	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
 		pub := &publisherStub{}
 		lm := newLogMiner(pub, cache)
@@ -132,8 +133,8 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
-		msg := "txB has no DML events so it must not hold back the checkpoint"
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN, msg)
+		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
+			"txB has used no row-less windows yet, so LogMiner may have withheld its first row")
 	})
 }
 
@@ -212,10 +213,11 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
 	})
 
-	// A transaction that receives OpStart but no DML events (e.g. a read-only
-	// or DDL transaction on an unsubscribed table) must not hold back the
-	// checkpoint watermark — it has nothing to replay on restart.
-	t.Run("open transaction with no events does not hold back checkpoint", func(t *testing.T) {
+	// A transaction that receives OpStart but no DML events holds the
+	// checkpoint below its START until it has been replayed for
+	// rowlessReplayWindows windows, because LogMiner may have withheld its first
+	// row. No window has been planned here, so it still holds.
+	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := newCacheResource(t)
 		pub := &publisherStub{}
 		lm := newLogMiner(pub, cache)
@@ -239,8 +241,8 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN,
-			"txB has no DML events so it must not hold back the checkpoint")
+		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
+			"txB has used no row-less windows yet, so LogMiner may have withheld its first row")
 	})
 }
 

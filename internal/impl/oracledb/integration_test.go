@@ -856,6 +856,53 @@ oracledb_cdc:
 	require.NoError(t, run2.StopWithin(time.Second*30))
 }
 
+// assertOpenTxnDiscarded leaves a transaction open on txnTable until the
+// reader discards it for exceeding max_transaction_age, commits it, and checks
+// that none of its rows are delivered.
+func assertOpenTxnDiscarded(t *testing.T, db *oracledbtest.TestDB, txnTable string, logs *oracledbtest.SyncBuffer, msgChan chan *service.Message, baseID int) {
+	t.Helper()
+	ctx := t.Context()
+
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	for i := 1; i <= 3; i++ {
+		_, err := tx.ExecContext(ctx, "INSERT INTO "+txnTable+" (id, val) VALUES (:1, 1)", baseID+i)
+		require.NoError(t, err)
+	}
+
+	discardLines := func() (out []string) {
+		for l := range strings.SplitSeq(logs.String(), "\n") {
+			if strings.Contains(l, "It is discarded") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	require.Eventually(t, func() bool { return len(discardLines()) > 0 }, time.Minute, 500*time.Millisecond,
+		"expected the open transaction to be discarded after max_transaction_age")
+	t.Logf("discard line: %s", discardLines()[0])
+	assert.Contains(t, discardLines()[0], "level=WARN")
+
+	_, err = tx.ExecContext(ctx, "INSERT INTO "+txnTable+" (id, val) VALUES (:1, 1)", baseID+4)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	// Rows are delivered in commit order, so if the discarded transaction's
+	// rows were going to arrive they would precede this later marker.
+	markerID := baseID + 99
+	db.MustExec("INSERT INTO "+txnTable+" (id, val) VALUES (:1, 1)", markerID)
+	msgs := oracledbtest.CollectMessages(t, msgChan, 1)
+	content, err := msgs[0].AsBytes()
+	require.NoError(t, err)
+	var row map[string]any
+	require.NoError(t, json.Unmarshal(content, &row))
+	assert.EqualValues(t, strconv.Itoa(markerID), fmt.Sprint(row["ID"]), "first delivered row must be the marker, not a row of the discarded transaction")
+	assert.Len(t, discardLines(), 1, "the discard must be logged exactly once")
+}
+
 func TestIntegrationOracleDBCDCStreaming(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -957,6 +1004,8 @@ func TestIntegrationOracleDBCDCStreaming(t *testing.T) {
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo2", "CREATE TABLE "+db.Schema+".foo2 (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema2+".bar", "CREATE TABLE "+db.Schema2+".bar (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
+		txnTable := db.Schema + ".txnage"
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), txnTable, "CREATE TABLE "+txnTable+" (id NUMBER PRIMARY KEY, val NUMBER)"))
 
 		cfg := `
 oracledb_cdc:
@@ -968,10 +1017,12 @@ oracledb_cdc:
     min_scn_window_size: 0
     backoff_interval: 1s
     max_session_age: 5s
-  include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
+    max_transaction_age: 8s
+  include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR", "` + db.Schema + `.TXNAGE"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 		var logBuf oracledbtest.SyncBuffer
 
@@ -1032,6 +1083,10 @@ oracledb_cdc:
 				"expected a LogMiner session-expiry debug log entry within max_session_age (5s)")
 		})
 
+		t.Run("Open transaction is discarded after max_transaction_age", func(t *testing.T) {
+			assertOpenTxnDiscarded(t, db, txnTable, &logBuf, msgChan, 1000)
+		})
+
 		t.Run("Streaming update changes...", func(t *testing.T) {
 			db.MustExec("UPDATE " + db.Schema + ".foo SET val = 2")
 			db.MustExec("UPDATE " + db.Schema + ".foo2 SET val = 2")
@@ -1075,6 +1130,8 @@ oracledb_cdc:
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo2", "CREATE TABLE "+db.Schema+".foo2 (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema2+".bar", "CREATE TABLE "+db.Schema2+".bar (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
+		txnTable := db.Schema + ".txnage"
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), txnTable, "CREATE TABLE "+txnTable+" (id NUMBER PRIMARY KEY, val NUMBER)"))
 
 		cfg := `
 oracledb_cdc:
@@ -1086,10 +1143,12 @@ oracledb_cdc:
     min_scn_window_size: 0
     backoff_interval: 1s
     transaction_cache: "foocache"
-  include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
+    max_transaction_age: 8s
+  include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR", "` + db.Schema + `.TXNAGE"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 		cacheConf := `
 label: foocache
@@ -1147,6 +1206,10 @@ file:
 			assert.Len(t, row, 2)
 			assert.Contains(t, row, "ID")
 			assert.EqualValues(t, "1", row["VAL"])
+		})
+
+		t.Run("Open transaction is discarded after max_transaction_age", func(t *testing.T) {
+			assertOpenTxnDiscarded(t, db, txnTable, &startLogs, msgChan, 2000)
 		})
 
 		t.Run("Streaming update changes...", func(t *testing.T) {

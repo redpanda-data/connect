@@ -391,6 +391,26 @@ func TestMiningCycleReusesPreparedStatementsAcrossCycles(t *testing.T) {
 		"a second Close() must not attempt to close the already-closed CURRENT_SCN statement again")
 }
 
+// TestQueryPositionDBNow checks that the database time is converted with the
+// database offset, like the timestamp of a redo row.
+func TestQueryPositionDBNow(t *testing.T) {
+	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, &publisherStub{}, NewDefaultConfig(), nil, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+	conn, fc := newFakeSQLConn(t, nil)
+	fc.dbOffsetSecs = 19800 // +05:30
+
+	fc.dbNow = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	pos, err := lm.queryPosition(t.Context(), conn)
+	require.NoError(t, err)
+	redoTS := wallClockIn(fc.dbNow, lm.dbZone.zone)
+	assert.True(t, pos.dbNow.Equal(redoTS), "dbNow = %s, want %s", pos.dbNow, redoTS)
+	assert.True(t, pos.dbNow.Equal(time.Date(2026, 3, 1, 6, 30, 0, 0, time.UTC)))
+
+	fc.dbNow = time.Time{}
+	pos, err = lm.queryPosition(t.Context(), conn)
+	require.NoError(t, err)
+	assert.True(t, pos.dbNow.IsZero(), "NULL leaves it unknown")
+}
+
 func TestMiningCycleDBOffset(t *testing.T) {
 	t.Run("idle cycle stores the offset", func(t *testing.T) {
 		lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, &publisherStub{}, NewDefaultConfig(), nil, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
@@ -518,6 +538,10 @@ func newFakeSQLDB(t *testing.T, files []*LogFile) (*sql.DB, *fakeConn) {
 	return db, fc
 }
 
+// defaultMaxRedoBytes is the online redo log size fakeConn answers when
+// maxRedoBytes is unset.
+const defaultMaxRedoBytes = 100
+
 type fakeConn struct {
 	mu         sync.Mutex
 	logFiles   []*LogFile
@@ -528,15 +552,41 @@ type fakeConn struct {
 	currentSCN uint64
 	// dbOffsetSecs is the database UTC offset returned alongside CURRENT_SCN.
 	dbOffsetSecs int64
+	// dbNow is the database time (SYSDATE) answered with CURRENT_SCN, as the
+	// driver returns a DATE: the wall clock labelled UTC. Zero answers NULL.
+	dbNow time.Time
 	// contentRows, when set, serves V$LOGMNR_CONTENTS queries instead of an empty result.
 	contentRows func() driver.Rows
 	// contentCalls records every V$LOGMNR_CONTENTS query with its bound args.
 	contentCalls []contentCall
 	// writtenRedoSCN is the MIN(LAST_REDO_CHANGE#) answered with the current
-	// SCN; 0 means currentSCN+1, so the written-redo cap does not apply.
+	// SCN; 0 means the answered SCN+1, so the written-redo cap does not apply.
 	// writtenRedoNull answers NULL instead.
 	writtenRedoSCN  uint64
 	writtenRedoNull bool
+	// scnSeq, when non-empty, supplies successive CURRENT_SCN results; the
+	// last value repeats once it is exhausted. currentSCN is used otherwise.
+	scnSeq []uint64
+	// scnReads counts CURRENT_SCN queries answered.
+	scnReads int
+	// execCalls records every executed statement with its bound args.
+	execCalls []contentCall
+	// logRangeCalls records the bound args of every log file range query.
+	logRangeCalls [][]any
+	// logFilesFn, when set, supplies the log files of each range query given
+	// the number of CURRENT_SCN reads answered so far, instead of logFiles.
+	logFilesFn func(scnReads int) []*LogFile
+	// filterLogRange makes range queries return only the files overlapping the
+	// bound range, as the real query does.
+	filterLogRange bool
+	// maxRedoBytes answers SELECT MAX(BYTES) FROM V$LOG (0 means
+	// defaultMaxRedoBytes), and openThreads answers the open redo thread query
+	// (nil means thread 1) for the redo_volume window strategy.
+	maxRedoBytes uint64
+	openThreads  []int
+	// execErr, when set, is asked about every executed statement and fails it
+	// with the error it returns.
+	execErr func(query string) error
 }
 
 type contentCall struct {
@@ -657,7 +707,12 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 	}
 	switch {
 	case strings.Contains(query, "CURRENT_SCN"):
-		row := &fakeSCNRow{scn: c.currentSCN}
+		scn := c.currentSCN
+		if len(c.scnSeq) > 0 {
+			scn = c.scnSeq[min(c.scnReads, len(c.scnSeq)-1)]
+		}
+		c.scnReads++
+		row := &fakeSCNRow{scn: scn}
 		if strings.Contains(query, "TIMEZONE_HOUR") {
 			row.offsetSecs = &c.dbOffsetSecs
 		}
@@ -666,10 +721,11 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 			// does not apply. Tests script writtenRedoSCN (or its NULL).
 			written := c.writtenRedoSCN
 			if written == 0 {
-				written = c.currentSCN + 1
+				written = scn + 1
 			}
 			row.written = &written
 			row.writtenNull = c.writtenRedoNull
+			row.dbNow = c.dbNow
 		}
 		return row, nil
 	case strings.Contains(query, "V$LOGMNR_CONTENTS"):
@@ -683,19 +739,62 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 		return &fakeContentRows{}, nil
 	case strings.Contains(query, "MAX(BYTES) FROM V$LOG"):
 		// redo_volume strategy: the largest online redo log size.
-		return &singleIntRows{col: "MAX(BYTES)", val: 100}, nil
+		maxBytes := int64(defaultMaxRedoBytes)
+		if c.maxRedoBytes != 0 {
+			maxBytes = int64(c.maxRedoBytes)
+		}
+		return &fakeIntRows{col: "MAX(BYTES)", vals: []int64{maxBytes}}, nil
 	case strings.Contains(query, "THREAD# FROM V$THREAD"):
 		// redo_volume strategy: the open redo threads.
-		return &singleIntRows{col: "THREAD#", val: 1}, nil
+		threads := c.openThreads
+		if len(threads) == 0 {
+			threads = []int{1}
+		}
+		vals := make([]int64, len(threads))
+		for i, th := range threads {
+			vals[i] = int64(th)
+		}
+		return &fakeIntRows{col: "THREAD#", vals: vals}, nil
 	default:
-		return &fakeRows{files: c.logFiles}, nil
+		files := c.logFiles
+		if c.logFilesFn != nil {
+			files = c.logFilesFn(c.scnReads)
+		}
+		if strings.Contains(query, "V$LOGFILE") {
+			var call []any
+			for _, a := range args {
+				call = append(call, a.Value)
+			}
+			c.logRangeCalls = append(c.logRangeCalls, call)
+			if c.filterLogRange && len(call) == 2 {
+				lo, hi := uint64(call[0].(int64)), uint64(call[1].(int64))
+				var in []*LogFile
+				for _, f := range files {
+					if (f.Status == logStatusCurrent || f.NextSCN >= lo) && f.FirstSCN <= hi {
+						in = append(in, f)
+					}
+				}
+				files = in
+			}
+		}
+		return &fakeRows{files: files}, nil
 	}
 }
 
-func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.execs = append(c.execs, query)
+	if c.execErr != nil {
+		if err := c.execErr(query); err != nil {
+			return nil, err
+		}
+	}
+	call := contentCall{query: query}
+	for _, a := range args {
+		call.args = append(call.args, a.Value)
+	}
+	c.execCalls = append(c.execCalls, call)
 	return driver.ResultNoRows, nil
 }
 
@@ -767,22 +866,23 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// singleIntRows implements driver.Rows over one single-column int row.
-type singleIntRows struct {
+// fakeIntRows implements driver.Rows over a single integer column.
+type fakeIntRows struct {
 	col  string
-	val  int64
-	done bool
+	vals []int64
+	idx  int
 }
 
-func (r *singleIntRows) Columns() []string { return []string{r.col} }
-func (*singleIntRows) Close() error        { return nil }
+func (r *fakeIntRows) Columns() []string { return []string{r.col} }
 
-func (r *singleIntRows) Next(dest []driver.Value) error {
-	if r.done {
+func (*fakeIntRows) Close() error { return nil }
+
+func (r *fakeIntRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
 		return io.EOF
 	}
-	dest[0] = r.val
-	r.done = true
+	dest[0] = r.vals[r.idx]
+	r.idx++
 	return nil
 }
 
@@ -794,12 +894,13 @@ type fakeSCNRow struct {
 	written    *uint64
 	// writtenNull answers the written column with NULL.
 	writtenNull bool
+	dbNow       time.Time
 	done        bool
 }
 
 func (r *fakeSCNRow) Columns() []string {
 	if r.written != nil {
-		return []string{"CURRENT_SCN", "OFFSET", "WRITTEN"}
+		return []string{"CURRENT_SCN", "OFFSET", "WRITTEN", "DB_NOW"}
 	}
 	if r.offsetSecs != nil {
 		return []string{"CURRENT_SCN", "OFFSET"}
@@ -821,6 +922,10 @@ func (r *fakeSCNRow) Next(dest []driver.Value) error {
 		dest[2] = int64(*r.written)
 		if r.writtenNull {
 			dest[2] = nil
+		}
+		dest[3] = nil
+		if !r.dbNow.IsZero() {
+			dest[3] = r.dbNow
 		}
 	}
 	r.done = true

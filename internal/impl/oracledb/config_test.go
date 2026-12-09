@@ -21,6 +21,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
 )
 
@@ -738,6 +739,89 @@ logminer:
 			}
 			require.Error(t, err)
 			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestParseLogMinerConfigMaxTransactionAge(t *testing.T) {
+	const minimalOracleCDCYAML = `connection_string: oracle://user:pass@host:1521/svc
+include:
+  - SCHEMA.TABLE
+logminer:
+`
+	tests := []struct {
+		name    string
+		yaml    string
+		want    time.Duration
+		wantErr string
+	}{
+		{
+			name: "unset is disabled",
+			yaml: minimalOracleCDCYAML + "  scn_window_size: 20000\n",
+			want: 0,
+		},
+		{
+			name: "minutes",
+			yaml: minimalOracleCDCYAML + "  max_transaction_age: 30m\n",
+			want: 30 * time.Minute,
+		},
+		{
+			name:    "negative is rejected",
+			yaml:    minimalOracleCDCYAML + "  max_transaction_age: -1s\n",
+			wantErr: "max_transaction_age must be greater than or equal to 0",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := oracleDBStreamConfigSpec.ParseYAML(tt.yaml, nil)
+			require.NoError(t, err)
+
+			cfg, err := parseLogMinerConfig(conf)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.MaxTransactionAge)
+		})
+	}
+
+	assert.Zero(t, logminer.NewDefaultConfig().MaxTransactionAge, "the default is disabled")
+}
+
+func TestMaxTransactionAgeConfigLinting(t *testing.T) {
+	const minimalOracleCDCYAML = `
+oracledb_cdc:
+  connection_string: oracle://user:pass@host:1521/svc
+  include:
+    - SCHEMA.TABLE
+  logminer:
+`
+	linter := service.NewEnvironment().NewComponentConfigLinter()
+
+	tests := []struct {
+		name    string
+		conf    string
+		lintErr string
+	}{
+		{name: "unset", conf: minimalOracleCDCYAML + "    scn_window_size: 20000\n"},
+		{name: "positive", conf: minimalOracleCDCYAML + "    max_transaction_age: 30m\n"},
+		{
+			name:    "negative",
+			conf:    minimalOracleCDCYAML + "    max_transaction_age: -1s\n",
+			lintErr: "(7,1) max_transaction_age must be 0 or greater",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lints, err := linter.LintInputYAML([]byte(tt.conf))
+			require.NoError(t, err)
+			if tt.lintErr != "" {
+				require.Len(t, lints, 1)
+				assert.Equal(t, tt.lintErr, lints[0].Error())
+			} else {
+				assert.Empty(t, lints)
+			}
 		})
 	}
 }

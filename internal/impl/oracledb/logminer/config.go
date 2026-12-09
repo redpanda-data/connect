@@ -31,6 +31,11 @@ var (
 	// per transaction before they're discarded.
 	// Used to prevent large events resulting in memory exhaustion.
 	DefaultMaxTransactionEvents = 0
+	// DefaultMaxTransactionAge disables discarding long-open transactions.
+	DefaultMaxTransactionAge = 0 * time.Second
+	// maxTransactionAgeField is the name of the config field that sets
+	// Config.MaxTransactionAge, for log and error messages.
+	maxTransactionAgeField = "max_transaction_age"
 	// DefaultLOBEnabled controls whether LOB column processing is enabled.
 	DefaultLOBEnabled = true
 	// DefaultTransactionCacheKey is the default prefix used for the transaction buffer cache key.
@@ -106,6 +111,7 @@ type Config struct {
 	MiningInterval         time.Duration
 	MiningStrategy         MiningStrategy
 	MaxTransactionEvents   int
+	MaxTransactionAge      time.Duration
 	LOBEnabled             bool
 	PDBName                string
 	TransactionCacheConfig TransactionCacheConfig
@@ -126,6 +132,7 @@ func NewDefaultConfig() *Config {
 		MiningInterval:        DefaultMiningInterval,
 		MiningStrategy:        MiningStrategy(DefaultMiningStrategy),
 		MaxTransactionEvents:  DefaultMaxTransactionEvents,
+		MaxTransactionAge:     DefaultMaxTransactionAge,
 		LOBEnabled:            DefaultLOBEnabled,
 		MaxSessionAge:         DefaultMaxSessionAge,
 		WindowStrategy:        WindowStrategySCNWindow,
