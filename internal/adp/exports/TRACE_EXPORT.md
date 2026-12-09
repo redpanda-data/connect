@@ -48,6 +48,7 @@ Secrets both configs read:
 | `TRACE_EXPORT_HTTP_AUTHORIZATION` | required | whole `Authorization` header value, sent as text. Malformed `${!` syntax in it stops the pipeline from starting |
 | `TRACE_EXPORT_HTTP_CONTENT_TYPE` | `json` | `json` or `protobuf` |
 | `TRACE_EXPORT_HTTP_COMPRESSION` | `none` | `none` or `gzip`. The target must accept `Content-Encoding: gzip` |
+| `TRACE_EXPORT_HTTP_ROOT_CAS` | empty | PEM certificate blocks only, of the authority that signed the target's certificate, for a private one. When set, the system authorities are not trusted |
 | `TRACE_EXPORT_HTTP_BATCH_COUNT` | `500` | most spans in one request |
 | `TRACE_EXPORT_HTTP_BATCH_PERIOD` | `5s` | longest wait before a request is sent |
 | `TRACE_EXPORT_RESOURCE_ATTRIBUTES` | empty | resource attributes to set on every span, as `key=value` pairs separated by commas |
