@@ -25,7 +25,7 @@ When a backfill signal was rejected, or before you insert one, check the table i
 A rejected signal is only logged: replication continues and nothing else reports it.
 
 1. It is in `tables`, or `tables` is empty.
-2. It has a primary key, and no key column is `bytea`, `interval`, `bit`, `bit varying`, or a range or multirange type. Check the type of each key column (for example with `format_type`), not just that a key exists. No connector setting works around a rejected key type, including `stream_snapshot`. Name the column as the cause and leave changing the key to the user.
+2. It has a primary key, and no key column is `bytea`, an array type, a domain over either, or a domain over `tsrange`. Check the type of each key column (for example with `format_type`), not just that a key exists. No connector setting works around a rejected key type, including `stream_snapshot`. Name the column as the cause and leave changing the key to the user.
 3. If it is partitioned, the publication `pglog_stream_<slot_name>` has `publish_via_partition_root = true`.
 4. If it has large (TOASTable) columns, it needs `REPLICA IDENTITY FULL` while it backfills. Without it, an update during the backfill can deliver only the `unchanged_toast_value` placeholder for an unchanged large column. Tell the user that risk and the cost of the fix (`ALTER TABLE ... REPLICA IDENTITY FULL` takes a lock, and every later update and delete logs the full old row), and ask before you run it.
 
