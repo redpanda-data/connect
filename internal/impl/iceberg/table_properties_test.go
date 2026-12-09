@@ -9,7 +9,10 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -17,6 +20,8 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/iceberg/icebergx"
 )
@@ -161,4 +166,105 @@ func (c *hadoopTestCatalog) createRejectionCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.createRejections
+}
+
+// TestTablePropertiesStampedOnExistingTable: the maintenance pass writes the
+// configured keys that an existing table does not have, and logs them once.
+func TestTablePropertiesStampedOnExistingTable(t *testing.T) {
+	ctx := t.Context()
+	_, cat := newTestTable(t)
+	var logs bytes.Buffer
+	logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+			"write.metadata.previous-versions-max":       "2",
+		},
+	}, logger)
+
+	require.NoError(t, appendOne(t, ctx, c))
+	c.maint.releasePass()
+	require.NoError(t, appendOne(t, ctx, c))
+
+	props := cat.meta.Properties()
+	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
+	assert.Equal(t, "2", props["write.metadata.previous-versions-max"])
+	assert.Equal(t, 1, strings.Count(logs.String(), "Set table properties"),
+		"one line for the landed stamp, got:\n%s", logs.String())
+}
+
+// TestTablePropertiesKeepTableValue: a key that the table already has keeps
+// the table's value, and the mismatch is logged once per table.
+func TestTablePropertiesKeepTableValue(t *testing.T) {
+	ctx := t.Context()
+	_, cat := newTestTable(t)
+	tx := cat.snapshot().NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.previous-versions-max": "50"}))
+	_, err := tx.Commit(ctx)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.previous-versions-max": "2",
+		},
+	}, logger)
+
+	require.NoError(t, appendOne(t, ctx, c))
+	c.maint.releasePass()
+	require.NoError(t, appendOne(t, ctx, c))
+
+	assert.Equal(t, "50", cat.meta.Properties()["write.metadata.previous-versions-max"])
+	assert.Equal(t, 1, strings.Count(logs.String(), "keeping the table's values"),
+		"one warning per table, got:\n%s", logs.String())
+}
+
+// TestTablePropertiesNothingToStage: a table that already has every
+// configured key gets no maintenance commit.
+func TestTablePropertiesNothingToStage(t *testing.T) {
+	ctx := t.Context()
+	_, mem := newTestTable(t)
+	tx := mem.snapshot().NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.previous-versions-max": "2"}))
+	_, err := tx.Commit(ctx)
+	require.NoError(t, err)
+	cat := &prohibitingCatalog{memCatalog: mem}
+	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.previous-versions-max": "2",
+		},
+	})
+
+	require.NoError(t, appendOne(t, ctx, c))
+
+	assert.Equal(t, 1, cat.commits, "only the data commit reaches the catalog")
+}
+
+// TestTablePropertiesProhibitedKeyLearned: a catalog that refuses one
+// configured key, and names it, gets that key once. The other keys land at
+// the next pass.
+func TestTablePropertiesProhibitedKeyLearned(t *testing.T) {
+	ctx := t.Context()
+	_, mem := newTestTable(t)
+	cat := &prohibitingCatalog{memCatalog: mem, prohibited: []string{"write.metadata.previous-versions-max"}}
+	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+			"write.metadata.previous-versions-max":       "2",
+		},
+	})
+
+	for range 3 {
+		require.NoError(t, appendOne(t, ctx, c))
+		c.maint.releasePass()
+	}
+
+	props := cat.meta.Properties()
+	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
+	assert.NotContains(t, props, "write.metadata.previous-versions-max")
+	assert.Equal(t, 1, cat.rejections, "a learned key is not sent again")
 }
