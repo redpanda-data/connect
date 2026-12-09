@@ -65,7 +65,7 @@ func sftpOutputSpec() *service.ConfigSpec {
 				ShortDescription("Writes each message to a temporary file, then renames it to the target path, so readers never see a partial file.").
 				Advanced().
 				Default(false).
-				Version("4.118.0"),
+				Version("4.123.0"),
 			service.NewOutputMaxInFlightField(),
 		)
 }
