@@ -305,11 +305,18 @@ func readMessageIndexes(payload []byte) (int, []int, error) {
 		// Handle the optimization for the first message in the schema
 		return bytesRead, []int{0}, nil
 	}
+	// Each index takes at least one byte.
+	if arrayLen < 0 || arrayLen > int64(len(payload)-bytesRead) {
+		return bytesRead, nil, fmt.Errorf("invalid message index count: %v", arrayLen)
+	}
 	msgIndexes := make([]int, arrayLen)
 	for i := range int(arrayLen) {
 		idx, read := binary.Varint(payload[bytesRead:])
 		if read <= 0 {
 			return bytesRead, nil, errors.New("unable to read message indexes")
+		}
+		if idx < 0 {
+			return bytesRead, nil, fmt.Errorf("invalid message index: %v", idx)
 		}
 		bytesRead += read
 		msgIndexes[i] = int(idx)

@@ -1,4 +1,6 @@
 [
+  {"path":"./internal/adp/exports"},
+  {"path":"./internal/impl/aerospike","timeout":"10m"},
   {"path":"./internal/impl/amqp09"},
   {"path":"./internal/impl/amqp1"},
   {"path":"./internal/impl/arc"},
@@ -35,6 +37,7 @@
   {"path":"./internal/impl/mongodb/cdc","timeout":"15m"},
   {"path":"./internal/impl/mqtt"},
   {"path":"./internal/impl/mssqlserver","timeout":"10m"},
+  {"path":"./internal/impl/mssqlserver/mssqlservertest"},
   {"path":"./internal/impl/mssqlserver/replication","timeout":"10m"},
   {"path":"./internal/impl/mysql"},
   {"path":"./internal/impl/nanomsg"},
@@ -61,7 +64,7 @@
   {"path":"./internal/impl/spicedb"},
   {"path":"./internal/impl/splunk"},
   {"path":"./internal/impl/sql","timeout":"10m"},
-  {"path":"./internal/impl/tigerbeetle","skip":true,"skip_reason":"Requires CGO (tigerbeetle-go client); the CI runner builds with CGO_ENABLED=0 so the test compiles out."},
+  {"path":"./internal/impl/tigerbeetle","cgo":true},
   {"path":"./internal/impl/zeromq","skip":true,"skip_reason":"Requires CGO and the libzmq C library, and is behind the x_benthos_extra build tag the runner does not pass."},
   {"path":"./internal/mcp"},
   {"path":"./internal/secrets"},

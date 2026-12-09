@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -21,6 +20,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
@@ -75,8 +75,19 @@ type OverwriteInput struct {
 // CommitConfig holds configuration for the committer.
 type CommitConfig struct {
 	ManifestMergeEnabled bool
-	MaxSnapshotAge       time.Duration
-	MaxRetries           int
+	// MaxSnapshotAge is commit.max_snapshot_age. Zero, the default, disables
+	// expiry: the field was inert before 4.119.0, so a non-zero default would
+	// start removing history from every table on upgrade, and would run
+	// iceberg-go's expiry walk (quadratic in the retained snapshot count) under
+	// the commit lock on tables whose operators never asked for it.
+	MaxSnapshotAge time.Duration
+	MaxRetries     int
+	// MaintenanceInterval bounds how often the table-maintenance pass (snapshot
+	// expiry and the manifest-merge property, see table_maintenance.go) may
+	// run for a table: at most once per interval, after a data commit. The
+	// commit.maintenance_interval field; zero or negative means
+	// defaultMaintenanceInterval.
+	MaintenanceInterval time.Duration
 	// SkipFormatUpgrade leaves the table at its existing format version instead
 	// of upgrading to v2. Set for copy-on-write, which only ever writes plain
 	// data files (no v2 delete files) and so works on a v1 table — avoiding an
@@ -101,7 +112,20 @@ type CommitConfig struct {
 	// writer on every failure) instead of costing a rejected commit per
 	// generation. Nil gets a fresh, private set.
 	ProhibitedKeys *prohibitedKeySet
+	// Maintenance, when non-nil, is the per-table maintenance record shared
+	// across committer generations (see tableMaintenanceState). Owned by the
+	// router per tableEntry for the same reason as ProhibitedKeys: the pass
+	// interval and the once-per-table warnings must outlive writer
+	// recreation. Nil gets a fresh, private record.
+	Maintenance *tableMaintenanceState
 }
+
+// minSnapshotAge is the floor for a non-zero commit.max_snapshot_age, held by
+// the field's lint rule and by parseCommitConfig. Below it, another writer's
+// expiry can remove a snapshot this output has not yet confirmed landed (an
+// ambiguous commit is confirmed by finding its token on reload), and the rows
+// would be written again.
+const minSnapshotAge = time.Minute
 
 // StaleSchemaError is returned when data was written with a schema
 // that no longer matches the table's current schema.
@@ -143,8 +167,12 @@ type committer struct {
 	// doCommit and the direct commitRowDelta path both take it.
 	commitMu        sync.Mutex
 	upgradeWarnOnce sync.Once
-	metrics         *opMetrics
-	logger          *service.Logger
+	// maint is the per-table maintenance record (pass interval, once-per-table
+	// warnings), shared across committer generations via
+	// CommitConfig.Maintenance.
+	maint   *tableMaintenanceState
+	metrics *opMetrics
+	logger  *service.Logger
 }
 
 // NewCommitter creates a new committer for a specific table. cat must be the
@@ -165,21 +193,32 @@ func NewCommitter(tbl *table.Table, cat table.CatalogIO, cfg CommitConfig, reloa
 	if reloadTable == nil {
 		return nil, errors.New("creating committer: reloadTable must not be nil")
 	}
-	// Defensively clamp MaxRetries to at least 1: commitLocked's retry loop is
-	// `for range cfg.MaxRetries`, so a zero or negative value would never run a
+	// Defensively clamp MaxRetries to at least 1: commitLocked makes at most
+	// cfg.MaxRetries attempts, so a zero or negative value would never run a
 	// single attempt and return a "committing transaction after 0 attempts"
 	// error wrapping a nil cause. Config lint rejects it at startup (config.go),
 	// but callers constructing a committer directly get the same safety here.
 	if cfg.MaxRetries < 1 {
 		cfg.MaxRetries = 1
 	}
+	// Callers that build a CommitConfig directly (parseCommitConfig fills the
+	// field from the config) may leave MaintenanceInterval zero, which means
+	// the default.
+	if cfg.MaintenanceInterval <= 0 {
+		cfg.MaintenanceInterval = defaultMaintenanceInterval
+	}
 	stripper := newPropertyStrippingCatalog(cat, cfg.ProhibitedKeys)
 	writes := newWriteRecorder()
+	maint := cfg.Maintenance
+	if maint == nil {
+		maint = newTableMaintenanceState()
+	}
 	c := &committer{
 		table:    rebindTableRecording(tbl, stripper, writes),
 		cfg:      cfg,
 		stripper: stripper,
 		writes:   writes,
+		maint:    maint,
 		logger:   logger,
 	}
 	// Single choke point for reloaded tables: every table handle the
@@ -252,7 +291,11 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 	// still proves the batch landed, so the retry returns success instead of
 	// re-adding the files and duplicating rows.
 	commitID := uuid.NewString()
-	if _, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error {
+	// Save the metadata from before the first attempt, because a retry reloads
+	// c.table. dropAlreadyCommitted uses it to find the manifests that existed
+	// before this commit started.
+	startMeta := c.table.Metadata()
+	_, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error {
 		files := allFiles
 		if reloaded {
 			// A prior attempt can land server-side yet report failure (a lost
@@ -262,7 +305,7 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 			// sequence numbers for downstream readers. Drop any file the
 			// reloaded table already has; if all are present the previous
 			// attempt succeeded and AddDataFiles + Commit become a no-op.
-			remaining, err := c.dropAlreadyCommitted(ctx, allFiles)
+			remaining, err := c.dropAlreadyCommitted(ctx, allFiles, startMeta)
 			if err != nil {
 				return err
 			}
@@ -276,7 +319,9 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 			table.WithoutAutoNameMapping(),
 			table.WithoutDuplicateCheck(),
 		)
-	}); err != nil {
+	})
+	c.maintainAfterCommitLocked(ctx, err)
+	if err != nil {
 		return nil, err
 	}
 	c.logger.Debugf("Committed %d data files", len(allFiles))
@@ -302,7 +347,7 @@ func (c *committer) commitRowDelta(ctx context.Context, input CommitInput) error
 	// of applying the RowDelta (and its equality deletes) a second time. That is
 	// why retryOnUnknownState is safe to enable here.
 	commitID := uuid.NewString()
-	if _, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
+	_, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
 		// RowDelta derives the snapshot operation automatically
 		// (append/delete/overwrite).
 		rd := txn.NewRowDelta(props)
@@ -311,7 +356,9 @@ func (c *committer) commitRowDelta(ctx context.Context, input CommitInput) error
 		}
 		rd.AddDeletes(input.DeleteFiles...)
 		return rd.Commit(ctx)
-	}); err != nil {
+	})
+	c.maintainAfterCommitLocked(ctx, err)
+	if err != nil {
 		return err
 	}
 	c.logger.Debugf("Committed row delta: %d data files, %d delete files", len(input.Files), len(input.DeleteFiles))
@@ -455,6 +502,9 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 			c.cleanupOrphanedOverwriteFiles(ctx, written, startSnapshotID)
 		}
 	}
+	// After the orphan sweep, so the sweep's reference scan runs against
+	// exactly the table the data commit produced.
+	c.maintainAfterCommitLocked(ctx, err)
 	if err != nil {
 		return err
 	}
@@ -643,12 +693,13 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 //
 // Callers must hold c.commitMu.
 func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (bool, error) {
-	props := iceberg.Properties{
-		table.ManifestMergeEnabledKey: strconv.FormatBool(c.cfg.ManifestMergeEnabled),
-	}
-	if c.cfg.MaxSnapshotAge > 0 {
-		props[table.MaxSnapshotAgeMsKey] = strconv.FormatInt(c.cfg.MaxSnapshotAge.Milliseconds(), 10)
-	}
+	// props are the SNAPSHOT summary properties every stage callback passes
+	// to iceberg-go. commit.manifest-merge.enabled and the snapshot-retention
+	// keys do not belong here: iceberg-go resolves both from TABLE metadata
+	// properties and never reads a snapshot summary for them, so placing them
+	// here is inert. Both are applied by the maintenance pass that follows a
+	// landed data commit (maintainLocked), never on the data commit itself.
+	props := iceberg.Properties{}
 	// Stamp the idempotency token into the snapshot props so the committed
 	// snapshot carries it. props is reused across attempts, so this holds for
 	// every stage attempt. iceberg-go copies it verbatim into Summary.Properties.
@@ -679,9 +730,12 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 	// errors.Is(err, rest.ErrCommitStateUnknown) checks stay true even when a
 	// later attempt's differently-classed error terminates the loop.
 	var unresolvedUnknown error
+	// budget is the number of attempts this call may make: cfg.MaxRetries plus
+	// one per learn-and-strip retry.
+	budget := c.cfg.MaxRetries
 	attempt := 0
 	reloaded := false
-	for range c.cfg.MaxRetries {
+	for attempt < budget {
 		attempt++
 		txn := c.table.NewTransaction()
 		if !c.cfg.SkipFormatUpgrade && c.table.Metadata().Version() < CurrentIcebergVersion {
@@ -747,7 +801,20 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				c.incrCommitFailure()
 				return attempt > 1, joinUnresolvedUnknown(fatalErr, unresolvedUnknown)
 			} else if retry {
+				// This learn-and-strip retry exists for one catalog behaviour:
+				// the Databricks Unity Catalog rejects a commit whose table
+				// properties carry a key it prohibits and names that key in
+				// the 400 (prohibitedKeysRe). No other supported catalog does
+				// this. A catalog that never names a key never reaches this
+				// branch, so the retry is inert everywhere else.
+				//
+				// With max_retries: 1 the stripped commit would otherwise never
+				// run, and a catalog that names a key as prohibited would wedge
+				// the table. It cannot loop: noteProhibitedKeys asks for a retry
+				// only when it learns a key the commit sent, and the commit
+				// sends a finite set of keys.
 				commitErr = err
+				budget++
 				continue
 			}
 		}
@@ -765,7 +832,7 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 		if errors.Is(err, table.ErrCommitFailed) ||
 			(retryOnUnknownState && ambiguous) {
 			commitErr = err
-			c.logger.Warnf("Commit attempt %d/%d failed: %v", attempt, c.cfg.MaxRetries, err)
+			c.logger.Warnf("Commit attempt %d failed: %v", attempt, err)
 			if reloadedTbl, reloadErr := c.reloadTable(ctx); reloadErr == nil {
 				c.table = reloadedTbl
 				reloaded = true
@@ -901,10 +968,10 @@ func isDefinitiveCommitRejection(err error) bool {
 // noteProhibitedKeys inspects a failed commit's error for a catalog
 // prohibited-table-property rejection and updates the stripper accordingly.
 // It returns retry=true when at least one new (non-reserved) key was learned —
-// the caller should count the attempt and re-stage, letting the stripper
-// filter the keys on the next commit. Only keys the failed commit actually
-// sent (in its set-properties updates, tracked by the stripper) can be
-// learned: a named key we never sent cannot be the cause of THIS rejection,
+// the caller should re-stage, letting the stripper filter the keys on the next
+// commit. Only keys the failed commit actually sent (in its set-properties
+// updates, tracked by the stripper) can be learned: a named key we never sent
+// cannot be the cause of THIS rejection,
 // so learning it would let arbitrary error text poison the strip set — it is
 // logged at debug and skipped instead. It returns a non-nil fatalErr when the
 // catalog named a key under reservedTablePropertyPrefix (matched
@@ -915,11 +982,29 @@ func isDefinitiveCommitRejection(err error) bool {
 // that are already being stripped or were never sent, in which case retrying
 // would loop futilely — and the caller's standard error handling applies.
 func (c *committer) noteProhibitedKeys(attempt int, err error) (retry bool, fatalErr error) {
+	learned, fatalErr := c.learnProhibitedKeys(err)
+	if fatalErr != nil || len(learned) == 0 {
+		return false, fatalErr
+	}
+	// One-time warning per key: learnProhibitedKeys only reports a key the
+	// first time it is learned.
+	for _, k := range learned {
+		c.logger.Warnf("Catalog prohibits table property %q; stripping it from commits — safe because our data files carry Iceberg field IDs, so the property only duplicates optional metadata (e.g. the name-mapping fallback for ID-less files) that readers of this table never need", k)
+	}
+	c.logger.Warnf("Commit attempt %d rejected for prohibited table properties %v; retrying with them stripped", attempt, learned)
+	return true, nil
+}
+
+// learnProhibitedKeys is the learning half of noteProhibitedKeys, shared with
+// the maintenance pass (which does not retry, it just stops staging the
+// key, and logs its own warning). It returns the keys newly learned from
+// err, or fatalErr when the catalog named a reserved key.
+func (c *committer) learnProhibitedKeys(err error) (learned []string, fatalErr error) {
 	keys := parseProhibitedPropertyKeys(err)
 	if len(keys) == 0 {
-		return false, nil
+		return nil, nil
 	}
-	var learned, reserved []string
+	var reserved []string
 	for _, k := range keys {
 		switch {
 		case hasReservedPrefix(k):
@@ -931,20 +1016,11 @@ func (c *committer) noteProhibitedKeys(attempt int, err error) (retry bool, fata
 		}
 	}
 	if len(reserved) > 0 {
-		return false, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"catalog prohibits table properties %v, which this connector depends on (%s* keys pin semantics such as the table's timestamp encoding) and refuses to strip: %w",
 			reserved, reservedTablePropertyPrefix, err)
 	}
-	if len(learned) == 0 {
-		return false, nil
-	}
-	// One-time warning per key: addProhibitedKey only reports a key the first
-	// time it is learned.
-	for _, k := range learned {
-		c.logger.Warnf("Catalog prohibits table property %q; stripping it from commits — safe because our data files carry Iceberg field IDs, so the property only duplicates optional metadata (e.g. the name-mapping fallback for ID-less files) that readers of this table never need", k)
-	}
-	c.logger.Warnf("Commit attempt %d/%d rejected for prohibited table properties %v; retrying with them stripped", attempt, c.cfg.MaxRetries, learned)
-	return true, nil
+	return learned, nil
 }
 
 // dropAlreadyCommitted returns the subset of files whose paths are not already
@@ -954,50 +1030,30 @@ func (c *committer) noteProhibitedKeys(attempt int, err error) (retry bool, fata
 // server-side but reported failure, the reloaded snapshot already contains those
 // files, and re-adding them with AddDataFiles' duplicate check disabled would
 // register the same path in two snapshots (the "conflicting sequence numbers"
-// corruption). The scan is O(current snapshot) but only runs on the rare retry
-// path, keeping the first-attempt hot path free of the duplicate scan.
-func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.DataFile) ([]iceberg.DataFile, error) {
-	snap := c.table.CurrentSnapshot()
-	if snap == nil {
-		return files, nil
-	}
-	fs, err := c.table.FS(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("resolving table filesystem for duplicate check: %w", err)
-	}
-	manifests, err := snap.Manifests(fs)
+// corruption). It runs only on the retry path, keeping the first-attempt hot
+// path free of the duplicate scan.
+//
+// startMeta is the table metadata from before the first attempt. The scan reads
+// only the manifests added since then (see manifestsAddedSince), so the retry
+// cost depends on the commits made since the start, not on the table size
+// (CON-650).
+func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.DataFile, startMeta table.Metadata) ([]iceberg.DataFile, error) {
+	manifests, fs, err := c.manifestsAddedSince(ctx, startMeta)
 	if err != nil {
 		return nil, fmt.Errorf("loading manifests for duplicate check: %w", err)
 	}
-
-	// Match against our candidate paths only, so the lookup set stays O(files)
-	// regardless of table size.
-	want := make(map[string]struct{}, len(files))
-	for _, f := range files {
-		want[f.FilePath()] = struct{}{}
-	}
-	committed := make(map[string]struct{}, len(files))
-	for _, m := range manifests {
-		if m.ManifestContent() != iceberg.ManifestContentData {
-			continue
-		}
-		for entry, err := range m.Entries(fs, true) {
-			if err != nil {
-				return nil, fmt.Errorf("reading manifest entries for duplicate check: %w", err)
-			}
-			path := entry.DataFile().FilePath()
-			if _, ok := want[path]; ok {
-				committed[path] = struct{}{}
-			}
-		}
-		if len(committed) == len(want) {
-			break // every candidate already present; no need to scan further.
-		}
+	if len(manifests) == 0 {
+		return files, nil
 	}
 
+	committed, err := committedPaths(manifests, fs, files)
+	if err != nil {
+		return nil, err
+	}
 	if len(committed) == 0 {
 		return files, nil
 	}
+
 	remaining := make([]iceberg.DataFile, 0, len(files)-len(committed))
 	for _, f := range files {
 		if _, ok := committed[f.FilePath()]; ok {
@@ -1007,6 +1063,90 @@ func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.Da
 		remaining = append(remaining, f)
 	}
 	return remaining, nil
+}
+
+func committedPaths(manifests []iceberg.ManifestFile, fs iceio.IO, files []iceberg.DataFile) (map[string]struct{}, error) {
+	// Match against our candidate paths only, so the lookup set stays O(files)
+	// regardless of table size.
+	want := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		want[f.FilePath()] = struct{}{}
+	}
+	committed := make(map[string]struct{}, len(files))
+	for _, m := range manifests {
+		for entry, err := range m.Entries(fs, true) {
+			if err != nil {
+				return nil, fmt.Errorf("reading manifest entries for duplicate check: %w", err)
+			}
+			path := entry.DataFile().FilePath()
+			if _, ok := want[path]; !ok {
+				continue
+			}
+			committed[path] = struct{}{}
+			if len(committed) == len(want) {
+				return committed, nil // every candidate is already present.
+			}
+		}
+	}
+	return committed, nil
+}
+
+// manifestsAddedSince returns the current snapshot's data manifests added
+// since start and the table filesystem to read them. It is only useful after a
+// reload of c.table. Any live data file committed after start is in these
+// manifests: a merge or manifest rewrite after start writes the moved entries
+// to a new manifest.
+func (c *committer) manifestsAddedSince(ctx context.Context, start table.Metadata) ([]iceberg.ManifestFile, iceio.IO, error) {
+	snap := c.table.CurrentSnapshot()
+	if snap == nil || start.SnapshotByID(snap.SnapshotID) != nil {
+		return nil, nil, nil
+	}
+
+	fs, err := c.table.FS(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving table filesystem: %w", err)
+	}
+	all, err := snap.Manifests(fs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	isNew := newManifestPredicate(start)
+	var added []iceberg.ManifestFile
+	for _, m := range all {
+		if m.ManifestContent() == iceberg.ManifestContentData && isNew(m) {
+			added = append(added, m)
+		}
+	}
+	return added, fs, nil
+}
+
+// newManifestPredicate returns a function that reports whether a manifest was
+// added since start.
+func newManifestPredicate(start table.Metadata) func(iceberg.ManifestFile) bool {
+	if start.Version() >= 2 {
+		// Format version 2+ tracks sequence numbers. Snapshot expiry removes old
+		// snapshots from metadata but keeps their manifests and preserves
+		// sequence numbers.
+		startSeq := start.LastSequenceNumber()
+		return func(m iceberg.ManifestFile) bool {
+			return m.SequenceNum() > startSeq
+		}
+	}
+
+	// Format version 1 sets every manifest's sequence number to 0, so fall back
+	// to snapshot IDs. Build the set once instead of a SnapshotByID call for
+	// each manifest, because SnapshotByID can rebuild its index on each call.
+	// After snapshot expiry, manifests from expired snapshots also pass this
+	// check.
+	priorSnapshots := make(map[int64]struct{}, len(start.Snapshots()))
+	for _, s := range start.Snapshots() {
+		priorSnapshots[s.SnapshotID] = struct{}{}
+	}
+	return func(m iceberg.ManifestFile) bool {
+		_, existed := priorSnapshots[m.SnapshotID()]
+		return !existed
+	}
 }
 
 // committedSnapshotHasID reports whether any snapshot in c.table's current
@@ -1020,8 +1160,10 @@ func (c *committer) dropAlreadyCommitted(ctx context.Context, files []iceberg.Da
 // we walk it in reverse) because a just-landed commit is the most recent. The
 // scan stops once it reaches stopAtSnapshotID — the snapshot that was current
 // when the commit began — since any snapshot our attempt created is strictly
-// newer than that. commitIDs are unique per call, so only a snapshot our own
-// attempt produced can match.
+// newer than that. Snapshot expiry (ours or another writer's) may have removed
+// that marker meanwhile; the scan then runs to the oldest snapshot, which only
+// costs time. commitIDs are unique per call, so only a snapshot our own attempt
+// produced can match.
 func (c *committer) committedSnapshotHasID(commitID string, stopAtSnapshotID int64) bool {
 	snaps := c.table.Metadata().Snapshots()
 	for _, s := range slices.Backward(snaps) {

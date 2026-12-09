@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 func TestAvroPreservedReferences(t *testing.T) {
@@ -131,8 +133,7 @@ func TestAvroPreservedReferences(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			subj, err := service.NewInterpolatedString(test.subject)
-			require.NoError(t, err)
+			subj := servicetest.NewInterpolatedString(t, test.subject)
 
 			encoder, err := newSchemaRegistryEncoder(urlStr, noopReqSign, nil, subj, true, time.Minute*10, time.Minute, service.MockResources())
 			require.NoError(t, err)
@@ -371,6 +372,14 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
             }
         },
         {
+            "name": "inserted_y",
+            "type": {
+                "type": "int",
+                "connect.version": 1,
+                "connect.name": "io.debezium.time.Year"
+            }
+        },
+        {
             "name": "inserted_dt",
             "type": [
                 "null",
@@ -390,6 +399,18 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
                     "type": "long",
                     "connect.version": 1,
                     "connect.name": "io.debezium.time.NanoTimestamp"
+                }
+            ],
+            "default": null
+        },
+        {
+            "name": "inserted_dt3",
+            "type": [
+                "null",
+                {
+                    "type": "long",
+                    "connect.version": 1,
+                    "connect.name": "io.debezium.time.MicroTimestamp"
                 }
             ],
             "default": null
@@ -462,8 +483,7 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
 		return nil, nil
 	})
 
-	subject, err := service.NewInterpolatedString("root")
-	require.NoError(t, err)
+	subject := servicetest.NewInterpolatedString(t, "root")
 
 	tests := []struct {
 		name   string
@@ -475,8 +495,10 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
 			input: `{
   "id": 1001,
 	"inserted_d": 14558,
+	"inserted_y": 2024,
 	"inserted_dt": 1257894000000,
 	"inserted_dt2": 1257894000000000000,
+	"inserted_dt3": 253402300799000000,
 	"decvalue": null,
 	"__op": null,
 	"__source_commit_lsn": null,
@@ -486,8 +508,68 @@ func TestAvroKafkaConnectTypes(t *testing.T) {
 			output: `{
   "id": 1001,
 	"inserted_d": "2009-11-10T00:00:00Z",
+	"inserted_y": "2024-01-01T00:00:00Z",
 	"inserted_dt": "2009-11-10T23:00:00Z",
 	"inserted_dt2": "2009-11-10T23:00:00Z",
+	"inserted_dt3": "9999-12-31T23:59:59Z",
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+		},
+		{
+			name: "micro timestamp before 1677",
+			input: `{
+  "id": 1002,
+	"inserted_d": 14558,
+	"inserted_y": 2024,
+	"inserted_dt": 1257894000000,
+	"inserted_dt2": 1257894000000000000,
+	"inserted_dt3": -62135596800000000,
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+			output: `{
+  "id": 1002,
+	"inserted_d": "2009-11-10T00:00:00Z",
+	"inserted_y": "2024-01-01T00:00:00Z",
+	"inserted_dt": "2009-11-10T23:00:00Z",
+	"inserted_dt2": "2009-11-10T23:00:00Z",
+	"inserted_dt3": "0001-01-01T00:00:00Z",
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+		},
+		{
+			name: "micro timestamp with microseconds",
+			input: `{
+  "id": 1003,
+	"inserted_d": 14558,
+	"inserted_y": 2024,
+	"inserted_dt": 1257894000000,
+	"inserted_dt2": 1257894000000000000,
+	"inserted_dt3": 1257894000123456,
+	"decvalue": null,
+	"__op": null,
+	"__source_commit_lsn": null,
+	"__source_change_lsn": null,
+	"__source_ts_ms": null
+}`,
+			output: `{
+  "id": 1003,
+	"inserted_d": "2009-11-10T00:00:00Z",
+	"inserted_y": "2024-01-01T00:00:00Z",
+	"inserted_dt": "2009-11-10T23:00:00Z",
+	"inserted_dt2": "2009-11-10T23:00:00Z",
+	"inserted_dt3": "2009-11-10T23:00:00.123456Z",
 	"decvalue": null,
 	"__op": null,
 	"__source_commit_lsn": null,
@@ -549,8 +631,7 @@ func TestAvroPreservedSchemaExtraction(t *testing.T) {
 		}), nil
 	})
 
-	subj, err := service.NewInterpolatedString("root")
-	require.NoError(t, err)
+	subj := servicetest.NewInterpolatedString(t, "root")
 
 	encoder, err := newSchemaRegistryEncoder(urlStr, noopReqSign, nil, subj, true, time.Minute*10, time.Minute, service.MockResources())
 	require.NoError(t, err)

@@ -1,7 +1,8 @@
 # README (FIPS tar.gz archive)
 
-This tar contains a redpanda-connect-fips binary intended for
-automated installation by `rpk`. You probably want to install
-the `redpanda-connect-fips` RPM or debian package instead, if
-you want to actually use this software on a FIPS-enabled system.
-
+This tar contains the redpanda-connect-fips binary that `rpk-fips`
+installs as its managed Connect plugin. It is a static binary built
+with the CMVP-certified Go Cryptographic Module, with FIPS 140-3 mode
+on by default, so it needs no OpenSSL or other files from `rpk-fips`.
+The `redpanda-connect-fips` RPM and debian packages install the same
+binary.

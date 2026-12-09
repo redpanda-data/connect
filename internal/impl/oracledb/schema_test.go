@@ -30,7 +30,7 @@ import (
 
 func testSchemaCache(t *testing.T) *schemaCache {
 	t.Helper()
-	return newSchemaCache(nil, "", service.NewLoggerFromSlog(slog.Default()))
+	return newSchemaCache(nil, "", replication.UnboundedNumberPrecise, service.NewLoggerFromSlog(slog.Default()))
 }
 
 func parseSchema(t *testing.T, s any) schema.Common {
@@ -179,7 +179,7 @@ func TestOracleNumberToCommonType(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := replication.NumberToCommon("col", tt.precision, tt.scale, tt.hasInfo)
+			c := replication.NumberToCommon("col", tt.precision, tt.scale, tt.hasInfo, replication.UnboundedNumberPrecise)
 			assert.Equal(t, tt.wantType, c.Type)
 			// Bounded decimals must carry the declared precision/scale in
 			// their logical params — the Avro decimal type is
@@ -455,7 +455,7 @@ func TestOracleSchemaSourceParity(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p, s, hasInfo := catalogNumberInfo(tt.catalog.precision, tt.catalog.scale)
-			fromCatalog := columnToCommon("COL", tt.catalog.typeName, p, s, hasInfo)
+			fromCatalog := columnToCommon("COL", tt.catalog.typeName, p, s, hasInfo, replication.UnboundedNumberPrecise)
 			assert.Equal(t, tt.want, fromCatalog.Type, "catalog mapping for %s", tt.catalog.typeName)
 			if tt.wantDecimal != nil {
 				require.NotNil(t, fromCatalog.Logical)
@@ -475,7 +475,7 @@ func TestOracleSchemaSourceParity(t *testing.T) {
 			}
 
 			for _, d := range tt.drivers {
-				fromDriver := columnToCommon("COL", d.typeName, d.precision, d.scale, d.hasInfo)
+				fromDriver := columnToCommon("COL", d.typeName, d.precision, d.scale, d.hasInfo, replication.UnboundedNumberPrecise)
 				assert.Equalf(t, fromCatalog, fromDriver,
 					"schema derived from driver metadata (%q) must equal schema derived from catalog metadata (%q)",
 					d.typeName, tt.catalog.typeName)
@@ -989,14 +989,205 @@ func TestSnapshotScannerSchemaParity(t *testing.T) {
 
 	for _, r := range rows {
 		t.Run(fmt.Sprintf("%s(%d,%d)", r.spelling, r.precision, r.scale), func(t *testing.T) {
-			common := columnToCommon("COL", r.spelling, r.precision, r.scale, r.hasDecimal)
+			common := columnToCommon("COL", r.spelling, r.precision, r.scale, r.hasDecimal, replication.UnboundedNumberPrecise)
 			assert.Equal(t, r.wantSchema, common.Type, "schema class for %q", r.spelling)
 
-			dest, mapper := replication.SnapshotScanDest(r.spelling, "COL", r.precision, r.scale, r.hasDecimal)
+			dest, mapper := replication.SnapshotScanDest(r.spelling, "COL", r.precision, r.scale, r.hasDecimal, replication.UnboundedNumberPrecise)
 			assert.Equal(t, r.wantScanDest, fmt.Sprintf("%T", dest), "scan destination for %q", r.spelling)
 			assert.NotNil(t, mapper, "mapper for %q", r.spelling)
 
 			assert.Equal(t, r.wantLOB, replication.IsLOBTypeName(r.spelling), "lob_enabled filtering for %q", r.spelling)
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// unbounded_number_handling: float64
+// ---------------------------------------------------------------------------
+
+// TestOracleSchemaSourceParityFloat64Mode extends TestOracleSchemaSourceParity
+// to unbounded_number_handling: float64. The catalog, the driver metadata, the
+// snapshot seeding path and the snapshot scanner must all agree on the type of
+// every NUMBER-family column in that mode, or snapshot and streaming register
+// conflicting subjects.
+func TestOracleSchemaSourceParityFloat64Mode(t *testing.T) {
+	n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+	type driverSource struct {
+		precision, scale int64
+		hasInfo          bool
+	}
+	tests := []struct {
+		name         string
+		catalogType  string
+		cat          [2]sql.NullInt64 // precision, scale
+		driver       driverSource
+		wantFloat64  schema.CommonType
+		wantPrecise  schema.CommonType
+		wantScanDest string
+	}{
+		{"bare NUMBER", "NUMBER", [2]sql.NullInt64{}, driverSource{38, 255, true}, schema.Float64, schema.BigDecimal, "*sql.NullString"},
+		{"FLOAT", "FLOAT", [2]sql.NullInt64{n(126), {}}, driverSource{38, 255, true}, schema.Float64, schema.BigDecimal, "*sql.NullString"},
+		{"NUMBER(5,-2)", "NUMBER", [2]sql.NullInt64{n(5), n(-2)}, driverSource{5, 254, true}, schema.Float64, schema.BigDecimal, "*sql.NullString"},
+		{"NUMBER(2,5)", "NUMBER", [2]sql.NullInt64{n(2), n(5)}, driverSource{2, 5, true}, schema.Float64, schema.BigDecimal, "*sql.NullString"},
+		{"NUMBER(5)", "NUMBER", [2]sql.NullInt64{n(5), n(0)}, driverSource{5, 0, true}, schema.Int64, schema.Int64, "*sql.Null[int64]"},
+		{"NUMBER(10,2)", "NUMBER", [2]sql.NullInt64{n(10), n(2)}, driverSource{10, 2, true}, schema.Decimal, schema.Decimal, "*sql.NullString"},
+		{"INTEGER", "NUMBER", [2]sql.NullInt64{{}, n(0)}, driverSource{38, 0, true}, schema.Decimal, schema.Decimal, "*sql.NullString"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, mode := range []replication.UnboundedNumberMode{replication.UnboundedNumberPrecise, replication.UnboundedNumberFloat64} {
+				want := test.wantPrecise
+				if mode == replication.UnboundedNumberFloat64 {
+					want = test.wantFloat64
+				}
+
+				p, s, hasInfo := catalogNumberInfo(test.cat[0], test.cat[1])
+				fromCatalog := columnToCommon("COL", test.catalogType, p, s, hasInfo, mode)
+				assert.Equal(t, want, fromCatalog.Type, "catalog, mode %s", mode)
+				assert.True(t, fromCatalog.Optional)
+
+				fromDriver := columnToCommon("COL", "NUMBER", test.driver.precision, test.driver.scale, test.driver.hasInfo, mode)
+				assert.Equal(t, fromCatalog, fromDriver, "catalog and driver, mode %s", mode)
+
+				// Snapshot seeding path.
+				sc := newSchemaCache(nil, "", mode, service.NewLoggerFromSlog(slog.Default()))
+				tbl := replication.UserTable{Schema: "S", Name: "T"}
+				sc.seedFromColumnMeta(tbl, []replication.ColumnMeta{{
+					Name: "COL", TypeName: "NUMBER",
+					Precision: test.driver.precision, Scale: test.driver.scale, HasDecimalSize: test.driver.hasInfo,
+				}})
+				seeded, info, err := sc.schemaForEvent(t.Context(), tbl, nil)
+				require.NoError(t, err)
+				assert.Equal(t, fromCatalog, info.colTypes["COL"], "seeded cache, mode %s", mode)
+				assert.Equal(t, fromCatalog, childByName(t, parseSchema(t, seeded), "COL"), "seeded schema, mode %s", mode)
+
+				// Snapshot scanner: scan destination follows the type, and the
+				// emitted Go value type matches the schema type.
+				dest, mapper := replication.SnapshotScanDest("NUMBER", "COL", test.driver.precision, test.driver.scale, test.driver.hasInfo, mode)
+				assert.Equal(t, test.wantScanDest, fmt.Sprintf("%T", dest), "scan dest, mode %s", mode)
+				switch d := dest.(type) {
+				case *sql.NullString:
+					*d = sql.NullString{String: "7", Valid: true}
+				case *sql.Null[int64]:
+					*d = sql.Null[int64]{V: 7, Valid: true}
+				}
+				val, err := mapper(dest)
+				require.NoError(t, err)
+				switch want {
+				case schema.Float64:
+					assert.Equal(t, float64(7), val, "mode %s", mode)
+				case schema.Int64:
+					assert.Equal(t, int64(7), val, "mode %s", mode)
+				default:
+					assert.IsType(t, "", val, "mode %s", mode)
+				}
+			}
+		})
+	}
+}
+
+// TestSnapshotScannerSchemaParityFloat64Mode pins the NUMBER-family rows of
+// TestSnapshotScannerSchemaParity for unbounded_number_handling: float64.
+func TestSnapshotScannerSchemaParityFloat64Mode(t *testing.T) {
+	rows := []struct {
+		spelling         string
+		precision, scale int64
+		hasDecimal       bool
+		wantSchema       schema.CommonType
+		wantScanDest     string
+	}{
+		{"NUMBER", 5, 0, true, schema.Int64, "*sql.Null[int64]"},
+		{"NUMBER", 10, 2, true, schema.Decimal, "*sql.NullString"},
+		{"NUMBER", 38, 255, true, schema.Float64, "*sql.NullString"},
+		{"NUMBER", 0, 0, false, schema.Float64, "*sql.NullString"},
+		{"NUMBER", 100, 2, true, schema.Float64, "*sql.NullString"},
+		{"FLOAT", 38, 255, true, schema.Float64, "*sql.NullString"},
+		{"INTEGER", 38, 0, true, schema.Decimal, "*sql.NullString"},
+		// Binary floats are unaffected.
+		{"IBFloat", 0, 0, false, schema.Float32, "*sql.Null[float64]"},
+		{"IBDouble", 0, 0, false, schema.Float64, "*sql.Null[float64]"},
+	}
+	for _, r := range rows {
+		t.Run(fmt.Sprintf("%s(%d,%d)", r.spelling, r.precision, r.scale), func(t *testing.T) {
+			common := columnToCommon("COL", r.spelling, r.precision, r.scale, r.hasDecimal, replication.UnboundedNumberFloat64)
+			assert.Equal(t, r.wantSchema, common.Type)
+			dest, mapper := replication.SnapshotScanDest(r.spelling, "COL", r.precision, r.scale, r.hasDecimal, replication.UnboundedNumberFloat64)
+			assert.Equal(t, r.wantScanDest, fmt.Sprintf("%T", dest))
+			assert.NotNil(t, mapper)
+		})
+	}
+}
+
+func TestCoerceStreamingValuesFloat64Mode(t *testing.T) {
+	log := service.NewLoggerFromSlog(slog.Default())
+	// Column info built the way the cache builds it, in float64 mode.
+	sc := newSchemaCache(nil, "", replication.UnboundedNumberFloat64, log)
+	tbl := replication.UserTable{Schema: "S", Name: "T"}
+	sc.seedFromColumnMeta(tbl, []replication.ColumnMeta{
+		{Name: "UNB", TypeName: "NUMBER", Precision: 38, Scale: 255, HasDecimalSize: true},
+		{Name: "ID", TypeName: "NUMBER", Precision: 10, Scale: 0, HasDecimalSize: true},
+		{Name: "AMT", TypeName: "NUMBER", Precision: 10, Scale: 2, HasDecimalSize: true},
+	})
+	_, info, err := sc.schemaForEvent(t.Context(), tbl, nil)
+	require.NoError(t, err)
+	require.Equal(t, schema.Float64, info.colTypes["UNB"].Type)
+
+	tests := []struct {
+		name string
+		data map[string]any
+		want map[string]any
+	}{
+		{"string", map[string]any{"UNB": "123.45"}, map[string]any{"UNB": 123.45}},
+		{"exponent string", map[string]any{"UNB": "1E+10"}, map[string]any{"UNB": 1e10}},
+		{"leading dot string", map[string]any{"UNB": ".5"}, map[string]any{"UNB": 0.5}},
+		{"int64", map[string]any{"UNB": int64(7)}, map[string]any{"UNB": float64(7)}},
+		{"json.Number", map[string]any{"UNB": json.Number("-0.001")}, map[string]any{"UNB": -0.001}},
+		{"30 digit json.Number", map[string]any{"UNB": json.Number("123456789012345678901234567890")}, map[string]any{"UNB": 1.2345678901234568e29}},
+		{"nil", map[string]any{"UNB": nil}, map[string]any{"UNB": nil}},
+		{"int64 column unchanged", map[string]any{"ID": "42"}, map[string]any{"ID": int64(42)}},
+		{"bounded decimal unchanged", map[string]any{"AMT": "12.5"}, map[string]any{"AMT": "12.50"}},
+		{"non-numeric preserved", map[string]any{"UNB": "abc"}, map[string]any{"UNB": "abc"}},
+		{"NaN string preserved", map[string]any{"UNB": "NaN"}, map[string]any{"UNB": "NaN"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			coerceStreamingValues(test.data, info, log)
+			assert.Equal(t, test.want, test.data)
+		})
+	}
+}
+
+// TestSchemaToAnyUnboundedNumberMode pins the serialised schema carried in
+// message metadata: the child type string is what schema_registry_encode sees.
+func TestSchemaToAnyUnboundedNumberMode(t *testing.T) {
+	meta := []replication.ColumnMeta{
+		{Name: "UNB", TypeName: "NUMBER", Precision: 38, Scale: 255, HasDecimalSize: true},
+		{Name: "ID", TypeName: "NUMBER", Precision: 10, Scale: 0, HasDecimalSize: true},
+		{Name: "AMT", TypeName: "NUMBER", Precision: 10, Scale: 2, HasDecimalSize: true},
+	}
+	childType := func(t *testing.T, mode replication.UnboundedNumberMode, col string) any {
+		t.Helper()
+		sc := newSchemaCache(nil, "", mode, service.NewLoggerFromSlog(slog.Default()))
+		s := seedCache(t, sc, "S", "T", meta)
+		m, ok := s.(map[string]any)
+		require.True(t, ok, "%T", s)
+		children, ok := m["children"].([]any)
+		require.True(t, ok, "%T", m["children"])
+		for _, c := range children {
+			cm := c.(map[string]any)
+			if cm["name"] == col {
+				return cm["type"]
+			}
+		}
+		t.Fatalf("child %s not found", col)
+		return nil
+	}
+
+	assert.Equal(t, "BIG_DECIMAL", childType(t, replication.UnboundedNumberPrecise, "UNB"))
+	assert.Equal(t, "FLOAT64", childType(t, replication.UnboundedNumberFloat64, "UNB"))
+	for _, mode := range []replication.UnboundedNumberMode{replication.UnboundedNumberPrecise, replication.UnboundedNumberFloat64} {
+		assert.Equal(t, "INT64", childType(t, mode, "ID"))
+		assert.Equal(t, "DECIMAL", childType(t, mode, "AMT"))
 	}
 }

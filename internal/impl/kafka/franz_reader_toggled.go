@@ -96,6 +96,7 @@ func NewFranzReaderToggledFromConfig(conf *service.ParsedConfig, res *service.Re
 		}
 
 		f.consumerGroup, _ = conf.FieldString(kroFieldConsumerGroup)
+		f.uncommittedFromLogStart = readsUncommittedFromLogStart(conf)
 
 		if f.commitPeriod, err = conf.FieldDuration(kroFieldCommitPeriod); err != nil {
 			return nil, err

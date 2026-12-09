@@ -35,7 +35,7 @@ jobs:
     steps:
 
       - name: Check Out Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Configure AWS credentials for access to AWS Secrets Manager
         uses: aws-actions/configure-aws-credentials@v6.2.4
@@ -44,7 +44,7 @@ jobs:
           role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
 
       - name: Get secrets from AWS Secrets Manager
-        uses: aws-actions/aws-secretsmanager-get-secrets@v3
+        uses: aws-actions/aws-secretsmanager-get-secrets@v3.0.2
         with:
           secret-ids: |
             ,sdlc/prod/github/dockerhub
@@ -58,57 +58,47 @@ jobs:
           role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
 
       - name: Login to Amazon ECR Public
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@v2.1.7
         with:
           registry-type: public
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: 'go.mod'
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev patchelf
-
-      - name: Install Microsoft Go
-        if: ${{ matrix.variant == 'connect-fips' }}
-        run: |
-          GO_VERSION=$(go version | cut -d' ' -f3 | cut -d'.' -f1,2)
-          curl -sSLf -o "$RUNNER_TEMP/msgo.tgz" https://aka.ms/golang/release/latest/${GO_VERSION}.linux-amd64.tar.gz
-          [[ -d "$RUNNER_TEMP/bin" ]] || install -d -m 0755 "$RUNNER_TEMP/bin"
-          [[ -d "$RUNNER_TEMP/microsoft" ]] || install -d -m 0755 "$RUNNER_TEMP/microsoft"
-          tar -C "$RUNNER_TEMP/microsoft" -xf "$RUNNER_TEMP/msgo.tgz"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev
 
       - name: Release Notes
         run: ./resources/scripts/release_notes.sh > ./release_notes.md
 
       - name: Authenticate to GCP
         if: ${{ github.event_name == 'push' }}
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@v3.0.0
         with:
           workload_identity_provider: projects/606234194099/locations/global/workloadIdentityPools/rp-cicd/providers/gh-connect
           service_account: gh-connect@devprod-cicd-infra.iam.gserviceaccount.com
 
       - name: Set up gcloud CLI
         if: ${{ github.event_name == 'push' }}
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@v3.0.1
 
       - name: Exclude GCP credentials from git state
         if: ${{ github.event_name == 'push' }}
         run: echo 'gha-creds-*.json' >> .git/info/exclude
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USER }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Setup Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Setup Task
-        uses: ./.github/actions/setup-task
+        uses: $/.github/actions/setup-task
 
       - name: Initialize Docker buildx with docker-container driver
         run: task docker:init
@@ -129,7 +119,7 @@ jobs:
 
       - name: GoReleaser Release
         if: ${{ github.event_name == 'push' }}
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@v7.3.0
         with:
           args: release --release-notes=./release_notes.md --timeout 120m --config ./.goreleaser/${{ matrix.variant }}.yaml
         env:
@@ -137,7 +127,7 @@ jobs:
 
       - name: Upload rpk connect plugin to S3
         if: ${{ github.event_name == 'push' && (matrix.variant == 'connect' || matrix.variant == 'connect-fips') }}
-        uses: ./.github/actions/upload_managed_plugin
+        uses: $/.github/actions/upload_managed_plugin
         with:
           aws_region: "us-west-2"
           aws_s3_bucket: "rpk-plugins-repo"
@@ -157,7 +147,7 @@ jobs:
 
       - name: GoReleaser Edge
         if: ${{ github.event_name == 'schedule' }}
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@v7.3.0
         with:
           args: release --timeout 120m --snapshot --skip archive,nfpm --config ./.goreleaser/${{ matrix.variant }}.yaml
         env:
@@ -173,13 +163,13 @@ jobs:
 
       - name: GoReleaser Test
         if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@v7.3.0
         with:
           args: release --timeout 120m --snapshot --skip publish --config ./.goreleaser/${{ matrix.variant }}.yaml
 
       - name: Scan docker images for vulnerabilities
         if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (matrix.variant == 'connect' || matrix.variant == 'connect-cloud') }}
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ fromJSON('{"connect":"redpandadata/connect:edge","connect-ai":"redpandadata/connect:edge-ai","connect-cloud":"redpandadata/connect:edge-cloud"}')[matrix.variant] }}
           format: table
@@ -202,10 +192,10 @@ jobs:
     env:
       DOCS_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.docs_tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           ref: refs/tags/${{ env.DOCS_TAG }}
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: 'go.mod'
       - name: Install system dependencies
@@ -263,7 +253,7 @@ jobs:
             fi
           done
       - name: Upload the generated docs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: connect-docs-release
           path: docs/modules
@@ -299,7 +289,7 @@ jobs:
       DOCS_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.docs_tag || github.ref_name }}
     steps:
       - name: Download the generated docs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           name: connect-docs-release
           path: modules
@@ -327,8 +317,8 @@ jobs:
     outputs:
       pr_url: ${{ steps.pr.outputs.url }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v6.1.0
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: 'go.mod'
       - name: Update bundles and create PR
@@ -386,7 +376,7 @@ jobs:
         with:
           aws-region: ${{ vars.RP_AWS_CRED_REGION }}
           role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
-      - uses: aws-actions/aws-secretsmanager-get-secrets@v3
+      - uses: aws-actions/aws-secretsmanager-get-secrets@v3.0.2
         with:
           secret-ids: |
             ,sdlc/prod/github/actions_bot_token
@@ -398,6 +388,17 @@ jobs:
           gh api repos/redpanda-data/docs-ui/dispatches -f event_type=update-go-mod
           gh api repos/redpanda-data/rp-connect-docs/dispatches -f event_type=generate-rpcn-docs
           gh api repos/redpanda-data/rp-connect-docs/dispatches -f event_type=test-cookbook-examples
+          # Regenerate the rpk connect plugin docs in redpanda-data/docs. The
+          # docs workflow (update-rpk-plugin-docs.yml) installs this version
+          # of the plugin from the manifest that goreleaser published above,
+          # refreshes only the connect subtree of its rpk command snapshot,
+          # and opens a PR. It reads client_payload.plugin (the rpk command
+          # name) and client_payload.version (tag without the v prefix, the
+          # same shape the rpk check and rpk ai senders use).
+          gh api repos/redpanda-data/docs/dispatches \
+            -f event_type=update-rpk-plugin-docs \
+            -f 'client_payload[plugin]=connect' \
+            -f "client_payload[version]=${GITHUB_REF_NAME#v}"
       - name: Update helm chart and create PR
         id: helm
         env:
@@ -454,11 +455,14 @@ jobs:
         id: operator
         env:
           GH_TOKEN: ${{ env.ACTIONS_BOT_TOKEN }}
+          # Downstream repository receiving the bump PR; override via the
+          # OPERATOR_REPO repository variable.
+          OPERATOR_REPO: ${{ vars.OPERATOR_REPO || 'redpanda-data/operator-enterprise' }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           BRANCH="auto/bump-connect"
 
-          git clone --depth 1 "https://x-access-token:${ACTIONS_BOT_TOKEN}@github.com/redpanda-data/redpanda-operator.git" redpanda-operator
+          git clone --depth 1 "https://x-access-token:${ACTIONS_BOT_TOKEN}@github.com/${OPERATOR_REPO}.git" redpanda-operator
           cd redpanda-operator
 
           CONST="operator/api/redpanda/v1alpha2/pipeline_types.go"
@@ -487,7 +491,7 @@ jobs:
           RELEASED=$(mktemp)
           for REF in $(git ls-remote --heads origin | sed -n 's|.*refs/heads/\(release/.*\)|\1|p'); do
             gh api -H 'Accept: application/vnd.github.raw' \
-              "repos/redpanda-data/redpanda-operator/contents/operator/CHANGELOG.md?ref=${REF}" >> "$RELEASED"
+              "repos/${OPERATOR_REPO}/contents/operator/CHANGELOG.md?ref=${REF}" >> "$RELEASED"
           done
           ENTRY=""
           for F in $(grep -lF 'Bumped the default Redpanda Connect image' .changes/unreleased/operator-*.yaml 2>/dev/null | sort -r || true); do
@@ -497,11 +501,16 @@ jobs:
               break
             fi
           done
+          # The operator changelog check requires Audience and UpgradeNote on
+          # every operator entry, including a reused one that predates them.
+          CUSTOM=$(printf 'custom:\n  Audience: public\n  UpgradeNote: %s' \
+            'Pipelines that set neither `spec.image` nor `connectController.image` restart on upgrade to pick up the new default Connect image.')
           if [ -n "$ENTRY" ]; then
             sed -Ei "s|resources to [0-9]+\.[0-9]+\.[0-9]+|resources to ${VERSION}|" "$ENTRY"
+            grep -q '^custom:' "$ENTRY" || printf '%s\n' "$CUSTOM" >> "$ENTRY"
           else
-            printf 'project: operator\nkind: Changed\nbody: Bumped the default Redpanda Connect image for `Pipeline` resources to %s.\ntime: %s\n' \
-              "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            printf 'project: operator\nkind: Changed\nbody: Bumped the default Redpanda Connect image for `Pipeline` resources to %s.\ntime: %s\n%s\n' \
+              "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CUSTOM" \
               > ".changes/unreleased/operator-Changed-$(date -u +%Y%m%d-%H%M%S).yaml"
           fi
 
@@ -516,15 +525,15 @@ jobs:
           BODY=$(printf 'Automated bump of `PipelineDefaultImage` (the default Redpanda Connect image for `Pipeline` resources) from `connect:%s` to `connect:%s`.\n' \
             "$CURRENT" "$VERSION")
 
-          EXISTING_PR=$(gh pr list --repo redpanda-data/redpanda-operator --head "$BRANCH" --json number,url -q '.[0]')
+          EXISTING_PR=$(gh pr list --repo "$OPERATOR_REPO" --head "$BRANCH" --json number,url -q '.[0]')
           if [ -n "$EXISTING_PR" ]; then
             PR_NUMBER=$(echo "$EXISTING_PR" | jq -r '.number')
             PR_URL=$(echo "$EXISTING_PR" | jq -r '.url')
-            gh pr edit "$PR_NUMBER" --repo redpanda-data/redpanda-operator \
+            gh pr edit "$PR_NUMBER" --repo "$OPERATOR_REPO" \
               --title "$TITLE" \
               --body "$BODY"
           else
-            PR_URL=$(gh pr create --repo redpanda-data/redpanda-operator \
+            PR_URL=$(gh pr create --repo "$OPERATOR_REPO" \
               --title "$TITLE" \
               --body "$BODY" \
               --base main \
@@ -534,10 +543,41 @@ jobs:
           echo "url=${PR_URL}" >> "$GITHUB_OUTPUT"
           echo ":gear: Update Operator PR: [${PR_URL##*/}](${PR_URL})" >> "$GITHUB_STEP_SUMMARY"
 
+  # Sync the Connect component stubs in redpanda-data/cloud-docs with this
+  # release. Its update-connect-stubs workflow reads catalog.json from the
+  # redpanda-connect-docs.tar.gz asset of client_payload.tag, so this waits
+  # for docs-asset rather than running with update-downstream: a dispatch
+  # sent before the asset exists makes cloud-docs fall back to info.csv,
+  # which has no component summaries.
+  update-cloud-docs:
+    runs-on: ubuntu-latest
+    needs: docs-asset
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6.2.4
+        with:
+          aws-region: ${{ vars.RP_AWS_CRED_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
+      - uses: aws-actions/aws-secretsmanager-get-secrets@v3.0.2
+        with:
+          secret-ids: |
+            ,sdlc/prod/github/actions_bot_token
+          parse-json-secrets: true
+      - name: Trigger the Connect stub sync in redpanda-data/cloud-docs
+        env:
+          GH_TOKEN: ${{ env.ACTIONS_BOT_TOKEN }}
+        run: |
+          gh api repos/redpanda-data/cloud-docs/dispatches \
+            -f event_type=connect-release \
+            -f "client_payload[tag]=$GITHUB_REF_NAME"
+
   notify-slack:
     runs-on: ubuntu-latest
-    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, update-downstream]
-    # always() is required because update-bundles/update-downstream may be skipped
+    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, update-downstream, update-cloud-docs]
+    # always() is required because update-bundles/update-downstream/update-cloud-docs may be skipped
     # (pre-release/RC), and by default a skipped dependency skips this job too.
     if: always() && github.event_name == 'push' && endsWith(github.ref_name, '.0') && !contains(github.ref_name, '-rc')
     permissions:
@@ -556,6 +596,7 @@ jobs:
           DOCS_ASSET_RESULT: ${{ needs.docs-asset.result }}
           BUNDLES_RESULT: ${{ needs.update-bundles.result }}
           DOWNSTREAM_RESULT: ${{ needs.update-downstream.result }}
+          CLOUD_DOCS_RESULT: ${{ needs.update-cloud-docs.result }}
         run: |
           # Build follow-up PR links and failure notices
           LINKS=""
@@ -583,6 +624,9 @@ jobs:
           fi
           if [ "$DOWNSTREAM_RESULT" = "failure" ]; then
             FAILURES="${FAILURES}:red_circle: update-downstream failed  "
+          fi
+          if [ "$CLOUD_DOCS_RESULT" = "failure" ]; then
+            FAILURES="${FAILURES}:red_circle: update-cloud-docs failed, so cloud-docs did not sync its Connect stubs  "
           fi
 
           HEADER_ICON=":green_alert:"

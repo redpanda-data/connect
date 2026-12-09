@@ -27,9 +27,10 @@ import (
 // unchanged rather than silently dropping data or half-writing an overwrite.
 //
 // This is driven at the writer + in-memory-catalog seam rather than through the
-// Router: the Router only ever talks to a live catalog via
-// catalogx.NewCatalogClient (there is no in-memory catalog seam on the Router),
-// and schema evolution is purely a Router concern — the writer's job is to
+// Router, because it checks for orphaned overwrite files in the writer's own
+// file system. TestRouterSchemaEvolutionOffLeavesTableUnchanged covers the
+// insert case through the Router. Schema evolution is purely a Router
+// concern — the writer's job is to
 // surface a *BatchSchemaEvolutionError, and the Router either recovers from it
 // (schemaEvoCfg.Enabled) or propagates it untouched (disabled). So a writer that
 // returns the evolution error *before committing anything* is exactly what the

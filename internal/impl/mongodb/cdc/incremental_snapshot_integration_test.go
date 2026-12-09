@@ -340,10 +340,21 @@ func dbState(t *testing.T, db *databaseHelper, coll string) map[string]float64 {
 
 func TestIntegrationMongoCDCIncrementalSnapshotConcurrentWrites(t *testing.T) {
 	t.Parallel()
+	testIncrementalSnapshotConcurrentWrites(t, streamScopeDatabase)
+}
+
+// The merged stream feeds the snapshot's watermarks with its own position.
+func TestIntegrationMongoCDCIncrementalSnapshotConcurrentWritesCollectionScope(t *testing.T) {
+	t.Parallel()
+	testIncrementalSnapshotConcurrentWrites(t, streamScopeCollection)
+}
+
+func testIncrementalSnapshotConcurrentWrites(t *testing.T, streamScope string) {
 	stream, db, output := setup(t, `
 mongodb_cdc:
   url: '$URI'
   database: '$DATABASE'
+  stream_scope: `+streamScope+`
   checkpoint_cache: '$CACHE'
   json_marshal_mode: relaxed
   incremental_snapshot:

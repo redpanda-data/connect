@@ -43,6 +43,14 @@ type hostInfo struct {
 
 	// OS we're running on
 	GoOS string `json:"goOS"`
+
+	// CPULimitMillis is the container CPU limit in millicores (cgroup CFS
+	// quota * 1000 / period), e.g. 300. Omitted when unlimited or not detectable.
+	CPULimitMillis *int64 `json:"cpuLimitMillis,omitempty"`
+
+	// MemoryLimitBytes is the container memory limit from the cgroup. Omitted
+	// when unlimited or not detectable.
+	MemoryLimitBytes *int64 `json:"memoryLimitBytes,omitempty"`
 }
 
 // Contains all of the information which is delivered during a telemetry
@@ -67,21 +75,31 @@ type payload struct {
 	// TenantID identifies the owning tenant for cloud-managed deployments
 	// (typically the Redpanda Cloud organization ID). Empty for self-hosted.
 	TenantID string `json:"tenantId,omitempty"`
+
+	// PipelineID identifies the control-plane pipeline resource this
+	// Connect instance is running, for cloud-managed deployments. Empty
+	// for self-hosted.
+	PipelineID string `json:"pipelineId,omitempty"`
 }
 
 // All information sent during a telemetry export is extracted within this
 // function and stored within the payload.
-func extractPayload(identifier, deploymentType, tenantID string, logger *service.Logger, schema *service.ConfigSchema, conf *service.ParsedConfig) (*payload, error) {
+func extractPayload(id Identity, logger *service.Logger, schema *service.ConfigSchema, conf *service.ParsedConfig) (*payload, error) {
+	limits := detectContainerLimits(logger)
 	p := payload{
-		ID:             identifier,
+		ID:             id.InstanceID,
 		Uptime:         0,
-		DeploymentType: deploymentType,
-		TenantID:       tenantID,
+		DeploymentType: id.DeploymentType,
+		TenantID:       id.TenantID,
+		PipelineID:     id.PipelineID,
 		HostInfo: hostInfo{
 			NumCPU:     runtime.NumCPU(),
 			GoMaxProcs: runtime.GOMAXPROCS(0), // using 0 means to just read the value
 			GoOS:       runtime.GOOS,
 			GoArch:     runtime.GOARCH,
+
+			CPULimitMillis:   limits.CPUMillis,
+			MemoryLimitBytes: limits.MemoryBytes,
 		},
 	}
 

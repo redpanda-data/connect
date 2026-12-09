@@ -11,6 +11,7 @@ package oracledb_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -191,31 +192,40 @@ oracledb_cdc:
 	})
 }
 
-func TestIntegrationOracleDBCDCConcurrentSnapshot(t *testing.T) {
+func TestIntegrationOracleDBCDCSnapshot(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
 
-	// Create tables
-	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
-	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
-	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo2", "CREATE TABLE "+db.Schema+".foo2 (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
-	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema2+".bar", "CREATE TABLE "+db.Schema2+".bar (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+	t.Run("range-based partitioned tables", func(t *testing.T) {
+		// Create tables
+		connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo2", "CREATE TABLE "+db.Schema+".foo2 (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema2+".bar", "CREATE TABLE "+db.Schema2+".bar (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".small", "CREATE TABLE "+db.Schema+".small (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
 
-	// Insert 3000 rows across tables for initial snapshot streaming
-	want := 3000
-	for range 1000 {
-		db.MustExec("INSERT INTO " + db.Schema + ".foo (id) VALUES (DEFAULT)")
-		db.MustExec("INSERT INTO " + db.Schema + ".foo2 (id) VALUES (DEFAULT)")
-		db.MustExec("INSERT INTO " + db.Schema2 + ".bar (id) VALUES (DEFAULT)")
-	}
+		// bulk insert snapshot rows. FOO2's statistics are set to a stale 1000 rows and the other
+		// tables have none, so planning counts their rows: each large table has enough for 3
+		// chunks of 10,000 rows, the small one too few to chunk.
+		const (
+			rowsPerTable = 30000
+			smallRows    = 1000
+		)
+		tableNames := []string{db.Schema + ".foo", db.Schema + ".foo2", db.Schema2 + ".bar"}
+		for _, table := range tableNames {
+			db.MustExec("BEGIN FOR i IN 1..:1 LOOP INSERT INTO "+table+" (id) VALUES (DEFAULT); END LOOP; COMMIT; END;", rowsPerTable)
+		}
+		db.MustExec("BEGIN FOR i IN 1..:1 LOOP INSERT INTO "+db.Schema+".small (id) VALUES (DEFAULT); END LOOP; COMMIT; END;", smallRows)
+		db.MustExec("BEGIN DBMS_STATS.SET_TABLE_STATS(ownname => :1, tabname => 'FOO2', numrows => 1000); END;", strings.ToUpper(db.Schema))
+		want := rowsPerTable*len(tableNames) + smallRows
 
-	var (
-		batch  oracledbtest.MsgBatch
-		stream *service.Stream
-	)
-	t.Log("Launching component...")
-	{
-		cfg := `
+		var (
+			batch  oracledbtest.MsgBatch
+			stream *service.Stream
+		)
+		t.Log("Launching component...")
+		{
+			cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
@@ -226,41 +236,126 @@ oracledb_cdc:
     scn_window_size: 20000
     min_scn_window_size: 0
     backoff_interval: 1s
+  include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR", "` + db.Schema + `.SMALL"]
+  exclude: ["` + db.Schema + `.DOESNOTEXIST"]`
+
+			var logBuf oracledbtest.SyncBuffer
+			stream = oracledbtest.StartPipelineWithLogger(t, cfg, slog.New(slog.NewTextHandler(io.MultiWriter(t.Output(), &logBuf), nil)), batch.Consumer())
+
+			t.Log("Verifying snapshot changes...")
+			oracledbtest.WaitForCount(t, batch.Count, want, time.Minute*5)
+
+			t.Log("Verifying every table was split into parallel chunks...")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB2_F90071E9.BAR' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.FOO' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.FOO2' split into 3 parallel chunks by interpolating its key range")
+			assert.Contains(t, logBuf.String(), "Launching snapshot of table 'TESTDB_F90071E9.SMALL'\"", "Expected the small table to be snapshotted with a full scan")
+
+			msgs := batch.Clone()
+			expectedSCN, _ := msgs[0].MetaGetMut("scn")
+			expectedCommitTs, _ := msgs[0].MetaGetMut("commit_ts_ms")
+			for i, msg := range msgs {
+				scn, ok := msg.MetaGet("scn")
+				assert.Truef(t, ok, "Expected snapshot message[%d] to have scn metadata", i)
+				assert.NotEmptyf(t, scn, "Expected snapshot message[%d] scn metadata to be non-empty", i)
+				assert.Equal(t, expectedSCN, scn, "Expected snapshot scn to be identical for all messages but was not")
+
+				commitTs, ok := msg.MetaGet("commit_ts_ms")
+				assert.Truef(t, ok, "Expected snapshot message[%d] to have commit_ts_ms metadata", i)
+				assert.NotEmptyf(t, commitTs, "Expected snapshot message[%d] commit_ts_ms metadata to be non-empty", i)
+				assert.Equal(t, expectedCommitTs, commitTs, "Expected snapshot commit_ts_ms to be identical for all messages but was not")
+
+				username, hasUsername := msg.MetaGet("username")
+				assert.Falsef(t, hasUsername, "Expected snapshot message[%d] to have no 'username' metadata, got %q", i, username)
+
+				rsID, hasRSID := msg.MetaGet("rs_id")
+				assert.Falsef(t, hasRSID, "Expected snapshot message[%d] to have no 'rs_id' metadata, got %q", i, rsID)
+				ssn, hasSSN := msg.MetaGet("ssn")
+				assert.Falsef(t, hasSSN, "Expected snapshot message[%d] to have no 'ssn' metadata, got %q", i, ssn)
+				rowSeq, hasRowSeq := msg.MetaGet("row_seq")
+				assert.Falsef(t, hasRowSeq, "Expected snapshot message[%d] to have no 'row_seq' metadata, got %q", i, rowSeq)
+			}
+		}
+
+		require.NoError(t, stream.StopWithin(time.Second*10))
+	})
+
+	t.Run("single worker full scan", func(t *testing.T) {
+		// Create tables
+		connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo2", "CREATE TABLE "+db.Schema+".foo2 (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema2+".bar", "CREATE TABLE "+db.Schema2+".bar (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
+
+		// bulk insert snapshot rows
+		const rowsPerTable = 5000
+		tableNames := []string{db.Schema + ".foo", db.Schema + ".foo2", db.Schema2 + ".bar"}
+		for _, table := range tableNames {
+			db.MustExec("BEGIN FOR i IN 1..:1 LOOP INSERT INTO "+table+" (id) VALUES (DEFAULT); END LOOP; COMMIT; END;", rowsPerTable)
+		}
+		want := rowsPerTable * len(tableNames)
+
+		var (
+			batch  oracledbtest.MsgBatch
+			stream *service.Stream
+		)
+		t.Log("Launching component...")
+		{
+			cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  snapshot_mode: snapshot_only
+  snapshot_max_batch_size: 10
+  max_parallel_snapshot_tables: 1
+  logminer:
+    scn_window_size: 20000
+    min_scn_window_size: 0
+    backoff_interval: 1s
   include: ["` + db.Schema + `.FOO", "` + db.Schema + `.FOO2", "` + db.Schema2 + `.BAR"]
   exclude: ["` + db.Schema + `.DOESNOTEXIST"]`
 
-		stream = oracledbtest.StartPipeline(t, cfg, batch.Consumer())
+			var logBuf oracledbtest.SyncBuffer
+			stream = oracledbtest.StartPipelineWithLogger(t, cfg, slog.New(slog.NewTextHandler(io.MultiWriter(t.Output(), &logBuf), nil)), batch.Consumer())
 
-		t.Log("Verifying snapshot changes...")
-		oracledbtest.WaitForCount(t, batch.Count, want, time.Minute*5)
+			t.Log("Verifying snapshot changes...")
+			oracledbtest.WaitForCount(t, batch.Count, want, time.Minute*5)
 
-		msgs := batch.Clone()
-		expectedSCN, _ := msgs[0].MetaGetMut("scn")
-		expectedCommitTs, _ := msgs[0].MetaGetMut("commit_ts_ms")
-		for i, msg := range msgs {
-			scn, ok := msg.MetaGet("scn")
-			assert.Truef(t, ok, "Expected snapshot message[%d] to have scn metadata", i)
-			assert.NotEmptyf(t, scn, "Expected snapshot message[%d] scn metadata to be non-empty", i)
-			assert.Equal(t, expectedSCN, scn, "Expected snapshot scn to be identical for all messages but was not")
+			t.Log("Verifying every table was read with a single full scan, not split into chunks...")
+			for _, table := range tableNames {
+				msg := fmt.Sprintf(`msg="Launching snapshot of table '%s'"`, strings.ToUpper(table))
+				assert.Containsf(t, logBuf.String(), msg, "Expected table '%s' to be snapshotted with a full scan", table)
+			}
+			assert.NotContains(t, logBuf.String(), "parallel chunks", "Expected no table to be split into chunks with a single worker")
 
-			commitTs, ok := msg.MetaGet("commit_ts_ms")
-			assert.Truef(t, ok, "Expected snapshot message[%d] to have commit_ts_ms metadata", i)
-			assert.NotEmptyf(t, commitTs, "Expected snapshot message[%d] commit_ts_ms metadata to be non-empty", i)
-			assert.Equal(t, expectedCommitTs, commitTs, "Expected snapshot commit_ts_ms to be identical for all messages but was not")
+			msgs := batch.Clone()
+			expectedSCN, _ := msgs[0].MetaGetMut("scn")
+			expectedCommitTs, _ := msgs[0].MetaGetMut("commit_ts_ms")
+			for i, msg := range msgs {
+				scn, ok := msg.MetaGet("scn")
+				assert.Truef(t, ok, "Expected snapshot message[%d] to have scn metadata", i)
+				assert.NotEmptyf(t, scn, "Expected snapshot message[%d] scn metadata to be non-empty", i)
+				assert.Equal(t, expectedSCN, scn, "Expected snapshot scn to be identical for all messages but was not")
 
-			username, hasUsername := msg.MetaGet("username")
-			assert.Falsef(t, hasUsername, "Expected snapshot message[%d] to have no 'username' metadata, got %q", i, username)
+				commitTs, ok := msg.MetaGet("commit_ts_ms")
+				assert.Truef(t, ok, "Expected snapshot message[%d] to have commit_ts_ms metadata", i)
+				assert.NotEmptyf(t, commitTs, "Expected snapshot message[%d] commit_ts_ms metadata to be non-empty", i)
+				assert.Equal(t, expectedCommitTs, commitTs, "Expected snapshot commit_ts_ms to be identical for all messages but was not")
 
-			rsID, hasRSID := msg.MetaGet("rs_id")
-			assert.Falsef(t, hasRSID, "Expected snapshot message[%d] to have no 'rs_id' metadata, got %q", i, rsID)
-			ssn, hasSSN := msg.MetaGet("ssn")
-			assert.Falsef(t, hasSSN, "Expected snapshot message[%d] to have no 'ssn' metadata, got %q", i, ssn)
-			rowSeq, hasRowSeq := msg.MetaGet("row_seq")
-			assert.Falsef(t, hasRowSeq, "Expected snapshot message[%d] to have no 'row_seq' metadata, got %q", i, rowSeq)
+				username, hasUsername := msg.MetaGet("username")
+				assert.Falsef(t, hasUsername, "Expected snapshot message[%d] to have no 'username' metadata, got %q", i, username)
+
+				rsID, hasRSID := msg.MetaGet("rs_id")
+				assert.Falsef(t, hasRSID, "Expected snapshot message[%d] to have no 'rs_id' metadata, got %q", i, rsID)
+				ssn, hasSSN := msg.MetaGet("ssn")
+				assert.Falsef(t, hasSSN, "Expected snapshot message[%d] to have no 'ssn' metadata, got %q", i, ssn)
+				rowSeq, hasRowSeq := msg.MetaGet("row_seq")
+				assert.Falsef(t, hasRowSeq, "Expected snapshot message[%d] to have no 'row_seq' metadata, got %q", i, rowSeq)
+			}
 		}
-	}
 
-	require.NoError(t, stream.StopWithin(time.Second*10))
+		require.NoError(t, stream.StopWithin(time.Second*10))
+	})
 }
 
 func TestIntegrationOracleDBCDCSnapshotFilters(t *testing.T) {
@@ -1218,6 +1313,94 @@ func consumeWithUsername(t *testing.T, batch *oracledbtest.Batch, usernameByID m
 			}
 		}
 		return nil
+	}
+}
+
+// TestIntegrationOracleDBCDCLOBWriteThenDeleteSameTxn is a regression test for
+// a nil map panic when one transaction writes a LOB on a row and deletes it.
+func TestIntegrationOracleDBCDCLOBWriteThenDeleteSameTxn(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+
+	table := db.Schema + ".LOBDEL"
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), table,
+		`CREATE TABLE `+table+` (id NUMBER PRIMARY KEY, name VARCHAR2(50), doc CLOB)`))
+
+	var batch oracledbtest.MsgBatch
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  snapshot_mode: snapshot_and_stream
+  logminer:
+    lob_enabled: true
+    min_scn_window_size: 0
+    backoff_interval: 1s
+  include: ["` + table + `"]`
+	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, batch.Consumer())
+	t.Cleanup(func() {
+		if err := stream.StopWithin(10 * time.Second); err != nil {
+			t.Log(err)
+		}
+	})
+
+	operations := func() []string {
+		var ops []string
+		for _, m := range batch.Clone() {
+			op, _ := m.MetaGet("operation")
+			ops = append(ops, op)
+		}
+		return ops
+	}
+
+	// The rows must exist before the transactions under test.
+	db.MustExec("INSERT INTO "+table+" (id, name, doc) VALUES (1, 'row1', :1)", strings.Repeat("A", 5000))
+	db.MustExec("INSERT INTO "+table+" (id, name, doc) VALUES (2, 'row2', :1)", strings.Repeat("A", 5000))
+
+	// Transaction 1: LOB update, then delete.
+	tx, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(t.Context(), "UPDATE "+table+" SET doc = :1 WHERE id = 1", strings.Repeat("B", 5000))
+	require.NoError(t, err)
+	_, err = tx.ExecContext(t.Context(), "DELETE FROM "+table+" WHERE id = 1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	// Transaction 2: non-LOB and LOB update, then delete.
+	tx, err = db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(t.Context(), "UPDATE "+table+" SET name = 'changed', doc = :1 WHERE id = 2", strings.Repeat("C", 5000))
+	require.NoError(t, err)
+	_, err = tx.ExecContext(t.Context(), "DELETE FROM "+table+" WHERE id = 2")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	// A final insert shows the pipeline survived and marks the last event.
+	db.MustExec("INSERT INTO "+table+" (id, name, doc) VALUES (3, 'row3', :1)", strings.Repeat("D", 5000))
+
+	oracledbtest.WaitForCount(t, batch.Count, 6, 2*time.Minute)
+
+	// Transaction 1 emits only its DELETE; transaction 2 its UPDATE and DELETE.
+	assert.Equal(t, []string{"insert", "insert", "delete", "update", "delete", "insert"}, operations())
+
+	for _, m := range batch.Clone() {
+		op, _ := m.MetaGet("operation")
+		if op != "update" && op != "delete" {
+			continue
+		}
+		b, err := m.AsBytes()
+		require.NoError(t, err)
+		var row map[string]any
+		require.NoError(t, json.Unmarshal(b, &row))
+		if op == "delete" {
+			// Oracle doesn't log LOBs in a DELETE, and none is merged into it.
+			assert.Nil(t, row["DOC"])
+			continue
+		}
+		assert.Equal(t, "changed", row["NAME"])
+		assert.Equal(t, strings.Repeat("C", 5000), row["DOC"])
 	}
 }
 
@@ -3031,4 +3214,112 @@ oracledb_cdc:
 	assert.Contains(t, logBuf.String(), "retrying from SCN")
 
 	require.NoError(t, stream.StopWithin(time.Second*10))
+}
+
+// TestIntegrationOracleDBCDCConvertsHostOffset checks LogMiner timestamps on a
+// non-UTC host (the shared container runs at Asia/Kolkata, +05:30), and that
+// go-ora still labels DATE values UTC, which the conversion relies on.
+func TestIntegrationOracleDBCDCConvertsHostOffset(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+
+	t.Run("Converts LogMiner timestamps using the host offset", func(t *testing.T) {
+		var dbOffsetSecs int
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			`SELECT EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP) * 3600 + EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) * 60 FROM DUAL`).Scan(&dbOffsetSecs))
+		// Fail rather than skip: a UTC host means the container TZ setting was lost
+		// and this test (and the non-UTC coverage of the whole suite) is vacuous.
+		require.NotZero(t, dbOffsetSecs, "database host clock is UTC; the shared container must run with TZ=%s", oracledbtest.HostTimezone)
+		offset := time.Duration(dbOffsetSecs) * time.Second
+
+		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo",
+			"CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, val NUMBER)"))
+
+		cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  snapshot_mode: none
+  logminer:
+    scn_window_size: 20000
+    min_scn_window_size: 0
+    backoff_interval: 1s
+  include: ["` + db.Schema + `.FOO"]
+  batching:
+    count: 1`
+
+		var logBuf oracledbtest.SyncBuffer
+		logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logBuf), &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		msgChan := make(chan *service.Message, 10)
+		stream := oracledbtest.StartPipelineWithLogger(t, cfg, logger, func(_ context.Context, mb service.MessageBatch) error {
+			for _, msg := range mb {
+				msgChan <- msg
+			}
+			return nil
+		})
+		t.Cleanup(func() {
+			if err := stream.StopWithin(10 * time.Second); err != nil {
+				t.Log(err)
+			}
+		})
+
+		oracledbtest.WaitForStreaming(t, &logBuf)
+
+		t.Log("Then: the detected database offset is logged")
+		wantLog := "Database UTC offset is " + time.Now().In(time.FixedZone("", dbOffsetSecs)).Format("-07:00")
+		require.Eventually(t, func() bool {
+			return strings.Contains(logBuf.String(), wantLog)
+		}, 10*time.Second, 100*time.Millisecond, "expected log %q", wantLog)
+
+		db.MustExec("INSERT INTO " + db.Schema + ".foo (val) VALUES (1)")
+		msgs := oracledbtest.CollectMessages(t, msgChan, 1)
+		require.Len(t, msgs, 1)
+
+		t.Log("Then: timestamps are close to now, not shifted by the host offset")
+		const tolerance = 2 * time.Minute
+		now := time.Now()
+		for _, key := range []string{"source_ts_ms", "commit_ts_ms"} {
+			str, ok := msgs[0].MetaGet(key)
+			require.Truef(t, ok, "missing %q metadata", key)
+			ms, err := strconv.ParseInt(str, 10, 64)
+			require.NoErrorf(t, err, "%s %q is not a valid int64", key, str)
+			got := time.UnixMilli(ms)
+
+			assert.WithinDurationf(t, now, got, tolerance, "%s should be close to now", key)
+			// Unconverted, the host wall-clock digits labelled UTC land at now+offset.
+			assert.Greaterf(t, got.Sub(now.Add(offset)).Abs(), tolerance, "%s must not be close to now+%s (unconverted)", key, offset)
+		}
+	})
+
+	// Tripwire: go-ora ignores SERVER LOCATION (sijms/go-ora#686). If this fails,
+	// add a "SERVER LOCATION=UTC" connection override so DATE/TIMESTAMP values
+	// stay UTC-labelled, and check TIMESTAMP WITH LOCAL TIME ZONE handling.
+	t.Run("go-ora ignores SERVER LOCATION for DATE and TIMESTAMP", func(t *testing.T) {
+		sep := "?"
+		if strings.Contains(connStr, "?") {
+			sep = "&"
+		}
+		kolkataDB, err := sql.Open("oracle", connStr+sep+"SERVER%20LOCATION=Asia/Kolkata")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = kolkataDB.Close() })
+
+		var gotDate, gotTS time.Time
+		require.NoError(t, kolkataDB.QueryRowContext(t.Context(), `SELECT
+			TO_DATE('2026-01-15 10:30:00', 'YYYY-MM-DD HH24:MI:SS'),
+			TO_TIMESTAMP('2026-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')
+			FROM DUAL`).Scan(&gotDate, &gotTS))
+
+		const msg = "go-ora now applies the server time zone to DATE/TIMESTAMP values (see sijms/go-ora#686). " +
+			"Pin the driver to UTC (go-ora option \"SERVER LOCATION=UTC\") in the oracledb_cdc connection string overrides so column values and " +
+			"LogMiner timestamps stay UTC-labelled (the host offset conversion assumes that), and check TIMESTAMP WITH LOCAL TIME ZONE handling."
+
+		wantDate := time.Date(2026, 1, 15, 10, 30, 0, 0, time.UTC)
+		wantTS := time.Date(2026, 1, 15, 10, 30, 0, 123456000, time.UTC)
+		assert.True(t, wantDate.Equal(gotDate), "DATE: got %s, want %s. %s", gotDate, wantDate, msg)
+		assert.True(t, wantTS.Equal(gotTS), "TIMESTAMP: got %s, want %s. %s", gotTS, wantTS, msg)
+		assert.Equal(t, time.UTC, gotDate.Location(), "DATE location. %s", msg)
+		assert.Equal(t, time.UTC, gotTS.Location(), "TIMESTAMP location. %s", msg)
+	})
 }

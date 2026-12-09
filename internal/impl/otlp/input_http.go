@@ -9,6 +9,7 @@
 package otlp
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -20,8 +21,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -87,6 +90,8 @@ This input supports OTLP/HTTP on the default port 4318. It accepts both:
 
 - `+"`application/x-protobuf`"+`: OTLP protobuf format
 - `+"`application/json`"+`: OTLP JSON format
+
+A request body can be compressed with gzip, with the header `+"`Content-Encoding: gzip`"+`.
 
 == Output format
 
@@ -171,7 +176,7 @@ You can specify an optional rate limit resource using the `+"`rate_limit`"+` fie
 				Default(defaultHTTPWriteTimeout.String()).
 				Advanced(),
 			service.NewIntField(hiFieldMaxBodySize).
-				Description("Maximum size of HTTP request body in bytes.").
+				Description("Maximum size of HTTP request body in bytes. A compressed body must also fit after it is decompressed.").
 				Default(defaultHTTPMaxBodySize).
 				Advanced(),
 			inputRateLimitField(),
@@ -443,6 +448,23 @@ func (hi *httpOTLPInput) handler() http.Handler {
 			http.Error(w, "Failed to read request", http.StatusBadRequest)
 			return
 		}
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+		case "", "identity":
+		case "gzip":
+			var tooLarge bool
+			if body, tooLarge, err = gunzipBody(body, hi.conf.MaxBodySize); err != nil {
+				hi.log.Warnf("Failed to decompress request body: %v", err)
+				http.Error(w, "Failed to decompress request", http.StatusBadRequest)
+				return
+			}
+			if tooLarge {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		default:
+			http.Error(w, "unsupported content encoding (supported: gzip)", http.StatusUnsupportedMediaType)
+			return
+		}
 
 		var obj interface {
 			json.Unmarshaler
@@ -607,6 +629,25 @@ func (hi *httpOTLPInput) handler() http.Handler {
 		}
 		_, _ = w.Write(respBytes)
 	})
+}
+
+// gunzipBody returns body decompressed with gzip. A compressed body can be
+// far smaller than what it holds, so no more than limit bytes are read out
+// of it: tooLarge is true when it holds more.
+func gunzipBody(body []byte, limit int) (out []byte, tooLarge bool, err error) {
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, false, err
+	}
+	defer r.Close()
+
+	if out, err = io.ReadAll(io.LimitReader(r, int64(limit)+1)); err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return nil, true, nil
+	}
+	return out, false, nil
 }
 
 func marshalContentType(resp interface {

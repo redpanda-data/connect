@@ -97,7 +97,7 @@ func LogsFromRedpanda(logs []pb.LogRecord) plogotlp.ExportRequest {
 			resourceFromRedpanda(log.Resource, curResourceLogs.Resource())
 			curResourceLogs.SetSchemaUrl(log.ResourceSchemaUrl)
 			curResHash = resHash
-			curScopeHash = "" // Reset scope hash
+			curScopeHash = "-" // Reset scope hash; a message with no scope hashes to ""
 		}
 		if scopeHash != curScopeHash {
 			curScopeLogs = curResourceLogs.ScopeLogs().AppendEmpty()

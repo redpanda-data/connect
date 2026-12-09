@@ -10,11 +10,16 @@ package dynamodb
 
 import (
 	"context"
+	"log/slog"
+	"net/http"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	streamstypes "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,6 +66,122 @@ func TestConvertTableRecordsToBatch_FailoverKeepsBoundarySecond(t *testing.T) {
 	require.Equal(t, "3", seq1)
 }
 
+// The snapshot start is in the host zone and stream stamps are in UTC. The
+// dedupe must still compare them as points in time.
+func TestConvertTableRecordsToBatchSnapshotDedupe(t *testing.T) {
+	t.Log("Given: the snapshot emitted item-1 and started at 10:00:00.300 UTC on a UTC+1 host")
+	snapshotStart := time.Date(2026, 1, 1, 10, 0, 0, 300_000_000, time.UTC).
+		In(time.FixedZone("UTC+1", 3600))
+	keySchema := []dynamodbtypes.KeySchemaElement{
+		{AttributeName: aws.String("pk"), KeyType: dynamodbtypes.KeyTypeHash},
+	}
+	scanItem := map[string]dynamodbtypes.AttributeValue{
+		"pk": &dynamodbtypes.AttributeValueMemberS{Value: "item-1"},
+	}
+	buffer := newSnapshotSequenceBuffer(100)
+	buffer.RecordSnapshotItem(buildItemKeyString(scanItem, keySchema), snapshotStart)
+
+	t.Log("When: the stream returns item-1 records stamped 09:59:59 and 10:00:30 UTC")
+	streamKeys := map[string]streamstypes.AttributeValue{
+		"pk": &streamstypes.AttributeValueMemberS{Value: "item-1"},
+	}
+	record := func(seq string, stamp time.Time) streamstypes.Record {
+		return streamstypes.Record{Dynamodb: &streamstypes.StreamRecord{
+			Keys:                        streamKeys,
+			ApproximateCreationDateTime: &stamp,
+			SequenceNumber:              aws.String(seq),
+		}}
+	}
+	records := []streamstypes.Record{
+		record("before-start", time.Date(2026, 1, 1, 9, 59, 59, 0, time.UTC)),
+		record("after-start", time.Date(2026, 1, 1, 10, 0, 30, 0, time.UTC)),
+	}
+	batch := convertTableRecordsToBatch(records, "t", "shard-1", buffer, time.Time{}, nil)
+
+	t.Log("Then: only the record stamped after the snapshot start stays in the batch")
+	var kept []string
+	for _, msg := range batch {
+		seq, _ := msg.MetaGet("dynamodb_sequence_number")
+		kept = append(kept, seq)
+	}
+	require.Equal(t, []string{"after-start"}, kept)
+}
+
+// The snapshot dedupe allows 1 min of clock skew. A host clock that the SDK
+// measures further ahead of AWS must log a warning, because the dedupe can then
+// skip writes made after the snapshot start.
+func TestWarnIfHostClockAhead(t *testing.T) {
+	tests := []struct {
+		name       string
+		dateOffset time.Duration
+		noDate     bool
+		wantLevels []slog.Level
+	}{
+		{
+			name:       "host and AWS agree",
+			dateOffset: 0,
+			wantLevels: nil,
+		},
+		{
+			name:       "host 30 s ahead of AWS",
+			dateOffset: -30 * time.Second,
+			wantLevels: nil,
+		},
+		{
+			name:       "host 2 min ahead of AWS",
+			dateOffset: -2 * time.Minute,
+			wantLevels: []slog.Level{slog.LevelWarn},
+		},
+		{
+			name:       "host 2 min behind AWS",
+			dateOffset: 2 * time.Minute,
+			wantLevels: nil,
+		},
+		{
+			name:       "no Date header",
+			noDate:     true,
+			wantLevels: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				levels []slog.Level
+			)
+			// An empty substr records every log line.
+			d := &dynamoDBCDCInput{
+				log: service.NewLoggerFromSlog(slog.New(levelRecorder{substr: "", mu: &mu, levels: &levels})),
+			}
+			client := newStubDynamoClient(dateStubTransport{dateOffset: tt.dateOffset, noDate: tt.noDate})
+			out, err := client.DescribeTable(t.Context(), &dynamodb.DescribeTableInput{TableName: aws.String("t")})
+			require.NoError(t, err)
+
+			d.warnIfHostClockAhead(out.ResultMetadata)
+
+			mu.Lock()
+			assert.Equal(t, tt.wantLevels, levels)
+			mu.Unlock()
+		})
+	}
+}
+
+// dateStubTransport answers every DynamoDB call with an empty table and a Date
+// header dateOffset away from the host clock, or no Date header when noDate is
+// set.
+type dateStubTransport struct {
+	dateOffset time.Duration
+	noDate     bool
+}
+
+func (s dateStubTransport) Do(req *http.Request) (*http.Response, error) {
+	resp := jsonResponse(req, http.StatusOK, `{"Table":{"TableName":"t"}}`)
+	if !s.noDate {
+		resp.Header.Set("Date", time.Now().Add(s.dateOffset).UTC().Format(http.TimeFormat))
+	}
+	return resp, nil
+}
+
 func TestShouldSkipFailoverRecord(t *testing.T) {
 	cutoff := time.Date(2026, 6, 16, 10, 0, 0, 0, time.UTC)
 	rec := func(ts *time.Time) streamstypes.Record {
@@ -104,7 +225,7 @@ func TestGlobalTableValidation_EmptyReplicas(t *testing.T) {
 		globalTableReplicas: nil,
 		startFrom:           "trim_horizon",
 		batchSize:           100,
-		snapshot:            snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100},
+		snapshot:            snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100, idleShardGrace: time.Minute},
 	}
 	err := validateDynamoDBCDCConfig(conf)
 	require.Error(t, err)
@@ -582,7 +703,7 @@ func TestCheckpointNamespaceValidation_RejectsDelimiter(t *testing.T) {
 		checkpointNamespace: "dev#alice",
 		startFrom:           "trim_horizon",
 		batchSize:           100,
-		snapshot:            snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100},
+		snapshot:            snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100, idleShardGrace: time.Minute},
 	}
 	err := validateDynamoDBCDCConfig(conf)
 	require.Error(t, err)
@@ -602,7 +723,7 @@ func TestBatchSizeValidation(t *testing.T) {
 		checkpointTable: "cps",
 		startFrom:       "trim_horizon",
 		batchSize:       100,
-		snapshot:        snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100},
+		snapshot:        snapshotConfig{mode: snapshotModeNone, segments: 1, batchSize: 100, idleShardGrace: time.Minute},
 	}
 	require.NoError(t, validateDynamoDBCDCConfig(conf))
 
@@ -615,4 +736,38 @@ func TestBatchSizeValidation(t *testing.T) {
 
 	conf.batchSize = 1000
 	require.NoError(t, validateDynamoDBCDCConfig(conf))
+}
+
+func TestCheckpointRetryConfig(t *testing.T) {
+	spec := dynamoDBCDCInputConfig()
+	env := service.NewEnvironment()
+
+	parsed, err := spec.ParseYAML(`
+tables: [mytable]
+`, env)
+	require.NoError(t, err)
+	cfg, err := dynamoCDCInputConfigFromParsed(parsed)
+	require.NoError(t, err)
+	require.NoError(t, validateDynamoDBCDCConfig(cfg))
+	b := newInputRecordBatcher(cfg, nil, nil, nil)
+	assert.Equal(t, persistRetryInitial, b.retryInitial)
+	assert.Equal(t, persistRetryMax, b.retryMax)
+
+	parsed, err = spec.ParseYAML(`
+tables: [mytable]
+checkpoint_retry_initial_interval: 250ms
+checkpoint_retry_max_interval: 5s
+`, env)
+	require.NoError(t, err)
+	cfg, err = dynamoCDCInputConfigFromParsed(parsed)
+	require.NoError(t, err)
+	require.NoError(t, validateDynamoDBCDCConfig(cfg))
+	b = newInputRecordBatcher(cfg, nil, nil, nil)
+	assert.Equal(t, 250*time.Millisecond, b.retryInitial)
+	assert.Equal(t, 5*time.Second, b.retryMax)
+
+	cfg.checkpointRetryMax = 100 * time.Millisecond
+	err = validateDynamoDBCDCConfig(cfg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "checkpoint_retry_max_interval")
 }

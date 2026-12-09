@@ -80,11 +80,12 @@ type FranzReaderUnordered struct {
 
 	franzRecordToMsgFn func(record *kgo.Record) *service.Message
 
-	consumerGroup         string
-	checkpointLimit       int
-	commitPeriod          time.Duration
-	batchPolicy           service.BatchPolicy
-	topicLagRefreshPeriod time.Duration
+	consumerGroup           string
+	checkpointLimit         int
+	commitPeriod            time.Duration
+	batchPolicy             service.BatchPolicy
+	topicLagRefreshPeriod   time.Duration
+	uncommittedFromLogStart bool
 
 	// lagMetricName is the name of the consumer lag gauge emitted by this
 	// reader. It is owned by the input rather than the reader so that inputs
@@ -122,6 +123,7 @@ func NewFranzReaderUnorderedFromConfig(conf *service.ParsedConfig, res *service.
 	}
 
 	f.consumerGroup, _ = conf.FieldString(kruFieldConsumerGroup)
+	f.uncommittedFromLogStart = readsUncommittedFromLogStart(conf)
 
 	var err error
 	if f.checkpointLimit, err = conf.FieldInt(kruFieldCheckpointLimit); err != nil {
@@ -539,6 +541,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 		}
 	}
 	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy)
+	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
 
 	clientOpts, err := f.clientOpts()
 	if err != nil {
@@ -552,10 +555,12 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
 				checkpoints.removeTopicPartitions(rctx, m)
+				starts.forget(m)
 			}),
 			kgo.OnPartitionsLost(func(rctx context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
 				checkpoints.removeTopicPartitions(rctx, m)
+				starts.forget(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -577,7 +582,8 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 		var consumerLag *ConsumerLag
 		if f.consumerGroup != "" {
 			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
-			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, f.topicLagRefreshPeriod)
+			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
+			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, starts)
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}
@@ -603,6 +609,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			// In this case we don't want to actually resume any of them yet so
 			// I add a forced timeout to deal with it.
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
+			startsGen := starts.generation()
 			fetches := cl.PollFetches(stallCtx)
 			pollDone()
 
@@ -640,6 +647,14 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 
 			if closeCtx.Err() != nil {
 				return
+			}
+
+			if starts != nil {
+				fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+					if len(p.Records) > 0 {
+						starts.note(startsGen, p.Topic, p.Partition, p.Records[0].Offset)
+					}
+				})
 			}
 
 			pauseTopicPartitions := map[string][]int32{}
