@@ -99,7 +99,8 @@ type tableEntry struct {
 	// by this table's committers (mirroring the tsEncoding cache pattern):
 	// writeWithRetry closes the writer on every failure, so without it each
 	// recreated committer would re-learn the keys at the cost of one rejected
-	// commit per generation. Created lazily in createWriter under mu; the set
+	// commit per generation. Created lazily in createTable or createWriter
+	// under mu, so keys a rejected create teaches reach the committers; the set
 	// carries its own lock, so committers share it race-safely.
 	prohibitedProps *prohibitedKeySet
 	// maintenance persists, for the same reason, the table's maintenance
@@ -581,12 +582,30 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	// Pin the timestamp encoding at birth: tables created by this connector
 	// are spec-encoded from their first file, so the footer-probe bootstrap
 	// (resolveTimestampEncoding) never has to run for them.
-	createOpts = append(createOpts, catalog.WithProperties(iceberg.Properties{
+	pin := iceberg.Properties{
 		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
-	}))
+	}
+	// The entry's prohibited keys are shared with its committers, so a key
+	// learned here is never sent on a commit either.
+	if entry.prohibitedProps == nil {
+		entry.prohibitedProps = newProhibitedKeySet()
+	}
 
-	// Create the table
-	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
+	// Create the table. A catalog that refuses configured keys and names
+	// them gets the create again without them. Each retry learns at least
+	// one new key, so there are at most as many retries as configured keys.
+	for {
+		props := createTableProperties(r.commitCfg.TableProperties, entry.prohibitedProps, pin)
+		_, err = client.CreateTable(ctx, key.table, schema, append(createOpts, catalog.WithProperties(props))...)
+		if err == nil {
+			break
+		}
+		learned := learnProhibitedCreateKeys(err, r.commitCfg.TableProperties, entry.prohibitedProps)
+		if len(learned) == 0 {
+			break
+		}
+		r.logger.Warnf("Catalog prohibits table properties %v, so %s cannot set them on %s.%s; creating the table without them: %v", learned, ioFieldTableProperties, key.namespace, key.table, err)
+	}
 	if err != nil {
 		// Check if table was created by another process
 		if errors.Is(err, catalog.ErrTableAlreadyExists) {
