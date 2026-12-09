@@ -23,7 +23,7 @@ vars:
   MYSQL: docker exec -i myrpc-mysql mysql -u root -ppassword benchdb
   KAFKA_TOPICS: docker exec myrpc-kafka kafka-topics --bootstrap-server localhost:29092
   # Counts the rows that reached MySQL after a run.
-  VERIFY: docker exec myrpc-mysql mysql -u root -ppassword benchdb -sN -e "SELECT COUNT(*) FROM bench_events" 2>/dev/null
+  VERIFY: docker exec myrpc-mysql mysql -u root -ppassword benchdb -sN -e "SELECT COUNT(*) FROM bench_events"
 
 env:
   # Read by benchmark_config.yaml and producer.yaml.
@@ -64,8 +64,15 @@ tasks:
       - '{{.MYSQL}} -e "TRUNCATE bench_events;"'
       # Fails while a consumer of the group is still connected, for example
       # just after a killed run, rather than leave the next run to resume.
-      - docker exec myrpc-kafka kafka-consumer-groups --bootstrap-server localhost:29092
-          --group {{.CONSUMER_GROUP}} --reset-offsets --to-earliest --topic {{.TOPIC}} --execute >/dev/null
+      # kafka-consumer-groups exits 0 then and prints the error on stdout, so
+      # the output is checked for it.
+      - |
+        out=$(docker exec myrpc-kafka kafka-consumer-groups --bootstrap-server localhost:29092 \
+          --group {{.CONSUMER_GROUP}} --reset-offsets --to-earliest --topic {{.TOPIC}} --execute) || exit 1
+        if printf '%s\n' "$out" | grep -q '^Error'; then
+          printf '%s\n' "$out" >&2
+          exit 1
+        fi
 
   bench:run:
     desc: Write the topic into MySQL until the input goes idle, count the table, and write result.json

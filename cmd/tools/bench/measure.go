@@ -147,7 +147,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 				"the pipeline processed %d messages but the run is labelled with %d rows: if the data was loaded with another SCENARIO, ROWS or ROW_BYTES than this run was given, the scenario and the dataset of this result are wrong",
 				res.Messages, res.Dataset.Rows))
 		}
-		verifyDelivered(ctx, opts, res, reason)
+		verifyDelivered(ctx, opts, res)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(opts.Stderr, "warning: "+w)
@@ -164,13 +164,11 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 }
 
 // verifyDelivered runs the suite's verify command, records the count it
-// prints, and warns when it is not what the run should have delivered: the
-// rows loaded when the pipeline drained exactly them, otherwise the messages
-// it processed (a run stopped at max_duration, a run already warned about
-// for other rows than it was labelled with, a suite without a dataset). A
-// count that cannot be read is a warning too, since the result then says
-// nothing about what arrived.
-func verifyDelivered(ctx context.Context, opts measureOptions, res *Result, reason string) {
+// prints, and warns when it is not the number of messages the pipeline
+// processed. The rows check in measure already compares those messages with
+// the rows loaded. A count that cannot be read is a warning too, since the
+// result then says nothing about what arrived.
+func verifyDelivered(ctx context.Context, opts measureOptions, res *Result) {
 	if opts.Verify == "" {
 		return
 	}
@@ -200,14 +198,10 @@ func verifyDelivered(ctx context.Context, opts measureOptions, res *Result, reas
 			"could not count what the pipeline delivered: the verify command %q: %s", opts.Verify, msg))
 		return
 	}
-	want, what := res.Messages, "messages the pipeline processed"
-	if res.Dataset != nil && res.Dataset.Rows > 0 && reason != stopMaxDuration && res.Messages == res.Dataset.Rows {
-		want, what = res.Dataset.Rows, "rows loaded"
-	}
-	if *res.Delivered != want {
+	if *res.Delivered != res.Messages {
 		res.Warnings = append(res.Warnings, fmt.Sprintf(
-			"the destination holds %d messages after the run, not the %d %s: the pipeline lost or duplicated messages, or the destination was not empty",
-			*res.Delivered, want, what))
+			"the destination holds %d messages after the run, not the %d the pipeline processed: the pipeline lost or duplicated messages, or the destination was not empty",
+			*res.Delivered, res.Messages))
 	}
 }
 
