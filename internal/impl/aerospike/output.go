@@ -260,7 +260,7 @@ output:
     hosts: [ "localhost:3000" ]
     namespace: test
     set: users
-    key: '${! json("user_id").catch(meta("kafka_key")) }'
+    key: '${! json("user_id").catch(@kafka_key) }'
     bins: 'root = this.without("user_id")'
     operation: replace
     ttl: keep
@@ -299,7 +299,7 @@ input:
 output:
   switch:
     cases:
-      - check: meta("kafka_topic") == "events"
+      - check: metadata("kafka_topic") == "events"
         output:
           fallback:
             - aerospike:
@@ -315,14 +315,14 @@ output:
             - redpanda:
                 seed_brokers: [ "localhost:19092" ]
                 topic: aerospike-rejects
-      - check: meta("kafka_topic") == "test" || meta("kafka_topic") == "payments"
+      - check: metadata("kafka_topic") == "test" || metadata("kafka_topic") == "payments"
         output:
           fallback:
             - aerospike:
                 hosts: [ "localhost:3000" ]
-                namespace: '${! meta("kafka_topic") }'
+                namespace: '${! @kafka_topic }'
                 set: users
-                key: '${! meta("kafka_key") }'
+                key: '${! @kafka_key }'
                 bins: 'root = this'
                 operation: replace
                 batching:
