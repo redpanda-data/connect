@@ -50,7 +50,7 @@ import (
 func FuzzMergedChangeStream(f *testing.F) {
 	addFuzzMergeSeeds(f)
 	f.Fuzz(func(t *testing.T, input []byte) {
-		sc := decodeFuzzScenario(input)
+		sc := decodeFuzzScenario(input, false)
 		synctest.Test(t, func(t *testing.T) {
 			r := newMergedFuzzRun(t, sc)
 			for _, s := range sc.steps {
@@ -106,6 +106,8 @@ func (r *mergedFuzzRun) step(s fuzzStep) {
 	case fuzzConsume:
 		r.t.Logf("consume %d", s.consume)
 		r.consume(s.consume)
+	default:
+		r.t.Fatalf("unknown step %v", s.kind)
 	}
 }
 
