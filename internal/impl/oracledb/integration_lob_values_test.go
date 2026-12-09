@@ -98,6 +98,11 @@ func lvScenarios() []lvScenario {
 	return []lvScenario{
 		// Same txn: rewrite to a longer LOB.
 		{"control insert large then update longer", [][]lvStep{{{insert: true, id: 2, clob: lvClob("c2a", 9000)}, {insert: false, id: 2, clob: lvClob("c2b", 30000)}}}},
+		// Two txns: a committed row is rewritten, alone in its txn, to a value of the same length.
+		{"committed row update large then large", [][]lvStep{
+			{{insert: true, id: 60, clob: lvClob("c60a", 5000)}},
+			{{insert: false, id: 60, clob: lvClob("c60b", 5000)}},
+		}},
 		// Same txn: small inline value then large out-of-row value.
 		{"insert small then update large", [][]lvStep{{{insert: true, id: 10, clob: lvClob("s10a", 437)}, {insert: false, id: 10, clob: lvClob("s10b", 22591)}}}},
 		// Same txn: NULL then large.
@@ -213,7 +218,7 @@ type lvVariant struct {
 }
 
 // runLOBValuesScenarios runs the LOB scenarios with lob_enabled: true and the
-// redo_volume window strategy, for both storage variants. The LOB in the last
+// redo_volume window strategy, for every storage variant. The LOB in the last
 // message delivered for each id must equal what the database holds. Each
 // variant has its own table and checkpoint table, so it can share the database
 // of the other LOB tests.
@@ -221,10 +226,15 @@ type lvVariant struct {
 // The test covers how the LogMiner reader reassembles LOB values from redo and
 // matches them to their rows. The scenarios describe what the application
 // writes, not how the changes are captured.
+//
+// Redo differs by storage: SecureFile emits LOB_WRITE(s) then LOB_TRIM(N) on
+// UPDATE; BASICFILE emits LOB_TRIM(0) then LOB_WRITE(s); BASICFILE with
+// DISABLE STORAGE IN ROW emits no SELECT_LOB_LOCATOR, so the locator is inferred.
 func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB) {
 	variants := []lvVariant{
 		{"securefile", "LOBVALUES_SECUREFILE", ""},
 		{"basicfile out of row", "LOBVALUES_BASICFILE", " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)"},
+		{"basicfile in row", "LOBVALUES_BASICFILE_INROW", " LOB(clobcol) STORE AS BASICFILE"},
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
