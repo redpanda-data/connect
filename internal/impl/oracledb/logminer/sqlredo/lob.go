@@ -479,11 +479,16 @@ func MergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues
 // MergeFinalInlineLOBValues is MergeInlineLOBValues that also applies empty
 // placeholders. Filter lobData with DropSupersededInlineLOBs first, so that
 // any placeholder left is the final value.
+//
+// A placeholder is applied only when the UPDATE carries key values. A
+// keyless placeholder UPDATE is how Oracle marks a savepoint rollback of a
+// LOB write, and it does not carry the row's value.
 func MergeFinalInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger) bool {
 	return mergeInlineLOBValues(lobData, schema, table, pkValues, events, log, true)
 }
 
 func mergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger, applyEmpty bool) bool {
+	applyEmpty = applyEmpty && len(pkValues) > 0
 	merged := false
 	for _, ev := range events {
 		if ev.Operation != OpInsert {

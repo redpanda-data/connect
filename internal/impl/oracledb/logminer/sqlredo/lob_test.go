@@ -634,6 +634,55 @@ func TestMergeFinalInlineLOBValues(t *testing.T) {
 	})
 }
 
+// TestMergeFinalInlineLOBValuesEmptyPlaceholder checks when an empty LOB
+// placeholder (EMPTY_CLOB()/EMPTY_BLOB()) is applied. A savepoint rollback of a
+// LOB write is logged as a LOB-only UPDATE with no key values, which must not
+// blank the column on every INSERT of the table.
+func TestMergeFinalInlineLOBValuesEmptyPlaceholder(t *testing.T) {
+	tests := []struct {
+		name     string
+		lob      map[string]any
+		pk       map[string]any
+		wantRow1 any
+		wantRow2 any
+	}{
+		{
+			name:     "empty pkValues and empty placeholder is not applied",
+			lob:      map[string]any{"C1": []byte{}},
+			pk:       nil,
+			wantRow1: "value-1",
+			wantRow2: "value-2",
+		},
+		{
+			name:     "non-empty pkValues and empty placeholder applies to the matching row",
+			lob:      map[string]any{"C1": []byte{}},
+			pk:       map[string]any{"ID": "1"},
+			wantRow1: []byte{},
+			wantRow2: "value-2",
+		},
+		{
+			name:     "empty pkValues and non-empty value applies to every INSERT",
+			lob:      map[string]any{"C1": "new"},
+			pk:       map[string]any{},
+			wantRow1: "new",
+			wantRow2: "new",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			evs := []*DMLEvent{
+				{Operation: OpInsert, Schema: "S", Table: "T", Data: map[string]any{"ID": "1", "C1": "value-1"}},
+				{Operation: OpInsert, Schema: "S", Table: "T", Data: map[string]any{"ID": "2", "C1": "value-2"}},
+			}
+			// An INSERT of the table matched in every case, even when the
+			// placeholder itself was not applied.
+			assert.True(t, MergeFinalInlineLOBValues(test.lob, "S", "T", test.pk, evs, nil))
+			assert.Equal(t, test.wantRow1, evs[0].Data["C1"])
+			assert.Equal(t, test.wantRow2, evs[1].Data["C1"])
+		})
+	}
+}
+
 // TestDropSupersededInlineLOBsOrdering checks which of an inline UPDATE and an
 // out-of-row write to the same column is final, for a string, a NULL, an empty
 // LOB and an unknown redo position.
