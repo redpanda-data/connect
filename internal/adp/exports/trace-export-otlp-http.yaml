@@ -1,0 +1,214 @@
+input:
+  label: traces
+  redpanda:
+    seed_brokers: [ "${REDPANDA_BROKERS}" ]
+    topics:
+      - "${secrets.TRACE_EXPORT_AGENT_TOPIC}"
+      - "${secrets.TRACE_EXPORT_GATEWAY_TOPIC}"
+    consumer_group: "trace-export-http-${REDPANDA_PIPELINE_ID}"
+    # Where a new pipeline starts: earliest reads everything the topics
+    # retain, latest only what arrives after it starts.
+    start_offset: ${secrets.TRACE_EXPORT_START_OFFSET:earliest}
+    # A record that is rejected is retried by this input until it succeeds,
+    # and nothing behind it on its partition is committed meanwhile. Do not
+    # add input batching: the retry would then pick the wrong record.
+    unordered_processing:
+      enabled: true
+      checkpoint_limit: 50
+    fetch_max_bytes: 2MiB
+    fetch_max_partition_bytes: 512KiB
+    client_id: "trace-export-http"
+    tls:
+      enabled: ${REDPANDA_TLS_ENABLED}
+    sasl:
+      - mechanism: SCRAM-SHA-256
+        username: "${secrets.TRACE_EXPORT_KAFKA_USERNAME}"
+        password: "${secrets.TRACE_EXPORT_KAFKA_PASSWORD}"
+
+pipeline:
+  processors:
+    # A record that fails a step skips the steps after it and stays flagged
+    # with that first error, for the output to reject.
+    - try:
+        - label: decode_request
+          schema_registry_decode:
+            url: "${REDPANDA_SCHEMA_REGISTRY_URL}"
+            basic_auth:
+              enabled: true
+              username: "${secrets.TRACE_EXPORT_KAFKA_USERNAME}"
+              password: "${secrets.TRACE_EXPORT_KAFKA_PASSWORD}"
+            protobuf:
+              use_proto_names: true
+
+        # The resource attributes to add come from the cache below, as data.
+        - label: load_resource_attributes
+          branch:
+            processors:
+              - cache:
+                  resource: trace_export_settings
+                  operator: get
+                  key: resource_attributes
+            result_map: 'meta resource_attributes = content().string()'
+
+        # One record holds an OTLP export request with many spans. This turns
+        # it into one message per span, with its resource and scope copied
+        # onto it. A request with no spans becomes nothing. A span that the
+        # steps below could not handle fails the whole record here, before
+        # it is split, so a record is exported whole or not at all. So does
+        # a content mode that is not one of the two known values: exporting
+        # content on a mistyped "metadata" would be the wrong way to fail.
+        - label: split_into_spans
+          mapping: |
+            # Secrets reach the mappings in """raw""" literals, so a quote or
+            # backslash in one is text. They are still configuration: three
+            # quotes in a row would end the literal.
+            let content_mode = """${secrets.TRACE_EXPORT_CONTENT_MODE:full}"""
+            let spans = this.resource_spans.or([]).map_each(rs -> rs.scope_spans.or([]).map_each(ss -> ss.spans.or([]).map_each(s -> s.merge({
+              "resource": rs.resource,
+              "resource_schema_url": rs.schema_url.or(""),
+              "scope": ss.scope,
+              "scope_schema_url": ss.schema_url.or(""),
+            }))).flatten()).flatten()
+            root = if $content_mode != "full" && $content_mode != "metadata" {
+              throw("TRACE_EXPORT_CONTENT_MODE must be full or metadata")
+            } else if !this.exists("resource_spans") && this.keys().length() > 0 {
+              throw("record is not an OTLP export request")
+            } else if $spans.any(s -> s.trace_id.or("") == "" || s.span_id.or("") == "") {
+              throw("record holds a span without a trace_id or span_id")
+            } else {
+              $spans
+            }
+        - unarchive:
+            format: json_array
+
+        - label: prepare_span
+          mapping: |
+            root = this
+            # The otlp_http output needs this to pick the traces endpoint.
+            meta otel_signal_type = "trace"
+
+            # Internal attributes are not exported. In "metadata" mode the
+            # prompt and response content is not exported either.
+            map percent_decoded {
+              let raw = this
+              root = $raw.unescape_url_path().catch($raw)
+            }
+            map kept {
+              let internal_prefixes = """${secrets.TRACE_EXPORT_INTERNAL_ATTRIBUTE_PREFIXES:redpanda.,aigw.}""".split(",").map_each(p -> p.trim()).filter(p -> p != "")
+              let content_keys = if """${secrets.TRACE_EXPORT_CONTENT_MODE:full}""" == "metadata" {
+                ["gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]
+              } else { [] }
+              root = this.filter(a -> !$internal_prefixes.any(p -> a.key.or("").has_prefix(p)) && !$content_keys.contains(a.key.or("")))
+            }
+            # The same for anything that carries its own attributes.
+            map with_kept_attributes {
+              root = this
+              root.attributes = if this.exists("attributes") { this.attributes.apply("kept") } else { deleted() }
+            }
+            # Resource attributes the destination needs, as key=value pairs
+            # separated by commas. They replace any the span already has. A
+            # pair with no key is ignored, and the last pair for a key wins.
+            # Keys and values are percent-decoded, as in OTEL_RESOURCE_ATTRIBUTES,
+            # so %2C gives a comma. One that does not decode is used as it is.
+            let pairs = @resource_attributes.or("").split(",").filter(kv -> kv.contains("=")).map_each(kv -> {
+              "key": kv.split("=").index(0).trim().apply("percent_decoded"),
+              "value": {"string_value": kv.split("=").slice(1).join("=").trim().apply("percent_decoded")},
+            }).filter(p -> p.key != "")
+            let added = $pairs.enumerated().filter(e -> !$pairs.slice(e.index + 1).any(p -> p.key == e.value.key)).map_each(e -> e.value)
+            root.attributes = this.attributes.or([]).apply("kept")
+            root.resource.attributes = this.resource.attributes.or([]).apply("kept").filter(a -> !$added.any(e -> e.key == a.key)).concat($added)
+            if this.scope.exists("attributes") { root.scope.attributes = this.scope.attributes.apply("kept") }
+            if this.exists("links") { root.links = this.links.map_each(l -> l.apply("with_kept_attributes")) }
+            root.events = if """${secrets.TRACE_EXPORT_CONTENT_MODE:full}""" == "metadata" || !this.exists("events") {
+              deleted()
+            } else {
+              this.events.map_each(e -> e.apply("with_kept_attributes"))
+            }
+
+    # Do not replace this with `catch`: `catch` clears the error flag, so a
+    # record that failed would be exported instead of rejected.
+    - label: log_poison_message
+      switch:
+        - check: errored()
+          processors:
+            - log:
+                level: ERROR
+                message: 'record could not be exported, will retry: ${! error() }'
+                fields_mapping: |
+                  root.kafka_topic = meta("kafka_topic")
+                  root.kafka_partition = meta("kafka_partition")
+                  root.kafka_offset = meta("kafka_offset")
+
+output:
+  label: otlp
+  reject_errored:
+    # The broker is here for its batching: otlp_http sends one request per
+    # batch and has no batching of its own. It also sends a batch that failed
+    # again, until the target takes it.
+    broker:
+      outputs:
+        - fallback:
+            # First try: the whole batch in one request.
+            - otlp_http:
+                # The output appends /v1/traces. Langfuse Cloud EU: https://cloud.langfuse.com/api/public/otel
+                endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
+                # json or protobuf. Some targets take only protobuf.
+                content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
+                # none or gzip.
+                compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
+                # Spans the target reports as rejected in a 2xx answer are
+                # lost, with a warning. Failing the batch would send the
+                # spans it took again, without end.
+                partial_success: accept
+                headers:
+                  Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
+                  x-langfuse-ingestion-version: "4"
+                # The Authorization value is text a customer sets, so it is sent as
+                # it is and never run as an interpolation.
+                interpolate_header_values: false
+                timeout: 30s
+                max_in_flight: 4
+            # Second try, only for a batch the target rejected for what is in
+            # it: one request per span, and a span it rejects again is
+            # dropped. Any other failure, such as an outage or a bad key,
+            # fails the batch, and the broker sends it again. The check reads
+            # the error text of otlp_http.
+            - switch:
+                cases:
+                  - check: '@fallback_error.or("").re_match("unexpected HTTP status: (400|413|422)\\b")'
+                    output:
+                      # A span that fails for another reason is sent again on
+                      # its own, not with the rest of its batch.
+                      retry:
+                        output:
+                          # Keep these settings the same as in the first try.
+                          otlp_http:
+                            endpoint: "${secrets.TRACE_EXPORT_HTTP_ENDPOINT}"
+                            content_type: ${secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE:json}
+                            compression: ${secrets.TRACE_EXPORT_HTTP_COMPRESSION:none}
+                            partial_success: accept
+                            headers:
+                              Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
+                              x-langfuse-ingestion-version: "4"
+                            interpolate_header_values: false
+                            timeout: 30s
+                            max_in_flight: 4
+                            drop_on_status: [ 400, 413, 422 ]
+                      processors:
+                        - split: {}
+                  - output:
+                      reject: '${! @fallback_error.or("export failed") }'
+      batching:
+        count: ${secrets.TRACE_EXPORT_HTTP_BATCH_COUNT:500}
+        byte_size: 1048576
+        period: "${secrets.TRACE_EXPORT_HTTP_BATCH_PERIOD:5s}"
+
+cache_resources:
+  # Holds the resource attributes to add, which may be text a customer typed.
+  # Here they are a YAML string, and the pipeline reads them as data. In a
+  # mapping they would be substituted in as code. Single quotes, so only an
+  # apostrophe in the value is special: write it as %27.
+  - label: trace_export_settings
+    memory:
+      init_values:
+        resource_attributes: '${secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES:}'

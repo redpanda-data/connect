@@ -96,7 +96,7 @@ func MetricsFromRedpanda(metrics []pb.Metric) pmetricotlp.ExportRequest {
 			resourceFromRedpanda(metric.Resource, curResourceMetrics.Resource())
 			curResourceMetrics.SetSchemaUrl(metric.ResourceSchemaUrl)
 			curResHash = resHash
-			curScopeHash = "" // Reset scope hash
+			curScopeHash = "-" // Reset scope hash; a message with no scope hashes to ""
 		}
 		if scopeHash != curScopeHash {
 			curScopeMetrics = curResourceMetrics.ScopeMetrics().AppendEmpty()

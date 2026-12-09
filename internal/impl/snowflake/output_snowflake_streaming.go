@@ -15,7 +15,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/snowflake/streaming"
 	"github.com/redpanda-data/connect/v4/internal/license"
@@ -82,13 +82,7 @@ func snowflakeStreamingOutputConfig() *service.ConfigSpec {
 		Description(`
 For more information, see the https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-classic-overview[Snowpipe Streaming classic architecture^] documentation. This output doesn't work with the Snowpipe Streaming high-performance architecture.
 
-There is also a `+"`snowflake_streaming_pipe`"+` output, which writes through a Snowflake pipe rather than
-directly into a table -- use that one if you need Snowflake's Streaming Transformations (stream-static
-join enrichment, server-side `+"`WHERE`"+`-clause filtering), since those only exist on a pipe's `+"`COPY INTO`"+`
-and this output has no such thing. This output remains the simpler choice if you don't need them: it
-creates your destination table for you and needs no pipe set up first, neither of which
-`+"`snowflake_streaming_pipe`"+` does. See xref:components:outputs/snowflake_streaming_pipe.adoc[its own docs]
-for the full comparison.
+For new pipelines, use the xref:components:outputs/snowflake_streaming_pipe.adoc[`+"`snowflake_streaming_pipe`"+`] output. It uses the Snowpipe Streaming high-performance architecture and writes through a Snowflake pipe, so the pipe's `+"`COPY INTO`"+` can transform rows before they land. It doesn't create tables. To move a pipeline, see xref:guides:migrating-to-snowflake-streaming-pipe.adoc[].
 
 The following table shows the https://docs.snowflake.com/en/sql-reference/intro-summary-data-types[column data types supported by Snowflake^] and the xref:guides:bloblang/methods.adoc#type[Bloblang data types] that this output accepts for each.
 
@@ -207,8 +201,8 @@ The output from the processors must be a single message that contains a string s
 			service.NewIntField(ssoFieldBuildParallelism).Description("The maximum amount of parallelism to use when building the output for Snowflake. The metric to watch to see if you need to change this is `snowflake_build_output_latency_ns`.").
 				ShortDescription("Maximum parallelism used when building the output for Snowflake.").Optional().Advanced().Deprecated(),
 			service.NewObjectField(ssoFieldBuildOpts,
-				service.NewIntField(ssoFieldBuildParallelism).Description("The maximum amount of parallel processing to use when building the output for Snowflake.").Default(1).LintRule(`root = if this < 1 { ["parallelism must be positive"] }`),
-				service.NewIntField(ssoFieldBuildChunkSize).Description("The number of table rows to submit in each chunk for processing.").Default(50_000).LintRule(`root = if this < 1 { ["chunk_size must be positive"] }`),
+				service.NewIntField(ssoFieldBuildParallelism).Description("The maximum number of parallel tasks that convert messages into Snowflake column data and encode the columns of each file.").Default(1).LintRule(`root = if this < 1 { ["parallelism must be positive"] }`),
+				service.NewIntField(ssoFieldBuildChunkSize).Description("The number of table rows that each parallel task converts. All the rows of a batch go into one parquet row group.").Default(50_000).LintRule(`root = if this < 1 { ["chunk_size must be positive"] }`),
 			).Advanced().Description("Options for optimizing the build of the output data that is sent to Snowflake. Monitor the `snowflake_build_output_latency_ns` metric to assess whether you need to update these options.").Version("4.40.0").
 				ShortDescription("Options to optimise the time taken to build output data sent to Snowflake."),
 			service.NewBatchPolicyField(ssoFieldBatching),
@@ -492,7 +486,7 @@ func newSnowflakeStreamer(
 		if err != nil {
 			return nil, err
 		}
-		_, err := neturl.Parse(url)
+		_, err := redact.ParseURL(url)
 		if err != nil {
 			return nil, fmt.Errorf("invalid url: %w", err)
 		}

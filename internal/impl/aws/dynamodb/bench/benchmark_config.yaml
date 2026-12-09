@@ -2,20 +2,26 @@ http:
   debug_endpoints: true
 
 input:
-  aws_dynamodb_cdc:
-    tables:
-      - bench-users
-      - bench-products
-      - bench-orders
-    table_discovery_mode: includelist
-    checkpoint_table: bench-checkpoints
-    endpoint: http://localhost:8000
-    region: us-east-1
-    credentials:
-      id: xxxxx
-      secret: xxxxx
-      token: xxxxx
-    batch_size: 1000
+  # The streams never end: read_until closes the input once no record has
+  # arrived for the idle timeout, so the run stops by itself and the benchmark
+  # processor logs its total. See cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      aws_dynamodb_cdc:
+        tables:
+          - bench-users
+          - bench-products
+          - bench-orders
+        table_discovery_mode: includelist
+        checkpoint_table: bench-checkpoints
+        endpoint: http://localhost:8000
+        region: us-east-1
+        credentials:
+          id: xxxxx
+          secret: xxxxx
+          token: xxxxx
+        batch_size: 1000
 
 output:
   processors:

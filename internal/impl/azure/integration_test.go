@@ -17,12 +17,10 @@ package azure
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -35,6 +33,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azqueue"
 	"github.com/gofrs/uuid/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,7 +45,6 @@ import (
 	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
-	"github.com/redpanda-data/benthos/v4/public/service/securetls"
 )
 
 func TestIntegrationAzure(t *testing.T) {
@@ -256,7 +254,7 @@ input:
 		})
 		require.NoError(t, err)
 		w := &azureBlobStorageWriter{conf: bsoConfig{client: raceClient}}
-		require.NoError(t, w.uploadBlob(t.Context(), containerName, blobName, "APPEND", []byte("second")))
+		require.NoError(t, w.uploadBlob(t.Context(), containerName, blobName, "APPEND", []byte("second"), nil))
 
 		resp, err := seedClient.DownloadStream(t.Context(), containerName, blobName, nil)
 		require.NoError(t, err)
@@ -264,6 +262,196 @@ input:
 		content, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		assert.Equal(t, "firstsecond", string(content))
+	})
+
+	t.Run("blob_storage_tags", func(t *testing.T) {
+		u4, err := uuid.NewV4()
+		require.NoError(t, err)
+		containerName := u4.String()
+
+		client, err := azblob.NewClientFromConnectionString(connString, nil)
+		require.NoError(t, err)
+		_, err = client.CreateContainer(t.Context(), containerName, nil)
+		require.NoError(t, err)
+
+		env := service.NewEnvironment()
+		outConf, err := bsoSpec().ParseYAML(fmt.Sprintf(`
+storage_connection_string: %s
+container: %s
+path: tagged-blob.txt
+blob_type: BLOCK
+public_access_level: PRIVATE
+tags:
+  Environment: production
+  Source: test-suite
+`, connString, containerName), env)
+		require.NoError(t, err)
+
+		conf, err := bsoConfigFromParsed(outConf)
+		require.NoError(t, err)
+
+		writer, err := newAzureBlobStorageWriter(conf, service.MockResources().Logger())
+		require.NoError(t, err)
+
+		require.NoError(t, writer.Connect(t.Context()))
+		t.Cleanup(func() { require.NoError(t, writer.Close(context.Background())) })
+
+		msg := service.NewMessage([]byte("hello world"))
+		require.NoError(t, writer.Write(t.Context(), msg))
+
+		blobClient := client.ServiceClient().NewContainerClient(containerName).NewBlobClient("tagged-blob.txt")
+
+		// Assert the payload too, so a regression that tags correctly but corrupts
+		// the body cannot pass.
+		dl, err := blobClient.DownloadStream(t.Context(), nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(dl.Body)
+		require.NoError(t, err)
+		require.NoError(t, dl.Body.Close())
+		assert.Equal(t, "hello world", string(body))
+
+		resp, err := blobClient.GetTags(t.Context(), nil)
+		require.NoError(t, err)
+
+		tags := make(map[string]string)
+		for _, tag := range resp.BlobTagSet {
+			tags[*tag.Key] = *tag.Value
+		}
+
+		assert.Equal(t, map[string]string{
+			"Environment": "production",
+			"Source":      "test-suite",
+		}, tags)
+	})
+
+	t.Run("blob_storage_tags_append", func(t *testing.T) {
+		u4, err := uuid.NewV4()
+		require.NoError(t, err)
+		containerName := u4.String()
+
+		client, err := azblob.NewClientFromConnectionString(connString, nil)
+		require.NoError(t, err)
+		_, err = client.CreateContainer(t.Context(), containerName, nil)
+		require.NoError(t, err)
+
+		env := service.NewEnvironment()
+		outConf, err := bsoSpec().ParseYAML(fmt.Sprintf(`
+storage_connection_string: %s
+container: %s
+path: tagged-append-blob.txt
+blob_type: APPEND
+public_access_level: PRIVATE
+tags:
+  Environment: production
+  Source: ${! content() }
+`, connString, containerName), env)
+		require.NoError(t, err)
+
+		conf, err := bsoConfigFromParsed(outConf)
+		require.NoError(t, err)
+
+		writer, err := newAzureBlobStorageWriter(conf, service.MockResources().Logger())
+		require.NoError(t, err)
+
+		require.NoError(t, writer.Connect(t.Context()))
+		t.Cleanup(func() { require.NoError(t, writer.Close(context.Background())) })
+
+		require.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte("first"))))
+		require.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte("second"))))
+
+		blobClient := client.ServiceClient().NewContainerClient(containerName).NewBlobClient("tagged-append-blob.txt")
+
+		// Each message must be appended exactly once.
+		dl, err := blobClient.DownloadStream(t.Context(), nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(dl.Body)
+		require.NoError(t, err)
+		require.NoError(t, dl.Body.Close())
+		assert.Equal(t, "firstsecond", string(body))
+
+		// Tags are applied when the blob is created and not re-sent with later
+		// appends, so Source reflects the message that created the blob rather
+		// than the most recent one. An implementation that re-tagged on every
+		// append would leave "second" here.
+		resp, err := blobClient.GetTags(t.Context(), nil)
+		require.NoError(t, err)
+
+		tags := make(map[string]string)
+		for _, tag := range resp.BlobTagSet {
+			tags[*tag.Key] = *tag.Value
+		}
+
+		assert.Equal(t, map[string]string{
+			"Environment": "production",
+			"Source":      "first",
+		}, tags)
+	})
+
+	// A blob this output did not create never passes through the creation path,
+	// and so is never tagged. Documented behaviour, pinned here.
+	t.Run("blob_storage_tags_append_preexisting_blob", func(t *testing.T) {
+		u4, err := uuid.NewV4()
+		require.NoError(t, err)
+		containerName := u4.String()
+
+		client, err := azblob.NewClientFromConnectionString(connString, nil)
+		require.NoError(t, err)
+		_, err = client.CreateContainer(t.Context(), containerName, nil)
+		require.NoError(t, err)
+
+		containerClient := client.ServiceClient().NewContainerClient(containerName)
+
+		// Simulate a blob left behind by an earlier run that had no tags configured.
+		_, err = containerClient.NewAppendBlobClient("existing-blob.txt").Create(t.Context(), nil)
+		require.NoError(t, err)
+
+		env := service.NewEnvironment()
+		outConf, err := bsoSpec().ParseYAML(fmt.Sprintf(`
+storage_connection_string: %s
+container: %s
+path: existing-blob.txt
+blob_type: APPEND
+public_access_level: PRIVATE
+tags:
+  Environment: production
+  Source: test-suite
+`, connString, containerName), env)
+		require.NoError(t, err)
+
+		conf, err := bsoConfigFromParsed(outConf)
+		require.NoError(t, err)
+
+		writer, err := newAzureBlobStorageWriter(conf, service.MockResources().Logger())
+		require.NoError(t, err)
+
+		require.NoError(t, writer.Connect(t.Context()))
+		t.Cleanup(func() { require.NoError(t, writer.Close(context.Background())) })
+
+		require.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte("payload"))))
+
+		blobClient := containerClient.NewBlobClient("existing-blob.txt")
+
+		resp, err := blobClient.GetTags(t.Context(), nil)
+		require.NoError(t, err)
+
+		tags := make(map[string]string)
+		for _, tag := range resp.BlobTagSet {
+			tags[*tag.Key] = *tag.Value
+		}
+
+		// Tags are only applied when this output creates the blob, so a blob left
+		// behind by an earlier run stays untagged. This pins the documented
+		// limitation: writing tags here instead would cost a request per message
+		// and only ever reflect the last one.
+		assert.Empty(t, tags)
+
+		// The pre-existing blob must be appended to, not recreated.
+		dl, err := blobClient.DownloadStream(t.Context(), nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(dl.Body)
+		require.NoError(t, err)
+		require.NoError(t, dl.Body.Close())
+		assert.Equal(t, "payload", string(body))
 	})
 
 	t.Run("queue_storage", func(t *testing.T) {
@@ -289,90 +477,85 @@ input:
 			integration.StreamTestOptVarSet("VAR2", connString),
 		)
 	})
+
+	t.Run("queue_storage_nack_redelivers", func(t *testing.T) {
+		queueName := "nack-" + strings.ToLower(uuid.Must(uuid.NewV4()).String())
+
+		serviceClient, err := azqueue.NewServiceClientFromConnectionString(connString, nil)
+		require.NoError(t, err)
+		queueClient := serviceClient.NewQueueClient(queueName)
+		_, err = queueClient.Create(t.Context(), nil)
+		require.NoError(t, err)
+		_, err = queueClient.EnqueueMessage(t.Context(), "retry-me", nil)
+		require.NoError(t, err)
+
+		sb := service.NewStreamBuilder()
+		// A visibility timeout far longer than the wait below makes the reset the
+		// only way the rejected message can come back in time.
+		require.NoError(t, sb.AddInputYAML(fmt.Sprintf(`
+azure_queue_storage:
+  queue_name: %s
+  storage_connection_string: %s
+  dequeue_visibility_timeout: 5m
+`, queueName, connString)))
+		require.NoError(t, sb.SetLoggerYAML(`level: OFF`))
+
+		var deliveries atomic.Int32
+		redelivered := make(chan struct{})
+		require.NoError(t, sb.AddConsumerFunc(func(context.Context, *service.Message) error {
+			switch deliveries.Add(1) {
+			case 1:
+				// Reject the first delivery: the message must come back.
+				return errors.New("simulated processing failure")
+			case 2:
+				close(redelivered)
+			}
+			return nil
+		}))
+
+		stream, err := sb.Build()
+		require.NoError(t, err)
+		streamDone := make(chan error, 1)
+		go func() { streamDone <- stream.Run(t.Context()) }()
+
+		select {
+		case <-redelivered:
+		case <-time.After(30 * time.Second):
+			t.Fatal("rejected message was not redelivered")
+		}
+
+		// The acknowledged redelivery must have removed the message from the queue.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			peek, err := queueClient.PeekMessage(t.Context(), nil)
+			require.NoError(c, err)
+			assert.Empty(c, peek.Messages)
+		}, 10*time.Second, 100*time.Millisecond)
+
+		require.NoError(t, stream.StopWithin(10*time.Second))
+		require.NoError(t, <-streamDone)
+		assert.Equal(t, int32(2), deliveries.Load())
+	})
 }
 
 func TestIntegrationCosmosDB(t *testing.T) {
 	integration.CheckSkip(t)
 
-	cosmosStartupTimeout := 30 * time.Second
-	if deadline, ok := t.Deadline(); ok {
-		cosmosStartupTimeout = time.Until(deadline) - 100*time.Millisecond
-	}
-
-	cosmosCtr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest",
-		testcontainers.WithImagePlatform("linux/amd64"),
-		testcontainers.WithExposedPorts("8081/tcp"),
-		testcontainers.WithEnv(map[string]string{
-			// The bigger the value, the longer it takes for the container to start up.
-			"AZURE_COSMOS_EMULATOR_PARTITION_COUNT":         "4",
-			"AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE": "false",
-			// Override the emulator's advertised IP so the SDK doesn't try to connect to
-			// the container's internal Docker bridge IP (e.g. 172.17.0.x).
-			"AZURE_COSMOS_EMULATOR_IP_ADDRESS_OVERRIDE": "127.0.0.1",
-		}),
-		testcontainers.WithWaitStrategy(
-			wait.ForListeningPort("8081/tcp").WithStartupTimeout(cosmosStartupTimeout),
+	// The vNext emulator is a native Linux image (amd64 and arm64) that serves plain HTTP. It reports readiness on
+	// port 8080.
+	cosmosCtr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest",
+		testcontainers.WithExposedPorts("8081/tcp", "8080/tcp"),
+		// WithWaitStrategy and ForHTTP each stop the wait after 60s. Under CPU load, the emulator can need more time.
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForHTTP("/ready").WithPort("8080/tcp").WithStartupTimeout(2*time.Minute),
 		),
 	)
 	testcontainers.CleanupContainer(t, cosmosCtr)
 	require.NoError(t, err)
 
-	cosmosHost, err := cosmosCtr.Host(t.Context())
+	// The emulator advertises the address that the client connects to, so the SDK can use the mapped port.
+	cosmosPort, err := cosmosCtr.MappedPort(t.Context(), "8081/tcp")
 	require.NoError(t, err)
-	cosmosPortM, err := cosmosCtr.MappedPort(t.Context(), "8081/tcp")
-	require.NoError(t, err)
-	cosmosPort := cosmosPortM.Port()
-
-	// Start a HTTP -> HTTPS proxy server on a background goroutine to work around the self-signed certificate that the
-	// CosmosDB container provides, because unfortunately, it doesn't expose a plain HTTP endpoint.
-	// The proxy must listen on port 8081 because the CosmosDB SDK discovers the emulator's endpoint from
-	// service responses. With AZURE_COSMOS_EMULATOR_IP_ADDRESS_OVERRIDE=127.0.0.1, the emulator advertises
-	// 127.0.0.1:8081, so the proxy must be on that port for subsequent SDK requests to be routed through it.
-	// This listener will be owned and closed automatically by the HTTP server
-	listener, err := net.Listen("tcp", ":8081")
-	require.NoError(t, err)
-	srv := &http.Server{Handler: http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
-		url, err := url.Parse("https://" + cosmosHost + ":" + cosmosPort)
-		require.NoError(t, err)
-
-		customTransport := http.DefaultTransport.(*http.Transport).Clone()
-		customTransport.TLSClientConfig = securetls.WithInsecureSkipVerify(securetls.SecurityLevelNormal)
-
-		p := httputil.NewSingleHostReverseProxy(url)
-		p.Transport = customTransport
-		// Don't log proxy errors, but return an error downstream
-		p.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, _ error) {
-			rw.WriteHeader(http.StatusBadGateway)
-		}
-
-		p.ServeHTTP(res, req)
-	})}
-	go func() {
-		require.ErrorIs(t, srv.Serve(listener), http.ErrServerClosed)
-	}()
-	t.Cleanup(func() {
-		assert.NoError(t, srv.Close())
-	})
-
-	_, servicePort, err := net.SplitHostPort(listener.Addr().String())
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		resp, err := http.Get("http://127.0.0.1:" + servicePort + "/_explorer/emulator.pem")
-		if err != nil {
-			return false
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return false
-		}
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return false
-		}
-		return len(body) > 0
-	}, cosmosStartupTimeout, time.Second, "Failed to start CosmosDB emulator")
+	servicePort := cosmosPort.Port()
 
 	emulatorKey := "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 	dummyDatabase := "Asgard"
@@ -569,9 +752,10 @@ enable_content_response_on_write: true
 			activityID, ok := m.MetaGetMut("activity_id")
 			assert.True(t, ok)
 			assert.NotEmpty(t, activityID)
+			// The vNext emulator does not count request units, so it reports a request charge of 0.
 			requestCharge, ok := m.MetaGetMut("request_charge")
 			assert.True(t, ok)
-			assert.EqualValues(t, 1.0, requestCharge)
+			assert.IsType(t, float32(0), requestCharge)
 		}
 
 		var patchBatch service.MessageBatch

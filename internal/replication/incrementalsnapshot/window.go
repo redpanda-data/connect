@@ -10,22 +10,27 @@ package incrementalsnapshot
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
-// windowKey identifies a buffered row by table and key, joining their text
-// forms with a separator that will not occur in the scalar key values this
-// package targets.
+// windowKey identifies a buffered row by table and key. Each part is the
+// length of its text form, a ":", and the text form, so two different
+// tables or key values never give one key, whatever bytes a text value or a
+// name holds.
 type windowKey string
-
-const windowKeySeparator = "\x1f"
 
 func newWindowKey(table TableID, pk PrimaryKey) windowKey {
 	var b strings.Builder
-	b.WriteString(table.String())
+	part := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+	}
+	part(table.Schema)
+	part(table.Table)
 	for _, v := range pk {
-		b.WriteString(windowKeySeparator)
-		fmt.Fprintf(&b, "%v", v)
+		part(fmt.Sprintf("%v", v))
 	}
 	return windowKey(b.String())
 }

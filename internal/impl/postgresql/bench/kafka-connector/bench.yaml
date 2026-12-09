@@ -1,0 +1,3 @@
+name: postgres_jdbc_sink_kafka_connect
+kind: comparison
+summary: Kafka Connect JDBC Sink writing from Kafka into PostgreSQL, to compare with the Kafka to PostgreSQL tasks of the Postgres suite

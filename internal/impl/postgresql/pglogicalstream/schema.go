@@ -82,7 +82,14 @@ func pgNumericModFromAtttypmod(atttypmod int32) (precision, scale int32, ok bool
 		return 0, 0, false
 	}
 	mod := atttypmod - 4
-	return (mod >> 16) & 0xFFFF, mod & 0xFFFF, true
+	// The scale is the low 11 bits in two's complement, as PostgreSQL's
+	// NUMERIC_TYPMOD_SCALE reads it: PostgreSQL 15 allows a negative scale,
+	// which has no fixed-scale decimal form, so it reads as no modifier.
+	scale = ((mod & 0x7ff) ^ 1024) - 1024
+	if scale < 0 {
+		return 0, 0, false
+	}
+	return (mod >> 16) & 0xFFFF, scale, true
 }
 
 // pgNumericToCommon builds a Decimal common when precision/scale is known,

@@ -278,6 +278,25 @@ func (o *outputHelper) Metadata(t *testing.T) []map[string]any {
 	return metas
 }
 
+// Collections returns the collection metadata of each message, in order.
+func (o *outputHelper) Collections(t *testing.T) []string {
+	t.Helper()
+	var collections []string
+	for _, meta := range o.Metadata(t) {
+		collections = append(collections, meta["collection"].(string))
+	}
+	return collections
+}
+
+// WaitForMessages waits until the output has at least n messages.
+func (o *outputHelper) WaitForMessages(t *testing.T, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		msgs, err := o.messages()
+		return err == nil && len(msgs) >= n
+	}, 30*time.Second, 10*time.Millisecond)
+}
+
 func (o *outputHelper) MetadataJSON(t *testing.T) string {
 	metas := o.Metadata(t)
 	b, err := json.Marshal(metas)

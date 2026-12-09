@@ -101,10 +101,11 @@ jobs:
       matrix:
         scenario: ${{ fromJSON(needs.plan.outputs.scenarios) }}
     runs-on: ubuntu-latest
-    # Provisioning (~15m) + 95m window + teardown (~15m) + slack. Must stay
-    # under the 4h credential session below. Per matrix job, so the full
-    # scheduled rotation may take rotation-size × this.
-    timeout-minutes: 220
+    # Up to 2h waiting for the shared-stack lock, then provisioning (~15m)
+    # + 95m window + teardown (~15m) + slack. Credentials are refreshed once
+    # the lock is held, so the soak itself has a full 4h session. Per matrix
+    # job, so the full scheduled rotation may take rotation-size × this.
+    timeout-minutes: 340
     env:
       REDPANDA_LICENSE_SECRET: redpanda-connect-bench/license
     steps:
@@ -127,12 +128,12 @@ jobs:
           fi
 
       - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
+        uses: aws-actions/configure-aws-credentials@v6.2.4
         with:
           role-to-assume: arn:aws:iam::605419575229:role/rpcn-bench-gha-provisioner
           aws-region: us-east-2
@@ -186,19 +187,46 @@ jobs:
 
       - name: Install Go
         if: steps.gate.outputs.run == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: 'go.mod'
 
       - name: Install Terraform
         if: steps.gate.outputs.run == 'true'
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        uses: hashicorp/setup-terraform@v4.0.1
         with:
           terraform_wrapper: false
 
       - name: Install Task
         if: steps.gate.outputs.run == 'true'
-        uses: ./.github/actions/setup-task
+        uses: $/.github/actions/setup-task
+
+      - name: Build benchplan
+        if: steps.gate.outputs.run == 'true'
+        working-directory: benchmarking/aws
+        run: go build -o "$RUNNER_TEMP/benchplan" ./cmd/benchplan
+
+      # Bot runs and soaks share one stack. The runner preflight alone leaves
+      # a window (a bot run holds the lock but its EC2 does not exist yet)
+      # in which a soak's preflight would pass, so soaks take the same lock.
+      # It waits for the stack to be empty; exit 3 means it stayed busy 2h.
+      - name: Acquire the shared-stack lock
+        id: lock
+        if: steps.gate.outputs.run == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          "$RUNNER_TEMP/benchplan" lock acquire --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID" --ttl 4h --wait 2h --poll 2m
+
+      # The lock wait can use up to 2h of the 4h provisioner session.
+      - name: Refresh AWS credentials
+        id: reauth
+        if: steps.gate.outputs.run == 'true'
+        uses: aws-actions/configure-aws-credentials@v6.2.4
+        with:
+          role-to-assume: arn:aws:iam::605419575229:role/rpcn-bench-gha-provisioner
+          aws-region: us-east-2
+          role-duration-seconds: 14400
 
       - name: Run soak
         if: steps.gate.outputs.run == 'true'
@@ -214,6 +242,15 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: |
           task aws:bench scenario="$SCENARIO" 2>&1 | tee "$RUNNER_TEMP/soak-run.log"
+
+      # A no-op unless this run holds the lock.
+      - name: Release the shared-stack lock
+        id: release
+        if: always() && steps.lock.outcome != 'skipped'
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          "$RUNNER_TEMP/benchplan" lock release --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID"
 
       - name: Verify teardown actually completed
         if: always() && steps.gate.outputs.run == 'true'
@@ -235,7 +272,7 @@ jobs:
 
       - name: Upload run log
         if: always() && steps.gate.outputs.run == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@v7.0.1
         with:
           # job-index, not the scenario path: artifact names reject `/`.
           name: soak-run-log-${{ strategy.job-index }}

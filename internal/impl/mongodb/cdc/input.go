@@ -36,6 +36,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/mongodb"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/replication"
+	"github.com/redpanda-data/connect/v4/internal/replication/credit"
 	"github.com/redpanda-data/connect/v4/internal/replication/incrementalsnapshot"
 )
 
@@ -58,6 +59,7 @@ const (
 	fieldClientPassword         = "password"
 	fieldClientAppName          = "app_name"
 	fieldCollections            = "collections"
+	fieldStreamScope            = "stream_scope"
 	fieldStreamSnapshot         = "stream_snapshot"
 	fieldSnapshotParallelism    = "snapshot_parallelism"
 	fieldBucketSharding         = "snapshot_auto_bucket_sharding"
@@ -146,6 +148,19 @@ const (
 	// progress *within* the snapshot is the durable fix and is left as follow-up;
 	// until then the input stops loudly rather than churning quietly.
 	maxConsecutiveUnresumableRecoveries = 3
+
+	// changeStreamCloseMargin is how long closing a change stream may take on
+	// top of read_max_wait. A merged stream lets its current polls end, which
+	// can each take read_max_wait, and then kills the cursors. If the close
+	// times out first, the merge interrupts the polls instead.
+	changeStreamCloseMargin = 5 * time.Second
+
+	// driverDefaultMaxPoolSize is the maxPoolSize of the driver when the URL
+	// does not set one.
+	driverDefaultMaxPoolSize = 100
+	// poolHeadroom is the pooled connections that stream_scope: collection
+	// keeps for the other commands of the input, such as schema reads.
+	poolHeadroom = 10
 )
 
 // errOpeningChangeStream marks failures that came from opening the change
@@ -269,7 +284,13 @@ pipeline:
 
 == Scaling
 
-All configured collections are consumed through a single database-level change stream: the collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
+With the default `+"`stream_scope: database`"+`, all configured collections are consumed through a single database-level change stream. The collection list is a server-side filter on that one stream, not a set of independent streams. Because a change stream is one totally-ordered cursor over the replica set's oplog, throughput does not increase with additional collections, and CPU beyond roughly two cores is not used. This is a property of MongoDB change streams rather than of this input. To scale beyond the single-stream ceiling, shard the cluster: a change stream against a sharded cluster merges parallel per-shard cursors on the server side.
+
+With `+"`stream_scope: collection`"+`, each collection has its own change stream. Use this scope only when the user cannot have privileges on the whole database. Each stream reads the whole oplog on the server, also the writes to the other collections. So server CPU, and the time to catch up after downtime, grow with each collection. Up to about 10 collections, the extra load on the server is small. From about 100 collections, the streams use an order of magnitude more server CPU than `+"`stream_scope: database`"+`. For that many collections, prefer `+"`stream_scope: database`"+`.
+
+The input orders the events of all collections, so change events can wait for up to `+"`"+fieldReadMaxWait+"`"+` before they are emitted. With many collections, most events wait that long. Memory also grows with each collection. While one collection holds the others back, the input keeps up to `+"`"+fieldReadBatchSize+"`"+` events, plus `+strconv.Itoa(credit.ReserveSize)+` for each stream. On a catch-up, the cursor of each stream can also keep one batch of up to `+"`"+fieldReadBatchSize+"`"+` documents. Lower `+"`"+fieldReadBatchSize+"`"+` when you watch many collections.
+
+The input opens one stream for each collection, and one for `+"`"+fieldSignalCollection+"`"+` when it is set. The server holds one connection and one cursor for each stream, so check its connection and open file limits. The input sizes its connection pool for this. If the URL sets `+"`maxPoolSize`"+`, keep it at or above the number of streams plus `+"`"+fieldSnapshotParallelism+"`"+` plus `+strconv.Itoa(poolHeadroom)+`. Below that, change events are delayed, and the input logs a warning.
 
 Size the oplog for consumer lag: a change stream resumes from a position in the oplog, so if this input falls behind, or is stopped, for longer than the oplog retains data, the resume position is lost and the stream is invalidated. Ensure the oplog window comfortably exceeds the longest expected lag or downtime under peak write load.
 
@@ -313,6 +334,15 @@ Schema metadata is discovered using a two-tier strategy:
 			mongodb.AWSIAMAuthField(awsSessionDurationSnapshotNote),
 			service.NewStringListField(fieldCollections).
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
+			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
+				streamScopeDatabase:   "This scope opens one change stream on the database and filters it to the collections in `" + fieldCollections + "`. The user needs `find` and `changeStream` on all the non-system collections of the database.",
+				streamScopeCollection: "This scope opens one change stream per collection and merges them in the order a database-level stream returns them. The user needs `find` and `changeStream` only on the collections in `" + fieldCollections + "`, plus on the collection named in `" + fieldSignalCollection + "` when one is set. It is not supported on a sharded cluster. Server CPU and latency grow with the number of collections. See <<scaling,scaling>>.",
+			}).
+				Description("The level the change streams are opened at, which sets the privileges the user needs. In both scopes, `listCollections` on the database lets the input read schemas and, for `incremental_snapshot`, primary keys. Without it, schemas are inferred from the documents, and an incremental snapshot fails. `collStats` and `splitVector` on the collections let a snapshot with `"+fieldSnapshotParallelism+"` above 1 split a collection into chunks. Without them, the snapshot reads each collection in one scan. Both scopes emit the same change events in the same order. They can split them into different message batches. A pipeline can change the scope and keep its `"+fieldCheckpointCache+"` position.").
+				ShortDescription("Open one change stream on the database, or one per collection with fewer privileges.").
+				Default(streamScopeDatabase).
+				Version("4.122.0").
+				Advanced(),
 			service.NewStringField(fieldCheckpointKey).
 				Description("The key identifier used to store the stream's resume position in `checkpoint_cache`. If you have multiple `mongodb_cdc` inputs sharing the same cache, you can provide an alternative key.").
 				Default("mongodb_cdc_checkpoint"),
@@ -336,7 +366,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Default(onUnresumablePositionFail).
 				Advanced(),
 			service.NewIntField(fieldReadBatchSize).
-				Description("The number of documents to fetch in each message batch from MongoDB.").
+				Description("The number of documents to fetch in each message batch from MongoDB. With `"+fieldStreamScope+": "+streamScopeCollection+"`, it must be at least 1.").
 				Default(1000),
 			service.NewDurationField(fieldReadMaxWait).
 				Description("The maximum duration MongoDB waits to accumulate `read_batch_size` documents on a change stream before returning the batch to Redpanda Connect.").
@@ -346,9 +376,9 @@ Schema metadata is discovered using a two-tier strategy:
 				Description("When set to `true`, this input streams a snapshot of all existing data in the source collections before streaming data changes. Mutually exclusive with `"+fieldIncSnapshot+"."+fieldIncSnapshotEnabled+"`, which reads them alongside the changes instead.").
 				Default(false),
 			service.NewIntField(fieldSnapshotParallelism).
-				Description(`Specifies the number of connections to use when reading the initial snapshot from one or more collections. Increase this number to enable parallel processing of the snapshot.
+				Description(`Specifies the number of connections to use when reading the initial snapshot from one or more collections. Increase this number to enable parallel processing of the snapshot. This limit applies to all collections together, so with the value `+"`"+`1`+"`"+` the input reads the collections one at a time.
 
-This feature uses the `+"`"+`splitVector`+"`"+` command to split snapshot data into chunks for more efficient processing.
+This feature uses the `+"`"+`splitVector`+"`"+` command to split snapshot data into chunks for more efficient processing. If the server refuses `+"`"+`splitVector`+"`"+`, as MongoDB Atlas does, the input logs a warning and reads that collection with one sequential scan. To read in parallel on these servers, set `+"`"+`snapshot_auto_bucket_sharding`+"`"+` to `+"`"+`true`+"`"+`.
 
 This field is only applicable when `+"`"+`stream_snapshot`+"`"+` is set to `+"`"+`true`+"`"+`.`).
 				Default(1).
@@ -370,7 +400,7 @@ This field is only applicable when `+"`"+`stream_snapshot`+"`"+` is set to `+"`"
 					ShortDescription("Read the collections in chunks, alongside change streaming.").
 					Default(false),
 				service.NewIntField(fieldIncSnapshotChunkSize).
-					Description("The number of documents read per chunk. A released chunk is in flight as a whole, so it must not exceed `"+fieldCheckpointLimit+"`, and keeping it well below leaves room for streamed changes and the next chunk alongside it.").
+					Description("The number of documents read per chunk. A released chunk is in flight as a whole, so the input fails to start if this value exceeds `"+fieldCheckpointLimit+"`. Keep it well below that limit to leave room for streamed changes and the next chunk alongside it.").
 					Default(defaultIncSnapshotChunkSize).
 					LintRule(`match {
   this < 1 => ["field chunk_size must be greater or equal to 1."],
@@ -387,7 +417,7 @@ This field is only applicable when `+"`"+`stream_snapshot`+"`"+` is set to `+"`"
 				Version("4.116.0").
 				Advanced(),
 			service.NewStringField(fieldSignalCollection).
-				Description("A collection in `"+fieldClientDatabase+"` to watch for signals, documents that control the input while it runs. Each signal has a `type` and a `data` field: `"+replication.LogSignalType+"` logs `data.message`, and `"+replication.SnapshotSignalType+"` reads the collections named in `data.collections` in `"+fieldIncSnapshot+"."+fieldIncSnapshotChunkSize+"` chunks alongside streaming, for example `{\"type\": \""+replication.SnapshotSignalType+"\", \"data\": {\"collections\": [\"orders\"]}}`, in every snapshot mode: `"+fieldIncSnapshot+"."+fieldIncSnapshotEnabled+"` is not required. Signal inserts are also emitted as regular messages with the `collection` metadata set to this collection, so filter them out downstream if they are not wanted.").
+				Description("A collection in `"+fieldClientDatabase+"` to watch for signals, documents that control the input while it runs. Each signal has a `type` and a `data` field: `"+replication.LogSignalType+"` logs `data.message`, and `"+replication.SnapshotSignalType+"` reads the collections named in `data.collections` in `"+fieldIncSnapshot+"."+fieldIncSnapshotChunkSize+"` chunks alongside streaming, for example `{\"type\": \""+replication.SnapshotSignalType+"\", \"data\": {\"collections\": [\"orders\"]}}`, in every snapshot mode: `"+fieldIncSnapshot+"."+fieldIncSnapshotEnabled+"` is not required. Signal inserts are also emitted as regular messages with the `collection` metadata set to this collection, so filter them out downstream if they are not wanted. The input fails to start if this collection is also listed in `"+fieldCollections+"`.").
 				ShortDescription("A collection watched for signal documents that control the input at runtime.").
 				Optional().
 				Version("4.116.0"),
@@ -420,7 +450,7 @@ This field is only applicable when `+"`"+`stream_snapshot`+"`"+` is set to `+"`"
 				marshalModeRelaxed: "A string format that emphasizes readability and interoperability at the expense of type preservation." +
 					"That is, conversion from relaxed format to BSON can lose type information.",
 			}).
-				Description("Controls the format used to convert a message from BSON to JSON when it is received by Redpanda Connect.").
+				Description("Controls the format used to convert a message from BSON to JSON when it is received by Redpanda Connect. In both modes, `Decimal128` values are emitted as plain decimal strings, such as `\"19.90\"`, not as `$numberDecimal` objects. `NaN` and `Infinity` values keep the object form, such as `{\"$numberDecimal\": \"NaN\"}`.").
 				Default(marshalModeCanonical).
 				Advanced(),
 			service.NewStringField(fieldClientAppName).
@@ -455,6 +485,19 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	if len(cdc.collections) == 0 {
 		return nil, errors.New("at least one collection must be specified")
 	}
+	// Remove duplicates. In the collection scope, a duplicate opens a second
+	// stream on the collection. In both scopes, the snapshot reads it twice.
+	seen := make(map[string]bool, len(cdc.collections))
+	cdc.collections = slices.DeleteFunc(cdc.collections, func(c string) bool {
+		dup := seen[c]
+		seen[c] = true
+		return dup
+	})
+	var streamScope string
+	if streamScope, err = conf.FieldString(fieldStreamScope); err != nil {
+		return
+	}
+	cdc.collectionScope = streamScope == streamScopeCollection
 	var snapshotEnabled bool
 	if snapshotEnabled, err = conf.FieldBool(fieldStreamSnapshot); err != nil {
 		return
@@ -470,6 +513,12 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	}
 	if cdc.readBatchSize, err = conf.FieldInt(fieldReadBatchSize); err != nil {
 		return
+	}
+	// The merge trusts an empty batch to show that the stream read the
+	// oplog to its end. With a batchSize of 0, the first batch after a
+	// resume is sent without a read.
+	if cdc.collectionScope && cdc.readBatchSize < 1 {
+		return nil, fmt.Errorf("field %s must be greater or equal to 1 with %s: %s", fieldReadBatchSize, fieldStreamScope, streamScopeCollection)
 	}
 	if cdc.streamMaxWait, err = conf.FieldDuration(fieldReadMaxWait); err != nil {
 		return
@@ -507,45 +556,30 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 	if checkpointInterval, err = conf.FieldDuration(fieldCheckpointInterval); err != nil {
 		return
 	}
-	cdc.checkpoint = &checkpointCache{cacheEntry{
-		resources: res,
-		cacheName: cacheName,
-		cacheKey:  cacheKey,
-	}}
+	cdc.position = &positionStore{
+		logger: res.Logger(),
+		tokens: &checkpointCache{cacheEntry{
+			resources: res,
+			cacheName: cacheName,
+			cacheKey:  cacheKey,
+		}},
+	}
 	if checkpointInterval.Seconds() > 0 {
-		cdc.checkpointFlusher = asyncroutine.NewPeriodicWithContext(
-			checkpointInterval,
-			func() func(context.Context) {
-				// Don't resave the resume token if it hasn't changed.
-				var lastResumeToken bson.Raw
-				return func(ctx context.Context) {
-					cdc.resumeTokenMu.Lock()
-					defer cdc.resumeTokenMu.Unlock()
-					tokenChanged := cdc.resumeToken != nil && !bytes.Equal(lastResumeToken, cdc.resumeToken)
-					if err := cdc.storeIncStateLocked(ctx, tokenChanged); err != nil {
-						res.Logger().Warnf("unable to store checkpoints in cache: %v", err)
-						return
-					}
-					if !tokenChanged {
-						return
-					}
-					if err := cdc.checkpoint.Store(ctx, cdc.resumeToken); err != nil {
-						res.Logger().Warnf("unable to store checkpoints in cache: %v", err)
-					} else {
-						lastResumeToken = cdc.resumeToken
-					}
-				}
-			}(),
-		)
+		cdc.position.deferWrites = true
+		cdc.checkpointFlusher = asyncroutine.NewPeriodicWithContext(checkpointInterval, func(ctx context.Context) {
+			if err := cdc.position.flush(ctx); err != nil {
+				res.Logger().Warnf("unable to store checkpoints in cache: %v", err)
+			}
+		})
 	}
 
 	if cdc.checkpointLimit, err = conf.FieldInt(fieldCheckpointLimit); err != nil {
 		return
 	}
-	if cdc.checkpointWriteTimeout, err = conf.FieldDuration(fieldCheckpointWriteTimeout); err != nil {
+	if cdc.position.writeTimeout, err = conf.FieldDuration(fieldCheckpointWriteTimeout); err != nil {
 		return
 	}
-	if cdc.checkpointWriteTimeout <= 0 {
+	if cdc.position.writeTimeout <= 0 {
 		// These writes run on a context detached from the read loop's, so a
 		// non-positive bound would not mean "unbounded" but "already expired",
 		// silently dropping the post-snapshot checkpoint and the unresumable clear.
@@ -582,13 +616,13 @@ func (m *mongoCDC) parseIncrementalSnapshot(conf *service.ParsedConfig, snapshot
 		return err
 	}
 	if key == "" {
-		key = m.checkpoint.cacheKey + incSnapshotKeySuffix
+		key = m.position.tokens.cacheKey + incSnapshotKeySuffix
 	}
-	if key == m.checkpoint.cacheKey {
+	if key == m.position.tokens.cacheKey {
 		return fmt.Errorf("field %s.%s must differ from %s: the stream position and the snapshot progress are stored separately", fieldIncSnapshot, fieldIncSnapshotKey, fieldCheckpointKey)
 	}
 	// Needed when disabled too, to discard stale progress.
-	m.incStateStore = &incStateCache{cacheEntry{resources: m.checkpoint.resources, cacheName: cacheName, cacheKey: key}}
+	m.position.progress = &incStateCache{cacheEntry{resources: m.position.tokens.resources, cacheName: cacheName, cacheKey: key}}
 
 	if enabled {
 		if snapshotEnabled {
@@ -659,6 +693,14 @@ type mongoCDC struct {
 	client      *mongo.Client
 	db          *mongo.Database
 	collections []string
+	// collectionScope is set by stream_scope: collection. The input then
+	// merges one change stream per collection instead of opening one on the
+	// database, sizes its connection pool for those streams, and refuses a
+	// sharded cluster.
+	collectionScope bool
+	// poolWarning logs once that maxPoolSize is too small for
+	// collectionScope. Each reconnect can build a new client.
+	poolWarning sync.Once
 	logger      *service.Logger
 	metrics     *service.Metrics
 
@@ -675,32 +717,12 @@ type mongoCDC struct {
 	snapshotSemaphore      *semaphore.Weighted
 	useAutoBucketSnapshots bool
 
-	checkpoint             *checkpointCache
-	checkpointFlusher      *asyncroutine.Periodic
-	checkpointLimit        int
-	checkpointWriteTimeout time.Duration
-	onUnresumablePosition  string
-
-	// resumeToken is the position to checkpoint next, and tokenEpoch identifies
-	// the generation of checkpoint state it belongs to. Both are guarded by
-	// resumeTokenMu.
-	//
-	// The epoch exists because acks outlive the goroutine that produced them: the
-	// framework can resolve a batch at any later moment, including after the
-	// stored position has been abandoned (a reconnect loading a different
-	// checkpoint, or the recovery clearing an unresumable one). Writing such a
-	// token back would resurrect a position the input has deliberately moved off
-	// - fatal for ChangeStreamHistoryLost, where every token at or before the
-	// lost position is equally gone. Each ack captures the epoch it was created
-	// under and is discarded if the epoch has since moved on.
-	// unresumableRecoveries counts how many times in a row an unresumable position
-	// has been cleared without the change stream advancing afterwards. It is
-	// guarded by resumeTokenMu, which already covers every mutation of the
-	// checkpoint state this counter is about.
-	resumeToken           bson.Raw
-	tokenEpoch            uint64
-	unresumableRecoveries int
-	resumeTokenMu         sync.Mutex
+	// position holds the stream position that the next start resumes from,
+	// and the incremental snapshot progress that belongs to it.
+	position              *positionStore
+	checkpointFlusher     *asyncroutine.Periodic
+	checkpointLimit       int
+	onUnresumablePosition string
 
 	collectionSchemas   map[string]*cachedSchema
 	collectionSchemasMu sync.RWMutex
@@ -713,20 +735,76 @@ type mongoCDC struct {
 	incremental      bool
 	incChunkSize     int
 	incRetryCooldown time.Duration
-	incStateStore    *incStateCache
 	signalCollection string
+}
 
-	// incState is the snapshot progress to checkpoint with resumeToken, and
-	// storedIncState what the cache last accepted. Both are guarded by
-	// resumeTokenMu, so a token is never stored ahead of the state that
-	// accompanied it. incState is nil while there is nothing new to store.
+// streamPosition is what a tracked batch checkpoints once it and everything
+// before it is acknowledged: the stream's resume token, and with incremental
+// snapshots the coordinator's progress at the time the batch was tracked.
+type streamPosition struct {
+	token    bson.Raw
+	incState []byte
+}
+
+// positionStore holds the position that the input resumes from: the resume
+// token of the change stream, and the incremental snapshot progress that
+// belongs to it. The read loop, the acknowledgements and the end of the
+// snapshot record a position in it, and it writes that position to the
+// checkpoint cache.
+//
+// It keeps two rules for every writer:
+//
+//   - The cache gets the progress before the token: refer to storeLocked.
+//   - A position from a superseded epoch is dropped: refer to epoch.
+type positionStore struct {
+	logger *service.Logger
+	// tokens and progress are the two entries in the checkpoint cache.
+	// newMongoCDC always sets progress. A test can leave it nil, and then
+	// no progress is stored.
+	tokens   *checkpointCache
+	progress *incStateCache
+	// deferWrites is set when a periodic flusher writes the position, which
+	// is when checkpoint_interval is above zero. commitPosition then only
+	// records the position.
+	deferWrites bool
+	// writeTimeout is checkpoint_write_timeout. It bounds the writes that
+	// run on a context detached from the caller's: the post-snapshot store
+	// and clear.
+	writeTimeout time.Duration
+
+	// mu guards every field below. It is held during the cache writes too,
+	// so the cache gets the positions in the order they were recorded.
+	mu sync.Mutex
+	// token is the position to store next. It is nil when there is none.
+	token bson.Raw
+	// storedToken is the token that the cache last accepted. flush uses it
+	// to not write the same token twice. It is not derivable from token:
+	// with deferWrites, token moves with each ack and the cache does not.
+	storedToken bson.Raw
+	// epoch identifies the generation of positions that token belongs to.
+	//
+	// The epoch exists because acks outlive the goroutine that produced them: the
+	// framework can resolve a batch at any later moment, including after the
+	// stored position has been abandoned (a reconnect loading a different
+	// checkpoint, or the recovery clearing an unresumable one). Writing such a
+	// token back would resurrect a position the input has deliberately moved off
+	// - fatal for ChangeStreamHistoryLost, where every token at or before the
+	// lost position is equally gone. Each ack captures the epoch it was created
+	// under and is discarded if the epoch has since moved on.
+	epoch uint64
+	// recoveries counts how many times in a row an unresumable position has
+	// been cleared without the change stream advancing afterwards.
+	recoveries int
+	// incState is the snapshot progress to store with token, and
+	// storedIncState what the cache last accepted. incState is nil while
+	// there is nothing new to store.
 	incState       []byte
 	storedIncState []byte
 }
 
-// commitResumeToken records token as the position to checkpoint next, and - when
-// no periodic flusher is configured, so nothing else ever will - writes it
-// through to the cache immediately.
+// commitPosition records pos as the position to store next. Without a
+// periodic flusher nothing else stores it, so commitPosition then also writes
+// it to the cache. A nil incState leaves the recorded progress as it was.
 //
 // epoch is the checkpoint generation the caller captured when its token was
 // produced. A token from a superseded generation is dropped silently: it is not
@@ -739,90 +817,158 @@ type mongoCDC struct {
 // loop, or a streamed batch's ack - so acceptance proves the change stream opened
 // and advanced past whatever position the last recovery landed on, which is
 // exactly the livelock's absence. Snapshot completion deliberately does not
-// qualify: it writes m.resumeToken directly rather than through here, because
+// qualify: it goes through storeSnapshotCheckpoint, not through here, because
 // resetting on it would defeat the breaker entirely - every pass of the
 // re-snapshot loop completes a snapshot, so the count could never reach its
 // limit. The reset is not conditional on the cache write below succeeding: a
 // failed write costs a re-run, but the stream still advanced, which is the thing
 // being counted.
-func (m *mongoCDC) commitResumeToken(ctx context.Context, epoch uint64, token bson.Raw) error {
-	return m.commitPosition(ctx, epoch, streamPosition{token: token})
-}
-
-// streamPosition is what a tracked batch checkpoints once it and everything
-// before it is acknowledged: the stream's resume token, and with incremental
-// snapshots the coordinator's progress at the time the batch was tracked.
-type streamPosition struct {
-	token    bson.Raw
-	incState []byte
-}
-
-// commitPosition is commitResumeToken for a position that may carry snapshot
-// progress. A nil incState leaves the recorded progress as it was.
-func (m *mongoCDC) commitPosition(ctx context.Context, epoch uint64, pos streamPosition) error {
-	m.resumeTokenMu.Lock()
-	defer m.resumeTokenMu.Unlock()
-	if epoch != m.tokenEpoch {
+func (p *positionStore) commitPosition(ctx context.Context, epoch uint64, pos streamPosition) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch != p.epoch {
 		return nil
 	}
-	m.unresumableRecoveries = 0
-	m.resumeToken = pos.token
+	p.recoveries = 0
+	p.token = pos.token
 	if pos.incState != nil {
-		m.incState = pos.incState
+		p.incState = pos.incState
 	}
-	if m.checkpointFlusher == nil {
-		if err := m.storeIncStateLocked(ctx, true); err != nil {
-			return err
+	if p.deferWrites {
+		return nil
+	}
+	return p.storeLocked(ctx, true)
+}
+
+// flush writes the position to the cache when its token changed since the
+// last write. It writes changed progress also without a token change. The
+// periodic flusher of checkpoint_interval calls it.
+func (p *positionStore) flush(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.storeLocked(ctx, false)
+}
+
+// save writes the position to the cache, changed or not. It is the last write
+// of a connection.
+func (p *positionStore) save(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.storeLocked(ctx, true)
+}
+
+// storeLocked writes the position to the cache: the progress, then the token.
+// Each write of the position goes through it, so that order holds for all of
+// them. rewrite also writes a token that the cache already holds.
+func (p *positionStore) storeLocked(ctx context.Context, rewrite bool) error {
+	writeToken := p.token != nil && (rewrite || !bytes.Equal(p.token, p.storedToken))
+	// The progress goes first. A token stored ahead of its progress could
+	// checkpoint past a snapshot-execute signal whose request the stored
+	// progress does not yet hold, losing it for good. The reverse order only
+	// costs a re-read chunk or a replayed change.
+	//
+	// Unchanged progress is written again with each token, so a
+	// checkpoint_cache with a TTL expires both together. Otherwise the
+	// token, kept fresh by every write, could outlive the progress: the next
+	// start would count every collection as read, skipping those a stalled
+	// backfill had not reached, and reading none that was added to
+	// collections since.
+	if p.progress != nil && p.incState != nil && (writeToken || !bytes.Equal(p.incState, p.storedIncState)) {
+		if err := p.progress.Store(ctx, p.incState); err != nil {
+			return fmt.Errorf("storing incremental snapshot progress: %w", err)
 		}
-		return m.checkpoint.Store(ctx, pos.token)
+		p.storedIncState = p.incState
 	}
+	if !writeToken {
+		return nil
+	}
+	if err := p.tokens.Store(ctx, p.token); err != nil {
+		return err
+	}
+	p.storedToken = p.token
 	return nil
 }
 
-// storeIncStateLocked writes the snapshot progress recorded alongside the
-// resume token, if it changed. Every token write is preceded by this: a token
-// stored ahead of its progress could checkpoint past a snapshot-execute signal
-// whose request the stored progress does not yet hold, losing it for good.
-// The reverse order only costs a re-read chunk or a replayed change.
-//
-// tokenWrite reports that the token is written next. Unchanged progress is
-// then written again too, so a checkpoint_cache with a TTL expires both
-// together. Otherwise the token, kept fresh by every write, could outlive the
-// progress: the next start would count every collection as read, skipping
-// those a stalled backfill had not reached, and reading none that was added to
-// collections since.
-func (m *mongoCDC) storeIncStateLocked(ctx context.Context, tokenWrite bool) error {
-	if m.incStateStore == nil || m.incState == nil {
-		return nil
-	}
-	if !tokenWrite && bytes.Equal(m.incState, m.storedIncState) {
-		return nil
-	}
-	if err := m.incStateStore.Store(ctx, m.incState); err != nil {
-		return fmt.Errorf("storing incremental snapshot progress: %w", err)
-	}
-	m.storedIncState = m.incState
-	return nil
-}
-
-// beginTokenEpoch abandons every resume token currently in flight and installs
+// beginTokenEpoch abandons every position currently in flight and installs
 // token as the position this generation starts from, returning the new epoch.
 // Callers pass the token they intend to resume from, or nil to start with no
-// position at all.
-func (m *mongoCDC) beginTokenEpoch(token bson.Raw) uint64 {
-	m.resumeTokenMu.Lock()
-	defer m.resumeTokenMu.Unlock()
-	return m.beginTokenEpochLocked(token)
+// position at all. A token must be the one the cache holds: flush does not
+// write it again until it changes.
+func (p *positionStore) beginTokenEpoch(token bson.Raw) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.beginTokenEpochLocked(token)
 }
 
-// beginTokenEpochLocked is beginTokenEpoch for callers already holding
-// resumeTokenMu, letting them compose the epoch bump with other state changes
-// in one critical section.
-func (m *mongoCDC) beginTokenEpochLocked(token bson.Raw) uint64 {
-	m.resumeToken = token
-	m.incState = nil
-	m.tokenEpoch++
-	return m.tokenEpoch
+// beginTokenEpochLocked is beginTokenEpoch for callers already holding mu,
+// letting them compose the epoch bump with other state changes in one
+// critical section.
+func (p *positionStore) beginTokenEpochLocked(token bson.Raw) uint64 {
+	p.token = token
+	// The cache can have changed outside the store, for example by the delete
+	// of a corrupt checkpoint in Connect.
+	p.storedToken = token
+	p.incState = nil
+	// A start can remove the progress entry, so the first progress of each
+	// generation is always written.
+	p.storedIncState = nil
+	p.epoch++
+	return p.epoch
+}
+
+// beginRecoveryEpoch counts one more clear of an unresumable position and
+// opens a new epoch with no position. It returns the count, and false when
+// the count is at maxConsecutiveUnresumableRecoveries: the epoch is then not
+// opened, and the caller must keep the stored position.
+func (p *positionStore) beginRecoveryEpoch() (recoveries int, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recoveries++
+	if p.recoveries >= maxConsecutiveUnresumableRecoveries {
+		// Pinned at the limit so a wedged input's counter cannot grow without
+		// bound across reconnects. Only proven stream progress clears it, in
+		// commitPosition.
+		p.recoveries = maxConsecutiveUnresumableRecoveries
+		return p.recoveries, false
+	}
+	// Open the new epoch inside the same critical section as the counter
+	// increment: a live-epoch ack landing between the two would reset the
+	// breaker without genuine progress. After the bump every in-flight ack is
+	// stale and is dropped instead.
+	p.beginTokenEpochLocked(nil)
+	return p.recoveries, true
+}
+
+// clear deletes the stored position and its progress, so that the next start
+// finds no position. A delete that fails gives only a warning: the input is
+// already failing over, and a checkpoint left behind self-heals on the next
+// failure rather than changing what this run reports.
+//
+// The deletes run on a detached, bounded context rather than ctx: the
+// caller's ctx is cancelled on every shutdown path, and a shutdown racing the
+// failure would otherwise leave the dead checkpoint in place, wedging the
+// input for one more start. Nothing here is on the happy path, so the bounded
+// wait cannot slow an ordinary shutdown.
+func (p *positionStore) clear(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// The timeout starts after the lock, so a slow flush that holds the lock
+	// does not use up the time of the deletes.
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.writeTimeout)
+	defer cancel()
+	// The cache does not hold it after the delete, so flush must write the
+	// same token again.
+	p.storedToken = nil
+	if err := p.tokens.Delete(deleteCtx); err != nil {
+		p.logger.Warnf("unable to clear the unresumable checkpoint: %v", err)
+	}
+	if p.progress != nil {
+		// Housekeeping only: with no stream position stored the next start
+		// ignores any progress and reads every collection again.
+		if err := p.progress.Delete(deleteCtx); err != nil {
+			p.logger.Warnf("unable to clear the incremental snapshot progress: %v", err)
+		}
+	}
 }
 
 type cachedSchema struct {
@@ -830,11 +976,37 @@ type cachedSchema struct {
 	keys   []string // sorted top-level field names for key-set fingerprinting
 }
 
-// mongoClientBSONOptions configures BSON marshalling options applied to every
-// client this input builds - both the initial connection and the post-snapshot
-// credential refresh - so the two call sites cannot drift.
-func mongoClientBSONOptions(o *options.ClientOptions) {
-	o.SetBSONOptions(&options.BSONOptions{DefaultDocumentM: true})
+// clientOptions configures every client this input builds: the initial
+// connection and the post-snapshot credential refresh. One function for both
+// keeps them from drifting. In stream_scope: collection, it also sizes the
+// connection pool.
+func (m *mongoCDC) clientOptions(o *options.ClientOptions) {
+	bsonOpts := clientBSONOptions
+	o.SetBSONOptions(&bsonOpts)
+	if !m.collectionScope {
+		return
+	}
+	// Each change stream holds a pooled connection while it waits for
+	// changes: one for each collection, and one for the signal collection
+	// when it is set. The snapshot readers and poolHeadroom need more. So the
+	// driver default of 100 stalls the merge from about 90 collections.
+	streams := len(m.collections)
+	if m.signalCollection != "" {
+		streams++
+	}
+	need := uint64(streams + m.snapshotParallelism + poolHeadroom)
+	switch {
+	case o.MaxPoolSize == nil:
+		o.SetMaxPoolSize(max(need, driverDefaultMaxPoolSize))
+	case *o.MaxPoolSize == 0:
+		// No limit.
+	case *o.MaxPoolSize < need:
+		// A maxPoolSize in the URL wins. The streams then queue for
+		// connections, which shows only as latency, so warn.
+		m.poolWarning.Do(func() {
+			m.logger.Warnf("maxPoolSize %d is below the %d connections that `%s: %s` needs for %d collections, so change events will be delayed", *o.MaxPoolSize, need, fieldStreamScope, streamScopeCollection, len(m.collections))
+		})
+	}
 }
 
 func (m *mongoCDC) Connect(ctx context.Context) error {
@@ -870,7 +1042,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		}
 	}
 	if m.client == nil {
-		client, db, err := m.cc.Connect(ctx, mongoClientBSONOptions)
+		client, db, err := m.cc.Connect(ctx, m.clientOptions)
 		if err != nil {
 			return fmt.Errorf("unable to connect to mongo: %w", err)
 		}
@@ -898,7 +1070,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	if version.Major() < 4 {
 		return fmt.Errorf("`mongodc_cdc` requires MongoDB version 4 or higher - current version: %v", version.String())
 	}
-	resumeToken, err := m.checkpoint.Load(ctx)
+	resumeToken, err := m.position.tokens.Load(ctx)
 	if err != nil {
 		if !errors.Is(err, errCorruptCheckpoint) {
 			return fmt.Errorf("unable to load checkpoints from cache: %w", err)
@@ -918,7 +1090,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			return fmt.Errorf("the stored checkpoint cannot be decoded and has been cleared %d times in a row without the change stream ever advancing in between; refusing to clear it again - repair or delete the checkpoint cache entry, then restart the pipeline: %w", recoveries, err)
 		}
 		m.logger.Warnf("Stored checkpoint is corrupt, clearing it to start over: %v", err)
-		if derr := m.checkpoint.Delete(ctx); derr != nil {
+		if derr := m.position.tokens.Delete(ctx); derr != nil {
 			return fmt.Errorf("unable to clear the corrupt checkpoint: %w", derr)
 		}
 		resumeToken = nil
@@ -934,9 +1106,9 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	// Open this connection's checkpoint generation, abandoning any token still in
 	// flight from a previous one: those belong to a position this connection is
 	// not resuming from, and the loaded checkpoint is the only start position that
-	// counts now. resumeToken is used locally from here on, since the field can be
-	// advanced concurrently by acks once the stream is running.
-	tokenEpoch := m.beginTokenEpoch(resumeToken)
+	// counts now. resumeToken is used locally from here on, since acks can
+	// advance the store's token once the stream is running.
+	tokenEpoch := m.position.beginTokenEpoch(resumeToken)
 	// Set the stream start when starting fresh to be the current oplog end time.
 	r = m.db.RunCommand(ctx, bson.M{"hello": 1})
 	if r.Err() != nil {
@@ -945,6 +1117,14 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	var helloReply bson.M
 	if err := r.Decode(&helloReply); err != nil {
 		return fmt.Errorf("unable to decode replication info: %w", err)
+	}
+	// Through mongos, the post-batch token of an empty poll is the lowest
+	// position of the shards, not an oplog entry the stream read:
+	// https://github.com/mongodb/mongo/blob/5393ef6c933e57093d11f704e611195301a967dd/src/mongo/s/query/async_results_merger.cpp#L263-L278
+	// A shard can still hold an event at that cluster time, so the merge
+	// could release the events of other collections before it.
+	if m.collectionScope && helloReply["msg"] == "isdbgrid" {
+		return fmt.Errorf("`%s: %s` does not support a sharded cluster (mongos), use `%s: %s`", fieldStreamScope, streamScopeCollection, fieldStreamScope, streamScopeDatabase)
 	}
 	ts, hasTS := bsonGetPath(helloReply, "lastWrite", "majorityOpTime", "ts").(bson.Timestamp)
 	// Capture the current change stream position as a resume token when a
@@ -986,6 +1166,16 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		}
 	}
 
+	// start is the resume token the change stream opens from: the checkpoint
+	// token, else the token captured above. Nil starts the stream at the
+	// operation after the majority committed oplog time (ts).
+	// Read the local resumeToken, not the one in m.position: acks advance
+	// that one while the stream runs.
+	start := resumeToken
+	if start == nil {
+		start = initialResumeToken
+	}
+
 	var incRun *incSnapshotRun
 	if m.readsIncrementally() {
 		// Without incremental_snapshot.enabled, incResume marks every
@@ -993,6 +1183,19 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		// a first start the blocking snapshot, if any, covers the collections.
 		if incRun, err = newIncSnapshotRun(m.db, m.collections, m.incChunkSize, m.incRetryCooldown, incResume, m.logger, m.metrics); err != nil {
 			return fmt.Errorf("unable to set up the incremental snapshot: %w", err)
+		}
+		// The chunk reads must see every write the stream skips: refer to
+		// incSnapshotDeps.Prepare. Without a token the stream starts after
+		// the majority optime, so it skips no write a majority read misses.
+		if start != nil {
+			at, err := resumeTokenTimestamp(start)
+			if err != nil {
+				// A Warn, not an error: a token format this code cannot read would then stop the input on each
+				// connect. Without the wait, a chunk can miss a write that the stream also skips.
+				m.logger.Warnf("Unable to read the stream start from its resume token, so the incremental snapshot does not wait for the majority snapshot to reach it. A chunk can miss a write that is not majority committed yet: %v", err)
+			} else {
+				incRun.deps.streamStart = at
+			}
 		}
 	}
 
@@ -1029,10 +1232,8 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				opts = opts.SetShowExpandedEvents(true)
 			}
 		}
-		// resumeToken is this connection's start position, fixed when the epoch
-		// opened, so no locking is needed to read it - unlike m.resumeToken, which
-		// acks advance while the stream runs.
-		if resumeToken != nil {
+		var from streamStart
+		if start != nil {
 			// This used to carry a TODO about the resume token being invalidated by a
 			// collection drop or rename. Measured against a mongo:7 replica set, that
 			// does not happen to the stream this input opens: the watch is
@@ -1045,14 +1246,14 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			// event is filtered out by the ns.coll $match, so the cursor just closes
 			// and the next connection resumes from the last position, again
 			// successfully. See TestIntegrationMongoCDCCollectionDropAndRename.
-			opts = opts.SetResumeAfter(resumeToken)
-		} else if initialResumeToken != nil {
-			opts = opts.SetResumeAfter(initialResumeToken)
+			// With stream_scope: collection, collectionChangeStream reopens a
+			// stream that a drop or rename invalidates.
+			from.after = start
 		} else {
 			// If there are no writes between snapshot and streaming, we want to skip the last
 			// document that will be read in the snapshot.
 			nextTS := nextTimestamp(ts)
-			opts = opts.SetStartAtOperationTime(&nextTS)
+			from.at = &nextTS
 		}
 		cp := checkpoint.NewCapped[streamPosition](int64(m.checkpointLimit))
 		if resumeToken == nil && !m.incremental {
@@ -1071,7 +1272,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			// CONTRIBUTING §5.4.1: checkpoint as soon as the snapshot completes
 			// rather than waiting for the first streamed message, so that a
 			// restart resumes the stream instead of re-running the snapshot.
-			if !m.storeSnapshotCheckpoint(ctx, tokenEpoch, cp, initialResumeToken, m.checkpoint.Store) {
+			if !m.position.storeSnapshotCheckpoint(ctx, tokenEpoch, cp, initialResumeToken) {
 				return
 			}
 			if m.snapshotParallelism > 0 && m.cc.AssumesRole() {
@@ -1082,7 +1283,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				// session that may have already expired or be about to.
 				m.logger.Debugf("Snapshot complete, refreshing IAM credentials before streaming")
 				_ = m.client.Disconnect(ctx)
-				client, db, err := m.cc.Connect(ctx, mongoClientBSONOptions)
+				client, db, err := m.cc.Connect(ctx, m.clientOptions)
 				if err != nil {
 					select {
 					case m.errorChan <- fmt.Errorf("error refreshing MongoDB credentials after snapshot: %w", err):
@@ -1100,7 +1301,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				}
 			}
 		}
-		if err := m.readFromStream(ctx, tokenEpoch, cp, opts, incRun); err != nil {
+		if err := m.watchStream(ctx, tokenEpoch, cp, opts, from, incRun); err != nil {
 			if isUnresumableTokenError(err) {
 				m.recoverFromUnresumablePosition(ctx, err)
 			}
@@ -1113,16 +1314,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			// Save the resume token before the background fiber finishes.
 			ctx, cancel := shutsig.HardStopCtx(context.Background())
 			defer cancel()
-			m.resumeTokenMu.Lock()
-			defer m.resumeTokenMu.Unlock()
-			if err := m.storeIncStateLocked(ctx, m.resumeToken != nil); err != nil {
-				m.logger.Warnf("unable to store checkpoint before stopping `mongodb_cdc`: %v", err)
-				return
-			}
-			if m.resumeToken == nil {
-				return
-			}
-			if err := m.checkpoint.Store(ctx, m.resumeToken); err != nil {
+			if err := m.position.save(ctx); err != nil {
 				m.logger.Warnf("unable to store checkpoint before stopping `mongodb_cdc`: %v", err)
 			}
 		}()
@@ -1189,13 +1381,7 @@ type pendingTracker interface {
 // epoch is the checkpoint generation this snapshot belongs to. Waiting for acks
 // can take arbitrarily long, so the generation may be superseded in the meantime;
 // the position is then no longer the one to resume from and is not stored.
-func (m *mongoCDC) storeSnapshotCheckpoint(
-	ctx context.Context,
-	epoch uint64,
-	cp pendingTracker,
-	token bson.Raw,
-	store func(context.Context, bson.Raw) error,
-) bool {
+func (p *positionStore) storeSnapshotCheckpoint(ctx context.Context, epoch uint64, cp pendingTracker, token bson.Raw) bool {
 	// Pending() == 0 genuinely means "every snapshot batch was acked" here:
 	// this method only runs after g.Wait() returned nil, and every path that
 	// resolves a slot without delivering its batch (the send select's
@@ -1217,29 +1403,25 @@ func (m *mongoCDC) storeSnapshotCheckpoint(
 		// passed before streaming may begin.
 		return true
 	}
-	// Keep the periodic flusher and the terminal save consistent with what was
-	// written: both dedupe on the token they last saw. The write uses a
-	// detached context so a shutdown arriving after the last ack still
-	// persists the completed snapshot.
-	m.resumeTokenMu.Lock()
-	current := epoch == m.tokenEpoch
-	if current {
-		m.resumeToken = token
-	}
-	m.resumeTokenMu.Unlock()
-	if !current {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch != p.epoch {
 		// The generation moved on while acks were outstanding, so this position is
 		// no longer the one to resume from. Returning true still lets the caller
 		// continue to the streaming phase; it is the connection's failure handling,
 		// not this write, that decides what happens next.
 		return true
 	}
-	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.checkpointWriteTimeout)
+	p.token = token
+	// The write uses a detached context so a shutdown arriving after the last
+	// ack still persists the completed snapshot. No progress is recorded in
+	// this generation yet, so only the token is written.
+	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.writeTimeout)
 	defer cancel()
-	if err := store(storeCtx, token); err != nil {
+	if err := p.storeLocked(storeCtx, true); err != nil {
 		// A failed write only means the snapshot may run again, so warn and
 		// carry on as every other checkpoint store in this file does.
-		m.logger.Warnf("unable to store post-snapshot checkpoint in cache: %v", err)
+		p.logger.Warnf("unable to store post-snapshot checkpoint in cache: %v", err)
 	}
 	return true
 }
@@ -1261,41 +1443,29 @@ const (
 )
 
 // planUnresumableRecovery decides what to do about a dead position and, when the
-// answer is to clear it, counts the recovery and opens a new token epoch in the
-// same critical section (so no in-flight ack can reset the breaker between the
-// count and the epoch bump). It returns the plan and the consecutive-recovery
-// count it was decided on.
+// answer is to clear it, opens a new token epoch. With a snapshot to re-run,
+// m.position also counts the recovery, and refuses at its limit. It returns
+// the plan and the consecutive-recovery count it was decided on.
 //
 // The gap refusal is checked before the counter so that a configuration which
 // never clears cannot accumulate a count at all: the two refusals are different
 // failures and should not be able to report each other's reason.
 func (m *mongoCDC) planUnresumableRecovery() (unresumableRecoveryPlan, int) {
-	m.resumeTokenMu.Lock()
-	defer m.resumeTokenMu.Unlock()
 	if !m.readsSnapshot() {
 		if m.onUnresumablePosition == onUnresumablePositionFail {
-			return unresumableRecoveryRefuseGap, m.unresumableRecoveries
+			return unresumableRecoveryRefuseGap, 0
 		}
 		// `reset` promises the checkpoint is always cleared, and the churn
 		// breaker counts snapshot re-runs - a livelock that cannot exist when
 		// no snapshot runs - so the counter does not apply here.
-		m.beginTokenEpochLocked(nil)
+		m.position.beginTokenEpoch(nil)
 		return unresumableRecoveryClear, 0
 	}
-	m.unresumableRecoveries++
-	if m.unresumableRecoveries >= maxConsecutiveUnresumableRecoveries {
-		// Pinned at the limit so a wedged input's counter cannot grow without bound
-		// across reconnects. Only proven stream progress clears it, in
-		// commitResumeToken.
-		m.unresumableRecoveries = maxConsecutiveUnresumableRecoveries
-		return unresumableRecoveryRefuseChurn, m.unresumableRecoveries
+	recoveries, ok := m.position.beginRecoveryEpoch()
+	if !ok {
+		return unresumableRecoveryRefuseChurn, recoveries
 	}
-	// Open the new epoch inside the same critical section as the counter
-	// increment: a live-epoch ack landing between the two would reset the
-	// breaker without genuine progress. After the bump every in-flight ack is
-	// stale and is dropped instead.
-	m.beginTokenEpochLocked(nil)
-	return unresumableRecoveryClear, m.unresumableRecoveries
+	return unresumableRecoveryClear, recoveries
 }
 
 // Distinct sentinels for the two refusals, so ReadBatch surfaces a reason the
@@ -1334,12 +1504,6 @@ var (
 // prefix - so a late ack writing one back would restore an equally dead
 // checkpoint. The epoch bump invalidates all of them at once, and covers the
 // direct cache write an ack performs when checkpoint_interval is 0.
-//
-// The delete runs on a detached, bounded context rather than ctx: the caller's
-// ctx is cancelled on every shutdown path, and a shutdown racing the failure
-// would otherwise leave the dead checkpoint in place, wedging the input for one
-// more start. Nothing here is on the happy path, so the bounded wait cannot slow
-// an ordinary shutdown.
 func (m *mongoCDC) recoverFromUnresumablePosition(ctx context.Context, cause error) {
 	plan, recoveries := m.planUnresumableRecovery()
 	if plan != unresumableRecoveryClear {
@@ -1369,21 +1533,7 @@ func (m *mongoCDC) recoverFromUnresumablePosition(ctx context.Context, cause err
 	// The epoch was already opened atomically with the counter increment in
 	// planUnresumableRecovery, so every ack in flight at decision time is
 	// already stale here.
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.checkpointWriteTimeout)
-	defer cancel()
-	if err := m.checkpoint.Delete(deleteCtx); err != nil {
-		// Warn and carry on: the input is already failing over, and a checkpoint
-		// left behind self-heals on the next failure rather than changing what
-		// this run reports.
-		m.logger.Warnf("unable to clear the unresumable checkpoint: %v", err)
-	}
-	if m.incStateStore != nil {
-		// Housekeeping only: with no stream position stored the next start
-		// ignores any progress and reads every collection again.
-		if err := m.incStateStore.Delete(deleteCtx); err != nil {
-			m.logger.Warnf("unable to clear the incremental snapshot progress: %v", err)
-		}
-	}
+	m.position.clear(ctx)
 }
 
 // discardIncSnapshotProgress removes progress an earlier incremental run left
@@ -1392,18 +1542,18 @@ func (m *mongoCDC) recoverFromUnresumablePosition(ctx context.Context, cause err
 // a later switch back would otherwise resume a read against a position it no
 // longer belongs to.
 func (m *mongoCDC) discardIncSnapshotProgress(ctx context.Context) error {
-	if m.incStateStore == nil {
+	if m.position.progress == nil {
 		return nil
 	}
-	b, err := m.incStateStore.get(ctx)
+	b, err := m.position.progress.get(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to check for incremental snapshot progress: %w", err)
 	}
 	if b == nil {
 		return nil
 	}
-	m.logger.Infof("Discarding the incremental snapshot progress stored under %s: only %s.%s: true or %s keeps it current", m.incStateStore.cacheKey, fieldIncSnapshot, fieldIncSnapshotEnabled, fieldSignalCollection)
-	if err := m.incStateStore.Delete(ctx); err != nil {
+	m.logger.Infof("Discarding the incremental snapshot progress stored under %s: only %s.%s: true or %s keeps it current", m.position.progress.cacheKey, fieldIncSnapshot, fieldIncSnapshotEnabled, fieldSignalCollection)
+	if err := m.position.progress.Delete(ctx); err != nil {
 		return fmt.Errorf("unable to discard incremental snapshot progress: %w", err)
 	}
 	return nil
@@ -1433,21 +1583,18 @@ func (m *mongoCDC) discardIncSnapshotProgress(ctx context.Context) error {
 // now, skipping every delete since the stored position, which no re-read can
 // recover. Repeated clears trip the same breaker as a corrupt checkpoint.
 func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Raw) (*incrementalsnapshot.State, bson.Raw, error) {
-	m.resumeTokenMu.Lock()
-	m.storedIncState = nil
-	m.resumeTokenMu.Unlock()
 	if resumeToken == nil {
 		// Stale progress must not survive to pair with the position this
 		// start stores: the post-snapshot checkpoint writes the token on its
 		// own, so a crash right after it would otherwise resume a read that
 		// belongs to a position long gone.
-		stale, err := m.incStateStore.get(ctx)
+		stale, err := m.position.progress.get(ctx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("unable to check for incremental snapshot progress: %w", err)
 		}
 		if stale != nil {
-			m.logger.Infof("Discarding the incremental snapshot progress stored under %s: there is no stream position it belongs to", m.incStateStore.cacheKey)
-			if err := m.incStateStore.Delete(ctx); err != nil {
+			m.logger.Infof("Discarding the incremental snapshot progress stored under %s: there is no stream position it belongs to", m.position.progress.cacheKey)
+			if err := m.position.progress.Delete(ctx); err != nil {
 				return nil, nil, fmt.Errorf("unable to discard incremental snapshot progress: %w", err)
 			}
 		}
@@ -1457,7 +1604,7 @@ func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Ra
 		return m.collectionsReadState(), nil, nil
 	}
 
-	state, err := m.incStateStore.Load(ctx)
+	state, err := m.position.progress.Load(ctx)
 	if errors.Is(err, errCorruptCheckpoint) {
 		if plan, recoveries := m.planUnresumableRecovery(); plan == unresumableRecoveryRefuseChurn {
 			return nil, nil, fmt.Errorf("the stored incremental snapshot progress cannot be decoded and has been cleared %d times in a row without the change stream ever advancing in between; refusing to clear it again - repair or delete the checkpoint cache entries, then restart the pipeline: %w", recoveries, err)
@@ -1467,7 +1614,7 @@ func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Ra
 		} else {
 			m.logger.Warnf("Stored incremental snapshot progress is corrupt, clearing it while the stream resumes; a read a signal requested is dropped and must be requested again: %v", err)
 		}
-		if derr := m.incStateStore.Delete(ctx); derr != nil {
+		if derr := m.position.progress.Delete(ctx); derr != nil {
 			return nil, nil, fmt.Errorf("unable to clear the corrupt incremental snapshot progress: %w", derr)
 		}
 		if m.incremental {
@@ -1740,15 +1887,13 @@ func (m *mongoCDC) readSnapshotRange(
 // position, and replica sets, where servers report a post-batch resume token
 // from 4.0.7 onwards. Older servers return no token and this returns an error.
 func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) {
-	filter := []bson.M{{"$match": bson.M{
-		"ns.coll": bson.M{"$in": slices.Clone(m.collections)},
-	}}}
-	stream, err := m.db.Watch(
+	stream, err := m.openChangeStream(
 		ctx,
-		filter,
+		"",
 		options.ChangeStream().
 			SetBatchSize(int32(0)).
 			SetMaxAwaitTime(0*time.Millisecond),
+		streamStart{},
 	)
 	if err != nil {
 		return nil, err
@@ -1786,6 +1931,28 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 	return nil, errors.New("unable to determine start position prior to snapshot phase")
 }
 
+// watchStream opens the change stream at from, reads it with readFromStream
+// until that returns, then closes it.
+func (m *mongoCDC) watchStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, from streamStart, run *incSnapshotRun) error {
+	stream, err := m.openChangeStream(ctx, m.signalCollection, opts, from)
+	if err != nil {
+		// Tagged with errOpeningChangeStream so the recovery classifier can tell
+		// a rejected start position from a mid-stream failure. The sentinel's
+		// text is the message prefix this has always carried.
+		return fmt.Errorf("%w: %w", errOpeningChangeStream, err)
+	}
+	defer func() {
+		// A merged stream polls its collections until it is closed, and each
+		// stream holds a server-side cursor. ctx can already be done here.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.streamMaxWait+changeStreamCloseMargin)
+		defer cancel()
+		if err := stream.Close(closeCtx); err != nil {
+			m.logger.Debugf("Unable to close the change stream: %v", err)
+		}
+	}()
+	return m.readFromStream(ctx, stream, epoch, cp, run)
+}
+
 // readFromStream streams changes until the stream fails or ctx ends. epoch is the
 // checkpoint generation every position it records belongs to; it is captured once
 // for the whole run rather than per batch, because the generation can only change
@@ -1797,27 +1964,10 @@ func (m *mongoCDC) getCurrentResumeToken(ctx context.Context) (bson.Raw, error) 
 // run is the connection's incremental snapshot, nil when there is none. Its
 // chunks are emitted from this goroutine, between change events, into the same
 // tracker, so acknowledgements resolve in stream order.
-func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpoint.Capped[streamPosition], opts *options.ChangeStreamOptionsBuilder, run *incSnapshotRun) error {
-	match := bson.M{"ns.coll": bson.M{"$in": slices.Clone(m.collections)}}
-	if m.signalCollection != "" {
-		// Inserts only: nothing else is a signal, and with document_mode
-		// pre_and_post_images the server would fail the whole stream on an
-		// update or delete of a signal document, whose collection has no
-		// reason to keep images.
-		match = bson.M{"$or": bson.A{
-			match,
-			bson.M{"ns.coll": m.signalCollection, "operationType": "insert"},
-		}}
-	}
-	filter := []bson.M{{"$match": match}}
-	stream, err := m.db.Watch(ctx, filter, opts)
-	if err != nil {
-		// Tagged with errOpeningChangeStream so the recovery classifier can tell
-		// a rejected start position from a mid-stream failure. The sentinel's
-		// text is the message prefix this has always carried.
-		return fmt.Errorf("%w: %w", errOpeningChangeStream, err)
-	}
-	stream.SetBatchSize(int32(m.readBatchSize))
+//
+// stream is open, and the caller closes it. A test passes a stream that needs
+// no server.
+func (m *mongoCDC) readFromStream(ctx context.Context, stream inputStream, epoch uint64, cp *checkpoint.Capped[streamPosition], run *incSnapshotRun) error {
 	if run != nil {
 		// After the stream opens, so nothing the first chunk read misses can
 		// predate the stream's start.
@@ -1857,7 +2007,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 			}
 			// This can run long after the stream died, so the epoch decides
 			// whether the position is still one the input wants to resume from.
-			return m.commitPosition(ctx, epoch, *pos)
+			return m.position.commitPosition(ctx, epoch, *pos)
 		}
 		select {
 		case m.readChan <- mongoBatch{batch, ackFn}:
@@ -1924,13 +2074,13 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 			if stream.TryNext(ctx) {
 				return true
 			}
-			if stream.Err() != nil || stream.ID() == 0 {
+			if stream.Err() != nil || stream.Closed() {
 				return false
 			}
 			if run != nil {
 				// An empty poll's token is the stream's position, which is
 				// what lets a quiet collection's chunks be released.
-				if ts, err := resumeTokenTimestamp(stream.ResumeToken()); err != nil {
+				if ts, err := stream.IdlePosition(); err != nil {
 					m.logger.Debugf("Unable to read a position from the post-batch resume token, the incremental snapshot waits for the next change: %v", err)
 				} else if err := advance(ts); err != nil {
 					loopErr = err
@@ -1947,7 +2097,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 					loopErr = err
 					return false
 				}
-				if err := m.commitPosition(ctx, epoch, streamPosition{token: token(), incState: state}); err != nil {
+				if err := m.position.commitPosition(ctx, epoch, streamPosition{token: token(), incState: state}); err != nil {
 					m.logger.Warnf("unable to store checkpoint in cache: %v", err)
 				}
 			}
@@ -1976,7 +2126,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 	}
 	for next() {
 		var data bson.M
-		if err := stream.Decode(&data); err != nil {
+		if err := decodeChangeEvent(stream.Current(), &data); err != nil {
 			return fmt.Errorf("unable to decode document: %w", err)
 		}
 		opType, ok := data["operationType"].(string)
@@ -1997,7 +2147,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 				}
 				continue
 			}
-			m.handleSignal(stream.Current, run)
+			m.handleSignal(stream.Current(), run)
 		}
 		var doc any
 		var keyOnly bool // true when doc is documentKey-only or synthetic partial update
@@ -2129,7 +2279,7 @@ func (m *mongoCDC) readFromStream(ctx context.Context, epoch uint64, cp *checkpo
 		if run != nil {
 			// Before the advance below, which may release the chunk: a
 			// buffered copy of this document is older than this change.
-			if err := run.streamedChange(coll, stream.Current.Lookup("documentKey", "_id")); err != nil {
+			if err := run.streamedChange(coll, stream.Current().Lookup("documentKey", "_id")); err != nil {
 				return fmt.Errorf("unable to read the document key of a change: %w", err)
 			}
 		}

@@ -1,0 +1,17 @@
+name: microsoft_sql_server_cdc
+component: microsoft_sql_server_cdc
+kind: input
+summary: Stream throughput of microsoft_sql_server_cdc replaying the change tables of SQL Server 2025 in Docker
+results: docs/benchmark-results/mssqlserver-cdc.md
+requires:
+  tools: [docker, go]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
+  ports: [1433]
+  notes: The SQL Server image is amd64 only, so on Apple silicon it runs under emulation. sqlcmd runs inside the container. Either scenario at its default size takes about 19 GB of Docker disk, since every row is stored in the table and in its change table.
+scenarios:
+  - name: stream-narrow
+    description: Replay of the change table of cart, 2M rows of about 1.2 KB
+    max_duration: 10m
+  - name: stream-wide
+    description: Replay of the change table of users, 150k rows of about 8 KB
+    max_duration: 10m

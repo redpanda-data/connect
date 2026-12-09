@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "suite": "microsoft_sql_server_cdc",
+  "component": "microsoft_sql_server_cdc",
+  "scenario": "stream-wide",
+  "status": "ok",
+  "connect_version": "v4.121.0-28-g4146cb5b2",
+  "build_sha": "4146cb5b2911f073bd3b09979934552c43370563",
+  "git_dirty": false,
+  "started_at": "2026-12-08T14:11:33.464493Z",
+  "finished_at": "2026-12-08T14:12:19.318596Z",
+  "duration_seconds": 45.854103,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 150000,
+    "row_bytes": 8000
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "batch": "1000",
+    "idle_timeout": "30s"
+  },
+  "messages": 150000,
+  "summary": {
+    "samples": 12,
+    "median_mb_s": 91.01719,
+    "p5_mb_s": 21.493569200000003,
+    "p95_mb_s": 190.34547,
+    "peak_mb_s": 190.35467,
+    "mean_mb_s": 103.41492333333333,
+    "median_msg_s": 11000,
+    "p5_msg_s": 2600,
+    "p95_msg_s": 23000,
+    "peak_msg_s": 23000,
+    "mean_msg_s": 12500
+  },
+  "total": {
+    "msg_per_sec": 3603.7059864273933,
+    "mb_per_sec": 29.81415826418106
+  }
+}
