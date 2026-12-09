@@ -630,7 +630,8 @@ func (r *fuzzRun) checkResumeTokens(want []fuzzPos) {
 
 // checkRestarts restarts a merge from up to 4 of the ResumeTokens the merge
 // returned, as the input does from its checkpoint, on the same oplog. Each
-// restart must return the events after the token, once, in oplog order.
+// restart must return the events after the token, once, in oplog order, and
+// its own ResumeTokens must pass checkResumeTokens.
 func (r *orderFuzzRun) checkRestarts() {
 	want := r.watchedEventsAfterStart()
 	step := max(1, len(r.resumes)/4)
@@ -640,6 +641,7 @@ func (r *orderFuzzRun) checkRestarts() {
 		if got := restart.out; !slices.Equal(got, want[c.returned:]) {
 			r.t.Fatalf("restart from ResumeToken %v after %d events merged %v\nwant   %v", c.pos, c.returned, got, want[c.returned:])
 		}
+		restart.checkResumeTokens(want[c.returned:])
 	}
 }
 
