@@ -15,8 +15,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,12 +25,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/replication/incrementalsnapshot"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 func TestRetryable(t *testing.T) {
@@ -136,89 +133,22 @@ func (f *fakeIncDeps) FetchChunk(ctx context.Context, table incrementalsnapshot.
 	return fetchChunk(ctx, &fakeChunkReader{t: f.t, ids: f.ids[table.Table]}, table, lower, upper, limit)
 }
 
-// recordingMetrics is a metrics exporter recording counter totals and gauge
-// values by name and label values.
-type recordingMetrics struct {
-	mu     sync.Mutex
-	values map[string]int64
-}
-
-type recordingMetric struct {
-	r   *recordingMetrics
-	key string
-}
-
-func (m recordingMetric) Incr(n int64)                { m.r.update(m.key, func(v int64) int64 { return v + n }) }
-func (m recordingMetric) IncrFloat64(n float64)       { m.Incr(int64(n)) }
-func (m recordingMetric) Set(n int64)                 { m.r.update(m.key, func(int64) int64 { return n }) }
-func (m recordingMetric) SetFloat64(n float64)        { m.Set(int64(n)) }
-func (m recordingMetric) DecrFloat64(n float64)       { m.Incr(-int64(n)) }
-func (recordingMetric) Timing(int64)                  {}
-func (*recordingMetrics) Close(context.Context) error { return nil }
-
-func metricKey(name string, labels []string) string {
-	return strings.Join(append([]string{name}, labels...), "|")
-}
-
-func (r *recordingMetrics) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(labels ...string) service.MetricsExporterCounter {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) NewTimerCtor(name string, _ ...string) service.MetricsExporterTimerCtor {
-	return func(labels ...string) service.MetricsExporterTimer {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) NewGaugeCtor(name string, _ ...string) service.MetricsExporterGaugeCtor {
-	return func(labels ...string) service.MetricsExporterGauge {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) update(key string, fn func(int64) int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.values[key] = fn(r.values[key])
-}
-
-func (r *recordingMetrics) get(name string, labels ...string) int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.values[metricKey(name, labels)]
-}
-
-func newRecordingResources(t *testing.T, logs *logCapture) (*service.Resources, *recordingMetrics) {
-	t.Helper()
-	rec := &recordingMetrics{values: map[string]int64{}}
-	env := service.NewEmptyEnvironment()
-	require.NoError(t, env.RegisterMetricsExporter("recording", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return rec, nil }))
-	// The resource builder defaults to the "none" tracer, which lives in a
-	// plugin package this test binary does not import.
-	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(t, builder.SetMetricsYAML("recording: {}"))
-	builder.SetLogger(slog.New(logs))
-	res, closeFn, err := builder.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
-	return res, rec
-}
-
 func TestIncSnapshotRunMetricsAndLogs(t *testing.T) {
 	logs := &logCapture{}
-	res, rec := newRecordingResources(t, logs)
+	res, rec := servicetest.NewMetricsResources(t, service.NewEmptyEnvironment(), func(b *service.ResourceBuilder) {
+		b.SetLogger(slog.New(logs))
+	})
+	remaining := func() int64 {
+		v, _ := rec.Gauge(metricIncSnapshotRemaining)
+		return v
+	}
 	deps := &fakeIncDeps{t: t, ids: map[string][]int32{"a": {1, 2, 3}, "b": {1, 2}}, failing: 1}
 
 	run := newIncSnapshotRunBase("db", res.Logger(), res.Metrics())
 	require.NoError(t, run.setUp(deps, []string{"a", "b"}, 2, 0, nil))
 	require.NoError(t, run.start(t.Context()))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotDeferred), "the first read failed transiently")
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotRemaining))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotDeferred), "the first read failed transiently")
+	assert.EqualValues(t, 2, remaining())
 
 	var released []int32
 	emit := func(rows []incrementalsnapshot.Row) error {
@@ -231,12 +161,12 @@ func TestIncSnapshotRunMetricsAndLogs(t *testing.T) {
 	}
 
 	assert.Len(t, released, 5)
-	assert.EqualValues(t, 3, rec.get(metricIncSnapshotDocuments, "a"))
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotDocuments, "b"))
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotChunks, "a"))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotChunks, "b"))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotDeferred))
-	assert.EqualValues(t, 0, rec.get(metricIncSnapshotRemaining))
+	assert.EqualValues(t, 3, rec.Counter(metricIncSnapshotDocuments, "a"))
+	assert.EqualValues(t, 2, rec.Counter(metricIncSnapshotDocuments, "b"))
+	assert.EqualValues(t, 2, rec.Counter(metricIncSnapshotChunks, "a"))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotChunks, "b"))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotDeferred))
+	assert.EqualValues(t, 0, remaining())
 
 	assert.Len(t, logs.matching("Incremental snapshot reading collection a"), 1)
 	assert.Len(t, logs.matching("Incremental snapshot finished reading collection a, 3 documents"), 1)

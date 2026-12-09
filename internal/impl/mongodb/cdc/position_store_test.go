@@ -17,10 +17,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // testCheckpointCache is the name of the cache resource that
@@ -305,19 +305,10 @@ func newContextCacheResources(t *testing.T) *service.Resources {
 		func(*service.ParsedConfig, *service.Resources) (service.Cache, error) {
 			return &contextCache{values: map[string][]byte{}}, nil
 		}))
-	// The resource builder defaults to the "none" metrics and tracer, which
-	// live in plugin packages this test binary does not import.
-	require.NoError(t, env.RegisterMetricsExporter("recording", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
-			return &recordingMetrics{values: map[string]int64{}}, nil
-		}))
-	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(t, builder.SetMetricsYAML("recording: {}"))
-	require.NoError(t, builder.AddCacheYAML("label: "+testCheckpointCache+"\ncontext_memory: {}"))
-	res, closeFn, err := builder.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
+	// NewMetricsResources replaces the default "none" metrics and tracer,
+	// which live in plugin packages this test binary does not import.
+	res, _ := servicetest.NewMetricsResources(t, env, func(b *service.ResourceBuilder) {
+		require.NoError(t, b.AddCacheYAML("label: "+testCheckpointCache+"\ncontext_memory: {}"))
+	})
 	return res
 }
