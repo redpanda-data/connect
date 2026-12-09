@@ -12,7 +12,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,10 +26,10 @@ import (
 	"github.com/apache/iceberg-go/table"
 )
 
-// Table maintenance covers the two table-level updates the commit.* fields
-// imply: snapshot expiry (commit.max_snapshot_age) and the
-// commit.manifest-merge.enabled table property (commit.manifest_merge_enabled).
-// Both are applied as their own commits, after a data commit has landed, and
+// Table maintenance covers the table-level updates the config implies: the
+// table_properties keys that a table does not have, snapshot expiry
+// (commit.max_snapshot_age) and the commit.manifest-merge.enabled table
+// property (commit.manifest_merge_enabled). Each is applied as its own commit, after a data commit has landed, and
 // never on the data commit itself. No rows ride on a maintenance commit, so
 // its failure never fails a data commit, and a catalog that rejects one
 // cannot block data. The pass runs synchronously after the data commit,
@@ -55,8 +57,9 @@ const defaultMaintenanceInterval = 10 * time.Minute
 
 // Labels for the maintenance-failure counter, one per maintenance operation.
 const (
-	maintenanceOpExpireSnapshots = "expire_snapshots"
-	maintenanceOpMergeProperty   = "set_manifest_merge_property"
+	maintenanceOpExpireSnapshots    = "expire_snapshots"
+	maintenanceOpMergeProperty      = "set_manifest_merge_property"
+	maintenanceOpSetTableProperties = "set_table_properties"
 )
 
 // slowMaintenanceStage is how long staging one maintenance update may take
@@ -88,6 +91,9 @@ type tableMaintenanceState struct {
 	// of the table, so each is logged once per table.
 	manifestMergeWarnOnce sync.Once
 	tableAgeWarnOnce      sync.Once
+	// tablePropsWarnOnce: the table has a table_properties key with another
+	// value. The table keeps its value, so this is logged once per table.
+	tablePropsWarnOnce sync.Once
 }
 
 func newTableMaintenanceState() *tableMaintenanceState { return &tableMaintenanceState{} }
@@ -132,8 +138,10 @@ func (c *committer) maintainAfterCommitLocked(ctx context.Context, err error) {
 // runs synchronously: a pass in its own goroutine would race the next data
 // commit for the same branch head and turn into 409s on both sides.
 //
-// The merge property goes first so the data commit that follows the pass is
-// already merged. The retained-snapshot gauge is refreshed at the end of the
+// The table properties go first, so the steps after them read the
+// properties a user configured (for example history.expire.* for expiry).
+// The merge property goes before expiry so the data commit that follows the
+// pass is already merged. The retained-snapshot gauge is refreshed at the end of the
 // pass, not on every commit: reading the snapshot list clones it, which is
 // too much for the data path on a table with many snapshots.
 //
@@ -151,7 +159,10 @@ func (c *committer) maintainLocked(ctx context.Context) {
 			c.logger.Errorf("Table maintenance for %s panicked and is skipped until the next pass in %s: %v\n%s", c.tableName(), c.cfg.MaintenanceInterval, r, debug.Stack())
 		}
 	}()
-	c.commitMaintenance(ctx, maintenanceOpMergeProperty, c.stageManifestMergeProperty)
+	c.commitMaintenance(ctx, maintenanceOpSetTableProperties, c.stageTableProperties)
+	if ctx.Err() == nil {
+		c.commitMaintenance(ctx, maintenanceOpMergeProperty, c.stageManifestMergeProperty)
+	}
 	if c.cfg.MaxSnapshotAge > 0 && ctx.Err() == nil {
 		c.warnTableAgeMismatch()
 		c.commitMaintenance(ctx, maintenanceOpExpireSnapshots, c.stageSnapshotExpiry)
@@ -190,6 +201,9 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 		}
 		txn := c.table.NewTransaction()
 		start := time.Now()
+		// The table properties step reports the keys it staged, for the log
+		// line below. The other steps leave it empty.
+		c.stagedTableProps = nil
 		staged, err := stage(txn)
 		if took := time.Since(start); took > slowMaintenanceStage && attempt == 1 {
 			c.logger.Warnf("Staging %s for %s took %s with %d snapshots in the table metadata; data commits wait for it once per %s. A shorter %s keeps the walk short.", op, c.tableName(), took.Round(time.Millisecond), len(c.table.Metadata().Snapshots()), c.cfg.MaintenanceInterval, ioFieldMaxSnapshotAge)
@@ -222,6 +236,11 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 			// transaction with no updates locally and hands back the same
 			// table.
 			c.table = tbl
+			if op == maintenanceOpSetTableProperties {
+				// The keys outlive this output on shared table metadata, so
+				// the commit that sets them is logged.
+				c.logger.Infof("Set table properties %v on %s", c.stagedTableProps, c.tableName())
+			}
 			if op == maintenanceOpMergeProperty {
 				// The property outlives this output on shared table metadata,
 				// so the one commit per table that sets it is logged.
@@ -288,6 +307,19 @@ func (c *committer) noteMaintenanceFailure(ctx context.Context, op string, err e
 		}
 	}
 	switch op {
+	case maintenanceOpSetTableProperties:
+		// A catalog that names refused keys teaches the stripper, and
+		// stageTableProperties stops staging them. The other keys are staged
+		// again at the next pass.
+		learned, fatalErr := c.learnProhibitedKeys(err)
+		if len(learned) > 0 {
+			c.logger.Warnf("Catalog prohibits table properties %v, so %s cannot set them on %s; the other keys are set at the next pass in %s. Remove the keys from %s to stop this warning: %v", learned, ioFieldTableProperties, c.tableName(), c.cfg.MaintenanceInterval, ioFieldTableProperties, err)
+			return
+		}
+		if fatalErr != nil {
+			err = fatalErr
+		}
+		c.logger.Warnf("Could not set table properties %v on %s; retrying in %s: %v", c.stagedTableProps, c.tableName(), c.cfg.MaintenanceInterval, err)
 	case maintenanceOpMergeProperty:
 		// A catalog that names the key as prohibited (Databricks Unity
 		// Catalog) is answered the same way the data path answers it: the
@@ -321,6 +353,53 @@ func (c *committer) observeRetainedSnapshots() {
 // tableName is the table's identifier as namespace.table, for logs and the
 // gauge label.
 func (c *committer) tableName() string { return strings.Join(c.table.Identifier(), ".") }
+
+// stageTableProperties sets the table_properties keys that the table does
+// not have, in one set-properties update. A key that the table has keeps the
+// table's value, like commit.manifest-merge.enabled in
+// stageManifestMergeProperty: another tool or engine may have set it on
+// purpose. A key with another value on the table is logged once per table.
+//
+// Keys that the stripper learned as prohibited are not staged: the stripper
+// would remove them below iceberg-go's empty-commit check and send a commit
+// with no updates. The staged keys are kept in c.stagedTableProps for the
+// log lines.
+//
+// A writer reads write.parquet.compression-codec when it is created, so a
+// codec set here applies to the files of the next writer for the table.
+//
+// The bool reports whether a set-properties update was staged on txn.
+func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
+	have := c.table.Properties()
+	stage := iceberg.Properties{}
+	var differ []string
+	for k, v := range c.cfg.TableProperties {
+		if c.stripper.strip.has(k) {
+			continue
+		}
+		cur, ok := have[k]
+		switch {
+		case !ok:
+			stage[k] = v
+		case cur != v:
+			differ = append(differ, k)
+		}
+	}
+	if len(differ) > 0 {
+		slices.Sort(differ)
+		c.maint.tablePropsWarnOnce.Do(func() {
+			c.logger.Warnf("Table %s has table properties %v with values other than %s; keeping the table's values. Change the properties on the table to use the configured values.", c.tableName(), differ, ioFieldTableProperties)
+		})
+	}
+	if len(stage) == 0 {
+		return false, nil
+	}
+	if err := txn.SetProperties(stage); err != nil {
+		return false, err
+	}
+	c.stagedTableProps = slices.Sorted(maps.Keys(stage))
+	return true, nil
+}
 
 // stageManifestMergeProperty makes commit.manifest_merge_enabled take effect.
 // iceberg-go chooses between fast-append (one new manifest per commit) and
