@@ -229,11 +229,15 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 
 	// Group messages by table key. A group keeps the index in batch of each of
 	// its messages, so that an error marks only the messages of its group.
+	// groups is in the order of the first message of each table, so the
+	// write order does not change from one run to the next.
 	type group struct {
+		key     tableKey
 		batch   service.MessageBatch
 		indexes []int
 	}
-	groups := make(map[tableKey]*group)
+	var groups []*group
+	byKey := make(map[tableKey]*group)
 
 	nsExec := batch.InterpolationExecutor(r.namespaceStr)
 	tableExec := batch.InterpolationExecutor(r.tableStr)
@@ -249,10 +253,11 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		g, exists := groups[key]
+		g, exists := byKey[key]
 		if !exists {
-			g = &group{}
-			groups[key] = g
+			g = &group{key: key}
+			byKey[key] = g
+			groups = append(groups, g)
 		}
 		g.batch = append(g.batch, msg)
 		g.indexes = append(g.indexes, i)
@@ -265,8 +270,8 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 	// write their rows a second time.
 	var errs []error
 	failed := make(map[int]error)
-	for key, g := range groups {
-		err := r.writeWithRetry(ctx, key, g.batch)
+	for _, g := range groups {
+		err := r.writeWithRetry(ctx, g.key, g.batch)
 		if err == nil {
 			continue
 		}

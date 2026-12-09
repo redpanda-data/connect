@@ -382,8 +382,8 @@ func TestRouterKeepsLearnedProhibitedKeysAcrossWriters(t *testing.T) {
 // where writes to one table always fail. The error must mark only the
 // messages of the failed table. If it marks the whole batch, the input sends
 // the whole batch again, and the other table writes its rows a second time.
-// The other table must also get its rows when the failed table is written
-// first.
+// The failed table comes first in the batch, so it is written first, and the
+// other table must still get its rows.
 func TestRouterFailedTableFailsOnlyItsMessages(t *testing.T) {
 	cat := newHadoopTestCatalog(t)
 	cat.createTable(t, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64})
@@ -399,8 +399,8 @@ func TestRouterFailedTableFailsOnlyItsMessages(t *testing.T) {
 	t.Cleanup(r.Close)
 
 	batch := recoveryBatch(`{"id":1}`, `{"id":2}`, `{"id":3}`)
-	batch[0].MetaSetMut("table", recoveryTable)
-	batch[1].MetaSetMut("table", "missing")
+	batch[0].MetaSetMut("table", "missing")
+	batch[1].MetaSetMut("table", recoveryTable)
 	batch[2].MetaSetMut("table", recoveryTable)
 	indexer := batch.Index()
 
@@ -415,6 +415,6 @@ func TestRouterFailedTableFailsOnlyItsMessages(t *testing.T) {
 		}
 		return true
 	})
-	assert.Equal(t, []int{1}, failed)
+	assert.Equal(t, []int{0}, failed)
 	assert.Equal(t, 2, countTableRows(t, t.Context(), cat.current(t)))
 }
