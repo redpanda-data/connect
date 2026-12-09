@@ -61,27 +61,27 @@ func outputKeyFields(keyExamples ...string) []*service.ConfigField {
 
 	return []*service.ConfigField{
 		service.NewInterpolatedStringField(aoFieldNamespace).
-			Description("The Aerospike namespace. Namespaces are declared in the server config and cannot be created at runtime. A resolved value of `null` is rejected, because a missing interpolated field stringifies to that. Use `meta(\"kafka_topic\")` when the topic name is the namespace.").
+			Description("The Aerospike namespace. Namespaces are declared in the server config and cannot be created at runtime. A resolved value of `null` is rejected, because a missing interpolated field stringifies to that. Use `@kafka_topic` when the topic name is the namespace.").
 			Example("test").
-			Example(`${! meta("kafka_topic") }`).
+			Example(`${! @kafka_topic }`).
 			Example(`${! json("namespace_name") }`).
-			Example(`${! meta("as_namespace") }`),
+			Example(`${! @as_namespace }`),
 
 		service.NewInterpolatedStringField(aoFieldSet).
 			Description("The set within the namespace. Sets are created implicitly on first write and cannot be dropped except by truncating. Names are at most 63 bytes and must not contain a colon. A namespace also has a hard cap on how many sets it can hold, so do not interpolate an unbounded value. A small fixed list, such as the topics this pipeline consumes, is fine. A payload field is only safe when the mapping throws for anything outside that list, so a bad value fails before a write can create a set. Leave empty for the null set. The literal `null` is rejected, because a missing interpolated field stringifies to that and would create a set that cannot be dropped except by truncating.").
 			Default("").
 			Example("users").
-			Example(`${! meta("kafka_topic") }`).
+			Example(`${! @kafka_topic }`).
 			Example(`${! if ["clicks", "views"].contains(json("set_name")) { json("set_name") } else { throw("set_name is not allowed") } }`).
-			Example(`${! meta("as_set") }`),
+			Example(`${! @as_set }`),
 
 		keyField,
 		service.NewInterpolatedStringField(aoFieldDigest).
-			Description("The 20-byte record digest as standard Base64, as produced by another Aerospike client. The user key stored with the record is null. Set this or `key`, not both. `key_type` and `key_encoding` apply only to `key`. `namespace` and `set` must be the ones the digest was computed for.\n\nInterpolation always yields a string, so a raw 20-byte digest cannot be told apart from 20 characters of text and is rejected. Encode it in the mapping instead: `${! content().encode(\"base64\") }` for a raw payload, or `${! meta(\"kafka_key\").encode(\"base64\") }` for a raw Kafka key.\n\nThis does not hash the value. `key` with `key_type: bytes` hashes those bytes and addresses a different record.").
+			Description("The 20-byte record digest as standard Base64, as produced by another Aerospike client. The user key stored with the record is null. Set this or `key`, not both. `key_type` and `key_encoding` apply only to `key`. `namespace` and `set` must be the ones the digest was computed for.\n\nInterpolation always yields a string, so a raw 20-byte digest cannot be told apart from 20 characters of text and is rejected. Encode it in the mapping instead: `${! content().encode(\"base64\") }` for a raw payload, or `${! @kafka_key.encode(\"base64\") }` for a raw Kafka key.\n\nThis does not hash the value. `key` with `key_type: bytes` hashes those bytes and addresses a different record.").
 			Optional().
 			Example(`${! json("digest") }`).
 			Example(`${! content().encode("base64") }`).
-			Example(`${! meta("kafka_key").encode("base64") }`),
+			Example(`${! @kafka_key.encode("base64") }`),
 
 		service.NewStringEnumField(aoFieldKeyType, "string", "int", "bytes").
 			Description("How to interpret the resolved `key`. Aerospike addresses records by a digest of the key, and the digest differs between a string `\"123\"` and an integer `123`. This must match whatever else reads or writes these records.").
