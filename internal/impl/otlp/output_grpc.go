@@ -10,7 +10,6 @@ package otlp
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -246,20 +245,10 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 
 	// Configure TLS
 	if o.conf.TLS.Enabled {
-		tlsConf := &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: o.conf.TLS.SkipCertVerify,
+		tlsConf, err := o.conf.TLS.build()
+		if err != nil {
+			return err
 		}
-
-		// Load client certificate if provided
-		if o.conf.TLS.CertFile != "" && o.conf.TLS.KeyFile != "" {
-			cert, err := tls.LoadX509KeyPair(o.conf.TLS.CertFile, o.conf.TLS.KeyFile)
-			if err != nil {
-				return fmt.Errorf("load TLS certificate: %w", err)
-			}
-			tlsConf.Certificates = []tls.Certificate{cert}
-		}
-
 		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConf)))
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))

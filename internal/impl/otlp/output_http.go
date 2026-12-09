@@ -11,7 +11,6 @@ package otlp
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -397,20 +396,10 @@ func (o *httpOTLPOutput) Connect(_ context.Context) error {
 		DialContext:       nd.DialContext,
 	}
 	if o.conf.TLS.Enabled {
-		tlsConf := &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: o.conf.TLS.SkipCertVerify,
+		tlsConf, err := o.conf.TLS.build()
+		if err != nil {
+			return err
 		}
-
-		// Load client certificate if provided
-		if o.conf.TLS.CertFile != "" && o.conf.TLS.KeyFile != "" {
-			cert, err := tls.LoadX509KeyPair(o.conf.TLS.CertFile, o.conf.TLS.KeyFile)
-			if err != nil {
-				return fmt.Errorf("load TLS certificate: %w", err)
-			}
-			tlsConf.Certificates = []tls.Certificate{cert}
-		}
-
 		tr.TLSClientConfig = tlsConf
 	}
 	if o.conf.ProxyURL != "" {

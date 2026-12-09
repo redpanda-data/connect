@@ -12,6 +12,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -165,4 +166,31 @@ tls:
 			require.ErrorContains(t, missing.Connect(t.Context()), "load TLS certificate")
 		})
 	}
+}
+
+// TestTLSClientRootCAs checks that root_cas replaces the system certificate
+// authorities, and that without it the system ones are used.
+func TestTLSClientRootCAs(t *testing.T) {
+	certFile, _ := fvK62KeyPair(t)
+	certPEM, err := os.ReadFile(certFile)
+	require.NoError(t, err)
+	want := x509.NewCertPool()
+	require.True(t, want.AppendCertsFromPEM(certPEM))
+
+	for name, conf := range map[string]tlsClientConfig{
+		"root_cas":      {Enabled: true, RootCAs: string(certPEM)},
+		"root_cas_file": {Enabled: true, RootCAsFile: certFile},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tlsConf, err := conf.build()
+			require.NoError(t, err)
+			require.NotNil(t, tlsConf.RootCAs)
+			assert.True(t, want.Equal(tlsConf.RootCAs), "only the given certificates are trusted")
+		})
+	}
+
+	tlsConf, err := tlsClientConfig{Enabled: true}.build()
+	require.NoError(t, err)
+	assert.Nil(t, tlsConf.RootCAs, "nil selects the system certificates")
+	assert.EqualValues(t, tls.VersionTLS12, tlsConf.MinVersion)
 }
