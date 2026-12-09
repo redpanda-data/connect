@@ -294,6 +294,7 @@ func lvBlobScenarios() []lvBlobScenario {
 func runBLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, v lvVariant) {
 	ctx := t.Context()
 	full := db.Schema + "." + v.table
+	t.Logf("Given: BLOB table %s (%s) and a running LOB-enabled CDC pipeline", full, v.name)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
 		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), blobcol BLOB)"+v.ddl))
 
@@ -356,12 +357,17 @@ oracledb_cdc:
     count: 10
     period: 200ms`
 	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
-	t.Cleanup(func() { _ = stream.StopWithin(10 * time.Second) })
+	t.Cleanup(func() {
+		if err := stream.StopWithin(10 * time.Second); err != nil {
+			t.Log(err)
+		}
+	})
 
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
 
+	t.Logf("When: the BLOB scenario transactions run against %s", full)
 	want := map[int64][]byte{}
 	for _, sc := range lvBlobScenarios() {
 		tx, err := conn.BeginTx(ctx, nil)
@@ -381,6 +387,7 @@ oracledb_cdc:
 		require.NoError(t, tx.Commit())
 	}
 
+	t.Log("Then: the database holds the expected BLOB values")
 	// Check the expected values against the database.
 	for id, w := range want {
 		var held []byte
@@ -409,12 +416,14 @@ oracledb_cdc:
 		}
 		return true
 	}
+	t.Log("Then: the last delivered BLOB of every id converges to the expected value")
 	if assert.Eventually(t, converged, 90*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
 		time.Sleep(3 * time.Second)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
+	t.Log("Then: each BLOB scenario delivered its expected value")
 	for _, sc := range lvBlobScenarios() {
 		t.Run(sc.name, func(t *testing.T) {
 			id := sc.txn[0].id
@@ -431,6 +440,7 @@ oracledb_cdc:
 func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, v lvVariant) {
 	ctx := t.Context()
 	full := db.Schema + "." + v.table
+	t.Logf("Given: CLOB table %s (%s) and a running LOB-enabled CDC pipeline", full, v.name)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
 		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB)"+v.ddl))
 
@@ -499,13 +509,18 @@ oracledb_cdc:
     count: 10
     period: 200ms`
 	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
-	t.Cleanup(func() { _ = stream.StopWithin(10 * time.Second) })
+	t.Cleanup(func() {
+		if err := stream.StopWithin(10 * time.Second); err != nil {
+			t.Log(err)
+		}
+	})
 
 	// One connection, strictly sequential transactions.
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
 
+	t.Logf("When: the CLOB scenario transactions run against %s", full)
 	want := map[int64]*string{}
 	for _, sc := range lvScenarios() {
 		for _, txn := range sc.txns {
@@ -535,6 +550,7 @@ oracledb_cdc:
 		}
 	}
 
+	t.Log("Then: the database holds the expected CLOB values")
 	// Check the expected values against the database, so that a wrong
 	// expectation fails here and not as a wrong delivery.
 	for id, w := range want {
@@ -568,6 +584,7 @@ oracledb_cdc:
 		}
 		return true
 	}
+	t.Log("Then: the last delivered CLOB of every id converges to the expected value")
 	if assert.Eventually(t, converged, 90*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
 		// Let a stray later event, which would make the last value wrong, arrive.
 		time.Sleep(3 * time.Second)
@@ -575,6 +592,7 @@ oracledb_cdc:
 
 	mu.Lock()
 	defer mu.Unlock()
+	t.Log("Then: each CLOB scenario delivered its expected value")
 	for _, sc := range lvScenarios() {
 		t.Run(sc.name, func(t *testing.T) {
 			for _, txn := range sc.txns {
