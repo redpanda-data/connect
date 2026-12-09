@@ -547,3 +547,20 @@ func TestLOBValuesInsertLargeThenSmallThenOtherColumn(t *testing.T) {
 	)...)
 	assertLOBDoc(t, "small-v1", docs["10"])
 }
+
+// Oracle logs a savepoint rollback of a LOB write as a LOB-only UPDATE that
+// sets EMPTY_CLOB() and carries no key values (ROWID is not mined). It must
+// not blank the CLOB of the rows INSERTed in the transaction.
+func TestLOBValuesRolledBackWriteDoesNotBlankInsertedRows(t *testing.T) {
+	docs, _ := runLOBValuesTxnRows(t,
+		lobEv(100, "tx", sqlredo.OpInsert, `insert into "TESTDB"."T"("ID","TAG","DOC") values ('21','t',EMPTY_CLOB());`),
+		lobEv(101, "tx", sqlredo.OpSelectLobLocator, lobValuesLocatorFor("21")),
+		lobWriteEv(102, "tx", "row-21-value", 1),
+		lobEv(103, "tx", sqlredo.OpInsert, `insert into "TESTDB"."T"("ID","TAG","DOC") values ('22','t',EMPTY_CLOB());`),
+		lobEv(104, "tx", sqlredo.OpSelectLobLocator, lobValuesLocatorFor("22")),
+		lobWriteEv(105, "tx", "row-22-value", 1),
+		lobEv(106, "tx", sqlredo.OpUpdate, `update "TESTDB"."T" set "DOC" = EMPTY_CLOB();`),
+	)
+	assert.Equal(t, "row-21-value", docs["21"])
+	assert.Equal(t, "row-22-value", docs["22"])
+}
