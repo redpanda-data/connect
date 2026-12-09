@@ -1097,7 +1097,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	}
 	var incResume *incrementalsnapshot.State
 	if m.readsIncrementally() {
-		if incResume, resumeToken, err = m.loadIncSnapshotState(ctx, resumeToken); err != nil {
+		if incResume, err = m.loadIncSnapshotState(ctx, resumeToken); err != nil {
 			return err
 		}
 	} else if err := m.discardIncSnapshotProgress(ctx); err != nil {
@@ -1559,8 +1559,9 @@ func (m *mongoCDC) discardIncSnapshotProgress(ctx context.Context) error {
 	return nil
 }
 
-// loadIncSnapshotState returns the snapshot progress to resume, alongside the
-// stream position to resume it with.
+// loadIncSnapshotState returns the snapshot progress to resume with
+// resumeToken, the stored stream position. resumeToken is nil on a first
+// start. The stream resumes from resumeToken whatever the progress holds.
 //
 // Progress is only meaningful against the stream position it was recorded
 // with. Without a position the stream starts afresh and any stored progress
@@ -1579,10 +1580,10 @@ func (m *mongoCDC) discardIncSnapshotProgress(ctx context.Context) error {
 // which loses nothing: with incremental_snapshot.enabled every configured
 // collection is read again, and otherwise every collection counts as read,
 // so a read a signal had requested is dropped rather than widened to every
-// collection. The token is kept: clearing it would restart the stream from
+// collection. The position is kept: clearing it would restart the stream from
 // now, skipping every delete since the stored position, which no re-read can
 // recover. Repeated clears trip the same breaker as a corrupt checkpoint.
-func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Raw) (*incrementalsnapshot.State, bson.Raw, error) {
+func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Raw) (*incrementalsnapshot.State, error) {
 	if resumeToken == nil {
 		// Stale progress must not survive to pair with the position this
 		// start stores: the post-snapshot checkpoint writes the token on its
@@ -1590,24 +1591,24 @@ func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Ra
 		// belongs to a position long gone.
 		stale, err := m.position.progress.get(ctx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unable to check for incremental snapshot progress: %w", err)
+			return nil, fmt.Errorf("unable to check for incremental snapshot progress: %w", err)
 		}
 		if stale != nil {
 			m.logger.Infof("Discarding the incremental snapshot progress stored under %s: there is no stream position it belongs to", m.position.progress.cacheKey)
 			if err := m.position.progress.Delete(ctx); err != nil {
-				return nil, nil, fmt.Errorf("unable to discard incremental snapshot progress: %w", err)
+				return nil, fmt.Errorf("unable to discard incremental snapshot progress: %w", err)
 			}
 		}
 		if m.incremental {
-			return nil, nil, nil
+			return nil, nil
 		}
-		return m.collectionsReadState(), nil, nil
+		return m.collectionsReadState(), nil
 	}
 
 	state, err := m.position.progress.Load(ctx)
 	if errors.Is(err, errCorruptCheckpoint) {
 		if plan, recoveries := m.planUnresumableRecovery(); plan == unresumableRecoveryRefuseChurn {
-			return nil, nil, fmt.Errorf("the stored incremental snapshot progress cannot be decoded and has been cleared %d times in a row without the change stream ever advancing in between; refusing to clear it again - repair or delete the checkpoint cache entries, then restart the pipeline: %w", recoveries, err)
+			return nil, fmt.Errorf("the stored incremental snapshot progress cannot be decoded and has been cleared %d times in a row without the change stream ever advancing in between; refusing to clear it again - repair or delete the checkpoint cache entries, then restart the pipeline: %w", recoveries, err)
 		}
 		if m.incremental {
 			m.logger.Warnf("Stored incremental snapshot progress is corrupt, clearing it to read every collection again while the stream resumes: %v", err)
@@ -1615,16 +1616,16 @@ func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Ra
 			m.logger.Warnf("Stored incremental snapshot progress is corrupt, clearing it while the stream resumes; a read a signal requested is dropped and must be requested again: %v", err)
 		}
 		if derr := m.position.progress.Delete(ctx); derr != nil {
-			return nil, nil, fmt.Errorf("unable to clear the corrupt incremental snapshot progress: %w", derr)
+			return nil, fmt.Errorf("unable to clear the corrupt incremental snapshot progress: %w", derr)
 		}
 		if m.incremental {
 			// No progress with a position queues every configured collection.
-			return nil, resumeToken, nil
+			return nil, nil
 		}
-		return m.collectionsReadState(), resumeToken, nil
+		return m.collectionsReadState(), nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to load incremental snapshot progress from cache: %w", err)
+		return nil, fmt.Errorf("unable to load incremental snapshot progress from cache: %w", err)
 	}
 	if state == nil {
 		m.logger.Infof("Resuming a stream with no incremental snapshot progress, treating every configured collection as already read")
@@ -1633,7 +1634,7 @@ func (m *mongoCDC) loadIncSnapshotState(ctx context.Context, resumeToken bson.Ra
 	if !m.incremental {
 		m.markUnknownCollectionsRead(state)
 	}
-	return state, resumeToken, nil
+	return state, nil
 }
 
 // markUnknownCollectionsRead adds every configured collection the progress
