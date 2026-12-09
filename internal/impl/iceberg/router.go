@@ -268,10 +268,16 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 	// the messages of the failed groups. If the error marks the whole batch,
 	// the input sends the whole batch again, and the groups that committed
 	// write their rows a second time.
+	//
+	// After the context is done, the Router fails the other groups without a
+	// write: a failed write closes the cached writer of its table.
 	var errs []error
 	failed := make(map[int]error)
 	for _, g := range groups {
-		err := r.writeWithRetry(ctx, g.key, g.batch)
+		err := ctx.Err()
+		if err == nil {
+			err = r.writeWithRetry(ctx, g.key, g.batch)
+		}
 		if err == nil {
 			continue
 		}

@@ -418,3 +418,51 @@ func TestRouterFailedTableFailsOnlyItsMessages(t *testing.T) {
 	assert.Equal(t, []int{0}, failed)
 	assert.Equal(t, 2, countTableRows(t, t.Context(), cat.current(t)))
 }
+
+// TestRouterCancelledContextKeepsWriters sends a batch for two tables with a
+// cancelled context. A failed write closes the writer of its table, so the
+// Router must not write the other tables after the context is done: they
+// would fail too, and lose their cached writers for nothing.
+func TestRouterCancelledContextKeepsWriters(t *testing.T) {
+	const other = "other"
+	cat := newHadoopTestCatalog(t)
+	cat.createTable(t, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64})
+	_, err := cat.CreateTable(t.Context(), table.Identifier{recoveryNamespace, other},
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64}),
+		catalog.WithProperties(iceberg.Properties{
+			icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
+		}))
+	require.NoError(t, err)
+	ns, err := service.NewInterpolatedString(recoveryNamespace)
+	require.NoError(t, err)
+	tbl, err := service.NewInterpolatedString(`${! meta("table") }`)
+	require.NoError(t, err)
+	r := NewRouter(catalogx.Config{}, ns, tbl, true, SchemaEvolutionConfig{},
+		CommitConfig{MaxRetries: 3}, RowOpConfig{}, nil, service.MockResources().Logger())
+	r.loadCatalog = func(context.Context) (catalog.Catalog, error) { return cat, nil }
+	t.Cleanup(r.Close)
+
+	newBatch := func(tables ...string) service.MessageBatch {
+		batch := make(service.MessageBatch, len(tables))
+		for i, name := range tables {
+			batch[i] = service.NewMessage([]byte(`{"id":1}`))
+			batch[i].MetaSetMut("table", name)
+		}
+		return batch
+	}
+	// loadsToWriteOther are the loads of one write to table "other".
+	loadsToWriteOther := func(t *testing.T) int {
+		t.Helper()
+		before := cat.loadCount()
+		require.NoError(t, r.Route(t.Context(), newBatch(other)))
+		return cat.loadCount() - before
+	}
+	require.NoError(t, r.Route(t.Context(), newBatch(recoveryTable, other)))
+	withCachedWriter := loadsToWriteOther(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, r.Route(ctx, newBatch(recoveryTable, other)), context.Canceled)
+
+	assert.Equal(t, withCachedWriter, loadsToWriteOther(t), "table %q must keep its cached writer", other)
+}
