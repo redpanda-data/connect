@@ -1151,9 +1151,10 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			m.logger.Debugf("unable to capture a pre-snapshot resume token, a completed snapshot will not be checkpointed: %v", err)
 		}
 	}
-	// Without an oplog time (always on mongos), the snapshot reads take the cluster time of the token that the
-	// stream starts from, so their operation_time is not zero.
-	if !hasTS && initialResumeToken != nil {
+	// Without an oplog time (always on mongos), the blocking snapshot reads take the cluster time of the token that
+	// the stream starts from, so their operation_time is not zero. Nothing else reads ts then: the stream starts from
+	// the token.
+	if !hasTS && initialResumeToken != nil && m.snapshotParallelism > 0 && !m.incremental {
 		if tokenTS, err := resumeTokenTimestamp(initialResumeToken); err != nil {
 			// A Warn, not an error: only the operation_time of the snapshot reads depends on it.
 			m.logger.Warnf("Unable to read the stream start from its resume token, so snapshot reads have a zero operation_time: %v", err)
