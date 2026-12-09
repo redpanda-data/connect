@@ -166,6 +166,12 @@ output:
                 # The Authorization value is text a customer sets, so it is sent as
                 # it is and never run as an interpolation.
                 interpolate_header_values: false
+                # The PEM certificates of the authority to trust, for a target
+                # whose certificate a private authority signed. When empty,
+                # the system authorities are trusted.
+                tls:
+                  enabled: true
+                  root_cas: "${secrets.TRACE_EXPORT_HTTP_ROOT_CAS:}"
                 timeout: 30s
                 max_in_flight: 4
             # Second try, only for a batch the target rejected for what is in
@@ -191,6 +197,9 @@ output:
                               Authorization: "${secrets.TRACE_EXPORT_HTTP_AUTHORIZATION}"
                               x-langfuse-ingestion-version: "4"
                             interpolate_header_values: false
+                            tls:
+                              enabled: true
+                              root_cas: "${secrets.TRACE_EXPORT_HTTP_ROOT_CAS:}"
                             timeout: 30s
                             max_in_flight: 4
                             drop_on_status: [ 400, 413, 422 ]
