@@ -327,6 +327,48 @@ func TestIntegrationMongoCDCIncrementalSnapshotShardedCluster(t *testing.T) {
 	t.Logf("snapshot read %d of %d documents across the shards, %d at the end", got.readByColl["foo"], initial, len(want))
 }
 
+// TestIntegrationMongoCDCStreamSnapshotShardedOperationTime shows that the
+// blocking snapshot labels its reads with a time on a sharded cluster, where
+// the hello reply of mongos has no majority optime. Each read must have a
+// non-zero operation_time, and no change streamed after the snapshot may be
+// older than it.
+func TestIntegrationMongoCDCStreamSnapshotShardedOperationTime(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	uri := startShardedCluster(t)
+	client := connectTo(t, uri)
+
+	h := newIncrementalHarnessOn(t, uri, client)
+	h.db.CreateShardedCollection(t, "foo")
+	const n = 50
+	docs := make([]any, 0, n)
+	for i := range n {
+		docs = append(docs, bson.M{"_id": i, "v": 0})
+	}
+	h.db.InsertMany(t, "foo", docs...)
+	h.db.CreateCollection(t, "markers")
+
+	stream := h.stream(`
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  checkpoint_cache: '$CACHE'
+  json_marshal_mode: relaxed
+  stream_snapshot: true
+  collections:
+    - 'foo'
+    - 'markers'
+`)
+	wait := stream.RunAsync(t)
+	h.waitReads("foo", n)
+	h.waitStreamed("after-snapshot")
+	stream.Stop(t)
+	wait()
+
+	got := replayChecked(t, h.output)
+	assert.Equal(t, n, got.readByColl["foo"])
+}
+
 // startTwoNodeReplicaSet starts a primary and a secondary that accepts
 // failpoints, returning both.
 func startTwoNodeReplicaSet(t *testing.T) (primary, secondary *mongoNode) {
