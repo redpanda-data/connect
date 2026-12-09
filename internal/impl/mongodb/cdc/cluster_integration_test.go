@@ -374,8 +374,9 @@ mongodb_cdc:
 	// first streamed change follows it within seconds.
 	readTimes := map[string]bool{}
 	var firstStreamed string
-	h.output.mu.Lock()
-	for _, b := range h.output.batches {
+	output := h.output
+	output.mu.Lock()
+	for _, b := range output.batches {
 		for _, m := range b {
 			op, _ := m.MetaGet("operation")
 			at, _ := m.MetaGet("operation_time")
@@ -386,7 +387,7 @@ mongodb_cdc:
 			}
 		}
 	}
-	h.output.mu.Unlock()
+	output.mu.Unlock()
 	require.Len(t, readTimes, 1, "the reads have more than one operation_time: %v", readTimes)
 	require.NotEmpty(t, firstStreamed, "no change was streamed")
 	var readAt string
