@@ -53,10 +53,20 @@ type NonNullColumnError struct {
 	columnName string
 }
 
-// ColumnName returns the column name with the NOT NULL constraint.
+// NewNonNullColumnError creates a new NonNullColumnError object. columnName
+// is the name of the column as the Snowflake API reports it.
+func NewNonNullColumnError(message *service.Message, columnName string) *NonNullColumnError {
+	return &NonNullColumnError{message, columnName}
+}
+
+// ColumnName returns the name of the column with the NOT NULL constraint.
+//
+// NOTE this is escaped, so it's valid to use this directly in a SQL statement.
+// The name the Snowflake API reports is not always a valid identifier on its
+// own (a space comes back escaped as `\ `, for example), so it is normalized
+// the same way the schema is and then quoted.
 func (e *NonNullColumnError) ColumnName() string {
-	// This name comes directly from the Snowflake API so I hope this is properly quoted...
-	return e.columnName
+	return quoteIdentifier(normalizeColumnName(e.columnName))
 }
 
 // Value returns nil.
