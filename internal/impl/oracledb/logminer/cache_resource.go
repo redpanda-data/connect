@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"strconv"
@@ -432,18 +433,25 @@ func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID 
 	var delErr error
 	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
 		for i := 0; i <= eventCount; i++ {
-			if err := cache.Delete(ctx, c.toEventKey(txnID, i)); err != nil && !errors.Is(err, service.ErrKeyNotFound) {
+			if err := cache.Delete(ctx, c.toEventKey(txnID, i)); err != nil && !isKeyMissing(err) {
 				delErr = fmt.Errorf("deleting event key %d: %w", i, err)
 				return
 			}
 		}
-		if err := cache.Delete(ctx, c.toMetaKey(txnID)); err != nil && !errors.Is(err, service.ErrKeyNotFound) {
+		if err := cache.Delete(ctx, c.toMetaKey(txnID)); err != nil && !isKeyMissing(err) {
 			delErr = fmt.Errorf("deleting metadata key: %w", err)
 		}
 	}); err != nil {
 		return fmt.Errorf("accessing cache: %w", err)
 	}
 	return delErr
+}
+
+// isKeyMissing reports whether err means the key does not exist. The file
+// cache returns the filesystem error for a missing key on Delete rather than
+// service.ErrKeyNotFound.
+func isKeyMissing(err error) bool {
+	return errors.Is(err, service.ErrKeyNotFound) || errors.Is(err, fs.ErrNotExist)
 }
 
 // Serialise DLMEvent.Data and OldValues to ensure the types survive
