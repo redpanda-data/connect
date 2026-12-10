@@ -404,6 +404,11 @@ type salesforceCDCInput struct {
 	// executor, because a replaced executor's batches can still be acked
 	// while its successor is persisting to the same key.
 	stateMu sync.Mutex
+	// stateOwner is the executor most recently installed by Connect, the only
+	// one allowed to write the checkpoint cache key. Guarded by stateMu. Close
+	// leaves it in place: an executor detached by Close keeps persisting late
+	// acks, while one replaced by a later Connect never regains the key.
+	stateOwner *salesforceCDCInputExecutor
 }
 
 // salesforceCDCInputExecutor hosts everything Connect builds: the gRPC and
@@ -519,17 +524,11 @@ func (s *salesforceCDCInput) Connect(ctx context.Context) error {
 		msgChan:            make(chan asyncMessage),
 		stopSig:            shutdown.NewSignaller(),
 	}
-	// Load and install under stateMu so the prior executor's acks either
-	// land before the load (and are seen by it) or after the swap (and are
-	// dropped by saveStateLocked).
-	s.stateMu.Lock()
-	if err := e.loadStateLocked(ctx); err != nil {
-		s.stateMu.Unlock()
+	prev, err := s.install(ctx, e)
+	if err != nil {
 		_ = grpcClient.Close()
 		return fmt.Errorf("load checkpoint state: %w", err)
 	}
-	prev := s.executor.Swap(e)
-	s.stateMu.Unlock()
 
 	if prev != nil {
 		if err := prev.Close(ctx); err != nil {
@@ -539,6 +538,21 @@ func (s *salesforceCDCInput) Connect(ctx context.Context) error {
 
 	go e.run()
 	return nil
+}
+
+// install loads the persisted checkpoint into e and makes it the active
+// executor and the owner of the checkpoint cache key, returning the executor
+// it replaced, if any. Load and hand-over happen under stateMu so an ack of
+// any earlier executor either lands before the load (and is seen by it) or
+// after the hand-over (and is dropped by saveStateLocked).
+func (s *salesforceCDCInput) install(ctx context.Context, e *salesforceCDCInputExecutor) (*salesforceCDCInputExecutor, error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if err := e.loadStateLocked(ctx); err != nil {
+		return nil, err
+	}
+	s.stateOwner = e
+	return s.executor.Swap(e), nil
 }
 
 // snapshotSObjects derives the sObject list to REST-snapshot from the parsed
@@ -1067,11 +1081,13 @@ func (e *salesforceCDCInputExecutor) loadStateLocked(ctx context.Context) error 
 // ack or stream error here would overwrite it with this executor's stale view,
 // rewinding replay IDs and erasing topics it never checkpointed. Skipping is
 // safe because the newer executor resumed from before the unpersisted batch.
-// An executor detached by Close with no successor still persists, so batches
-// acked during shutdown are not redelivered on the next start. Callers must
-// hold stateMu.
+// Ownership is decided by stateOwner, not by the active executor pointer:
+// Close clears that pointer, which must not hand the key back to a replaced
+// executor. The last installed executor still persists after Close, so
+// batches acked during shutdown are not redelivered on the next start.
+// Callers must hold stateMu.
 func (e *salesforceCDCInputExecutor) saveStateLocked(ctx context.Context) error {
-	if cur := e.executor.Load(); cur != nil && cur != e {
+	if e.stateOwner != e {
 		e.logger.Debug("Skipping checkpoint write from a replaced salesforce_cdc executor")
 		return nil
 	}

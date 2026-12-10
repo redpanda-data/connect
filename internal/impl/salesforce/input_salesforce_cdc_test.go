@@ -283,9 +283,9 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 			salesforceCDCInput: s,
 			msgChan:            make(chan asyncMessage, 1),
 		}
-		s.stateMu.Lock()
-		defer s.stateMu.Unlock()
-		require.NoError(t, e.loadStateLocked(t.Context()))
+		// Install the way Connect does.
+		_, err := s.install(t.Context(), e)
+		require.NoError(t, err)
 		return e
 	}
 
@@ -323,13 +323,11 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 
 		// The first executor delivers a batch for topic A that stays in flight.
 		old := newExecutor(t, s)
-		s.executor.Store(old)
 		lateAck := emit(t, old, topicA, 0x01)
 
 		// A reconnect installs a new executor, which resumes both topics and
 		// checkpoints further along.
 		cur := newExecutor(t, s)
-		s.executor.Store(cur)
 		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
 		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
 
@@ -342,7 +340,6 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		s := newInput(t)
 
 		e := newExecutor(t, s)
-		s.executor.Store(e)
 		lateAck := emit(t, e, topicA, 0x01)
 
 		// Close detaches the executor without installing a successor.
@@ -350,5 +347,40 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		require.NoError(t, lateAck(t.Context(), nil))
 
 		require.Equal(t, TopicReplays{topicA: {0x01}}, persisted(t, s))
+	})
+
+	t.Run("replaced executor stays locked out after Close", func(t *testing.T) {
+		s := newInput(t)
+
+		old := newExecutor(t, s)
+		lateAck := emit(t, old, topicA, 0x01)
+
+		cur := newExecutor(t, s)
+		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
+		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
+
+		// Shutdown clears the active executor pointer while the replaced
+		// executor's batch is still in flight.
+		s.executor.Store(nil)
+		require.NoError(t, lateAck(t.Context(), nil))
+
+		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
+	})
+
+	t.Run("executor closed before a reconnect stays locked out", func(t *testing.T) {
+		s := newInput(t)
+
+		old := newExecutor(t, s)
+		lateAck := emit(t, old, topicA, 0x01)
+
+		// Close runs first, so the reconnect finds no executor to replace.
+		s.executor.Store(nil)
+		cur := newExecutor(t, s)
+		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
+		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
+
+		require.NoError(t, lateAck(t.Context(), nil))
+
+		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
 	})
 }
