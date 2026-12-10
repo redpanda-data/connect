@@ -29,8 +29,9 @@ import (
 // Table maintenance covers the table-level updates the config implies: the
 // table_properties keys that a table does not have, snapshot expiry
 // (commit.max_snapshot_age) and the commit.manifest-merge.enabled table
-// property (commit.manifest_merge_enabled). Each is applied as its own commit, after a data commit has landed, and
-// never on the data commit itself. No rows ride on a maintenance commit, so
+// property (commit.manifest_merge_enabled). Each is applied as its own
+// commit, after a data commit has landed, and never on the data commit
+// itself. No rows ride on a maintenance commit, so
 // its failure never fails a data commit, and a catalog that rejects one
 // cannot block data. The pass runs synchronously after the data commit,
 // under the commit lock, so its round trips (one, or more when a conflict
@@ -141,8 +142,8 @@ func (c *committer) maintainAfterCommitLocked(ctx context.Context, err error) {
 // The table properties go first, so the steps after them read the
 // properties a user configured (for example history.expire.* for expiry).
 // The merge property goes before expiry so the data commit that follows the
-// pass is already merged. The retained-snapshot gauge is refreshed at the end of the
-// pass, not on every commit: reading the snapshot list clones it, which is
+// pass is already merged. The retained-snapshot gauge is refreshed at the
+// end of the pass, not on every commit: reading the snapshot list clones it, which is
 // too much for the data path on a table with many snapshots.
 //
 // The pass is best-effort all the way down: a panic inside it (the walk
@@ -171,9 +172,9 @@ func (c *committer) maintainLocked(ctx context.Context) {
 }
 
 // commitMaintenance stages one maintenance update on a fresh transaction over
-// c.table and commits it. stage reports whether it put anything on the
-// transaction; when it did not, there is nothing to commit and the pass costs
-// nothing.
+// c.table and commits it. stage returns what it put on the transaction, for
+// the log lines, or "" when it put nothing there. Then there is nothing to
+// commit and the pass costs nothing.
 //
 // A clean conflict (another writer moved the branch head between our data
 // commit landing and this commit) is retried with a reload and a fresh stage,
@@ -189,7 +190,7 @@ func (c *committer) maintainLocked(ctx context.Context) {
 // 1). The loop reloads after every conflict, so only an ambiguous outcome
 // still needs one; a definitive rejection landed nothing and a staging error
 // sent nothing. The failure is logged once and counted.
-func (c *committer) commitMaintenance(ctx context.Context, op string, stage func(txn *table.Transaction) (bool, error)) {
+func (c *committer) commitMaintenance(ctx context.Context, op string, stage func(txn *table.Transaction) (string, error)) {
 	for attempt := 1; attempt <= c.cfg.MaxRetries; attempt++ {
 		// Expiry removes history other engines may be reading, so a landed
 		// expiry is logged with its count: an operator whose time travel
@@ -201,9 +202,6 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 		}
 		txn := c.table.NewTransaction()
 		start := time.Now()
-		// The table properties step reports the keys it staged, for the log
-		// line below. The other steps leave it empty.
-		c.stagedTableProps = nil
 		staged, err := stage(txn)
 		if took := time.Since(start); took > slowMaintenanceStage && attempt == 1 {
 			c.logger.Warnf("Staging %s for %s took %s with %d snapshots in the table metadata; data commits wait for it once per %s. A shorter %s keeps the walk short.", op, c.tableName(), took.Round(time.Millisecond), len(c.table.Metadata().Snapshots()), c.cfg.MaintenanceInterval, ioFieldMaxSnapshotAge)
@@ -211,10 +209,10 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 		if err != nil {
 			// A local staging error (metadata iceberg-go cannot walk, say a
 			// ref left pointing at a snapshot another engine removed).
-			c.noteMaintenanceFailure(ctx, op, fmt.Errorf("staging: %w", err), false)
+			c.noteMaintenanceFailure(ctx, op, staged, fmt.Errorf("staging: %w", err), false)
 			return
 		}
-		if !staged {
+		if staged == "" {
 			return
 		}
 		// Pin main to the head this transaction read. iceberg-go's own
@@ -225,7 +223,7 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 		// Pinned, the replay fails as a clean conflict and this loop
 		// recomputes from a reload instead.
 		if err := txn.AssertRefSnapshotID(table.MainBranch); err != nil {
-			c.noteMaintenanceFailure(ctx, op, fmt.Errorf("pinning %s: %w", table.MainBranch, err), false)
+			c.noteMaintenanceFailure(ctx, op, staged, fmt.Errorf("pinning %s: %w", table.MainBranch, err), false)
 			return
 		}
 		tbl, err := txn.Commit(ctx)
@@ -236,15 +234,10 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 			// transaction with no updates locally and hands back the same
 			// table.
 			c.table = tbl
-			if op == maintenanceOpSetTableProperties {
-				// The keys outlive this output on shared table metadata, so
-				// the commit that sets them is logged.
-				c.logger.Infof("Set table properties %v on %s", c.stagedTableProps, c.tableName())
-			}
-			if op == maintenanceOpMergeProperty {
-				// The property outlives this output on shared table metadata,
-				// so the one commit per table that sets it is logged.
-				c.logger.Infof("Set table property %s=%s on %s", table.ManifestMergeEnabledKey, strconv.FormatBool(c.cfg.ManifestMergeEnabled), c.tableName())
+			if op != maintenanceOpExpireSnapshots {
+				// Table properties outlive this output on shared table
+				// metadata, so the commit that sets them is logged.
+				c.logger.Infof("Set %s on %s", staged, c.tableName())
 			}
 			if before >= 0 {
 				if after := len(tbl.Metadata().Snapshots()); after < before {
@@ -254,18 +247,18 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 			return
 		}
 		if !errors.Is(err, table.ErrCommitFailed) {
-			c.noteMaintenanceFailure(ctx, op, err, !isDefinitiveCommitRejection(err))
+			c.noteMaintenanceFailure(ctx, op, staged, err, !isDefinitiveCommitRejection(err))
 			return
 		}
 		c.logger.Debugf("Maintenance commit (%s) attempt %d conflicted with another writer; reloading and retrying: %v", op, attempt, err)
 		reloaded, reloadErr := c.reloadTable(ctx)
 		if reloadErr != nil {
-			c.noteMaintenanceFailure(ctx, op, fmt.Errorf("%w (reloading the table after the conflict also failed: %w)", err, reloadErr), true)
+			c.noteMaintenanceFailure(ctx, op, staged, fmt.Errorf("%w (reloading the table after the conflict also failed: %w)", err, reloadErr), true)
 			return
 		}
 		c.table = reloaded
 		if attempt == c.cfg.MaxRetries {
-			c.noteMaintenanceFailure(ctx, op, fmt.Errorf("%d attempts conflicted with other writers, the last: %w", attempt, err), false)
+			c.noteMaintenanceFailure(ctx, op, staged, fmt.Errorf("%d attempts conflicted with other writers, the last: %w", attempt, err), false)
 		}
 	}
 }
@@ -273,8 +266,9 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 // noteMaintenanceFailure records a failed maintenance pass: the counter, the
 // reload when the commit may have landed (see commitMaintenance), the
 // learning of a prohibited property key when the catalog named one, and one
-// warning that says what the table is missing until the next pass. Warnings
-// are bounded by the pass interval, since a pass logs at most one.
+// warning that says what the table is missing until the next pass. staged is
+// what the failed attempt put on its transaction, as stage returned it.
+// Warnings are bounded by the pass interval, since a pass logs at most one.
 //
 // A context that ended mid-pass (shutdown, or a deadline on the caller's
 // context on the row-delta and overwrite paths) says nothing about the
@@ -284,7 +278,7 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 // would let a commit on a short-deadline context repeat a slow walk on every
 // commit. The reload still matters when the commit may have landed (a nacked
 // batch at max_retries: 1 otherwise), so it runs on a short detached context.
-func (c *committer) noteMaintenanceFailure(ctx context.Context, op string, err error, reload bool) {
+func (c *committer) noteMaintenanceFailure(ctx context.Context, op, staged string, err error, reload bool) {
 	if ctx.Err() != nil {
 		c.logger.Debugf("Table maintenance (%s) for %s stopped with the context: %v", op, c.tableName(), err)
 		if reload {
@@ -319,7 +313,7 @@ func (c *committer) noteMaintenanceFailure(ctx context.Context, op string, err e
 		if fatalErr != nil {
 			err = fatalErr
 		}
-		c.logger.Warnf("Could not set table properties %v on %s; retrying in %s: %v", c.stagedTableProps, c.tableName(), c.cfg.MaintenanceInterval, err)
+		c.logger.Warnf("Could not set %s on %s; retrying in %s: %v", staged, c.tableName(), c.cfg.MaintenanceInterval, err)
 	case maintenanceOpMergeProperty:
 		// A catalog that names the key as prohibited (Databricks Unity
 		// Catalog) is answered the same way the data path answers it: the
@@ -354,51 +348,42 @@ func (c *committer) observeRetainedSnapshots() {
 // gauge label.
 func (c *committer) tableName() string { return strings.Join(c.table.Identifier(), ".") }
 
-// stageTableProperties sets the table_properties keys that the table does
+// stageTableProperties stages the table_properties keys that the table does
 // not have, in one set-properties update. A key that the table has keeps the
-// table's value, like commit.manifest-merge.enabled in
-// stageManifestMergeProperty: another tool or engine may have set it on
-// purpose. A key with another value on the table is logged once per table.
-//
-// Keys that the stripper learned as prohibited are not staged: the stripper
-// would remove them below iceberg-go's empty-commit check and send a commit
-// with no updates. The staged keys are kept in c.stagedTableProps for the
-// log lines.
-//
-// A writer reads write.parquet.compression-codec when it is created, so a
-// codec set here applies to the files of the next writer for the table.
-//
-// The bool reports whether a set-properties update was staged on txn.
-func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
-	have := c.table.Properties()
-	stage := iceberg.Properties{}
-	var differ []string
+// table's value, like commit.manifest-merge.enabled: another tool or engine
+// may have set it on purpose. The difference is logged once per table.
+func (c *committer) stageTableProperties(txn *table.Transaction) (string, error) {
+	tableProps := c.table.Properties()
+	missing := iceberg.Properties{}
+	var mismatched []string
 	for k, v := range c.cfg.TableProperties {
+		// A learned key is not staged: the stripper would remove it below
+		// iceberg-go's empty-commit check and send a commit with no updates.
 		if c.stripper.strip.has(k) {
 			continue
 		}
-		cur, ok := have[k]
+		cur, ok := tableProps[k]
 		switch {
 		case !ok:
-			stage[k] = v
-		case cur != v:
-			differ = append(differ, k)
+			missing[k] = v
+		// Case is ignored, so "TRUE" written by another engine matches a
+		// configured "true".
+		case !strings.EqualFold(cur, v):
+			mismatched = append(mismatched, k)
 		}
 	}
-	if len(differ) > 0 {
-		slices.Sort(differ)
+	if len(mismatched) > 0 {
 		c.maint.tablePropsWarnOnce.Do(func() {
-			c.logger.Warnf("Table %s has table properties %v with values other than %s; keeping the table's values. Change the properties on the table to use the configured values.", c.tableName(), differ, ioFieldTableProperties)
+			slices.Sort(mismatched)
+			c.logger.Warnf("Table %s has table properties %v with values other than %s; keeping the table's values. Change the properties on the table to use the configured values.", c.tableName(), mismatched, ioFieldTableProperties)
 		})
 	}
-	if len(stage) == 0 {
-		return false, nil
+	if len(missing) == 0 {
+		return "", nil
 	}
-	if err := txn.SetProperties(stage); err != nil {
-		return false, err
-	}
-	c.stagedTableProps = slices.Sorted(maps.Keys(stage))
-	return true, nil
+	staged := fmt.Sprintf("table properties %v", slices.Sorted(maps.Keys(missing)))
+	// staged is returned with the error too, so the warning names the keys.
+	return staged, txn.SetProperties(missing)
 }
 
 // stageManifestMergeProperty makes commit.manifest_merge_enabled take effect.
@@ -433,10 +418,10 @@ func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
 // property is not set at CreateTable: a forbidden property there fails table
 // creation outright with no stripper in the path.
 //
-// The bool reports whether a set-properties update was staged on txn.
-func (c *committer) stageManifestMergeProperty(txn *table.Transaction) (bool, error) {
+// It returns the property it staged, or "" when it staged nothing.
+func (c *committer) stageManifestMergeProperty(txn *table.Transaction) (string, error) {
 	if c.stripper.strip.has(table.ManifestMergeEnabledKey) {
-		return false, nil
+		return "", nil
 	}
 	want := strconv.FormatBool(c.cfg.ManifestMergeEnabled)
 	if have, ok := c.table.Properties()[table.ManifestMergeEnabledKey]; ok {
@@ -447,17 +432,15 @@ func (c *committer) stageManifestMergeProperty(txn *table.Transaction) (bool, er
 				c.logger.Warnf("Table property %s is %q on %s but %s.%s is true; honouring the table property, which other engines read too. Change the property on the table to enable manifest merging.", table.ManifestMergeEnabledKey, have, c.tableName(), ioFieldCommit, ioFieldManifestMergeEnabled)
 			})
 		}
-		return false, nil
+		return "", nil
 	}
 	if want == strconv.FormatBool(table.ManifestMergeEnabledDefault) {
 		// Absent already means this value to iceberg-go; a set-properties
 		// update would change nothing and could only cost a rejection.
-		return false, nil
+		return "", nil
 	}
-	if err := txn.SetProperties(iceberg.Properties{table.ManifestMergeEnabledKey: want}); err != nil {
-		return false, err
-	}
-	return true, nil
+	staged := fmt.Sprintf("table property %s=%s", table.ManifestMergeEnabledKey, want)
+	return staged, txn.SetProperties(iceberg.Properties{table.ManifestMergeEnabledKey: want})
 }
 
 // stageSnapshotExpiry makes commit.max_snapshot_age take effect by staging
@@ -475,18 +458,15 @@ func (c *committer) stageManifestMergeProperty(txn *table.Transaction) (bool, er
 // tags concurrently the expiry commit can 409; commitMaintenance retries it.
 //
 // iceberg-go only stages a remove-snapshots (or remove-snapshot-ref) update
-// when something is actually eligible, and commits nothing otherwise, so the
-// bool is true whenever expiry was requested without error: a request that
+// when something is actually eligible, and commits nothing otherwise, so it
+// returns "snapshot expiry" whenever expiry was requested: a request that
 // turns out to have nothing to remove costs no catalog call.
-func (c *committer) stageSnapshotExpiry(txn *table.Transaction) (bool, error) {
+func (c *committer) stageSnapshotExpiry(txn *table.Transaction) (string, error) {
 	opts := []table.ExpireSnapshotsOpt{table.WithPostCommit(false)}
 	if _, fromTable := c.effectiveSnapshotAgeMs(); !fromTable {
 		opts = append(opts, table.WithOlderThan(c.cfg.MaxSnapshotAge))
 	}
-	if err := txn.ExpireSnapshots(opts...); err != nil {
-		return false, err
-	}
-	return true, nil
+	return "snapshot expiry", txn.ExpireSnapshots(opts...)
 }
 
 // warnTableAgeMismatch logs, once per table, that the table's own retention

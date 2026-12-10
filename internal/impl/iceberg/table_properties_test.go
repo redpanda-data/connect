@@ -268,3 +268,46 @@ func TestTablePropertiesProhibitedKeyLearned(t *testing.T) {
 	assert.NotContains(t, props, "write.metadata.previous-versions-max")
 	assert.Equal(t, 1, cat.rejections, "a learned key is not sent again")
 }
+
+// TestTablePropertiesStagingErrorNamesKeys: when the keys cannot be staged,
+// the warning names them. format-version can reach the committer only from a
+// CommitConfig built in code, because startup rejects it, and iceberg-go
+// refuses to stage it.
+func TestTablePropertiesStagingErrorNamesKeys(t *testing.T) {
+	ctx := t.Context()
+	_, cat := newTestTable(t)
+	var logs lockedBuffer
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"format-version": "2",
+		},
+	}, capturedLogger(&logs))
+
+	require.NoError(t, appendOne(t, ctx, c))
+
+	assert.Contains(t, logs.String(), "Could not set table properties [format-version] on")
+}
+
+// TestTablePropertiesValueCaseIgnored: a value that differs only in case,
+// such as "TRUE" written by another engine, is not a difference, so nothing
+// is logged.
+func TestTablePropertiesValueCaseIgnored(t *testing.T) {
+	ctx := t.Context()
+	_, cat := newTestTable(t)
+	tx := cat.snapshot().NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.delete-after-commit.enabled": "TRUE"}))
+	_, err := tx.Commit(ctx)
+	require.NoError(t, err)
+	var logs lockedBuffer
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+		},
+	}, capturedLogger(&logs))
+
+	require.NoError(t, appendOne(t, ctx, c))
+
+	assert.NotContains(t, logs.String(), "keeping the table's values")
+}
