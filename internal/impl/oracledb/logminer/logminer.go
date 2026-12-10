@@ -148,9 +148,6 @@ type LogMiner struct {
 	// reaches the SCN. A newer sample is not taken until then, as a reader
 	// trailing the tip would never reach a moving target.
 	clockSample *clockSample
-	// rowlessCountedSCN is the position at which row-less transactions last
-	// used up a replay window.
-	rowlessCountedSCN uint64
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
 	oldestAgeMetric *service.MetricGauge

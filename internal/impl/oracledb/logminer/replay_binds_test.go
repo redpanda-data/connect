@@ -10,6 +10,7 @@ package logminer
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -233,8 +234,9 @@ func TestWarnFromSCN(t *testing.T) {
 	})
 }
 
-// eventlessFixture opens row-less transactions: one not replayed yet, one part
-// way, two past their windows, and one transaction with events.
+// eventlessFixture opens row-less transactions with several START SCNs, and
+// one transaction with events. Every row-less transaction counts, however long
+// it has been open.
 func eventlessFixture(t *testing.T, lm *LogMiner) {
 	t.Helper()
 	ctx := t.Context()
@@ -243,9 +245,6 @@ func eventlessFixture(t *testing.T, lm *LogMiner) {
 	}
 	require.NoError(t, lm.txnCache.StartTransaction(ctx, "1.1.5", 50))
 	require.NoError(t, lm.txnCache.AddEvent(ctx, "1.1.5", 51, testDML))
-	lm.txnState("1.1.2").rowlessWindows = rowlessReplayWindows - 1
-	lm.txnState("1.1.3").rowlessWindows = rowlessReplayWindows
-	lm.txnState("1.1.4").rowlessWindows = rowlessReplayWindows + 5
 }
 
 func TestRowlessLowWatermark(t *testing.T) {
@@ -256,7 +255,8 @@ func TestRowlessLowWatermark(t *testing.T) {
 	}{
 		{"nothing excluded", "", 100},
 		{"lowest excluded", "1.1.1", 200},
-		{"transaction past its windows excluded", "1.1.3", 100},
+		{"a middle one excluded", "1.1.2", 100},
+		{"highest excluded", "1.1.4", 100},
 		{"unknown transaction excluded", "9.9.9", 100},
 		{"transaction with events excluded", "1.1.5", 100},
 	}
@@ -266,7 +266,7 @@ func TestRowlessLowWatermark(t *testing.T) {
 				lm, _, _ := newMinerWithCache(t, newCache(0), false)
 				eventlessFixture(t, lm)
 
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"1.1.1": 100, "1.1.2": 200}, lm.rowlessInReplay(), "transactions past their windows are out")
+				assert.Equal(t, map[sqlredo.TransactionID]uint64{"1.1.1": 100, "1.1.2": 200, "1.1.3": 300, "1.1.4": 400}, eventlessOf(lm.txnCache), "every row-less transaction is tracked")
 				assert.Equal(t, test.want, lm.minRowlessSCN(test.exclude))
 
 				// The lowest of the row-less set and the transaction with events holds the checkpoint.
@@ -277,6 +277,17 @@ func TestRowlessLowWatermark(t *testing.T) {
 				assert.Equal(t, wantLow, lm.lowWatermarkSCN(test.exclude))
 			})
 		}
+
+		t.Run(cacheName+"/the last row-less transaction still counts until it ends", func(t *testing.T) {
+			lm, _, _ := newMinerWithCache(t, newCache(0), false)
+			eventlessFixture(t, lm)
+			for _, id := range []sqlredo.TransactionID{"1.1.1", "1.1.2", "1.1.3"} {
+				require.NoError(t, lm.txnCache.RollbackTransaction(t.Context(), id))
+			}
+			assert.Equal(t, uint64(400), lm.minRowlessSCN(""), "the last row-less transaction still counts")
+			require.NoError(t, lm.txnCache.RollbackTransaction(t.Context(), "1.1.4"))
+			assert.Equal(t, uint64(math.MaxUint64), lm.minRowlessSCN(""), "none left")
+		})
 
 		t.Run(cacheName+"/no allocations per call", func(t *testing.T) {
 			lm, _, _ := newMinerWithCache(t, newCache(0), false)

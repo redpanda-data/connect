@@ -106,9 +106,8 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 	})
 
 	// A transaction that receives OpStart but no DML events holds the
-	// checkpoint below its START until it has been replayed for
-	// rowlessReplayWindows windows, because LogMiner may have withheld its first
-	// row. No window has been planned here, so it still holds.
+	// checkpoint below its START until it ends, because LogMiner may have
+	// withheld a row of it.
 	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
 		pub := &publisherStub{}
@@ -134,7 +133,7 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
 		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
-			"txB has used no row-less windows yet, so LogMiner may have withheld its first row")
+			"txB is open without events, so LogMiner may have withheld a row of it")
 	})
 }
 
@@ -214,9 +213,8 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 	})
 
 	// A transaction that receives OpStart but no DML events holds the
-	// checkpoint below its START until it has been replayed for
-	// rowlessReplayWindows windows, because LogMiner may have withheld its first
-	// row. No window has been planned here, so it still holds.
+	// checkpoint below its START until it ends, because LogMiner may have
+	// withheld a row of it.
 	t.Run("recent open transaction with no events holds back checkpoint", func(t *testing.T) {
 		cache := newCacheResource(t)
 		pub := &publisherStub{}
@@ -242,7 +240,7 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.Len(t, pub.messages, 1, "A's commit must publish its events")
 
 		assert.Equal(t, replication.SCN(txBStart-1), pub.messages[0].CheckpointSCN,
-			"txB has used no row-less windows yet, so LogMiner may have withheld its first row")
+			"txB is open without events, so LogMiner may have withheld a row of it")
 	})
 }
 

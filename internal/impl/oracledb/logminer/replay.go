@@ -21,17 +21,6 @@ import (
 )
 
 const (
-	// rowlessReplayWindows is how many windows an open transaction with no
-	// events is re-mined for after its START is mined. A window counts only if
-	// the mined position advanced.
-	//
-	// LogMiner can return a transaction's START near the window end but
-	// withhold its first row at the same SCN until later redo is visible.
-	// Re-mining from the START reads that row once it appears. After this many
-	// windows a transaction that is still row-less, typically one on
-	// unmonitored tables, stops being replayed and stops holding the checkpoint.
-	rowlessReplayWindows = 3
-
 	// maxReplayTxnFilter is the largest replay set sent as an XID IN (...)
 	// list; Oracle allows 1000 expressions. Larger sets are filtered client
 	// side (see lobReplay.skip).
@@ -50,9 +39,6 @@ type openTxn struct {
 	startedAt time.Time
 	// startSCN is the SCN of that first row.
 	startSCN uint64
-	// rowlessWindows is how many windows of new redo the transaction has been
-	// replayed for while it had no events.
-	rowlessWindows int
 }
 
 // txnState returns the state of an open transaction, creating it if needed.
@@ -118,46 +104,25 @@ func (lm *LogMiner) endTxn(id sqlredo.TransactionID) {
 	lm.lobReplay.end(id)
 }
 
-// rowlessEligible reports whether an open transaction without events still has
-// replay windows left.
-func (lm *LogMiner) rowlessEligible(id sqlredo.TransactionID) bool {
-	st, exists := lm.openTxns[id]
-	return !exists || st.rowlessWindows < rowlessReplayWindows
-}
-
-// rowlessInReplay returns the START SCNs of the open transactions without
-// events that still have replay windows left. It allocates, so call it once
-// per window; the per-commit path uses minRowlessSCN.
-func (lm *LogMiner) rowlessInReplay() map[sqlredo.TransactionID]uint64 {
-	res := make(map[sqlredo.TransactionID]uint64)
-	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
-		if lm.rowlessEligible(id) {
-			res[id] = scn
-		}
-	})
-	return res
-}
-
-// rowlessMin accumulates the lowest START SCN of the row-less transactions in
-// replay. Its visit method value is bound once, so the per-commit checkpoint
-// path does not allocate.
+// rowlessMin accumulates the lowest START SCN of the open row-less
+// transactions. Its visit method value is bound once, so the per-commit
+// checkpoint path does not allocate.
 type rowlessMin struct {
-	lm      *LogMiner
 	exclude sqlredo.TransactionID
 	low     uint64
 }
 
 func (m *rowlessMin) visit(id sqlredo.TransactionID, scn uint64) {
-	if id != m.exclude && m.lm.rowlessEligible(id) {
+	if id != m.exclude {
 		m.low = min(m.low, scn)
 	}
 }
 
-// minRowlessSCN returns the lowest START SCN of the row-less transactions in
-// replay other than excludeTxnID, or math.MaxUint64 if there are none.
+// minRowlessSCN returns the lowest START SCN of the open row-less transactions
+// other than excludeTxnID, or math.MaxUint64 if there are none.
 func (lm *LogMiner) minRowlessSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 	if lm.rowlessAcc == nil {
-		lm.rowlessAcc = &rowlessMin{lm: lm}
+		lm.rowlessAcc = new(rowlessMin)
 		lm.rowlessVisit = lm.rowlessAcc.visit
 	}
 	lm.rowlessAcc.exclude, lm.rowlessAcc.low = excludeTxnID, math.MaxUint64
@@ -171,7 +136,11 @@ func (lm *LogMiner) minRowlessSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 //   - Transactions with LOB state. LogMiner cannot decode the LOB_WRITE rows
 //     of a LOB whose locator precedes the session's STARTSCN.
 //   - Transactions with events and no LOB state.
-//   - Row-less transactions, for rowlessReplayWindows windows.
+//   - Row-less transactions, until they end. LogMiner can withhold a row on a
+//     table with a LOB column until later redo is in the mined range, and it
+//     can do so for any change of the transaction, not only the first. So a
+//     transaction is re-mined from its START until it commits, rolls back or
+//     is discarded, even if it has not changed a captured table so far.
 type lobReplay struct {
 	txns         map[sqlredo.TransactionID]struct{}
 	fromSCN      uint64 // lowest start SCN of txns
@@ -224,7 +193,7 @@ func (r *lobReplay) warnFromSCN() (uint64, bool) {
 // planLOBReplay selects the open transactions to replay, resets them so they
 // are rebuilt from scratch, and returns the window to re-mine, or nil if there
 // is nothing to replay. Transactions over max_transaction_age are discarded
-// first. Row-less transactions out of replay windows are left untouched.
+// first.
 func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	if err := lm.discardOverAgeTransactions(ctx); err != nil {
 		return nil, err
@@ -297,28 +266,20 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		replay.fromSCN = min(replay.fromSCN, scn)
 		lm.log.Debugf("Transaction %s started at SCN %d is open with events at the window boundary (SCN %d); re-mining it from its start", id, scn, replay.processedSCN)
 	}
-	// Row-less transactions, for a limited number of windows of new redo.
-	advanced := lm.currentSCN > lm.rowlessCountedSCN
-	for id, scn := range lm.rowlessInReplay() {
+	// Row-less transactions, for as long as they are open.
+	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
 		if _, exists := replay.txns[id]; exists {
-			continue
+			return
 		}
 		// A transaction with LOB state is handled above.
 		if _, hasLOB := lm.lobStates[id]; hasLOB {
-			continue
-		}
-		st := lm.txnState(id)
-		if advanced {
-			st.rowlessWindows++
+			return
 		}
 		replay.txns[id] = struct{}{}
 		replay.markNonLOB(id, true)
 		replay.fromSCN = min(replay.fromSCN, scn)
-		lm.log.Debugf("Transaction %s started at SCN %d has no events at the window boundary (SCN %d); re-mining it from its start in case LogMiner withheld its first row (window %d of %d)", id, scn, replay.processedSCN, st.rowlessWindows, rowlessReplayWindows)
-	}
-	if advanced {
-		lm.rowlessCountedSCN = lm.currentSCN
-	}
+		lm.log.Debugf("Transaction %s started at SCN %d has no events at the window boundary (SCN %d); re-mining it from its start in case LogMiner withheld a row", id, scn, replay.processedSCN)
+	})
 	if len(replay.txns) == 0 {
 		return nil, nil
 	}
@@ -389,10 +350,9 @@ func (r *lobReplay) rowlessSet() map[sqlredo.TransactionID]struct{} {
 //
 //   - txnCache.LowWatermarkSCN, for the transactions in the cache.
 //   - lm.lobReplay.fromSCN, for the transactions of an open replay.
-//   - the START of every row-less transaction that is still within its
-//     rowlessReplayWindows (see rowlessInReplay). A transaction that starts
-//     inside the window being processed has used no windows yet, so it counts
-//     too.
+//   - the START of every open row-less transaction, for its whole life. It
+//     is re-mined from there until it ends, so the checkpoint must stay
+//     below it.
 //
 // Both values ignore excludeTxnID, so that a committing transaction does not
 // hold back its own checkpoint.
@@ -545,9 +505,12 @@ func (lm *LogMiner) transactionAge(id sqlredo.TransactionID) (time.Duration, boo
 
 // replayedOrHeldTransactions returns the open transactions that are replayed
 // or hold the checkpoint, with their START SCNs where the cache or the reader
-// knows them. Row-less transactions are left out.
+// knows them. Row-less transactions are included.
 func (lm *LogMiner) replayedOrHeldTransactions() map[sqlredo.TransactionID]uint64 {
 	res := lm.txnCache.OpenTransactions()
+	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
+		res[id] = scn
+	})
 	for id := range lm.lobStates {
 		if _, exists := res[id]; !exists {
 			res[id] = lm.openTxns[id].startSCNOrZero()
@@ -560,9 +523,6 @@ func (lm *LogMiner) replayedOrHeldTransactions() map[sqlredo.TransactionID]uint6
 	}
 	if lm.lobReplay != nil {
 		for id := range lm.lobReplay.txns {
-			if _, rowless := lm.lobReplay.rowless[id]; rowless {
-				continue
-			}
 			if _, exists := res[id]; !exists {
 				res[id] = lm.openTxns[id].startSCNOrZero()
 			}
@@ -580,7 +540,9 @@ func (st *openTxn) startSCNOrZero() uint64 {
 
 // discardOverAgeTransactions discards every open transaction older than
 // max_transaction_age, measured in redo time. Transactions with an unknown
-// start time and row-less transactions are never discarded.
+// start time are never discarded. That includes a row-less transaction whose
+// START this process has not mined yet, as after a restart with a cache
+// resource.
 func (lm *LogMiner) discardOverAgeTransactions(ctx context.Context) error {
 	maxAge := lm.cfg.MaxTransactionAge
 	if maxAge <= 0 {
@@ -625,11 +587,16 @@ func (lm *LogMiner) updateOldestAgeMetric() {
 
 // oldestTransactionAge returns the age, in redo time, of the oldest open
 // transaction that is replayed or holds the checkpoint, or 0 if there is none.
+// That includes row-less transactions, which do both while they are open.
 func (lm *LogMiner) oldestTransactionAge() time.Duration {
 	var oldest time.Duration
 	// Count only what the cache holds or the open replay covers, so stale
-	// state of a discarded transaction cannot inflate the gauge.
+	// state of a discarded transaction cannot inflate the gauge. Row-less
+	// transactions are replayed and hold the checkpoint, so they count.
 	inCache := lm.txnCache.OpenTransactions()
+	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
+		inCache[id] = scn
+	})
 	for id := range lm.replayedOrHeldTransactions() {
 		_, held := inCache[id]
 		replayed := lm.lobReplay.contains(id)
