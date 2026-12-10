@@ -1019,13 +1019,21 @@ func commitOutcomeLabel(err error) string {
 		// retries this class, so a call ends here only when its retry budget
 		// is used up.
 		return "conflict"
-	default:
+	case isDefinitiveCommitRejection(err):
 		// The catalog refused the commit. Nothing landed, and the same error
 		// usually comes back until an operator acts. This covers the 4xx
 		// codes of the spec (400, 401, 403, 404, 419) and
 		// table.ErrCommitDiverged, which does not wrap table.ErrCommitFailed
-		// and is not retried.
+		// and is not retried. It is the same allowlist that commitLocked uses
+		// to tell a definitive error from an ambiguous one, so every error
+		// that txn.Commit returns ends in this case or in an earlier one.
 		return "rejected"
+	default:
+		// No catalog verdict: the error did not come from txn.Commit, so the
+		// commit was never sent. stageError marks the known steps; this case
+		// also covers a step that forgets the marker, for example a context
+		// check added before the commit.
+		return "stage_failed"
 	}
 }
 

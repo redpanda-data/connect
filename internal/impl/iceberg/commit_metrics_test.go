@@ -492,8 +492,18 @@ func TestCommitOutcomeLabel(t *testing.T) {
 			want: "unknown_state",
 		},
 		{
-			name: "unclassified error",
+			name: "error without a catalog verdict",
 			err:  errors.New("something else"),
+			want: "stage_failed",
+		},
+		{
+			name: "context canceled before the commit was sent",
+			err:  context.Canceled,
+			want: "stage_failed",
+		},
+		{
+			name: "catalog prohibits a reserved table property",
+			err:  fmt.Errorf("catalog prohibits table properties [redpanda.x], which this connector depends on: %w", fmt.Errorf("%w: prohibited keys", rest.ErrBadRequest)),
 			want: "rejected",
 		},
 	}
