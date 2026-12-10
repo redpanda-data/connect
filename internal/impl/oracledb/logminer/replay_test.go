@@ -36,19 +36,19 @@ func TestLOBReplayQueryFilter(t *testing.T) {
 		{
 			name:   "one txn",
 			txns:   []sqlredo.TransactionID{"1.2.3"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4)))",
 			wantOK: true,
 		},
 		{
 			name:   "two txns sorted",
 			txns:   []sqlredo.TransactionID{"9.8.7", "10.2.30", "1.2.3"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000'), HEXTORAW('0A0002001E000000'), HEXTORAW('0900080007000000')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4), HEXTORAW(:5), HEXTORAW(:6), HEXTORAW(:7)))",
 			wantOK: true,
 		},
 		{
 			name:   "max values",
 			txns:   []sqlredo.TransactionID{"65535.65535.4294967295"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('FFFFFFFFFFFFFFFF')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4)))",
 			wantOK: true,
 		},
 		{name: "usn beyond uint16", txns: []sqlredo.TransactionID{"4294967295.0.1"}},
@@ -69,7 +69,7 @@ func TestLOBReplayQueryFilter(t *testing.T) {
 			}
 			// Repeat so a map-order dependent result would surface.
 			for range 20 {
-				pred, ok := r.queryFilter()
+				pred, _, ok := r.queryFilter()
 				assert.Equal(t, test.wantOK, ok)
 				assert.Equal(t, test.want, pred)
 			}
@@ -91,8 +91,8 @@ func TestQueryLogMinerContentsLOBReplayFilter(t *testing.T) {
 				txns:         map[sqlredo.TransactionID]struct{}{"2.1.1": {}, "1.2.3": {}},
 				processedSCN: 15,
 			},
-			wantArgs: []any{int64(10), int64(20), int64(15)},
-			wantPred: " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000'), HEXTORAW('0200010001000000')))",
+			wantArgs: []any{int64(10), int64(20), int64(15), "0100020003000000", "0200010001000000"},
+			wantPred: " AND (SCN > :3 OR XID IN (HEXTORAW(:4), HEXTORAW(:5)))",
 		},
 		{
 			name: "replay with unparseable id falls back",
@@ -173,23 +173,41 @@ func TestPlanLOBReplay(t *testing.T) {
 	ctx := t.Context()
 	locator := `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`
 
-	t.Run("no LOB state", func(t *testing.T) {
-		lm, _, cache := newLOBReplayMiner(t)
-		require.NoError(t, cache.StartTransaction(ctx, "plain", 10))
+	t.Run("nothing open", func(t *testing.T) {
+		lm, _, _ := newLOBReplayMiner(t)
+		lm.currentSCN = 100
 		replay, err := lm.planLOBReplay(ctx)
 		require.NoError(t, err)
 		assert.Nil(t, replay)
-		txn, err := cache.GetTransaction(ctx, "plain")
-		require.NoError(t, err)
-		assert.NotNil(t, txn)
 	})
 
-	t.Run("selects and resets LOB transactions", func(t *testing.T) {
+	t.Run("open transaction with events and no LOB state is replayed", func(t *testing.T) {
+		lm, _, cache := newLOBReplayMiner(t)
+		lm.currentSCN = 100
+		require.NoError(t, cache.StartTransaction(ctx, "plain", 10))
+		require.NoError(t, cache.AddEvent(ctx, "plain", 10, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
+		replay, err := lm.planLOBReplay(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, replay)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.txns)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.nonLOB)
+		assert.Empty(t, replay.rowless)
+		assert.Equal(t, 1, replay.withEventsCount())
+		assert.Zero(t, replay.lobTxnCount())
+		assert.Equal(t, uint64(10), replay.fromSCN)
+		assert.Equal(t, uint64(100), replay.processedSCN)
+		txn, err := cache.GetTransaction(ctx, "plain")
+		require.NoError(t, err)
+		assert.Nil(t, txn, "it is reset so that it is rebuilt from its START")
+	})
+
+	t.Run("selects and resets LOB transactions and transactions with events", func(t *testing.T) {
 		lm, _, cache := newLOBReplayMiner(t)
 		lm.currentSCN = 100
 		for id, scn := range map[sqlredo.TransactionID]uint64{"withState": 30, "pendingOnly": 20, "plain": 5} {
 			require.NoError(t, cache.StartTransaction(ctx, id, scn))
 		}
+		require.NoError(t, cache.AddEvent(ctx, "plain", 5, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
 		require.NoError(t, lm.processRedoEvent(ctx, lobEv(31, "withState", sqlredo.OpSelectLobLocator, locator)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(32, "withState", "abc", 1)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(21, "pendingOnly", "xyz", 1)))
@@ -199,21 +217,20 @@ func TestPlanLOBReplay(t *testing.T) {
 		replay, err := lm.planLOBReplay(ctx)
 		require.NoError(t, err)
 		require.NotNil(t, replay)
-		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"withState": {}, "pendingOnly": {}}, replay.txns)
-		assert.Equal(t, uint64(20), replay.fromSCN)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"withState": {}, "pendingOnly": {}, "plain": {}}, replay.txns)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.nonLOB, "only plain is not a LOB transaction")
+		assert.Equal(t, 2, replay.lobTxnCount())
+		assert.Equal(t, uint64(5), replay.fromSCN, "the oldest START of the set")
+		assert.Equal(t, uint64(20), replay.lobFromSCN, "the long-running LOB warning tracks the oldest LOB START")
 		assert.Equal(t, uint64(100), replay.processedSCN)
 
-		for _, id := range []sqlredo.TransactionID{"withState", "pendingOnly"} {
+		for _, id := range []sqlredo.TransactionID{"withState", "pendingOnly", "plain"} {
 			txn, err := cache.GetTransaction(ctx, id)
 			require.NoError(t, err)
 			assert.Nil(t, txn, id)
 		}
 		assert.Empty(t, lm.lobStates)
 		assert.Empty(t, lm.pendingLOBWrites)
-
-		txn, err := cache.GetTransaction(ctx, "plain")
-		require.NoError(t, err)
-		assert.NotNil(t, txn, "transaction without LOB state must be untouched")
 	})
 
 	t.Run("candidate missing from cache is not selected", func(t *testing.T) {

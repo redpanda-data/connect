@@ -65,6 +65,7 @@ const (
 	ociFieldMiningInterval       = "mining_interval"
 	ociFieldMiningStrategy       = "strategy"
 	ociFieldMaxTransactionEvents = "max_transaction_events"
+	ociFieldMaxTransactionAge    = "max_transaction_age"
 	ociFieldLOBEnabled           = "lob_enabled"
 	ociFieldTransactionCache     = "transaction_cache"
 	ociFieldTransactionCacheKey  = "transaction_cache_key"
@@ -243,9 +244,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			ShortDescription("How LogMiner retrieves data dictionary information. online_catalog performs best but cannot capture DDL.").
 			Default(logminer.DefaultMiningStrategy),
 		service.NewIntField(ociFieldMaxTransactionEvents).
-			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded and its events will not be emitted. Set to 0 to disable the limit.").
+			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded. Set to 0 to disable the limit.").
 			ShortDescription("Maximum events buffered for a single transaction. Exceeding it discards the transaction. Set to 0 to disable.").
 			Default(logminer.DefaultMaxTransactionEvents),
+		service.NewDurationField(ociFieldMaxTransactionAge).
+			Description("The longest a transaction may stay open. A transaction open for longer is discarded. The age is measured on the database's clock, not the connector's. Set to 0 to disable. While a transaction is open, the reader re-reads redo from the start of that transaction in every mining cycle. This is because LogMiner can hold back a row of a table with a LOB column until later redo is read. It applies to every open transaction, including one that has not changed a captured table, such as a session left idle in a transaction on another table. Such a transaction also holds back the checkpoint. A long-open transaction on a busy database therefore slows the reader. One that stays open for longer than archived redo logs are retained stops the connector, because the redo from its start is no longer available. Set this below the archived log retention to prevent that.").Version("4.123.0").
+			ShortDescription("Longest a transaction may stay open before it is discarded. Set to 0 to disable.").
+			Default(logminer.DefaultMaxTransactionAge.String()).
+			Example("30m").
+			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxTransactionAge+` must be 0 or greater" ] }`).
+			Advanced(),
 		service.NewBoolField(ociFieldLOBEnabled).
 			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. While a transaction that changed a LOB stays open, every mining window re-reads redo back to the start of that transaction, because LogMiner can only rebuild a LOB from a session that starts before it. Long-running transactions with LOB changes therefore increase mining work, and a window can read more redo than the scn_window_size and redo_volume settings imply.").Version("4.84.1").
 			ShortDescription("Include large object (CLOB, BLOB) columns in snapshot and change events. They are empty when disabled.").
@@ -1178,6 +1186,12 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 		}
 		if cfg.MaxTransactionEvents < 0 {
 			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %d", ociFieldMaxTransactionEvents, cfg.MaxTransactionEvents)
+		}
+		if cfg.MaxTransactionAge, err = lmConf.FieldDuration(ociFieldMaxTransactionAge); err != nil {
+			return nil, err
+		}
+		if cfg.MaxTransactionAge < 0 {
+			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %s", ociFieldMaxTransactionAge, cfg.MaxTransactionAge)
 		}
 		if cfg.LOBEnabled, err = lmConf.FieldBool(ociFieldLOBEnabled); err != nil {
 			return nil, err
