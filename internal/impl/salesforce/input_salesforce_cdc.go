@@ -388,8 +388,8 @@ type executorState struct {
 }
 
 // salesforceCDCInput is the registered benthos input. It owns immutable
-// configuration and parsed topic specs; per-Connect runtime state lives on
-// salesforceCDCInputExecutor (built fresh each Connect).
+// configuration, parsed topic specs and the checkpoint state; per-Connect
+// runtime state lives on salesforceCDCInputExecutor (built fresh each Connect).
 type salesforceCDCInput struct {
 	conf       CDCInputConfig
 	topicSpecs []cdcTopicSpec
@@ -399,22 +399,25 @@ type salesforceCDCInput struct {
 
 	executor atomic.Pointer[salesforceCDCInputExecutor]
 
-	// stateMu guards every executor's checkpoint state and serialises all
-	// writes to the checkpoint cache key. It lives on the input, not on the
-	// executor, because a replaced executor's batches can still be acked
-	// while its successor is persisting to the same key.
+	// stateMu guards state and stateLoaded and serialises all writes to the
+	// checkpoint cache key.
 	stateMu sync.Mutex
-	// stateOwner is the executor most recently installed by Connect, the only
-	// one allowed to write the checkpoint cache key. Guarded by stateMu. Close
-	// leaves it in place: an executor detached by Close keeps persisting late
-	// acks, while one replaced by a later Connect never regains the key.
-	stateOwner *salesforceCDCInputExecutor
+	// state is the one in-memory copy of the checkpoint, shared by every
+	// executor. Acks outlive the executor that emitted them, so a replaced
+	// executor's late ack updates the same copy as its successor. Each ack
+	// changes only its own topic's replay ID (or the snapshot fields), so it
+	// cannot erase another topic's progress.
+	state executorState
+	// stateLoaded records that state was read from the cache. It is read on
+	// the first successful Connect only: reconnects keep the in-memory copy,
+	// which is never behind the cache.
+	stateLoaded bool
 }
 
 // salesforceCDCInputExecutor hosts everything Connect builds: the gRPC and
-// HTTP clients, the run-loop signaller, the message channel, and the durable
-// checkpoint state. Methods on the executor never need their clients passed
-// in — they read them from the embedded fields.
+// HTTP clients, the run-loop signaller and the message channel. Methods on the
+// executor never need their clients passed in — they read them from the
+// embedded fields.
 type salesforceCDCInputExecutor struct {
 	*salesforceCDCInput
 
@@ -423,9 +426,6 @@ type salesforceCDCInputExecutor struct {
 
 	msgChan chan asyncMessage
 	stopSig *shutdown.Signaller
-
-	// state is guarded by the input's stateMu.
-	state executorState
 }
 
 func newSalesforceCDCInput(pConf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
@@ -524,13 +524,12 @@ func (s *salesforceCDCInput) Connect(ctx context.Context) error {
 		msgChan:            make(chan asyncMessage),
 		stopSig:            shutdown.NewSignaller(),
 	}
-	prev, err := s.install(ctx, e)
-	if err != nil {
+	if err := s.ensureStateLoaded(ctx); err != nil {
 		_ = grpcClient.Close()
 		return fmt.Errorf("load checkpoint state: %w", err)
 	}
 
-	if prev != nil {
+	if prev := s.executor.Swap(e); prev != nil {
 		if err := prev.Close(ctx); err != nil {
 			s.logger.Errorf("close prior executor: %v", err)
 		}
@@ -540,19 +539,19 @@ func (s *salesforceCDCInput) Connect(ctx context.Context) error {
 	return nil
 }
 
-// install loads the persisted checkpoint into e and makes it the active
-// executor and the owner of the checkpoint cache key, returning the executor
-// it replaced, if any. Load and hand-over happen under stateMu so an ack of
-// any earlier executor either lands before the load (and is seen by it) or
-// after the hand-over (and is dropped by saveStateLocked).
-func (s *salesforceCDCInput) install(ctx context.Context, e *salesforceCDCInputExecutor) (*salesforceCDCInputExecutor, error) {
+// ensureStateLoaded reads the persisted checkpoint into state the first time
+// it is called successfully and does nothing afterwards.
+func (s *salesforceCDCInput) ensureStateLoaded(ctx context.Context) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if err := e.loadStateLocked(ctx); err != nil {
-		return nil, err
+	if s.stateLoaded {
+		return nil
 	}
-	s.stateOwner = e
-	return s.executor.Swap(e), nil
+	if err := s.loadStateLocked(ctx); err != nil {
+		return err
+	}
+	s.stateLoaded = true
+	return nil
 }
 
 // snapshotSObjects derives the sObject list to REST-snapshot from the parsed
@@ -794,10 +793,16 @@ func (e *salesforceCDCInputExecutor) emitSnapshot(
 		}
 
 		e.stateMu.Lock()
+		defer e.stateMu.Unlock()
+		// A completed snapshot stays complete and its cursor stays put: a
+		// late ack from a replaced executor must not reopen it, or the next
+		// start would run the snapshot again.
+		if e.state.SnapshotComplete {
+			return nil
+		}
 		e.state.SnapshotComplete = acked.SnapshotComplete
 		e.state.RestCursor = acked.RestCursor
 		persistErr := e.saveStateLocked(ackCtx)
-		e.stateMu.Unlock()
 
 		if persistErr != nil {
 			return fmt.Errorf("persist snapshot checkpoint: %w", persistErr)
@@ -1047,64 +1052,50 @@ func (e *salesforceCDCInputExecutor) handleStreamErr(ctx context.Context, topic 
 	return false
 }
 
-// loadState reads the persisted checkpoint from the cache. A missing key is
-// not an error — it means first run. Callers must hold stateMu.
-func (e *salesforceCDCInputExecutor) loadStateLocked(ctx context.Context) error {
+// loadStateLocked reads the persisted checkpoint from the cache. A missing key
+// is not an error — it means first run. Callers must hold stateMu.
+func (s *salesforceCDCInput) loadStateLocked(ctx context.Context) error {
 	var (
 		raw    []byte
 		getErr error
 	)
-	if err := e.mgr.AccessCache(ctx, e.conf.Checkpoint.Cache, func(cache service.Cache) {
-		raw, getErr = cache.Get(ctx, e.conf.Checkpoint.CacheKey)
+	if err := s.mgr.AccessCache(ctx, s.conf.Checkpoint.Cache, func(cache service.Cache) {
+		raw, getErr = cache.Get(ctx, s.conf.Checkpoint.CacheKey)
 	}); err != nil {
-		return fmt.Errorf("access cache %q: %w", e.conf.Checkpoint.Cache, err)
+		return fmt.Errorf("access cache %q: %w", s.conf.Checkpoint.Cache, err)
 	}
 
-	e.state.Topics = TopicReplays{}
+	s.state.Topics = TopicReplays{}
 
 	if getErr != nil {
 		if errors.Is(getErr, service.ErrKeyNotFound) {
 			return nil
 		}
-		return fmt.Errorf("read cache key %q: %w", e.conf.Checkpoint.CacheKey, getErr)
+		return fmt.Errorf("read cache key %q: %w", s.conf.Checkpoint.CacheKey, getErr)
 	}
 	if len(raw) == 0 {
 		return nil
 	}
 
-	return json.Unmarshal(raw, &e.state)
+	return json.Unmarshal(raw, &s.state)
 }
 
-// saveStateLocked writes the in-memory checkpoint state to the cache. When the
-// executor has been replaced by a newer one the write is skipped: the newer
-// executor loaded its own copy of the state and owns the cache key, so a late
-// ack or stream error here would overwrite it with this executor's stale view,
-// rewinding replay IDs and erasing topics it never checkpointed. Skipping is
-// safe because the newer executor resumed from before the unpersisted batch.
-// Ownership is decided by stateOwner, not by the active executor pointer:
-// Close clears that pointer, which must not hand the key back to a replaced
-// executor. The last installed executor still persists after Close, so
-// batches acked during shutdown are not redelivered on the next start.
+// saveStateLocked writes the in-memory checkpoint state to the cache.
 // Callers must hold stateMu.
-func (e *salesforceCDCInputExecutor) saveStateLocked(ctx context.Context) error {
-	if e.stateOwner != e {
-		e.logger.Debug("Skipping checkpoint write from a replaced salesforce_cdc executor")
-		return nil
-	}
-
-	b, err := json.Marshal(e.state)
+func (s *salesforceCDCInput) saveStateLocked(ctx context.Context) error {
+	b, err := json.Marshal(s.state)
 	if err != nil {
 		return fmt.Errorf("marshal checkpoint state: %w", err)
 	}
 
 	var setErr error
-	if err := e.mgr.AccessCache(ctx, e.conf.Checkpoint.Cache, func(cache service.Cache) {
-		setErr = cache.Set(ctx, e.conf.Checkpoint.CacheKey, b, nil)
+	if err := s.mgr.AccessCache(ctx, s.conf.Checkpoint.Cache, func(cache service.Cache) {
+		setErr = cache.Set(ctx, s.conf.Checkpoint.CacheKey, b, nil)
 	}); err != nil {
-		return fmt.Errorf("access cache %q: %w", e.conf.Checkpoint.Cache, err)
+		return fmt.Errorf("access cache %q: %w", s.conf.Checkpoint.Cache, err)
 	}
 	if setErr != nil {
-		return fmt.Errorf("set cache key %q: %w", e.conf.Checkpoint.CacheKey, setErr)
+		return fmt.Errorf("set cache key %q: %w", s.conf.Checkpoint.CacheKey, setErr)
 	}
 
 	return nil

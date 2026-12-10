@@ -39,8 +39,8 @@ func TestHandleStreamErr(t *testing.T) {
 			salesforceCDCInput: &salesforceCDCInput{
 				logger: service.NewLoggerFromSlog(slog.Default()),
 				mgr:    service.MockResources(),
+				state:  executorState{Topics: TopicReplays{"/data/T__e": []byte{0x01}}},
 			},
-			state: executorState{Topics: TopicReplays{"/data/T__e": []byte{0x01}}},
 		}
 	}
 
@@ -253,11 +253,9 @@ func TestSnapshotMidPageAckKeepsPageCursor(t *testing.T) {
 }
 
 // TestLateAckFromReplacedExecutor covers a batch that is still in flight when
-// its executor is replaced by a reconnect. The old executor holds its own copy
-// of the checkpoint state, so persisting on that late ack would overwrite the
-// cache key with a view that predates everything the new executor saved:
-// replay IDs rewind, and topics the old executor never checkpointed vanish, so
-// the next start falls back to replay_preset for them.
+// its executor is replaced by a reconnect. Every executor shares the input's
+// checkpoint state, so the late ack updates only its own topic's replay ID:
+// it cannot erase topics or replay IDs its successor checkpointed.
 func TestLateAckFromReplacedExecutor(t *testing.T) {
 	const (
 		cacheName = "checkpoints"
@@ -277,15 +275,15 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		}
 	}
 
+	// newExecutor installs an executor the way Connect does.
 	newExecutor := func(t *testing.T, s *salesforceCDCInput) *salesforceCDCInputExecutor {
 		t.Helper()
 		e := &salesforceCDCInputExecutor{
 			salesforceCDCInput: s,
 			msgChan:            make(chan asyncMessage, 1),
 		}
-		// Install the way Connect does.
-		_, err := s.install(t.Context(), e)
-		require.NoError(t, err)
+		require.NoError(t, s.ensureStateLoaded(t.Context()))
+		s.executor.Swap(e)
 		return e
 	}
 
@@ -303,7 +301,7 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		return (<-e.msgChan).ackFn
 	}
 
-	persisted := func(t *testing.T, s *salesforceCDCInput) TopicReplays {
+	persisted := func(t *testing.T, s *salesforceCDCInput) executorState {
 		t.Helper()
 		var (
 			raw    []byte
@@ -315,41 +313,26 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		require.NoError(t, getErr)
 		var state executorState
 		require.NoError(t, json.Unmarshal(raw, &state))
-		return state.Topics
+		return state
 	}
 
-	t.Run("replaced executor does not overwrite its successor's checkpoint", func(t *testing.T) {
+	t.Run("late ack from a replaced executor keeps its successor's other topics", func(t *testing.T) {
 		s := newInput(t)
 
 		// The first executor delivers a batch for topic A that stays in flight.
 		old := newExecutor(t, s)
 		lateAck := emit(t, old, topicA, 0x01)
 
-		// A reconnect installs a new executor, which resumes both topics and
-		// checkpoints further along.
+		// A reconnect installs a new executor, which checkpoints topic B.
 		cur := newExecutor(t, s)
-		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
 		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
 
 		require.NoError(t, lateAck(t.Context(), nil))
 
-		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
+		require.Equal(t, TopicReplays{topicA: {0x01}, topicB: {0x07}}, persisted(t, s).Topics)
 	})
 
-	t.Run("executor detached by Close still persists late acks", func(t *testing.T) {
-		s := newInput(t)
-
-		e := newExecutor(t, s)
-		lateAck := emit(t, e, topicA, 0x01)
-
-		// Close detaches the executor without installing a successor.
-		s.executor.Store(nil)
-		require.NoError(t, lateAck(t.Context(), nil))
-
-		require.Equal(t, TopicReplays{topicA: {0x01}}, persisted(t, s))
-	})
-
-	t.Run("replaced executor stays locked out after Close", func(t *testing.T) {
+	t.Run("late ack after the successor is closed keeps its successor's other topics", func(t *testing.T) {
 		s := newInput(t)
 
 		old := newExecutor(t, s)
@@ -360,27 +343,50 @@ func TestLateAckFromReplacedExecutor(t *testing.T) {
 		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
 
 		// Shutdown clears the active executor pointer while the replaced
-		// executor's batch is still in flight.
+		// executor's batch is still in flight. The late ack rewinds only its
+		// own topic, to a replay ID that was really acked.
 		s.executor.Store(nil)
 		require.NoError(t, lateAck(t.Context(), nil))
 
-		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
+		require.Equal(t, TopicReplays{topicA: {0x01}, topicB: {0x07}}, persisted(t, s).Topics)
 	})
 
-	t.Run("executor closed before a reconnect stays locked out", func(t *testing.T) {
+	t.Run("reconnect resumes from the in-memory state", func(t *testing.T) {
 		s := newInput(t)
 
 		old := newExecutor(t, s)
-		lateAck := emit(t, old, topicA, 0x01)
+		require.NoError(t, emit(t, old, topicA, 0x03)(t.Context(), nil))
 
-		// Close runs first, so the reconnect finds no executor to replace.
-		s.executor.Store(nil)
+		// Something else overwrites the key; a reconnect must not reload it.
+		require.NoError(t, s.mgr.AccessCache(t.Context(), cacheName, func(c service.Cache) {
+			require.NoError(t, c.Set(t.Context(), cacheKey, []byte(`{}`), nil))
+		}))
 		cur := newExecutor(t, s)
-		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
-		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
+
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		require.Equal(t, TopicReplays{topicA: {0x03}}, cur.state.Topics)
+	})
+
+	t.Run("late snapshot ack does not reopen a completed snapshot", func(t *testing.T) {
+		s := newInput(t)
+
+		old := newExecutor(t, s)
+		oldCP := checkpoint.NewCapped[*executorState](16)
+		require.NoError(t, old.emitSnapshot(t.Context(), oldCP, service.MessageBatch{service.NewMessage([]byte("{}"))}, &executorState{
+			RestCursor: salesforcehttp.Cursor{NextAssign: 1},
+		}))
+		lateAck := (<-old.msgChan).ackFn
+
+		// The successor finishes the snapshot with an empty final page.
+		cur := newExecutor(t, s)
+		curCP := checkpoint.NewCapped[*executorState](16)
+		require.NoError(t, cur.emitSnapshot(t.Context(), curCP, nil, &executorState{SnapshotComplete: true}))
 
 		require.NoError(t, lateAck(t.Context(), nil))
 
-		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
+		got := persisted(t, s)
+		require.True(t, got.SnapshotComplete)
+		require.Equal(t, salesforcehttp.Cursor{}, got.RestCursor)
 	})
 }
