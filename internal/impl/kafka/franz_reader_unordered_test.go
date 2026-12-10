@@ -16,8 +16,11 @@ package kafka
 
 import (
 	"context"
+	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -182,4 +185,101 @@ func TestUnorderedRevokeRaceNoCommitLeak(t *testing.T) {
 		_, ok := delivered[off]
 		require.True(t, ok, "committed offset %d was never delivered", off)
 	}
+}
+
+// TestUnorderedTimedFlushTracksInOffsetOrder checks that a batch flushed by
+// the batching period and a batch flushed by a new record reach the
+// checkpointer in the order they left the batcher. When they are registered the
+// other way around, acknowledging the later batch commits its offset while the
+// earlier batch is still unacknowledged, and a restart then skips that batch.
+//
+// Each round leaves a small record pending in the batcher and then, right as
+// the batching period expires, adds a record large enough to flush on its own,
+// so that both flush paths run at once. Acknowledging the batches in offset
+// order must commit the last offset of each batch, in that order: any batch
+// registered out of order shows up as a missing or repeated commit.
+func TestUnorderedTimedFlushTracksInOffsetOrder(t *testing.T) {
+	const (
+		rounds = 2000
+		period = time.Millisecond
+		limit  = 1 << 20
+	)
+
+	rec := newCommitRecorder()
+	batchChan := make(chan batchWithAckFn, rounds*2)
+	batcher, err := service.BatchPolicy{ByteSize: 64, Period: period.String()}.NewBatcher(service.MockResources())
+	require.NoError(t, err)
+
+	pt := newPartitionTracker(batcher, batchChan, rec.commitFunc)
+	t.Cleanup(func() {
+		require.NoError(t, pt.close(context.Background()))
+	})
+
+	ctx := t.Context()
+	small, large := []byte("a"), make([]byte, 128)
+	add := func(offset int64, payload []byte) {
+		msg := service.NewMessage(payload)
+		msg.MetaSetMut("offset", offset)
+		pt.add(ctx, &msgWithRecord{
+			msg: msg,
+			r:   &kgo.Record{Topic: "t", Offset: offset},
+		}, limit)
+	}
+
+	// Keep the checkpointer lock busy, as acknowledgements do in a running
+	// pipeline, so that neither flush path can count on registering its batch
+	// the moment it has flushed it.
+	stopContending := make(chan struct{})
+	var contending sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		contending.Go(func() {
+			for {
+				select {
+				case <-stopContending:
+					return
+				default:
+					pt.pauseFetch(limit)
+				}
+			}
+		})
+	}
+
+	for i := range int64(rounds) {
+		start := time.Now()
+		add(i*2, small)
+		// Spin rather than sleep: the large record has to arrive within a few
+		// microseconds of the timed flush, and the offset into the period is
+		// varied so that scheduling jitter on either side is covered.
+		for wait := period - time.Duration(i%40)*time.Microsecond; time.Since(start) < wait; {
+		}
+		add(i*2+1, large)
+	}
+	close(stopContending)
+	contending.Wait()
+
+	type flushed struct {
+		first, last int64
+		ack         func()
+	}
+	var batches []flushed
+	for n := 0; n < rounds*2; {
+		select {
+		case b := <-batchChan:
+			first, _ := b.batch[0].MetaGetMut("offset")
+			last, _ := b.batch[len(b.batch)-1].MetaGetMut("offset")
+			batches = append(batches, flushed{first: first.(int64), last: last.(int64), ack: b.onAck})
+			n += len(b.batch)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "timed out waiting for batches", "received %d of %d records", n, rounds*2)
+		}
+	}
+	slices.SortFunc(batches, func(a, b flushed) int { return int(a.first - b.first) })
+
+	expected := make([]int64, 0, len(batches))
+	for _, b := range batches {
+		b.ack()
+		expected = append(expected, b.last)
+	}
+	assert.Equal(t, expected, rec.offsetsFor("t", 0),
+		"acknowledging batches in offset order must commit each batch's last offset in turn")
 }
