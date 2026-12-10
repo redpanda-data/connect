@@ -1151,6 +1151,18 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			m.logger.Debugf("unable to capture a pre-snapshot resume token, a completed snapshot will not be checkpointed: %v", err)
 		}
 	}
+	// snapshotTime is the operation_time of the blocking snapshot reads. Without an oplog time (always on mongos),
+	// it is the cluster time of the token that the stream starts from, so it is not zero.
+	snapshotTime := ts
+	blockingSnapshot := m.snapshotParallelism > 0 && !m.incremental
+	if !hasTS && initialResumeToken != nil && blockingSnapshot {
+		if tokenTS, err := resumeTokenTimestamp(initialResumeToken); err != nil {
+			// A Warn, not an error: only the operation_time of the snapshot reads depends on it.
+			m.logger.Warnf("Unable to read the stream start from its resume token, so snapshot reads have a zero operation_time: %v", err)
+		} else {
+			snapshotTime = tokenTS
+		}
+	}
 	// Tier 1: pre-fetch $jsonSchema validators for all watched collections
 	// during Connect() so the stream goroutine is not delayed.
 	for _, coll := range m.collections {
@@ -1260,7 +1272,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			g, gctx := errgroup.WithContext(ctx)
 			for _, name := range m.collections {
 				coll := m.db.Collection(name)
-				g.Go(func() error { return m.readSnapshot(gctx, coll, ts, cp) })
+				g.Go(func() error { return m.readSnapshot(gctx, coll, snapshotTime, cp) })
 			}
 			if err := g.Wait(); err != nil {
 				select {

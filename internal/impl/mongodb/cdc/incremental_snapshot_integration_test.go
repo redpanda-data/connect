@@ -180,6 +180,11 @@ type replayed struct {
 	interleaved map[string]bool
 	// lastReadTime is the operation_time of the latest snapshot read.
 	lastReadTime bson.Timestamp
+	// readTimes counts snapshot reads by operation_time.
+	readTimes map[bson.Timestamp]int
+	// firstStreamedTime is the operation_time of the first message that is
+	// not a snapshot read. It is zero until a change is streamed.
+	firstStreamedTime bson.Timestamp
 	// signals counts signal inserts emitted from the signal collection,
 	// which are otherwise left out of the replay.
 	signals int
@@ -195,7 +200,7 @@ type replayed struct {
 func replay(o *outputHelper) replayed {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	r := replayed{docs: map[string]float64{}, readByColl: map[string]int{}, ops: map[string]int{}, reads: map[string]int{}, interleaved: map[string]bool{}}
+	r := replayed{docs: map[string]float64{}, readByColl: map[string]int{}, ops: map[string]int{}, reads: map[string]int{}, interleaved: map[string]bool{}, readTimes: map[bson.Timestamp]int{}}
 	streamed := false
 	for _, b := range o.batches {
 		for _, m := range b {
@@ -286,6 +291,9 @@ func (r *replayed) checkOperationTime(m *service.Message, op, coll string) {
 	}
 	if op == "read" {
 		r.lastReadTime = ts
+		r.readTimes[ts]++
+	} else if r.firstStreamedTime.IsZero() {
+		r.firstStreamedTime = ts
 	}
 }
 
