@@ -296,6 +296,13 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		return authSigner(nil, req)
 	}
 
+	// Parse TLS config
+	if pConf.Contains(hoFieldTLS) {
+		if conf.TLS, err = parseTLSClientConfig(pConf.Namespace(hoFieldTLS)); err != nil {
+			return nil, err
+		}
+	}
+
 	// Parse OAuth2 config
 	if pConf.Contains("oauth2") {
 		if conf.OAuth2, err = oauth2.ParseConfig(pConf.Namespace("oauth2")); err != nil {
@@ -303,13 +310,6 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		}
 		if conf.OAuth2.Enabled && !conf.TLS.Enabled {
 			return nil, errors.New("oauth2 requires TLS to be enabled")
-		}
-	}
-
-	// Parse TLS config
-	if pConf.Contains(hoFieldTLS) {
-		if conf.TLS, err = parseTLSClientConfig(pConf.Namespace(hoFieldTLS)); err != nil {
-			return nil, err
 		}
 	}
 

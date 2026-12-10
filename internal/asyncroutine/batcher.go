@@ -17,6 +17,7 @@ package asyncroutine
 import (
 	"context"
 	"fmt"
+	"sync"
 )
 
 type (
@@ -24,6 +25,13 @@ type (
 	// and executes them serially.
 	Batcher[Request, Response any] struct {
 		requestChan chan batcherRequest[Request, Response]
+
+		// mu is read-held by each send of Submit; Close takes it to set
+		// closed, so no send comes after Close closes requestChan. stop
+		// ends the sends that wait for a slot.
+		mu     sync.RWMutex
+		closed bool
+		stop   chan struct{}
 
 		cancel context.CancelFunc
 		done   chan any
@@ -50,6 +58,7 @@ func NewBatcher[Request, Response any](
 	}
 	b := &Batcher[Request, Response]{
 		requestChan: make(chan batcherRequest[Request, Response], maxBatchSize),
+		stop:        make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b.cancel = cancel
@@ -112,9 +121,12 @@ func (b *Batcher[Request, Response]) dequeueAll(ctx context.Context) (batch []ba
 }
 
 // Submit sends a request to be batched with other requests, the response and error is returned.
+// A Submit during or after Close gets context.Canceled.
 func (b *Batcher[Request, Response]) Submit(ctx context.Context, req Request) (resp Response, err error) {
 	respCh := make(chan batcherResponse[Response], 1)
-	b.requestChan <- batcherRequest[Request, Response]{req, respCh}
+	if err = b.send(ctx, batcherRequest[Request, Response]{req, respCh}); err != nil {
+		return
+	}
 	select {
 	case br := <-respCh:
 		resp = br.resp
@@ -125,13 +137,33 @@ func (b *Batcher[Request, Response]) Submit(ctx context.Context, req Request) (r
 	return
 }
 
+// send puts req in the request channel, unless Close started or ctx ends.
+func (b *Batcher[Request, Response]) send(ctx context.Context, req batcherRequest[Request, Response]) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return context.Canceled
+	}
+	select {
+	case b.requestChan <- req:
+		return nil
+	case <-b.stop:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Close cancels any outgoing requests and waits for the background goroutine to exit.
-//
-// NOTE: One should *never* call Submit after calling Close (even if Close hasn't returned yet).
+// A Submit that races Close gets context.Canceled.
 func (b *Batcher[Request, Response]) Close() {
 	if b.cancel == nil {
 		return
 	}
+	close(b.stop)
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
 	b.cancel()
 	<-b.done
 	b.done = nil

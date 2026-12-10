@@ -525,6 +525,11 @@ func (i *sqlServerCDCInput) getCachedLSN(ctx context.Context) (replication.LSN, 
 	} else if len(cacheVal) == 0 {
 		return nil, nil
 	}
+	// An LSN is binary(10), and the stream compares LSNs as bytes, which is
+	// the LSN order only for values of this length.
+	if len(cacheVal) != 10 {
+		return nil, fmt.Errorf("the checkpoint under key %q has %d bytes, but an LSN has 10: the key can belong to another input; clear it, or use another checkpoint key", i.cfg.lsnCacheKey, len(cacheVal))
+	}
 	return replication.LSN(cacheVal), nil
 }
 

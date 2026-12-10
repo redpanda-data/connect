@@ -377,6 +377,10 @@ func newAzureTargetBatchReader(ctx context.Context, conf bsiConfig) (*azureTarge
 			return nil, fmt.Errorf("error getting page of blobs: %w", err)
 		}
 		for _, blob := range page.Segment.BlobItems {
+			if blob == nil || blob.Name == nil {
+				// An answer of a hostile or broken server: no blob to read.
+				continue
+			}
 			ackFn := deleteAzureObjectAckFn(conf.client, conf.Container, *blob.Name, conf.DeleteObjects, nil)
 			staticKeys.pending = append(staticKeys.pending, newAzureObjectTarget(*blob.Name, ackFn))
 		}
@@ -393,6 +397,10 @@ func (s *azureTargetBatchReader) Pop(ctx context.Context) (*azureObjectTarget, e
 			return nil, fmt.Errorf("error getting page of blobs: %w", err)
 		}
 		for _, blob := range page.Segment.BlobItems {
+			if blob == nil || blob.Name == nil {
+				// An answer of a hostile or broken server: no blob to read.
+				continue
+			}
 			ackFn := deleteAzureObjectAckFn(s.conf.client, s.conf.Container, *blob.Name, s.conf.DeleteObjects, nil)
 			s.pending = append(s.pending, newAzureObjectTarget(*blob.Name, ackFn))
 		}

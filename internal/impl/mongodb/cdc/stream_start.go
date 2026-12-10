@@ -46,7 +46,9 @@ type startPlan struct {
 	// stream_snapshot, and reads nothing without it. In both cases it stores
 	// storeAtStart once every read is acknowledged, before the stream opens.
 	snapshotPhase bool
-	// snapshotTime is the operation_time of the snapshot messages.
+	// snapshotTime is the operation_time of the snapshot messages: the
+	// majority optime, or on mongos the cluster time of the captured token,
+	// so that it is not zero.
 	snapshotTime bson.Timestamp
 	// storeAtStart is the token the snapshot phase stores. It is nil when
 	// there is nothing to store, and then a failure before the first stream
@@ -85,6 +87,17 @@ func planStreamStart(f startFacts, capture func() (bson.Raw, error), logger *ser
 			p.from.after = token
 			if p.snapshotPhase {
 				p.storeAtStart = token
+			}
+			// Only stream_snapshot reads documents in the snapshot phase, so
+			// only then does a time without an oplog time matter.
+			if !f.hasMajority && f.readsSnapshot && !f.incremental {
+				if at, err := resumeTokenTimestamp(token); err != nil {
+					// A Warn, not an error: only the operation_time of the
+					// snapshot reads depends on it.
+					logger.Warnf("Unable to read the stream start from its resume token, so snapshot reads have a zero operation_time: %v", err)
+				} else {
+					p.snapshotTime = at
+				}
 			}
 			return p, nil
 		case !f.hasMajority:

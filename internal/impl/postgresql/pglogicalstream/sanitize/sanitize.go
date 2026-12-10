@@ -412,18 +412,18 @@ func NormalizePostgresIdentifier(name string) (string, error) {
 		return "", errors.New("empty identifier is not allowed")
 	}
 
-	// It's not fully clear to me if the max here is before or after unescaping the quotes.
-	// We'll just play it safe and validate before quotes, it seems unlikely folks are using large
-	// identifiers.
-	if len(name) > MaxIdentifierLength {
-		return "", fmt.Errorf("identifier length exceeds maximum of %d characters", MaxIdentifierLength)
-	}
+	// PostgreSQL limits the identifier itself, so a quoted identifier is
+	// measured without its quotes and with each "" pair as one byte.
+	lengthErr := fmt.Errorf("identifier length exceeds maximum of %d characters", MaxIdentifierLength)
 
 	// Handle quoted identifiers.
 	if strings.HasPrefix(name, `"`) && strings.HasSuffix(name, `"`) && len(name) >= 2 {
 		unquoted := name[1 : len(name)-1]
 		if unquoted == "" {
 			return "", errors.New("quoted identifiers cannot be empty")
+		}
+		if len(unquoted)-strings.Count(unquoted, `""`) > MaxIdentifierLength {
+			return "", lengthErr
 		}
 		for i := 0; i < len(unquoted); i++ {
 			if unquoted[i] != '"' {
@@ -438,6 +438,10 @@ func NormalizePostgresIdentifier(name string) (string, error) {
 			i++ // Skip over the next character to handle triple quotes
 		}
 		return name, nil
+	}
+
+	if len(name) > MaxIdentifierLength {
+		return "", lengthErr
 	}
 
 	// First character must be a letter or underscore

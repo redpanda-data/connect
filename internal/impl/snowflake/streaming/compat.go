@@ -135,7 +135,7 @@ func truncateBytesAsHex(bytes []byte, truncateUp bool) string {
 // internal representation. See LiteralQuoteUtils.unquoteColumnName in
 // the Java SDK for reference, although that code is quite hard to read.
 func normalizeColumnName(name string) string {
-	if strings.HasPrefix(name, `"`) && strings.HasSuffix(name, `"`) {
+	if len(name) >= 2 && strings.HasPrefix(name, `"`) && strings.HasSuffix(name, `"`) {
 		unquoted := name[1 : len(name)-1]
 		noDoubleQuotes := strings.ReplaceAll(unquoted, `""`, ``)
 		if !strings.ContainsRune(noDoubleQuotes, '"') {
@@ -185,12 +185,18 @@ func normalizeColumnName(name string) string {
 //
 // https://docs.snowflake.com/en/sql-reference/identifiers-syntax
 func quoteColumnName(name string) string {
+	return quoteIdentifier(strings.ToUpper(name))
+}
+
+// quoteIdentifier quotes name as a case-sensitive Snowflake identifier:
+// normalizeColumnName of the result is name.
+func quoteIdentifier(name string) string {
 	var quoted strings.Builder
 	// Default to assume we're just going to add quotes and there won't
 	// be any double quotes inside the string that needs escaped.
 	quoted.Grow(len(name) + 2)
 	quoted.WriteByte('"')
-	for _, r := range strings.ToUpper(name) {
+	for _, r := range name {
 		if r == '"' {
 			quoted.WriteString(`""`)
 		} else {

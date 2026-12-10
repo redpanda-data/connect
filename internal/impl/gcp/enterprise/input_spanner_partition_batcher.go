@@ -116,6 +116,9 @@ type spannerPartitionBatcher struct {
 	// advances to a commit timestamp once every batch at or below it has been
 	// acked (see spannerCDCReader.emit).
 	cp *checkpoint.Capped[time.Time]
+	// ackMu makes the resolve of an ack and its watermark write one step, so
+	// a slow write cannot store an older watermark after a newer one.
+	ackMu sync.Mutex
 	// lastWatermark is the most recent non-zero watermark emitted for this
 	// partition; mid-record (zero watermark) batches carry it forward. Only
 	// accessed from the partition's serialized callback.
@@ -163,13 +166,25 @@ func (s *spannerPartitionBatcher) WaitAcks(ctx context.Context) error {
 	return errors.Join(merr...)
 }
 
+// AckError returns the error of the first ack that failed. It drops each ack
+// that is done with no error, so the list holds only the acks in flight and
+// the failed ones, and a partition does not keep an ack for each batch of its
+// life.
 func (s *spannerPartitionBatcher) AckError() error {
+	var first error
+	kept := s.acks[:0]
 	for _, ack := range s.acks {
-		if _, err := ack.TryWait(); err != nil {
-			return err
+		done, err := ack.TryWait()
+		if err != nil && first == nil {
+			first = err
+		}
+		if !done || err != nil {
+			kept = append(kept, ack)
 		}
 	}
-	return nil
+	clear(s.acks[len(kept):])
+	s.acks = kept
+	return first
 }
 
 func (s *spannerPartitionBatcher) Close(ctx context.Context) error {

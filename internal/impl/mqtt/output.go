@@ -202,9 +202,14 @@ func (m *mqttWriter) Write(_ context.Context, msg *service.Message) error {
 	mtok.Wait()
 	sendErr := mtok.Error()
 	if sendErr == mqtt.ErrNotConnected {
-		m.connMut.RLock()
-		m.client = nil
-		m.connMut.RUnlock()
+		// Clear only the client of this Write: a Connect during the publish
+		// can have set a new one.
+		m.connMut.Lock()
+		if m.client == client {
+			m.client = nil
+			client.Disconnect(0)
+		}
+		m.connMut.Unlock()
 		sendErr = service.ErrNotConnected
 	}
 	return sendErr

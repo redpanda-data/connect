@@ -118,7 +118,20 @@ func TestPlanStreamStart(t *testing.T) {
 			},
 		},
 		{
-			name: "stream_snapshot first start on mongos stores the captured token",
+			name: "stream_snapshot first start on mongos reads at the captured token time",
+			facts: startFacts{
+				readsSnapshot: true,
+			},
+			captured: hexToken(t, bson.Timestamp{T: 200, I: 3}, ""),
+			want: startPlan{
+				from:          streamStart{after: hexToken(t, bson.Timestamp{T: 200, I: 3}, "")},
+				snapshotPhase: true,
+				snapshotTime:  bson.Timestamp{T: 200, I: 3},
+				storeAtStart:  hexToken(t, bson.Timestamp{T: 200, I: 3}, ""),
+			},
+		},
+		{
+			name: "stream_snapshot first start on mongos with an unreadable token time reads at zero",
 			facts: startFacts{
 				readsSnapshot: true,
 			},

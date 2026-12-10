@@ -322,11 +322,17 @@ func (ri *Input) Connect(_ context.Context) error {
 	go func() {
 		defer ri.shutSig.TriggerHasStopped()
 		ri.log.With("address", ri.conf.Address+ri.conf.Path).Info("Receiving HTTP messages")
-		if err := ri.server.Serve(l); errors.Is(err, http.ErrServerClosed) {
+		if err := ri.server.Serve(l); serveFailed(err) {
 			ri.log.With("error", err).Error("Server error")
 		}
 	}()
 	return nil
+}
+
+// serveFailed reports whether err, the result of http.Server.Serve, is a
+// failure to log.
+func serveFailed(err error) bool {
+	return err != nil && !errors.Is(err, http.ErrServerClosed)
 }
 
 // ReadBatch attempts to read a batch of data received via the server endpoints.
@@ -606,6 +612,9 @@ func (ri *Input) Close(ctx context.Context) error {
 	ri.shutSig.TriggerSoftStop()
 	defer ri.shutSig.TriggerHardStop()
 
+	if ri.server == nil {
+		return ri.authzPolicy.Close()
+	}
 	return errors.Join(ri.server.Shutdown(ctx), ri.authzPolicy.Close())
 }
 
