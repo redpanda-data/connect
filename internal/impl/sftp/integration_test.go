@@ -64,8 +64,9 @@ output:
       password: $VAR3
       host_public_key: $VAR4
     codec: all-bytes
-    # The watcher must not see a file before its data is written.
-    atomic_writes: true
+    # The watcher suite sets atomic_writes, so that the watcher never sees a
+    # file before its data is written. The first suite tests the default path.
+    atomic_writes: $VAR6
     max_in_flight: 1
 
 input:
@@ -103,6 +104,7 @@ cache_resources:
 			integration.StreamTestOptVarSet("VAR3", sftpPassword),
 			integration.StreamTestOptVarSet("VAR4", emulator.hostKey),
 			integration.StreamTestOptVarSet("VAR5", "false"),
+			integration.StreamTestOptVarSet("VAR6", "false"),
 		)
 
 		t.Run("watcher", func(t *testing.T) {
@@ -120,6 +122,7 @@ cache_resources:
 				integration.StreamTestOptVarSet("VAR3", sftpPassword),
 				integration.StreamTestOptVarSet("VAR4", emulator.hostKey),
 				integration.StreamTestOptVarSet("VAR5", "true"),
+				integration.StreamTestOptVarSet("VAR6", "true"),
 			)
 		})
 	})

@@ -61,6 +61,8 @@ func sftpOutputSpec() *service.ConfigSpec {
 					"If the server supports the `posix-rename@openssh.com` extension, the rename replaces an existing file in one step. "+
 					"If not, the output removes the existing file first, so a reader can see no file for a short time. "+
 					"The SFTP user must have permission to create, delete, and rename files in the directory. "+
+					"Each write makes a new file at the target path, so the owner and the permissions of the old file are lost. "+
+					"If the process stops between the write and the rename, the temporary file stays on the server, and the output does not remove it later. "+
 					"Only the `all-bytes` codec supports this field, because the other codecs append to the file.").
 				ShortDescription("Writes each message to a temporary file, then renames it to the target path, so readers never see a partial file.").
 				Advanced().

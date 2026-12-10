@@ -212,3 +212,57 @@ atomic_writes: true
 	_, err = newWriterFromParsed(parsed, service.MockResources())
 	require.ErrorContains(t, err, "atomic_writes")
 }
+
+// TestSFTPOutputAtomicWritesWithoutPosixRename checks the fallback for a
+// server without the posix-rename@openssh.com extension. A plain SFTP rename
+// fails if the target exists, so the second write must remove the target
+// first. The extension list is a pkg/sftp global, so this test must not run
+// in parallel.
+func TestSFTPOutputAtomicWritesWithoutPosixRename(t *testing.T) {
+	require.NoError(t, sftp.SetSFTPExtensions("hardlink@openssh.com", "statvfs@openssh.com"))
+	t.Cleanup(func() {
+		_ = sftp.SetSFTPExtensions("hardlink@openssh.com", "posix-rename@openssh.com", "statvfs@openssh.com")
+	})
+
+	const path = "/upload/a.txt"
+	mem := sftp.InMemHandler()
+	addr, hostKey := newTestSFTPServer(t, mem)
+
+	parsed, err := sftpOutputSpec().ParseYAML(fmt.Sprintf(`
+address: %s
+path: %s
+credentials:
+  username: user
+  password: pass
+  host_public_key: %q
+codec: all-bytes
+atomic_writes: true
+`, addr, path, hostKey), nil)
+	require.NoError(t, err)
+	w, err := newWriterFromParsed(parsed, service.MockResources())
+	require.NoError(t, err)
+	require.NoError(t, w.Connect(t.Context()))
+	t.Cleanup(func() { require.NoError(t, w.Close(context.Background())) })
+
+	// The first write has no target to remove, the second write replaces it.
+	require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("hello"))))
+	_, ok := w.sftpClient.HasExtension("posix-rename@openssh.com")
+	require.False(t, ok, "the server must not offer posix-rename@openssh.com")
+	require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("world"))))
+
+	content, ok, err := readMemFile(mem, path)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "world", content)
+
+	// No temporary file stays in the directory.
+	lister, err := mem.FileList.Filelist(sftp.NewRequest("List", "/upload"))
+	require.NoError(t, err)
+	files := make([]os.FileInfo, 10)
+	n, err := lister.ListAt(files, 0)
+	if !errors.Is(err, io.EOF) {
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, n)
+	assert.Equal(t, "a.txt", files[0].Name())
+}
