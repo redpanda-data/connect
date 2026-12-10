@@ -161,15 +161,22 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 		return fmt.Errorf("writing event %d for transaction %s: %w", m.EventCount, txnID, setErr)
 	}
 
-	m.EventCount++
-	c.eventsMetric.Incr(1)
-	delete(c.eventless, txnID)
-
-	if c.maxEvents > 0 && m.EventCount > c.maxEvents {
-		c.log.Warnf("Transaction %s exceeded max event buffer of %d events, discarding", txnID, c.maxEvents)
-		c.discard(ctx, txnID, m.EventCount)
+	// The check comes before any state or gauge change. If the discard fails
+	// the cycle is retried with the metadata still at the old count, so the
+	// retry writes this event key again and discards once. The key written
+	// above is deleted by that discard (and by a replay reset, or overwritten
+	// when the replay reaches the same index).
+	if m.EventCount++; c.maxEvents > 0 && m.EventCount > c.maxEvents {
+		// The gauge has not counted the new event; discard still deletes its key.
+		if err := c.discard(ctx, txnID, m.EventCount-1); err != nil {
+			return fmt.Errorf("discarding transaction %s over the event limit: %w", txnID, err)
+		}
+		// Logged after the discard succeeds so a retry does not repeat it.
+		c.log.Warnf("Transaction %s exceeded max event buffer of %d events, discarded", txnID, c.maxEvents)
 		return nil
 	}
+	c.eventsMetric.Incr(1)
+	delete(c.eventless, txnID)
 
 	metaData, err := json.Marshal(m)
 	if err != nil {
@@ -237,6 +244,10 @@ func (c *ConnectCacheResource) GetTransaction(ctx context.Context, txnID sqlredo
 // DiscardTransaction deletes the stored events of the transaction and ignores
 // its later events until it commits or rolls back. Like the event limit, the
 // discard is remembered in memory only.
+//
+// It returns an error if the keys cannot be read or deleted. The transaction is
+// then not marked discarded and the in-memory state and gauges are as they
+// were, so a retry deletes the same keys.
 func (c *ConnectCacheResource) DiscardTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	m, err := c.readMetadata(ctx, txnID)
 	if err != nil {
@@ -248,7 +259,9 @@ func (c *ConnectCacheResource) DiscardTransaction(ctx context.Context, txnID sql
 		c.discarded[txnID] = struct{}{}
 		return nil
 	}
-	c.discard(ctx, txnID, m.EventCount)
+	if err := c.discard(ctx, txnID, m.EventCount); err != nil {
+		return fmt.Errorf("discarding transaction %s: %w", txnID, err)
+	}
 	return nil
 }
 
@@ -259,15 +272,23 @@ func (c *ConnectCacheResource) IsDiscarded(txnID sqlredo.TransactionID) bool {
 	return discarded
 }
 
-func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) {
-	c.eventsMetric.Decr(int64(eventCount))
+// discard deletes the keys of the transaction, then drops its in-memory state
+// and marks it discarded. eventCount is the number of events the gauge counts
+// for it.
+//
+// If the key deletion fails it returns the error and changes nothing else. The
+// discarded mark is the only thing that stops the buffered events from being
+// published at COMMIT, so it must not be set while the metadata can survive.
+func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) error {
 	if err := c.deleteTransactionKeys(ctx, txnID, eventCount); err != nil {
-		c.log.Errorf("Failed to delete keys of discarded transaction %s: %v", txnID, err)
+		return fmt.Errorf("deleting keys of transaction %s: %w", txnID, err)
 	}
+	c.eventsMetric.Decr(int64(eventCount))
 	delete(c.startSCNs, txnID)
 	delete(c.eventless, txnID)
 	c.transactionsMetric.Decr(1)
 	c.discarded[txnID] = struct{}{}
+	return nil
 }
 
 // CommitTransaction removes the committed transaction from the cache.
@@ -401,14 +422,16 @@ func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.T
 	return meta, nil
 }
 
-// deleteTransactionKeys deletes all event keys (0..eventCount-1) plus the
-// metadata key for txnID in a single AccessCache call. The metadata key goes
-// last, so after a partial failure a retry still knows the event count. A
+// deleteTransactionKeys deletes the event keys 0..eventCount plus the metadata
+// key for txnID in a single AccessCache call. Index eventCount is included
+// because AddEvent writes an event key before it updates the metadata, so a
+// failure in between leaves a key there that no count covers. The metadata key
+// goes last, so after a partial failure a retry still knows the event count. A
 // missing key is not an error.
 func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) error {
 	var delErr error
 	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
-		for i := range eventCount {
+		for i := 0; i <= eventCount; i++ {
 			if err := cache.Delete(ctx, c.toEventKey(txnID, i)); err != nil && !errors.Is(err, service.ErrKeyNotFound) {
 				delErr = fmt.Errorf("deleting event key %d: %w", i, err)
 				return

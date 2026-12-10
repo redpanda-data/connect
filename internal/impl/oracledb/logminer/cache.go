@@ -51,7 +51,9 @@ type TransactionCache interface {
 	// DiscardTransaction drops the buffered events of a transaction and ignores
 	// its later events until it commits or rolls back. The transaction no
 	// longer counts as open. It is safe to call for a transaction that is not
-	// in the cache.
+	// in the cache. It returns an error if the buffered events cannot be
+	// deleted. The transaction is then not discarded and its state is as it
+	// was, so the caller retries.
 	DiscardTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
 	// IsDiscarded reports whether the transaction was discarded and has not yet
 	// committed or rolled back. It runs for every redo row, so it must not do

@@ -950,12 +950,15 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		}
 		// A discarded transaction has no cache entry, so the commit below
 		// would not reach the cache and its discarded mark would leak.
-		if txn == nil && lm.txnCache.IsDiscarded(redoEvent.TransactionID) {
+		// A discarded transaction that still has a cache entry is not
+		// published either; the cache should not allow it, so this is a guard.
+		discarded := lm.txnCache.IsDiscarded(redoEvent.TransactionID)
+		if discarded {
 			if err := lm.txnCache.CommitTransaction(ctx, redoEvent.TransactionID); err != nil {
 				return fmt.Errorf("clearing discarded transaction %s on commit: %w", redoEvent.TransactionID, err)
 			}
 		}
-		if txn != nil {
+		if txn != nil && !discarded {
 			// If other transactions are still open, we must not advance the
 			// checkpoint past their start SCN - 1.
 			safeCheckpointSCN := capBelowOpenTxn(redoEvent.SCN, lm.lowWatermarkSCN(redoEvent.TransactionID))
