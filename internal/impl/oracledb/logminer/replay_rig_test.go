@@ -110,6 +110,13 @@ type scriptRow struct {
 	sql  string
 	ts   time.Time
 	hide int // the row is served from this contents query on (1 based); 0 serves it always
+	// gone makes the row disappear: it is not served from this contents query
+	// on (1 based). 0 serves it always.
+	gone int
+	// hasRS makes the row carry rs (RS_ID) and ssn (SSN); otherwise both are NULL.
+	hasRS bool
+	rs    string
+	ssn   int64
 }
 
 const (
@@ -173,6 +180,19 @@ func (r scriptRow) at(d time.Duration) scriptRow {
 // withheldUntil makes LogMiner withhold the row until the nth contents query.
 func (r scriptRow) withheldUntil(call int) scriptRow {
 	r.hide = call
+	return r
+}
+
+// withRS gives the row an RS_ID and an SSN.
+func (r scriptRow) withRS(rs string, ssn int64) scriptRow {
+	r.hasRS, r.rs, r.ssn = true, rs, ssn
+	return r
+}
+
+// vanishingFrom makes LogMiner stop returning the row from the nth contents
+// query on.
+func (r scriptRow) vanishingFrom(call int) scriptRow {
+	r.gone = call
 	return r
 }
 
@@ -283,7 +303,7 @@ func (r *cycleRig) serve() driver.Rows {
 
 	var out [][]driver.Value
 	for _, row := range r.rows {
-		if row.scn <= q.lo || row.scn > q.hi || row.hide > n {
+		if row.scn <= q.lo || row.scn > q.hi || row.hide > n || (row.gone != 0 && n >= row.gone) {
 			continue
 		}
 		if q.filtered && row.scn <= q.processed && !inSet[row.xid] {
@@ -304,14 +324,17 @@ func (r *cycleRig) serve() driver.Rows {
 func (r scriptRow) driverValues(t *testing.T) []driver.Value {
 	raw, err := sqlredo.TransactionID(r.xid).RawXID()
 	require.NoError(t, err)
-	var sqlText, table, owner, cscn any
+	var sqlText, table, owner, cscn, rsID, ssn any
 	if r.sql != "" {
 		sqlText, table, owner = r.sql, "T", "S"
 	}
 	if r.op == opCommitCode {
 		cscn = int64(r.scn)
 	}
-	return []driver.Value{int64(r.scn), sqlText, r.op, table, owner, r.ts, raw, cscn, int64(0), "u", nil, nil}
+	if r.hasRS {
+		rsID, ssn = r.rs, r.ssn
+	}
+	return []driver.Value{int64(r.scn), sqlText, r.op, table, owner, r.ts, raw, cscn, int64(0), "u", rsID, ssn}
 }
 
 // scriptedRows serves rows, then fails once failAfter rows were served.
@@ -341,6 +364,10 @@ type rigOpts struct {
 	newCache  func(maxEvents int) TransactionCache
 	strategy  WindowStrategy
 	lob       bool
+	// maxEvents is max_transaction_events of the cache, 0 for no limit.
+	maxEvents int
+	// wrap, when set, wraps the cache the miner runs on.
+	wrap func(TransactionCache) TransactionCache
 }
 
 func (o rigOpts) name() string {
@@ -389,7 +416,11 @@ func (o rigOpts) newRig(t *testing.T) *cycleRig {
 
 	logs := &logRecorder{}
 	pub := &publisherStub{}
-	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, pub, cfg, o.newCache(0), service.MockResources().Metrics(), logs.logger())
+	cache := o.newCache(o.maxEvents)
+	if o.wrap != nil {
+		cache = o.wrap(cache)
+	}
+	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, pub, cfg, cache, service.MockResources().Metrics(), logs.logger())
 	lm.lobColTypes = map[string]string{"S.T.DOC": "CLOB"}
 	lm.currentSCN = rigBase
 	t.Cleanup(func() { _ = lm.Close() })
@@ -440,7 +471,7 @@ func (o rigOpts) ideal(t *testing.T, tip uint64, rows ...scriptRow) []delivered 
 	r := o.newRig(t)
 	rows = slices.Clone(rows)
 	for i := range rows {
-		rows[i].hide = 0
+		rows[i].hide, rows[i].gone = 0, 0
 	}
 	r.script(rows...)
 	r.mustCycle(tip)

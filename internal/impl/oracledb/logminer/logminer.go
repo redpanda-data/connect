@@ -127,7 +127,7 @@ type LogMiner struct {
 	// replayed after the INSERT is buffered so inferLOBLocator can find it.
 	pendingLOBWrites map[sqlredo.TransactionID][]*sqlredo.RedoEvent
 	// lobReplay is the in-flight window that re-mines every open transaction.
-	// It stays set until the window succeeds, so a retry resets them again.
+	// It stays set until the window succeeds, so a retry plans them again.
 	lobReplay *lobReplay
 	// openTxns is what the reader remembers about open transactions (see
 	// openTxn). Entries are removed on commit and rollback.
@@ -789,6 +789,24 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			return nil
 		}
 
+		// A row that an earlier window buffered is not parsed or written again.
+		var (
+			st  = lm.openTxns[redoEvent.TransactionID]
+			key uint64
+		)
+		if st != nil && st.indexed {
+			key = rowKey(redoEvent)
+			if st.keep && key != 0 {
+				if matched, skipped := st.matchBuffered(key); matched {
+					if skipped > 0 && !st.logged {
+						st.logged = true
+						lm.log.Debugf("Transaction %s has buffered rows that this window did not return (%d before scn=%d); keeping them", redoEvent.TransactionID, skipped, redoEvent.SCN)
+					}
+					return nil
+				}
+			}
+		}
+
 		// Parse sql insert/update/delete sql statements into key/value object
 		event, err := lm.dmlParser.RedoEventToDMLEvent(redoEvent)
 		if err != nil {
@@ -804,6 +822,13 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		// max_transaction_events. Drop the reader state of the rows before.
 		if lm.txnCache.IsDiscarded(redoEvent.TransactionID) {
 			lm.dropTxnState(redoEvent.TransactionID)
+			return nil
+		}
+		if st != nil && st.indexed {
+			// A row without RS_ID has no identity, so the transaction is
+			// reset in every later window.
+			st.noIndex = st.noIndex || key == 0
+			st.addRow(key, redoEvent.SCN)
 		}
 
 	case sqlredo.OpSelectLobLocator:
@@ -944,7 +969,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 
 	case sqlredo.OpCommit:
 		// Flush all buffered events for given transaction ID
-		txn, err := lm.txnCache.GetTransaction(ctx, redoEvent.TransactionID)
+		txn, err := lm.orderedTransaction(ctx, redoEvent.TransactionID)
 		if err != nil {
 			return fmt.Errorf("fetching transaction %s on commit: %w", redoEvent.TransactionID, err)
 		}
@@ -1258,7 +1283,7 @@ func (lm *LogMiner) inferLOBLocator(ctx context.Context, event *sqlredo.RedoEven
 		return false
 	}
 
-	txn, err := lm.txnCache.GetTransaction(ctx, event.TransactionID)
+	txn, err := lm.orderedTransaction(ctx, event.TransactionID)
 	if err != nil {
 		lm.log.Errorf("Failed to get transaction %s for LOB locator inference: %v", event.TransactionID, err)
 		return false

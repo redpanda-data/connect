@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"slices"
 	"strings"
@@ -31,6 +32,48 @@ const (
 	firstXIDBind = 4
 )
 
+// rowKeyMix is the 64-bit golden ratio constant used to fold the SSN into the
+// hash of the RS_ID.
+const rowKeyMix = 0x9e3779b97f4a7c15
+
+// rowKeySeed seeds the row hashes. It is fixed for the life of the process
+// because the hashes are only compared within it.
+var rowKeySeed = maphash.MakeSeed()
+
+// rowRef locates one buffered DML row of an open transaction.
+type rowRef struct {
+	// key is a hash of the trimmed RS_ID, the SSN and the SQL_REDO of the
+	// row. It is never 0, which stands for a row without RS_ID.
+	key uint64
+	// scn is the SCN of the row.
+	scn uint64
+	// slot is the position the row was appended at in the transaction cache.
+	slot uint32
+}
+
+// rowKey returns the hash of (RS_ID, SSN, SQL_REDO) of a DML row, or 0 if the
+// row has no RS_ID. The members of a bulk DELETE share RS_ID and SSN, so the
+// SQL_REDO tells them apart. It does not allocate.
+func rowKey(ev *sqlredo.RedoEvent) uint64 {
+	if !ev.RSID.Valid {
+		return 0
+	}
+	// Oracle pads RS_ID with whitespace.
+	rsID := strings.TrimSpace(ev.RSID.String)
+	if rsID == "" {
+		return 0
+	}
+	key := maphash.String(rowKeySeed, rsID)
+	if ev.SSN.Valid {
+		key ^= uint64(ev.SSN.Int64) + rowKeyMix + (key << 6) + (key >> 2)
+	}
+	if ev.SQLRedo.Valid {
+		sum := maphash.String(rowKeySeed, ev.SQLRedo.String)
+		key ^= sum + rowKeyMix + (key << 6) + (key >> 2)
+	}
+	return max(key, 1)
+}
+
 // openTxn is what the reader remembers about an open transaction between
 // windows. It survives the reset of a replayed transaction.
 type openTxn struct {
@@ -39,6 +82,66 @@ type openTxn struct {
 	startedAt time.Time
 	// startSCN is the SCN of that first row.
 	startSCN uint64
+
+	// rows lists the buffered DML rows of the transaction in redo order. It
+	// lets a replay window add only the rows the buffer lacks instead of
+	// rebuilding the transaction. It is trusted only while indexed is set: it
+	// then mirrors the cache exactly, and was built from an empty buffer.
+	rows []rowRef
+	// indexed is set by planLOBReplay once it has reset the transaction, so
+	// rows describe everything the cache holds. It is cleared when the cache
+	// and rows may differ.
+	indexed bool
+	// noIndex is set when a row without RS_ID was seen. Such a row has no
+	// identity, so the transaction is reset in every window.
+	noIndex bool
+	// reordered is set when a row was inserted before the end of rows. The
+	// cache then holds the rows in another order than redo order, and
+	// orderedTransaction maps one to the other through rowRef.slot.
+	reordered bool
+	// keep is set for a window that merges re-mined rows into the buffered
+	// ones instead of rebuilding them. cursor is the position in rows of the
+	// next row expected from redo, and logged limits the debug log to one line
+	// per window.
+	keep   bool
+	cursor int
+	logged bool
+}
+
+// matchBuffered reports whether the row with the given key is already
+// buffered, and moves the cursor past it if so. Buffered rows that the window
+// did not return before it are kept, and counted in skipped: LogMiner may not
+// return a row on every read.
+func (st *openTxn) matchBuffered(key uint64) (matched bool, skipped int) {
+	for j := st.cursor; j < len(st.rows); j++ {
+		if st.rows[j].key == key {
+			skipped = j - st.cursor
+			st.cursor = j + 1
+			return true, skipped
+		}
+	}
+	return false, 0
+}
+
+// addRow records a row that was just appended to the cache. In a merging
+// window it goes at the cursor, after the buffered rows with a lower SCN that
+// this window did not return. Rows with the same SCN are not told apart, so
+// the new row goes before them.
+func (st *openTxn) addRow(key, scn uint64) {
+	ref := rowRef{key: key, scn: scn, slot: uint32(len(st.rows))}
+	if st.keep {
+		for st.cursor < len(st.rows) && st.rows[st.cursor].scn < scn {
+			st.cursor++
+		}
+	}
+	if !st.keep || st.cursor >= len(st.rows) {
+		st.rows = append(st.rows, ref)
+		st.cursor = len(st.rows)
+		return
+	}
+	st.rows = slices.Insert(st.rows, st.cursor, ref)
+	st.cursor++
+	st.reordered = true
 }
 
 // txnState returns the state of an open transaction, creating it if needed.
@@ -130,8 +233,10 @@ func (lm *LogMiner) minRowlessSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 	return lm.rowlessAcc.low
 }
 
-// lobReplay is a window that re-mines every open transaction, so that a row
-// LogMiner returns late is not lost. The set holds:
+// lobReplay is a window that re-mines every open transaction from its start,
+// so that a row LogMiner returns late is not lost. Transactions without LOB
+// state keep their buffered rows and only gain the missing ones; the others
+// are reset and rebuilt (see planLOBReplay). The set holds:
 //
 //   - Transactions with LOB state. LogMiner cannot decode the LOB_WRITE rows
 //     of a LOB whose locator precedes the session's STARTSCN.
@@ -190,13 +295,22 @@ func (r *lobReplay) warnFromSCN() (uint64, bool) {
 	}
 }
 
-// planLOBReplay selects the open transactions to replay, resets them so they
-// are rebuilt from scratch, and returns the window to re-mine, or nil if there
-// is nothing to replay. Transactions over max_transaction_age are discarded
-// first.
+// planLOBReplay selects the open transactions to replay and returns the window
+// to re-mine, or nil if there is nothing to replay. Transactions over
+// max_transaction_age are discarded first.
+//
+// A transaction with LOB state is reset and rebuilt from redo in every window,
+// because its LOB accumulators and the backward search of inferLOBLocator need
+// a buffer that holds only the rows before the LOB_WRITE. Any other
+// transaction is reset the first time it is replayed, while its row index is
+// built. After that it keeps its buffered rows and the window adds only the
+// rows that are missing (see processRedoEvent).
 func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	if err := lm.discardOverAgeTransactions(ctx); err != nil {
 		return nil, err
+	}
+	for _, st := range lm.openTxns {
+		st.keep = false
 	}
 	replay := &lobReplay{
 		txns:         make(map[sqlredo.TransactionID]struct{}),
@@ -288,13 +402,74 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	// leaves the reset transactions carried over to the next attempt.
 	lm.lobReplay = replay
 	for id := range replay.txns {
-		if err := lm.txnCache.RollbackTransaction(ctx, id); err != nil {
-			return nil, fmt.Errorf("resetting transaction %s for replay: %w", id, err)
+		if err := lm.prepareReplayedTxn(ctx, replay, id); err != nil {
+			return nil, err
 		}
-		delete(lm.lobStates, id)
-		delete(lm.pendingLOBWrites, id)
 	}
 	return replay, nil
+}
+
+// prepareReplayedTxn readies one replayed transaction for the window. It
+// either keeps the buffered rows and starts a merge from the first one, or
+// resets the transaction so redo rebuilds it.
+//
+// A transaction is kept only if its index is trusted (see openTxn.indexed) and
+// it has no LOB state. A carried-over transaction from a failed window passes
+// the same test: the index is updated only after a row reached the cache, so
+// it still mirrors the cache.
+func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, id sqlredo.TransactionID) error {
+	var (
+		st            = lm.txnState(id)
+		_, nonLOB     = replay.nonLOB[id]
+		_, hasLOB     = lm.lobStates[id]
+		_, hasPending = lm.pendingLOBWrites[id]
+		plainTxn      = nonLOB && !hasLOB && !hasPending
+	)
+	if plainTxn && st.indexed && !st.noIndex {
+		st.keep, st.cursor, st.logged = true, 0, false
+		lm.log.Debugf("Transaction %s keeps its %d buffered row(s); re-mined rows are merged into them", id, len(st.rows))
+		return nil
+	}
+
+	// Distrust the index until the cache is empty again, so that a rollback
+	// that fails part way gets the transaction reset on the next attempt.
+	st.indexed, st.keep, st.reordered = false, false, false
+	st.rows, st.cursor = st.rows[:0], 0
+	if err := lm.txnCache.RollbackTransaction(ctx, id); err != nil {
+		return fmt.Errorf("resetting transaction %s for replay: %w", id, err)
+	}
+	delete(lm.lobStates, id)
+	delete(lm.pendingLOBWrites, id)
+	// A transaction with LOB state is reset in every window, so an index for
+	// it would never be used.
+	st.indexed = plainTxn && !st.noIndex
+	return nil
+}
+
+// orderedTransaction returns the buffered transaction with its events in redo
+// order. A transaction that gained rows in the middle of its buffer holds them
+// in append order; the result is then a copy, so the slots recorded in the
+// index stay valid for the cache.
+func (lm *LogMiner) orderedTransaction(ctx context.Context, id sqlredo.TransactionID) (*Transaction, error) {
+	txn, err := lm.txnCache.GetTransaction(ctx, id)
+	if err != nil || txn == nil {
+		return txn, err
+	}
+	st := lm.openTxns[id]
+	if st == nil || !st.indexed || !st.reordered {
+		return txn, nil
+	}
+	if len(txn.Events) != len(st.rows) {
+		lm.log.Debugf("Transaction %s holds %d event(s) but its row index has %d; publishing in buffer order", id, len(txn.Events), len(st.rows))
+		return txn, nil
+	}
+	ordered := make([]*sqlredo.DMLEvent, len(st.rows))
+	for i, ref := range st.rows {
+		ordered[i] = txn.Events[ref.slot]
+	}
+	res := *txn
+	res.Events = ordered
+	return &res, nil
 }
 
 func (r *lobReplay) markNonLOB(id sqlredo.TransactionID, rowless bool) {

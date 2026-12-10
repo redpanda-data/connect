@@ -328,9 +328,14 @@ func TestRowlessAlwaysReplayed(t *testing.T) {
 						require.NotNil(t, replay, "window %d", window)
 						assert.Equal(t, ids("T"), replay.rowless, "window %d", window)
 						assert.Equal(t, start, replay.fromSCN, "window %d", window)
-						txn, err := cache.GetTransaction(t.Context(), "T")
-						require.NoError(t, err)
-						assert.Nil(t, txn, "reset for the replay, window %d", window)
+						assert.Equal(t, ids("T"), replay.txns, "in the replay set, window %d", window)
+						// Only the first replay resets a transaction (its START
+						// is fed again below); later windows find it as it was.
+						if window == 0 {
+							assert.NotContains(t, eventlessOf(cache), sqlredo.TransactionID("T"), "reset for the first replay")
+						} else {
+							assert.Contains(t, eventlessOf(cache), sqlredo.TransactionID("T"), "still tracked as row-less, window %d", window)
+						}
 
 						feedThroughReplay(t, lm, replay, startEv(start, "T"))
 						lm.lobReplay = nil
