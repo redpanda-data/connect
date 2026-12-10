@@ -10,7 +10,6 @@ package cdc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -370,39 +369,18 @@ mongodb_cdc:
 	assert.Equal(t, n, got.readByColl["foo"])
 
 	// replayChecked accepts any non-zero time that is not after the stream,
-	// such as a constant. The stream start is a cluster time of the run, so the
-	// first streamed change follows it within seconds.
-	readTimes := map[string]bool{}
-	var firstStreamed string
-	output := h.output
-	output.mu.Lock()
-	for _, b := range output.batches {
-		for _, m := range b {
-			op, _ := m.MetaGet("operation")
-			at, _ := m.MetaGet("operation_time")
-			if op == "read" {
-				readTimes[at] = true
-			} else if firstStreamed == "" {
-				firstStreamed = at
-			}
-		}
+	// such as a constant. The stream start is a cluster time of the run, and
+	// the periodic no-op writes of the shards keep it within seconds of now,
+	// so the first streamed change follows it closely.
+	const maxStreamStartLagSeconds = 60
+	require.Len(t, got.readTimes, 1, "the reads have more than one operation_time")
+	require.False(t, got.firstStreamedTime.IsZero(), "no change was streamed")
+	for readTime := range got.readTimes {
+		// replayChecked rejected a streamed change older than the reads, so
+		// the unsigned difference cannot underflow.
+		lag := got.firstStreamedTime.T - readTime.T
+		assert.LessOrEqual(t, lag, uint32(maxStreamStartLagSeconds), "the reads at %v are long before the first streamed change at %v", readTime, got.firstStreamedTime)
 	}
-	output.mu.Unlock()
-	require.Len(t, readTimes, 1, "the reads have more than one operation_time: %v", readTimes)
-	require.NotEmpty(t, firstStreamed, "no change was streamed")
-	var readAt string
-	for at := range readTimes {
-		readAt = at
-	}
-	parse := func(raw string) bson.Timestamp {
-		var v struct {
-			Timestamp bson.Timestamp `json:"$timestamp"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(raw), &v), raw)
-		return v.Timestamp
-	}
-	read, streamed := parse(readAt), parse(firstStreamed)
-	assert.LessOrEqual(t, streamed.T-read.T, uint32(60), "the reads at %v are long before the first streamed change at %v", read, streamed)
 }
 
 // startTwoNodeReplicaSet starts a primary and a secondary that accepts
