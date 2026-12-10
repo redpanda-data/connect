@@ -61,7 +61,7 @@ NOTE: Each version enables the logical type handling for that version and all ea
 		Description(experimentalLibraryDescription).
 		Version("4.4.0").
 		Example("Reading Parquet Files from AWS S3",
-			"In this example we consume files from AWS S3 as they're written by listening onto an SQS queue for upload events. We make sure to use the `to_the_end` scanner which means files are read into memory in full, which then allows us to use a `parquet_decode` processor to expand each file into a batch of messages. Finally, we write the data out to local files as newline delimited JSON.",
+			"In this example we consume files from AWS S3 as they're written by listening onto an SQS queue for upload events. We use the `to_the_end` scanner, which reads each file into memory in full. This lets the `parquet_decode` processor expand each file into a batch of messages. Finally, we write the data out to local files as newline delimited JSON.",
 			`
 input:
   aws_s3:

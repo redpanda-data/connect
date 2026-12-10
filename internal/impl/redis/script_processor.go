@@ -54,7 +54,7 @@ In order to merge the result into the original message compose this processor wi
 			Example("root = [ this.key ]").
 			Example(`root = [ meta("kafka_key"), this.count ]`)).
 		Fields(retryFields()...).
-		Example("Running a script",
+		Example("Running a script on a sorted set",
 			`The following example will use a script execution to get next element from a sorted set and set its score with timestamp unix nano value.`,
 			`
 pipeline:

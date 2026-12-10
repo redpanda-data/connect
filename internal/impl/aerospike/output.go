@@ -247,7 +247,7 @@ A connection failure of the batch is still a failure. So is any mapping error ot
 	).
 		Example(
 			"Stream a topic into Aerospike",
-			"Consumes a Redpanda topic and writes each message as a record. A JSON body is keyed by user_id. A tombstone has no body, so the key is the Kafka message key and the record is deleted.",
+			"Consumes a Redpanda topic and writes each message as a record. A JSON body is keyed by `user_id`. A tombstone has no body, so the key is the Kafka message key and the record is deleted.",
 			`
 input:
   redpanda:

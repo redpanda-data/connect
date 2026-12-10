@@ -72,7 +72,7 @@ func redisProcConfig() *service.ConfigSpec {
   this.exists("args_mapping") && this.exists("operator") => [ "field args_mapping is invalid with an operator set" ],
 }`).
 		Example("Querying Cardinality",
-			`If given payloads containing a metadata field `+"`set_key`"+` it's possible to query and store the cardinality of the set for each message using a `+"xref:components:processors/branch.adoc[`branch` processor]"+` in order to augment rather than replace the message contents:`,
+			`If given payloads containing a metadata field `+"`set_key`"+`, you can query and store the cardinality of the set for each message. Use a `+"xref:components:processors/branch.adoc[`branch` processor]"+` to augment the message contents instead of replacing them:`,
 			`
 pipeline:
   processors:
