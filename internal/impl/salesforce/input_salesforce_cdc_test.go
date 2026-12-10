@@ -251,3 +251,104 @@ func TestSnapshotMidPageAckKeepsPageCursor(t *testing.T) {
 		})
 	}
 }
+
+// TestLateAckFromReplacedExecutor covers a batch that is still in flight when
+// its executor is replaced by a reconnect. The old executor holds its own copy
+// of the checkpoint state, so persisting on that late ack would overwrite the
+// cache key with a view that predates everything the new executor saved:
+// replay IDs rewind, and topics the old executor never checkpointed vanish, so
+// the next start falls back to replay_preset for them.
+func TestLateAckFromReplacedExecutor(t *testing.T) {
+	const (
+		cacheName = "checkpoints"
+		cacheKey  = "salesforce_cdc"
+		topicA    = "/data/AccountChangeEvent"
+		topicB    = "/data/ContactChangeEvent"
+	)
+
+	newInput := func(t *testing.T) *salesforceCDCInput {
+		t.Helper()
+		return &salesforceCDCInput{
+			conf: CDCInputConfig{
+				Checkpoint: CheckpointConfig{Cache: cacheName, CacheKey: cacheKey, Limit: 16},
+			},
+			logger: service.NewLoggerFromSlog(slog.Default()),
+			mgr:    service.MockResources(service.MockResourcesOptAddCache(cacheName)),
+		}
+	}
+
+	newExecutor := func(t *testing.T, s *salesforceCDCInput) *salesforceCDCInputExecutor {
+		t.Helper()
+		e := &salesforceCDCInputExecutor{
+			salesforceCDCInput: s,
+			msgChan:            make(chan asyncMessage, 1),
+		}
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		require.NoError(t, e.loadStateLocked(t.Context()))
+		return e
+	}
+
+	// emit pushes one event through the executor's flush path and returns the
+	// ack function the pipeline would receive for it.
+	emit := func(t *testing.T, e *salesforceCDCInputExecutor, topic string, replayID byte) service.AckFunc {
+		t.Helper()
+		batcher, err := service.BatchPolicy{Count: 1}.NewBatcher(e.mgr)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = batcher.Close(context.Background()) })
+		batcher.Add(service.NewMessage([]byte("{}")))
+
+		cp := checkpoint.NewCapped[[]byte](16)
+		require.NoError(t, e.flushTopic(t.Context(), topic, batcher, cp, []byte{replayID}))
+		return (<-e.msgChan).ackFn
+	}
+
+	persisted := func(t *testing.T, s *salesforceCDCInput) TopicReplays {
+		t.Helper()
+		var (
+			raw    []byte
+			getErr error
+		)
+		require.NoError(t, s.mgr.AccessCache(t.Context(), cacheName, func(c service.Cache) {
+			raw, getErr = c.Get(t.Context(), cacheKey)
+		}))
+		require.NoError(t, getErr)
+		var state executorState
+		require.NoError(t, json.Unmarshal(raw, &state))
+		return state.Topics
+	}
+
+	t.Run("replaced executor does not overwrite its successor's checkpoint", func(t *testing.T) {
+		s := newInput(t)
+
+		// The first executor delivers a batch for topic A that stays in flight.
+		old := newExecutor(t, s)
+		s.executor.Store(old)
+		lateAck := emit(t, old, topicA, 0x01)
+
+		// A reconnect installs a new executor, which resumes both topics and
+		// checkpoints further along.
+		cur := newExecutor(t, s)
+		s.executor.Store(cur)
+		require.NoError(t, emit(t, cur, topicA, 0x05)(t.Context(), nil))
+		require.NoError(t, emit(t, cur, topicB, 0x07)(t.Context(), nil))
+
+		require.NoError(t, lateAck(t.Context(), nil))
+
+		require.Equal(t, TopicReplays{topicA: {0x05}, topicB: {0x07}}, persisted(t, s))
+	})
+
+	t.Run("executor detached by Close still persists late acks", func(t *testing.T) {
+		s := newInput(t)
+
+		e := newExecutor(t, s)
+		s.executor.Store(e)
+		lateAck := emit(t, e, topicA, 0x01)
+
+		// Close detaches the executor without installing a successor.
+		s.executor.Store(nil)
+		require.NoError(t, lateAck(t.Context(), nil))
+
+		require.Equal(t, TopicReplays{topicA: {0x01}}, persisted(t, s))
+	})
+}
