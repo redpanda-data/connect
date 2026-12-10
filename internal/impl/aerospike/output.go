@@ -149,11 +149,11 @@ Interpolation allows routing per message, for example from a CDC operation field
 			Default(true),
 
 		service.NewBloblangField(aoFieldBins).
-			Description("A Bloblang mapping producing an object whose keys are bin names and whose values are bin values. Bin names must be 1-15 bytes. Nested objects and arrays become Aerospike maps and lists. Bound collection size here — this output cannot append or trim on the server, and an unbounded list makes every subsequent write rewrite a larger record.\n\n"+
+			Description("A Bloblang mapping producing an object whose keys are bin names and whose values are bin values. Bin names must be 1-15 bytes. Nested objects and arrays become Aerospike maps and lists. Bound collection size here, because this output cannot append or trim on the server, and an unbounded list makes every subsequent write rewrite a larger record.\n\n"+
 				"A `null` value depends on the operation:\n\n"+
 				"- `write` and `update_only` delete that bin from the record.\n"+
 				"- `replace` and `replace_only` leave that bin out of the write, because those operations already delete bins they do not name.\n"+
-				"- A `replace` or `replace_only` whose every value is null is rejected on that message while the batch is planned, before coalescing, so an earlier write of the same key still lands. That rejection does not clear on retry, and `ignore_error_codes` does not cover it, so it holds the source partition until the mapping changes.\n\n"+
+				"- A `replace` or `replace_only` whose every value is null is rejected on that message while the batch is planned, before coalescing. An earlier write of the same key still lands. That rejection does not clear on retry, and `ignore_error_codes` does not cover it, so it holds the source partition until the mapping changes.\n\n"+
 				"When coalescing folds a later message that nulls every bin into an earlier message for the same key, the folded command is a `delete`:\n\n"+
 				"- After a `replace`, a `write` or `update_only` produces the record those messages would leave, and a missing key is already that end state.\n"+
 				"- After a `replace_only`, an `update_only` keeps the existence check, so the delete fails if the record is missing.").
@@ -208,7 +208,7 @@ The default is `+"`keep`"+` so a stream of updates does not reset or shorten voi
 				"- Nothing folds into a `create_only`, and a `write`, `replace`, or `delete` does not fold into an `update_only` or `replace_only`, because one command cannot fail one message and apply the other.\n"+
 				"- A later `ttl` of `keep` leaves the expiration of the earlier message, as it would on its own. After a `delete`, the later `ttl` applies, and `keep` means the namespace default, as for a new record.\n"+
 				"- A later `write` or `update_only` that nulls every bin of an earlier `replace` becomes a `delete`, which is the record those messages would leave. After a `replace_only`, the delete keeps the existence check.\n\n"+
-				"Messages carrying a `generation` are never coalesced. Coalescing only ever applies within one batch — see `max_in_flight` for what happens across concurrent batches.").
+				"Messages carrying a `generation` are never coalesced. Coalescing only ever applies within one batch. See `max_in_flight` for what happens across concurrent batches.").
 			Default(true).
 			Advanced(),
 
