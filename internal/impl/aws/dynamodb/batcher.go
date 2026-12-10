@@ -826,6 +826,14 @@ func (b *RecordBatcher) forgetShard(shardID string, requirePersisted bool) bool 
 	return true
 }
 
+// TrackedShardCount returns the number of shards holding tracker state.
+// Exported for testing.
+func (b *RecordBatcher) TrackedShardCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.shards)
+}
+
 // advanceFrontier records the resolved contiguous frontier and its associated
 // record timestamp, pruning seqTimes entries the frontier has passed.
 func (st *shardAckTracker) advanceFrontier(frontier string) {
@@ -896,6 +904,25 @@ func (b *RecordBatcher) AckBatch(tb *trackedBatch) error {
 	return nil
 }
 
+// PendingCheckpoints returns, per shard, the highest contiguous acked
+// sequence that has not been persisted yet (what a Flush would write).
+// Exported for testing and diagnostics.
+func (b *RecordBatcher) PendingCheckpoints() map[string]CheckpointValue {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	checkpoints := make(map[string]CheckpointValue, len(b.shards))
+	for shardID, st := range b.shards {
+		if st.hasUnpersistedFrontier() {
+			checkpoints[shardID] = CheckpointValue{
+				SequenceNumber:     st.frontier,
+				ApproxCreationTime: st.frontierTime,
+			}
+		}
+	}
+	return checkpoints
+}
+
 // ShouldThrottle returns true if the message tracker is near capacity and
 // backpressure should be applied.
 func (b *RecordBatcher) ShouldThrottle() bool {
@@ -909,6 +936,17 @@ func (b *RecordBatcher) ShouldThrottle() bool {
 	// TryReserve (which also carries the pinned-throttle diagnostics); this
 	// remains for callers that only need a point-in-time pressure signal.
 	return b.trackedMessages >= (b.maxTrackedMessages * 9 / 10)
+}
+
+// PendingCount returns the count of acked-but-not-persisted messages for a
+// shard. Exported for testing.
+func (b *RecordBatcher) PendingCount(shardID string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.shards[shardID]; ok {
+		return st.pending
+	}
+	return 0
 }
 
 // inFlightCountLocked returns the total message load across both stages of
@@ -927,6 +965,17 @@ func (b *RecordBatcher) inFlightCountLocked() int {
 	return b.trackedMessages + b.reserved
 }
 
+// InFlightCount returns the total number of in-flight (tracked and reserved)
+// messages. Exported for testing and diagnostics.
+func (b *RecordBatcher) InFlightCount() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inFlightCountLocked()
+}
+
 // shardInFlightLocked returns the in-flight (tracked and reserved) message
 // count for a specific shard. Callers must hold b.mu.
 func (b *RecordBatcher) shardInFlightLocked(shardID string) int {
@@ -935,4 +984,47 @@ func (b *RecordBatcher) shardInFlightLocked(shardID string) int {
 		inflight = st.inflight
 	}
 	return inflight + b.reservedByShard[shardID]
+}
+
+// ShardInFlightCount returns the in-flight (tracked and reserved) message count
+// for a specific shard. Exported for testing and diagnostics.
+func (b *RecordBatcher) ShardInFlightCount(shardID string) int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.shardInFlightLocked(shardID)
+}
+
+// TrackedMessageCount returns the number of tracked messages. Exported for testing.
+func (b *RecordBatcher) TrackedMessageCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.trackedMessages
+}
+
+// LastCheckpoint returns the highest contiguous acked sequence for a shard.
+// Exported for testing.
+func (b *RecordBatcher) LastCheckpoint(shardID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.shards[shardID]; ok {
+		return st.frontier
+	}
+	return ""
+}
+
+// LastCheckpointsCount returns the number of shards with an unpersisted
+// frontier. Exported for testing.
+func (b *RecordBatcher) LastCheckpointsCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, st := range b.shards {
+		if st.hasUnpersistedFrontier() {
+			n++
+		}
+	}
+	return n
 }

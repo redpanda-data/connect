@@ -963,6 +963,10 @@ func (s *snapshotSequenceBuffer) IsOverflow() bool {
 	return s.overflow.Load()
 }
 
+func (s *snapshotSequenceBuffer) Size() int {
+	return int(s.totalCount.Load())
+}
+
 // parseTableTagFilter parses tag filter.
 // Format: "key1:v1,v2;key2:v3,v4" means (key1=v1 OR key1=v2) AND (key2=v3 OR key2=v4)
 // Returns: map[tagKey][]acceptableValues for efficient matching
