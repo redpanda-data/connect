@@ -194,3 +194,23 @@ func TestTLSClientRootCAs(t *testing.T) {
 	assert.Nil(t, tlsConf.RootCAs, "nil selects the system certificates")
 	assert.EqualValues(t, tls.VersionTLS12, tlsConf.MinVersion)
 }
+
+// fvOAuth2 is an enabled oauth2 block of an output config.
+const fvOAuth2 = `
+oauth2:
+  enabled: true
+  client_key: k
+  client_secret: s
+  token_url: https://auth.example.com/token
+`
+
+// TestFV_Finding_K63: otlp_http checks "oauth2 requires TLS" before it reads
+// the tls block, so oauth2 is refused even with TLS on.
+func TestFV_Finding_K63(t *testing.T) {
+	_, err := fvOutput(t, HTTPOutputSpec(), HTTPOutputFromParsed, `
+endpoint: https://collector:4318
+tls:
+  enabled: true
+`+fvOAuth2)
+	assert.NoError(t, err, "oauth2 with TLS on is a valid config")
+}

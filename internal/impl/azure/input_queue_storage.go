@@ -173,9 +173,16 @@ func (a *azureQueueStorage) ReadBatch(ctx context.Context) (batch service.Messag
 	}
 	n := int32(len(dequeue.Messages))
 	props, _ := queueClient.GetProperties(ctx, nil)
-	dqm := make([]*azq.DequeuedMessage, n)
-	for i, queueMsg := range dequeue.Messages {
-		part := service.NewMessage([]byte(*queueMsg.MessageText))
+	dqm := make([]*azq.DequeuedMessage, 0, n)
+	for _, queueMsg := range dequeue.Messages {
+		if queueMsg == nil {
+			continue
+		}
+		var text string
+		if queueMsg.MessageText != nil {
+			text = *queueMsg.MessageText
+		}
+		part := service.NewMessage([]byte(text))
 		if queueMsg.InsertionTime != nil {
 			part.MetaSetMut("queue_storage_insertion_time", queueMsg.InsertionTime.Format(time.RFC3339))
 		}
@@ -193,7 +200,14 @@ func (a *azureQueueStorage) ReadBatch(ctx context.Context) (batch service.Messag
 			}
 		}
 		batch = append(batch, part)
-		dqm[i] = queueMsg
+		// A message with no ID or pop receipt cannot be deleted or
+		// released; it comes back after its visibility timeout.
+		if queueMsg.MessageID != nil && queueMsg.PopReceipt != nil {
+			if queueMsg.MessageText == nil {
+				queueMsg.MessageText = &text
+			}
+			dqm = append(dqm, queueMsg)
+		}
 	}
 	return batch, func(ctx context.Context, res error) error {
 		if res != nil {

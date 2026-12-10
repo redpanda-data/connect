@@ -15,6 +15,7 @@
 package changelog
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -65,11 +66,14 @@ func init() {
 				return nil, err
 			}
 
-			// Sort the result by Path for stable output
-			pathAsString := func(m map[string]any) string {
+			// Sort the result by Path for stable output. Two paths with the
+			// same text (["a.b"] and ["a", "b"]) are in the order of their
+			// elements, so that the output does not follow the map iteration
+			// of the diff.
+			pathElements := func(m map[string]any) []string {
 				pathVal, ok := m["Path"]
 				if !ok {
-					return ""
+					return nil
 				}
 				switch p := pathVal.(type) {
 				case []any:
@@ -77,15 +81,16 @@ func init() {
 					for i, v := range p {
 						parts[i] = fmt.Sprintf("%v", v)
 					}
-					return strings.Join(parts, ".")
+					return parts
 				case []string:
-					return strings.Join(p, ".")
+					return p
 				default:
-					return fmt.Sprintf("%v", pathVal)
+					return []string{fmt.Sprintf("%v", pathVal)}
 				}
 			}
 			slices.SortFunc(result, func(a, b map[string]any) int {
-				return strings.Compare(pathAsString(a), pathAsString(b))
+				pa, pb := pathElements(a), pathElements(b)
+				return cmp.Or(strings.Compare(strings.Join(pa, "."), strings.Join(pb, ".")), slices.Compare(pa, pb))
 			})
 
 			return result, nil

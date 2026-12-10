@@ -107,8 +107,12 @@ func minPosInt(a, b int) int {
 
 // ReadEvent scans the EventStream for events.
 func (e *eventStreamReader) ReadEvent() (*sseEvent, error) {
-	if e.scanner.Scan() {
+	for e.scanner.Scan() {
 		event := e.scanner.Bytes()
+		// An extra blank line gives an empty token: no event.
+		if len(event) == 0 {
+			continue
+		}
 		return processEvent(event)
 	}
 	if err := e.scanner.Err(); err != nil {

@@ -147,6 +147,7 @@ func (r *parquetReader) getOpenFile() (*openParquetFile, error) {
 		r.log.Warnf("Target filesystem does not support ReadAt, falling back to fully in-memory consumption, this may cause excessive memory usage.")
 		allBytes, err := io.ReadAll(fileHandle)
 		if err != nil {
+			_ = fileHandle.Close()
 			return nil, err
 		}
 		readAtFileHandle = bytes.NewReader(allBytes)
@@ -160,11 +161,13 @@ func (r *parquetReader) getOpenFile() (*openParquetFile, error) {
 
 	inFile, err := parquet.OpenFile(readAtFileHandle, fileStats.Size())
 	if err != nil {
+		_ = fileHandle.Close()
 		return nil, err
 	}
 
 	rdr, err := newReaderWithoutPanic(inFile)
 	if err != nil {
+		_ = fileHandle.Close()
 		return nil, err
 	}
 

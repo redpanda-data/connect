@@ -289,6 +289,7 @@ func (r *redisStreamsReader) Connect(ctx context.Context) error {
 	}
 
 	if _, err := client.Ping(ctx).Result(); err != nil {
+		_ = client.Close()
 		return err
 	}
 
@@ -304,6 +305,7 @@ func (r *redisStreamsReader) Connect(ctx context.Context) error {
 			err = client.XGroupCreate(ctx, s, r.consumerGroup, offset).Err()
 		}
 		if err != nil && err.Error() != "BUSYGROUP Consumer Group name already exists" {
+			_ = client.Close()
 			return fmt.Errorf("creating group %v for stream %v: %v", r.consumerGroup, s, err)
 		}
 	}

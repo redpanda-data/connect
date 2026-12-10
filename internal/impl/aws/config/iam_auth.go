@@ -43,7 +43,7 @@ func IAMAuthStaticCredentialFields() []*service.ConfigField {
 			Optional().Advanced().Secret(),
 		service.NewStringField("token").
 			Description("The AWS session token to use with `id` and `secret`. Required only when using short-term credentials.").
-			Optional().Advanced(),
+			Optional().Advanced().Secret(),
 	}
 }
 
