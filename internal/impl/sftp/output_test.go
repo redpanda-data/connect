@@ -166,12 +166,12 @@ func TestSFTPOutputSamePathWrites(t *testing.T) {
 		{
 			name:  "all-bytes replaces the file",
 			codec: "all-bytes",
-			want:  "world",
+			want:  "wo",
 		},
 		{
 			name:  "lines appends to the file",
 			codec: "lines",
-			want:  "hello\nworld\n",
+			want:  "hello\nwo\n",
 		},
 	}
 	for _, tt := range tests {
@@ -182,7 +182,9 @@ func TestSFTPOutputSamePathWrites(t *testing.T) {
 			w := newTestSFTPWriter(t, addr, hostKey, path, "codec: "+tt.codec)
 
 			require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("hello"))))
-			require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("world"))))
+			// The second message is shorter, so a file that is overwritten
+			// without O_TRUNC keeps the end of the first message.
+			require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("wo"))))
 
 			content, ok, err := readMemFile(mem, path)
 			require.NoError(t, err)
@@ -190,6 +192,44 @@ func TestSFTPOutputSamePathWrites(t *testing.T) {
 			assert.Equal(t, tt.want, content)
 		})
 	}
+}
+
+// failingClosePut is an SFTP file writer whose files fail on close. The
+// request server calls Close on a writer that is an io.Closer, and sends the
+// error to the client as the status of the close request.
+type failingClosePut struct {
+	sftp.FileWriter
+}
+
+func (p failingClosePut) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	w, err := p.FileWriter.Filewrite(r)
+	if err != nil {
+		return nil, err
+	}
+	return failingCloseWriterAt{w}, nil
+}
+
+type failingCloseWriterAt struct {
+	io.WriterAt
+}
+
+func (failingCloseWriterAt) Close() error {
+	return errors.New("disk quota exceeded")
+}
+
+// TestSFTPOutputAllBytesReturnsCloseError checks that an all-bytes write
+// fails when the server rejects the close, because the data is on the server
+// only after the close.
+func TestSFTPOutputAllBytesReturnsCloseError(t *testing.T) {
+	const path = "/upload/a.txt"
+	mem := sftp.InMemHandler()
+	handlers := mem
+	handlers.FilePut = failingClosePut{FileWriter: mem.FilePut}
+	addr, hostKey := newTestSFTPServer(t, handlers)
+	w := newTestSFTPWriter(t, addr, hostKey, path, "codec: all-bytes")
+
+	err := w.Write(t.Context(), service.NewMessage([]byte("hello")))
+	require.ErrorContains(t, err, "closing remote file")
 }
 
 func TestSFTPOutputAtomicWrites(t *testing.T) {
