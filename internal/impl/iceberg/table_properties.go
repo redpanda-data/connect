@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -20,7 +22,7 @@ import (
 )
 
 // parseTableProperties reads the table_properties field: the Iceberg table
-// properties that the output sets on the tables it writes. It returns nil
+// properties that the output sets on the tables it creates. It returns nil
 // when the field is absent.
 //
 // Any key is allowed except these, which fail at startup:
@@ -75,22 +77,30 @@ func createTableProperties(configured iceberg.Properties, prohibited *prohibited
 	return out
 }
 
-// learnProhibitedCreateKeys records in prohibited the keys that a rejected
-// CreateTable names as prohibited, when they are keys of configured. It
-// returns the keys it learned, nil when there are none.
+// learnProhibitedCreateKeys records in prohibited the configured keys that a
+// rejected CreateTable names as prohibited, and returns them in the order
+// the rejection names them. It returns nil when there are none.
 //
-// Only configured keys are learned: a create sends no other key that may be
-// stripped, and a rejection that names a connector key must fail the create.
-// The commit path learns keys through propertyStrippingCatalog instead,
-// which a create does not go through.
+// The keys are matched against configured, not parsed with
+// parseProhibitedPropertyKeys: a configured key can have any shape, for
+// example "owner" with no dot. configured is the allow-list, so a rejection
+// that names a connector key fails the create.
 func learnProhibitedCreateKeys(err error, configured iceberg.Properties, prohibited *prohibitedKeySet) []string {
+	m := prohibitedKeysRe.FindStringSubmatch(err.Error())
+	if m == nil {
+		return nil
+	}
 	var learned []string
-	for _, k := range parseProhibitedPropertyKeys(err) {
-		if _, ok := configured[k]; !ok || hasReservedPrefix(k) {
-			continue
+	for tok := range strings.FieldsFuncSeq(m[1], func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		tok = strings.Trim(tok, "\"'`[]()")
+		// A trailing dot ends the sentence that lists the keys ("... keys:
+		// owner. Remove them."), so the words after it are prose.
+		key, endOfList := strings.CutSuffix(tok, ".")
+		if _, ok := configured[key]; ok && prohibited.add(key) {
+			learned = append(learned, key)
 		}
-		if prohibited.add(k) {
-			learned = append(learned, k)
+		if endOfList {
+			break
 		}
 	}
 	return learned

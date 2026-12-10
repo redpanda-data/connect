@@ -10,6 +10,7 @@ package iceberg
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -127,6 +128,76 @@ storage:
 	}
 }
 
+// TestLearnProhibitedCreateKeys pins which keys a rejected create teaches.
+// Configured keys can have any shape, so a key without a dot must be learned
+// too. Keys that were not configured must not be learned.
+func TestLearnProhibitedCreateKeys(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		configured iceberg.Properties
+		want       []string
+	}{
+		{
+			name: "dotted key",
+			err:  liveUCProhibitedKeysError("write.metadata.previous-versions-max"),
+			configured: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			want: []string{"write.metadata.previous-versions-max"},
+		},
+		{
+			name: "key without a dot",
+			err:  liveUCProhibitedKeysError("owner"),
+			configured: iceberg.Properties{
+				"owner": "etl",
+			},
+			want: []string{"owner"},
+		},
+		{
+			name: "dotted key after a key without a dot",
+			err:  liveUCProhibitedKeysError("owner", "write.metadata.previous-versions-max"),
+			configured: iceberg.Properties{
+				"owner":                                "etl",
+				"write.metadata.previous-versions-max": "2",
+			},
+			want: []string{"owner", "write.metadata.previous-versions-max"},
+		},
+		{
+			name: "list followed by prose",
+			err:  errors.New("Table properties contain prohibited keys: owner. Remove them, then retry."),
+			configured: iceberg.Properties{
+				"owner":  "etl",
+				"Remove": "x",
+			},
+			want: []string{"owner"},
+		},
+		{
+			name: "key that was not configured",
+			err:  liveUCProhibitedKeysError("redpanda-connect.timestamp-encoding"),
+			configured: iceberg.Properties{
+				"owner": "etl",
+			},
+			want: nil,
+		},
+		{
+			name: "rejection that names no keys",
+			err:  errors.New("bad request"),
+			configured: iceberg.Properties{
+				"owner": "etl",
+			},
+			want: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := learnProhibitedCreateKeys(tc.err, tc.configured, newProhibitedKeySet())
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // TestRouterCreatesTableWithTableProperties: a table that the output creates
 // has the configured table properties and the timestamp-encoding pin.
 func TestRouterCreatesTableWithTableProperties(t *testing.T) {
@@ -177,6 +248,8 @@ func TestRouterCreateFailsWhenRejectionNamesNoConfiguredKey(t *testing.T) {
 	r.commitCfg.TableProperties = iceberg.Properties{"write.metadata.previous-versions-max": "2"}
 
 	require.Error(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)))
+
+	assert.Equal(t, 1, cat.createRejectionCount(), "the create is not retried")
 
 	_, err := cat.Catalog.LoadTable(t.Context(), recoveryIdent)
 	assert.ErrorIs(t, err, catalog.ErrNoSuchTable)

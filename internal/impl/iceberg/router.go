@@ -99,9 +99,9 @@ type tableEntry struct {
 	// by this table's committers (mirroring the tsEncoding cache pattern):
 	// writeWithRetry closes the writer on every failure, so without it each
 	// recreated committer would re-learn the keys at the cost of one rejected
-	// commit per generation. Created lazily in createTable or createWriter
-	// under mu, so keys a rejected create teaches reach the committers; the set
-	// carries its own lock, so committers share it race-safely.
+	// commit per generation. Set by getOrCreateEntry and never nil, so keys a
+	// rejected create teaches reach the committers. The set carries its own
+	// lock, so committers share it race-safely.
 	prohibitedProps *prohibitedKeySet
 	// maintenance persists, for the same reason, the table's maintenance
 	// record: the pass interval and the once-per-table warnings (see
@@ -213,7 +213,7 @@ func (r *Router) getOrCreateEntry(key tableKey) *tableEntry {
 	if v, ok := r.entries.Load(key); ok {
 		return v.(*tableEntry)
 	}
-	entry := &tableEntry{}
+	entry := &tableEntry{prohibitedProps: newProhibitedKeySet()}
 	actual, _ := r.entries.LoadOrStore(key, entry)
 	return actual.(*tableEntry)
 }
@@ -587,9 +587,6 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	}
 	// The entry's prohibited keys are shared with its committers, so a key
 	// learned here is never sent on a commit either.
-	if entry.prohibitedProps == nil {
-		entry.prohibitedProps = newProhibitedKeySet()
-	}
 
 	// Create the table. A catalog that refuses configured keys and names
 	// them gets the create again without them. Each retry learns at least
@@ -1082,9 +1079,6 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	// hold entry.mu), so property keys a catalog rejection taught a previous
 	// committer stay stripped after writer recreation instead of costing one
 	// rejected commit per writer generation.
-	if entry.prohibitedProps == nil {
-		entry.prohibitedProps = newProhibitedKeySet()
-	}
 	commitCfg.ProhibitedKeys = entry.prohibitedProps
 	if entry.maintenance == nil {
 		entry.maintenance = newTableMaintenanceState()
