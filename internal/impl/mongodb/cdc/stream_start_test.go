@@ -170,6 +170,26 @@ func TestPlanStreamStart(t *testing.T) {
 				snapshotTime: majority,
 			},
 		},
+		{
+			name: "incremental first start on mongos resumes after the captured token and stores nothing",
+			facts: startFacts{
+				readsSnapshot: true,
+				incremental:   true,
+			},
+			captured: hexToken(t, bson.Timestamp{T: 200, I: 3}, ""),
+			want: startPlan{
+				from: streamStart{after: hexToken(t, bson.Timestamp{T: 200, I: 3}, "")},
+			},
+		},
+		{
+			name: "incremental first start on mongos fails without a captured token",
+			facts: startFacts{
+				readsSnapshot: true,
+				incremental:   true,
+			},
+			captureErr: errNoToken,
+			wantErr:    errNoToken,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
