@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "suite": "oracledb_cdc",
+  "component": "oracledb_cdc",
+  "scenario": "snapshot-narrow",
+  "status": "ok",
+  "connect_version": "v4.121.0-19-g3d09a9d5c",
+  "build_sha": "3d09a9d5ccabf2d1e0cc2b3fc6b53d7d8deb6045",
+  "git_dirty": false,
+  "started_at": "2026-12-07T19:01:02.621642Z",
+  "finished_at": "2026-12-07T19:01:51.638483Z",
+  "duration_seconds": 49.016841,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 10000000
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "batch": "160000",
+    "idle_timeout": "30s"
+  },
+  "messages": 10000000,
+  "summary": {
+    "samples": 14,
+    "median_mb_s": 197.8480675,
+    "p5_mb_s": 107.6362196,
+    "p95_mb_s": 238.38120359999994,
+    "peak_mb_s": 245.46423,
+    "mean_mb_s": 191.59539914285713,
+    "median_msg_s": 738408.5,
+    "p5_msg_s": 406189.60000000003,
+    "p95_msg_s": 887266.3999999999,
+    "peak_msg_s": 913644,
+    "mean_msg_s": 714285.7142857143
+  },
+  "total": {
+    "msg_per_sec": 219507.96276589957,
+    "mb_per_sec": 58.87940203763513
+  }
+}
