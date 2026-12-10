@@ -2557,25 +2557,46 @@ func TestMiningCycleDatabaseClockWaitsForUnreadRedo(t *testing.T) {
 		return r
 	}
 	open := []scriptRow{rowStart(1010, xidT).at(0), rowInsert(1020, xidT, "1").at(0)}
-	commit := rowCommit(1250, xidT).at(time.Minute)
 
-	t.Run("deferred cycles before the COMMIT", func(t *testing.T) {
-		r := newRig(t, append(open, commit)...)
+	// The reader is at 1100 and CURRENT_SCN is 1200 at database time +1h, so
+	// the transaction is over age at that time and the window is mined rather
+	// than deferred. A COMMIT inside it was made before +1h and is delivered.
+	t.Run("COMMIT in the deferrable range", func(t *testing.T) {
+		r := newRig(t, append(slices.Clone(open), rowCommit(1150, xidT).at(time.Minute))...)
 		r.mustCycle(1100)
 		r.lm.cfg.MinSCNWindowSize = 1000
 		r.fc.dbNow = t0.Add(time.Hour)
+		calls := len(r.calls)
 		for range 3 {
-			r.mustCycle(1200) // deferred
+			r.mustCycle(1200)
 			assert.Empty(t, r.logs.discardWarnings())
 			assert.False(t, r.lm.txnCache.IsDiscarded(xidT))
 		}
-		r.lm.cfg.MinSCNWindowSize = 1
-		r.mustCycle(1300)
-		r.mustCycle(1300)
-		assert.Empty(t, r.logs.discardWarnings())
+		assert.Len(t, r.calls, calls+1, "the window was mined once, not deferred")
 		assert.Equal(t, []any{"1"}, r.ids(), "delivered once")
+		assert.True(t, r.lm.minedAt.Equal(t0.Add(time.Hour)))
 		assertClean(t, r)
 	})
+
+	// A COMMIT above the CURRENT_SCN that was read at +1h was made after +1h.
+	// The transaction was open past the limit by then, so the discard is right.
+	for _, commitAt := range []time.Duration{time.Hour, 2 * time.Hour} {
+		t.Run(fmt.Sprintf("COMMIT above CURRENT_SCN made at +%s", commitAt), func(t *testing.T) {
+			r := newRig(t, append(slices.Clone(open), rowCommit(1250, xidT).at(commitAt))...)
+			r.mustCycle(1100)
+			r.lm.cfg.MinSCNWindowSize = 1000
+			r.fc.dbNow = t0.Add(time.Hour)
+			for range 3 {
+				r.mustCycle(1200)
+			}
+			assert.Len(t, r.logs.discardWarnings(), 1, "open for an hour at +1h, over the limit")
+			r.mustCycle(1300) // reads the COMMIT of the discarded transaction
+			r.mustCycle(1300)
+			assert.Len(t, r.logs.discardWarnings(), 1, "once")
+			assert.Empty(t, r.pub.messages, "a discarded transaction is not delivered")
+			assertClean(t, r)
+		})
+	}
 
 	// The tip is capped at 1100 while CURRENT_SCN is 1200, so the reader sits
 	// below the sample's SCN, with or without new rows.

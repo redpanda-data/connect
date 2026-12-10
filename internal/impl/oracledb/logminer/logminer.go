@@ -146,7 +146,9 @@ type LogMiner struct {
 	// the CURRENT_SCN read in the same row. Every COMMIT made before the time
 	// has an SCN at or below it, so minedAt may take the time once currentSCN
 	// reaches the SCN. A newer sample is not taken until then, as a reader
-	// trailing the tip would never reach a moving target.
+	// trailing the tip would never reach a moving target. A cycle that reads
+	// up to its own CURRENT_SCN also moves minedAt to its own time, and drops
+	// the sample it supersedes.
 	clockSample *clockSample
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
@@ -398,8 +400,11 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	// Nothing new to mine, or too little to bother. The clock may have just
 	// moved from a reached sample, so a transaction left open in a quiet
 	// database ages and is discarded. Unread redo cannot have moved the clock,
-	// so this never discards a transaction whose COMMIT is still unread.
-	if lm.currentSCN >= dbCurrentSCN || deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize) {
+	// so this never discards a transaction whose COMMIT is still unread. A
+	// small window is not deferred when the clock at this cycle's database
+	// time would put an open transaction over max_transaction_age, as mining
+	// it moves the clock there (see the end of the cycle).
+	if lm.currentSCN >= dbCurrentSCN || (!lm.wouldExpireTransaction(pos) && deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize)) {
 		lm.endExpiredIdleSession(ctx, conn)
 		if err := lm.discardOverAgeTransactions(ctx); err != nil {
 			return false, err
@@ -537,11 +542,30 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	lm.currentSCN = queryEnd
 	caughtUp = queryEnd >= dbCurrentSCN
 	// Redo up to queryEnd is read, which may complete a sample taken at an
-	// earlier cycle. The tip can be capped below CURRENT_SCN, so reaching it
-	// does not say anything about a sample taken in this cycle. The next cycle
-	// discards what the clock makes over age.
+	// earlier cycle. When queryEnd reached this cycle's CURRENT_SCN (not
+	// capped below it), all redo committed before this cycle's database time
+	// is read too, so the clock may take that time and the older pending
+	// sample is superseded. The next cycle discards what the clock makes over
+	// age.
 	lm.applyReachedClockSample()
+	if queryEnd >= pos.currentSCN {
+		lm.advanceMinedAt(pos.dbNow)
+	}
 	return caughtUp, nil
+}
+
+// wouldExpireTransaction reports whether the oldest open transaction that
+// discardOverAgeTransactions can act on is within max_transaction_age at the
+// clock but over it at pos's database time. Mining then moves the clock there
+// and the next cycle discards it. One already over the limit is discarded by
+// this cycle anyway, so it does not force a window.
+func (lm *LogMiner) wouldExpireTransaction(pos dbPosition) bool {
+	maxAge := lm.cfg.MaxTransactionAge
+	if maxAge <= 0 || len(lm.openTxns) == 0 || !pos.dbNow.After(lm.minedAt) || lm.minedAt.IsZero() {
+		return false
+	}
+	oldest, known := lm.oldestKnownTransactionAge()
+	return known && oldest <= maxAge && oldest+pos.dbNow.Sub(lm.minedAt) > maxAge
 }
 
 // takeClockSample stores the position's database time as the pending sample

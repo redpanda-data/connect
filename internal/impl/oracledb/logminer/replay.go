@@ -589,7 +589,14 @@ func (lm *LogMiner) updateOldestAgeMetric() {
 // transaction that is replayed or holds the checkpoint, or 0 if there is none.
 // That includes row-less transactions, which do both while they are open.
 func (lm *LogMiner) oldestTransactionAge() time.Duration {
-	var oldest time.Duration
+	oldest, _ := lm.oldestKnownTransactionAge()
+	return oldest
+}
+
+// oldestKnownTransactionAge is oldestTransactionAge that also reports whether
+// any such transaction has a known age, which discardOverAgeTransactions needs
+// to act on one.
+func (lm *LogMiner) oldestKnownTransactionAge() (oldest time.Duration, known bool) {
 	// Count only what the cache holds or the open replay covers, so stale
 	// state of a discarded transaction cannot inflate the gauge. Row-less
 	// transactions are replayed and hold the checkpoint, so they count.
@@ -603,11 +610,11 @@ func (lm *LogMiner) oldestTransactionAge() time.Duration {
 		if !held && !replayed {
 			continue
 		}
-		if age, known := lm.transactionAge(id); known {
-			oldest = max(oldest, age)
+		if age, ok := lm.transactionAge(id); ok {
+			oldest, known = max(oldest, age), true
 		}
 	}
-	return oldest
+	return oldest, known
 }
 
 // replayStartHint explains a missing log file on a window whose session start
