@@ -658,8 +658,7 @@ func (e *salesforceCDCInputExecutor) runSnapshotIfNeeded(ctx context.Context) er
 }
 
 // runSnapshot paginates GetNextBatchParallel until done. Each page is emitted
-// as a batch through the snapshot batcher; acks advance the durable cursor in
-// the cache.
+// through the snapshot batcher; acks advance the durable cursor in the cache.
 func (e *salesforceCDCInputExecutor) runSnapshot(
 	ctx context.Context,
 	batcher *service.Batcher,
@@ -679,13 +678,8 @@ func (e *salesforceCDCInputExecutor) runSnapshot(
 			return fmt.Errorf("rest snapshot fetch: %w", err)
 		}
 
-		for _, msg := range rows {
-			msg.MetaSet("operation", "read")
-			if batcher.Add(msg) {
-				if err := e.flushSnapshot(ctx, batcher, cp, nextCursor, false); err != nil {
-					return err
-				}
-			}
+		if err := e.emitSnapshotPage(ctx, batcher, cp, rows, cursor, nextCursor); err != nil {
+			return err
 		}
 		cursor = nextCursor
 
@@ -693,6 +687,35 @@ func (e *salesforceCDCInputExecutor) runSnapshot(
 			return e.flushSnapshot(ctx, batcher, cp, salesforcehttp.Cursor{}, true)
 		}
 	}
+}
+
+// emitSnapshotPage feeds one fetched page through the snapshot batcher. The
+// cursor only addresses whole pages, so a batch flushed before the last row of
+// the page checkpoints pageCursor (the cursor that fetched this page): acking
+// it must not move the durable cursor past rows that were not delivered yet.
+// A restart then refetches the page and redelivers its first rows. Only the
+// flush that carries the last row of the page checkpoints nextCursor.
+func (e *salesforceCDCInputExecutor) emitSnapshotPage(
+	ctx context.Context,
+	batcher *service.Batcher,
+	cp *checkpoint.Capped[*executorState],
+	rows service.MessageBatch,
+	pageCursor, nextCursor salesforcehttp.Cursor,
+) error {
+	for i, msg := range rows {
+		msg.MetaSet("operation", "read")
+		if !batcher.Add(msg) {
+			continue
+		}
+		flushCursor := pageCursor
+		if i == len(rows)-1 {
+			flushCursor = nextCursor
+		}
+		if err := e.flushSnapshot(ctx, batcher, cp, flushCursor, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // flushSnapshot flushes the snapshot batcher and emits the resulting batch.
