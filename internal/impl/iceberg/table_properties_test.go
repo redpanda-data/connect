@@ -10,7 +10,6 @@ package iceberg
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -128,76 +127,6 @@ storage:
 	}
 }
 
-// TestLearnProhibitedCreateKeys pins which keys a rejected create teaches.
-// Configured keys can have any shape, so a key without a dot must be learned
-// too. Keys that were not configured must not be learned.
-func TestLearnProhibitedCreateKeys(t *testing.T) {
-	cases := []struct {
-		name       string
-		err        error
-		configured iceberg.Properties
-		want       []string
-	}{
-		{
-			name: "dotted key",
-			err:  liveUCProhibitedKeysError("write.metadata.previous-versions-max"),
-			configured: iceberg.Properties{
-				"write.metadata.previous-versions-max": "2",
-			},
-			want: []string{"write.metadata.previous-versions-max"},
-		},
-		{
-			name: "key without a dot",
-			err:  liveUCProhibitedKeysError("owner"),
-			configured: iceberg.Properties{
-				"owner": "etl",
-			},
-			want: []string{"owner"},
-		},
-		{
-			name: "dotted key after a key without a dot",
-			err:  liveUCProhibitedKeysError("owner", "write.metadata.previous-versions-max"),
-			configured: iceberg.Properties{
-				"owner":                                "etl",
-				"write.metadata.previous-versions-max": "2",
-			},
-			want: []string{"owner", "write.metadata.previous-versions-max"},
-		},
-		{
-			name: "list followed by prose",
-			err:  errors.New("Table properties contain prohibited keys: owner. Remove them, then retry."),
-			configured: iceberg.Properties{
-				"owner":  "etl",
-				"Remove": "x",
-			},
-			want: []string{"owner"},
-		},
-		{
-			name: "key that was not configured",
-			err:  liveUCProhibitedKeysError("redpanda-connect.timestamp-encoding"),
-			configured: iceberg.Properties{
-				"owner": "etl",
-			},
-			want: nil,
-		},
-		{
-			name: "rejection that names no keys",
-			err:  errors.New("bad request"),
-			configured: iceberg.Properties{
-				"owner": "etl",
-			},
-			want: nil,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := learnProhibitedCreateKeys(tc.err, tc.configured, newProhibitedKeySet())
-			assert.Equal(t, tc.want, got)
-		})
-	}
-}
-
 // TestRouterCreatesTableWithTableProperties: a table that the output creates
 // has the configured table properties and the timestamp-encoding pin.
 func TestRouterCreatesTableWithTableProperties(t *testing.T) {
@@ -216,10 +145,10 @@ func TestRouterCreatesTableWithTableProperties(t *testing.T) {
 	assert.Equal(t, icebergx.TimestampEncodingSpec.String(), props[icebergx.TimestampEncodingProperty])
 }
 
-// TestRouterCreatesTableWithoutProhibitedTableProperty: a catalog that
-// refuses a configured key at table creation, and names it, still gets the
-// table. The key is learned for the table, so the committers do not send it.
-func TestRouterCreatesTableWithoutProhibitedTableProperty(t *testing.T) {
+// TestRouterCreateFailsWhenCatalogRefusesTableProperty: a catalog that
+// refuses a configured key fails the create, and the error names the key.
+// The output does not create the table without the key.
+func TestRouterCreateFailsWhenCatalogRefusesTableProperty(t *testing.T) {
 	cat := newHadoopTestCatalog(t)
 	cat.prohibited = []string{"write.metadata.previous-versions-max"}
 	r := newHadoopRouter(t, cat, true, RowOpConfig{})
@@ -228,30 +157,11 @@ func TestRouterCreatesTableWithoutProhibitedTableProperty(t *testing.T) {
 		"write.metadata.previous-versions-max":       "2",
 	}
 
-	require.NoError(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)))
+	err := r.Route(t.Context(), recoveryBatch(`{"id":1}`))
 
-	props := cat.current(t).Properties()
-	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
-	assert.NotContains(t, props, "write.metadata.previous-versions-max")
-	assert.Equal(t, 1, cat.createRejectionCount())
-	entry := r.getOrCreateEntry(tableKey{namespace: recoveryNamespace, table: recoveryTable})
-	assert.True(t, entry.prohibitedProps.has("write.metadata.previous-versions-max"))
-	assert.Equal(t, 1, countTableRows(t, t.Context(), cat.current(t)))
-}
-
-// TestRouterCreateFailsWhenRejectionNamesNoConfiguredKey: a create rejection
-// that names only keys the output did not configure is returned, not retried.
-func TestRouterCreateFailsWhenRejectionNamesNoConfiguredKey(t *testing.T) {
-	cat := newHadoopTestCatalog(t)
-	cat.prohibited = []string{icebergx.TimestampEncodingProperty}
-	r := newHadoopRouter(t, cat, true, RowOpConfig{})
-	r.commitCfg.TableProperties = iceberg.Properties{"write.metadata.previous-versions-max": "2"}
-
-	require.Error(t, r.Route(t.Context(), recoveryBatch(`{"id":1}`)))
-
+	require.ErrorContains(t, err, "write.metadata.previous-versions-max")
 	assert.Equal(t, 1, cat.createRejectionCount(), "the create is not retried")
-
-	_, err := cat.Catalog.LoadTable(t.Context(), recoveryIdent)
+	_, err = cat.Catalog.LoadTable(t.Context(), recoveryIdent)
 	assert.ErrorIs(t, err, catalog.ErrNoSuchTable)
 }
 

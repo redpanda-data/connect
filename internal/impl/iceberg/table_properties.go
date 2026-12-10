@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
-	"unicode"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -60,48 +58,4 @@ func parseTableProperties(conf *service.ParsedConfig, commitCfg CommitConfig) (i
 		return nil, nil
 	}
 	return props, nil
-}
-
-// createTableProperties returns the properties for a new table: the
-// configured table properties without the keys in prohibited, plus pin.
-// pin holds the connector's own keys and is never filtered, so a catalog
-// that refuses one of them fails the create.
-func createTableProperties(configured iceberg.Properties, prohibited *prohibitedKeySet, pin iceberg.Properties) iceberg.Properties {
-	out := make(iceberg.Properties, len(configured)+len(pin))
-	for k, v := range configured {
-		if !prohibited.has(k) {
-			out[k] = v
-		}
-	}
-	maps.Copy(out, pin)
-	return out
-}
-
-// learnProhibitedCreateKeys records in prohibited the configured keys that a
-// rejected CreateTable names as prohibited, and returns them in the order
-// the rejection names them. It returns nil when there are none.
-//
-// The keys are matched against configured, not parsed with
-// parseProhibitedPropertyKeys: a configured key can have any shape, for
-// example "owner" with no dot. configured is the allow-list, so a rejection
-// that names a connector key fails the create.
-func learnProhibitedCreateKeys(err error, configured iceberg.Properties, prohibited *prohibitedKeySet) []string {
-	m := prohibitedKeysRe.FindStringSubmatch(err.Error())
-	if m == nil {
-		return nil
-	}
-	var learned []string
-	for tok := range strings.FieldsFuncSeq(m[1], func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
-		tok = strings.Trim(tok, "\"'`[]()")
-		// A trailing dot ends the sentence that lists the keys ("... keys:
-		// owner. Remove them."), so the words after it are prose.
-		key, endOfList := strings.CutSuffix(tok, ".")
-		if _, exists := configured[key]; exists && prohibited.add(key) {
-			learned = append(learned, key)
-		}
-		if endOfList {
-			break
-		}
-	}
-	return learned
 }

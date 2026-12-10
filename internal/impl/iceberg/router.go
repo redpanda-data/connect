@@ -99,9 +99,8 @@ type tableEntry struct {
 	// by this table's committers (mirroring the tsEncoding cache pattern):
 	// writeWithRetry closes the writer on every failure, so without it each
 	// recreated committer would re-learn the keys at the cost of one rejected
-	// commit per generation. Set by getOrCreateEntry and never nil, so keys a
-	// rejected create teaches reach the committers. The set carries its own
-	// lock, so committers share it race-safely.
+	// commit per generation. Created lazily in createWriter under mu; the set
+	// carries its own lock, so committers share it race-safely.
 	prohibitedProps *prohibitedKeySet
 	// maintenance persists, for the same reason, the table's maintenance
 	// record: the pass interval and the once-per-table warnings (see
@@ -213,7 +212,7 @@ func (r *Router) getOrCreateEntry(key tableKey) *tableEntry {
 	if v, ok := r.entries.Load(key); ok {
 		return v.(*tableEntry)
 	}
-	entry := &tableEntry{prohibitedProps: newProhibitedKeySet()}
+	entry := &tableEntry{}
 	actual, _ := r.entries.LoadOrStore(key, entry)
 	return actual.(*tableEntry)
 }
@@ -582,27 +581,16 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	// Pin the timestamp encoding at birth: tables created by this connector
 	// are spec-encoded from their first file, so the footer-probe bootstrap
 	// (resolveTimestampEncoding) never has to run for them.
-	pin := iceberg.Properties{
+	// The table_properties keys go in the same call. A catalog that refuses
+	// one fails the create, and its error names the key.
+	props := iceberg.Properties{
 		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
 	}
-	// The entry's prohibited keys are shared with its committers, so a key
-	// learned here is never sent on a commit either.
+	maps.Copy(props, r.commitCfg.TableProperties)
+	createOpts = append(createOpts, catalog.WithProperties(props))
 
-	// Create the table. A catalog that refuses configured keys and names
-	// them gets the create again without them. Each retry learns at least
-	// one new key, so there are at most as many retries as configured keys.
-	for {
-		props := createTableProperties(r.commitCfg.TableProperties, entry.prohibitedProps, pin)
-		_, err = client.CreateTable(ctx, key.table, schema, append(createOpts, catalog.WithProperties(props))...)
-		if err == nil {
-			break
-		}
-		learned := learnProhibitedCreateKeys(err, r.commitCfg.TableProperties, entry.prohibitedProps)
-		if len(learned) == 0 {
-			break
-		}
-		r.logger.Warnf("Catalog prohibits table properties %v, so %s cannot set them on %s.%s; creating the table without them: %v", learned, ioFieldTableProperties, key.namespace, key.table, err)
-	}
+	// Create the table
+	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
 	if err != nil {
 		// Check if table was created by another process
 		if errors.Is(err, catalog.ErrTableAlreadyExists) {
@@ -1079,6 +1067,9 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	// hold entry.mu), so property keys a catalog rejection taught a previous
 	// committer stay stripped after writer recreation instead of costing one
 	// rejected commit per writer generation.
+	if entry.prohibitedProps == nil {
+		entry.prohibitedProps = newProhibitedKeySet()
+	}
 	commitCfg.ProhibitedKeys = entry.prohibitedProps
 	if entry.maintenance == nil {
 		entry.maintenance = newTableMaintenanceState()
