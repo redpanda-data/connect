@@ -61,7 +61,7 @@ Snapshot mode benefits from greater concurrency and behaves similarly across SQL
 
 **Environment:** Apple M4 Pro, 14 cores, macOS, Go 1.27.4; Oracle Database Free 26ai (`container-registry.oracle.com/database/free:latest-lite`, arm64) in Docker Desktop (14 CPUs, 7.75 GiB), CDB mode. This is a different database and machine from the section above (Oracle XE 21c), so the numbers are not comparable with it.
 
-Both runs: `task bench:start` on a fresh container (up, load, run, down), `snapshot_max_batch_size: 160000`, `max_parallel_snapshot_tables: 8`, all cores, at commit `3d09a9d5c`.
+Both runs: `task bench:start` on a fresh container (up, load, run, down), `snapshot_max_batch_size: 160000`, `max_parallel_snapshot_tables: 8`, all cores, at commit `3d09a9d5c`. That commit was later rebased away, so the result files carry a `build_sha` that is no longer on any branch. It was `main` at `504dcad2f` plus this suite's first two commits: its `internal/impl/oracledb/bench/` is identical to `ddec44303` on this branch, and to rebuild the measured tree, check out `504dcad2f` and cherry-pick `e252512bf` and `ddec44303`. The rebase also brought in #5348 (`unbounded_number_handling`), which touches the snapshot path. The commit after the runs only renames the DSN variable to `BENCH_ORACLE_DSN` and caps `ROW_BYTES` at 4,000, so the pipeline config is otherwise the same.
 
 **`snapshot-narrow`** (10,000,000 `users` rows of about 270 B), recorded in [`data/oracledb_cdc/2026-12-07-snapshot-narrow.json`](data/oracledb_cdc/2026-12-07-snapshot-narrow.json):
 

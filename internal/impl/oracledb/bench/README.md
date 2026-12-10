@@ -77,7 +77,7 @@ The suite connects through the CDB root. To connect to the `TESTPDB` service dir
 
 ## Benchmarking streaming
 
-To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run`, then load the data from a second terminal with `task bench:load APPEND=1 ROWS=1000000`, so the inserts are streamed as they are committed. LogMiner streams far slower than the snapshot reads, so keep `ROWS` small enough to finish within the scenario's `max_duration` (5 minutes); a run stopped at `max_duration` counts only what it saw. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
+To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run ROWS=1000000`, then load the data from a second terminal with `task bench:load APPEND=1 ROWS=1000000`, so the inserts are streamed as they are committed. Give both commands the same `ROWS`: the run is labelled with it, and a result whose message count differs from its labelled rows gets a warning and cannot be recorded. LogMiner streams far slower than the snapshot reads, so keep `ROWS` small enough to finish within the scenario's `max_duration` (5 minutes); a run stopped at `max_duration` counts only what it saw. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
 
 ## Debezium comparison
 
