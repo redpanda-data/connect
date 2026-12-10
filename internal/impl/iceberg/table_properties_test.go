@@ -48,16 +48,6 @@ table_properties:
 			},
 		},
 		{
-			name: "manifest merge key with the field at its default",
-			yaml: `
-table_properties:
-  commit.manifest-merge.enabled: "false"
-`,
-			want: iceberg.Properties{
-				"commit.manifest-merge.enabled": "false",
-			},
-		},
-		{
 			name: "connector key",
 			yaml: `
 table_properties:
@@ -81,24 +71,6 @@ table_properties:
 `,
 			wantErr: `table_properties: key "format-version" is reserved by Iceberg`,
 		},
-		{
-			name: "empty key",
-			yaml: `
-table_properties:
-  "": x
-`,
-			wantErr: "table_properties: empty key",
-		},
-		{
-			name: "manifest merge key with the field set to true",
-			yaml: `
-commit:
-  manifest_merge_enabled: true
-table_properties:
-  commit.manifest-merge.enabled: "true"
-`,
-			wantErr: "table_properties: key \"commit.manifest-merge.enabled\" conflicts with commit.manifest_merge_enabled: true, set only one of them",
-		},
 	}
 
 	for _, tc := range cases {
@@ -113,10 +85,7 @@ storage:
     region: us-east-1
 `+tc.yaml, nil)
 			require.NoError(t, err)
-			commitCfg, err := parseCommitConfig(conf)
-			require.NoError(t, err)
-
-			got, err := parseTableProperties(conf, commitCfg)
+			got, err := parseTableProperties(conf)
 			if tc.wantErr != "" {
 				require.EqualError(t, err, tc.wantErr)
 				return

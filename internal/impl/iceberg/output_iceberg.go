@@ -183,7 +183,7 @@ func newIcebergOutputFromConfig(conf *service.ParsedConfig, mgr *service.Resourc
 		return nil, fmt.Errorf("parsing commit config: %w", err)
 	}
 
-	if commitCfg.TableProperties, err = parseTableProperties(conf, commitCfg); err != nil {
+	if commitCfg.TableProperties, err = parseTableProperties(conf); err != nil {
 		return nil, err
 	}
 
