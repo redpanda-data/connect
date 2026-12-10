@@ -20,7 +20,7 @@ import (
 )
 
 // parseTableProperties reads the table_properties field: the Iceberg table
-// properties that the output sets on the tables it creates. It returns nil
+// properties that the output sets on the tables it writes. It returns nil
 // when the field is absent.
 //
 // Any key is allowed except these, which fail at startup:

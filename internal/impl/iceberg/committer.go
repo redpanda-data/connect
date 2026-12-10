@@ -173,10 +173,6 @@ type committer struct {
 	// doCommit and the direct commitRowDelta path both take it.
 	commitMu        sync.Mutex
 	upgradeWarnOnce sync.Once
-	// stagedTableProps are the keys that the current table properties
-	// maintenance attempt staged, sorted, for its log lines. Empty outside
-	// that attempt. Guarded by commitMu, like the maintenance pass.
-	stagedTableProps []string
 	// maint is the per-table maintenance record (pass interval, once-per-table
 	// warnings), shared across committer generations via
 	// CommitConfig.Maintenance.
