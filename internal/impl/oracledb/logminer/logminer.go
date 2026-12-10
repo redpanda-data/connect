@@ -454,7 +454,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		sessionStart = replay.fromSCN - 1
 		// The preselected files start at currentSCN and may not cover fromSCN.
 		if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, sessionStart, queryEnd); err != nil {
-			return false, fmt.Errorf("collecting redo logs for LOB replay: %w", err)
+			return false, fmt.Errorf("collecting redo logs to re-mine open transactions: %w", err)
 		}
 		remined := replay.processedSCN - replay.fromSCN + 1
 		lm.log.Debugf("Re-mining %d open transaction(s) (%d with LOB changes, %d with events, %d without events yet) from SCN %d (%d SCNs re-mined); rows of other transactions up to SCN %d are skipped", len(replay.txns), replay.lobTxnCount(), replay.withEventsCount(), len(replay.rowless), replay.fromSCN, remined, replay.processedSCN)
@@ -1459,7 +1459,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 			query := strings.Replace(lm.logMinerQuery, logMinerRangeClause, logMinerRangeClause+pred, 1)
 			replayStmt, err := conn.PrepareContext(ctx, query)
 			if err != nil {
-				return lastSCN, fmt.Errorf("preparing logminer LOB replay query: %w", err)
+				return lastSCN, fmt.Errorf("preparing logminer replay query: %w", err)
 			}
 			defer replayStmt.Close()
 			stmt, queryArgs = replayStmt, append(append(queryArgs, replay.processedSCN), xidArgs...)

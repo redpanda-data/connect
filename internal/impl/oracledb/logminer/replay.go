@@ -245,7 +245,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		}
 		txn, err := lm.txnCache.GetTransaction(ctx, id)
 		if err != nil {
-			return nil, fmt.Errorf("getting transaction %s for LOB replay: %w", id, err)
+			return nil, fmt.Errorf("getting transaction %s for replay: %w", id, err)
 		}
 		// Missing or discarded transactions have their events dropped at commit.
 		if txn == nil {
