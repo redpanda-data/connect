@@ -347,25 +347,59 @@ func TestCommitOutcomeLabelFollowsRESTSpec(t *testing.T) {
 	}
 }
 
-// TestCommitMetricsCountStageFailureAsRejected checks that a commit call that
-// fails before it reaches the catalog counts as rejected. Such an error is
-// local and deterministic, so the pipeline stalls as it does for a rejected
-// commit.
-func TestCommitMetricsCountStageFailureAsRejected(t *testing.T) {
-	c, _ := newScriptedCommitter(t)
-	m, rec := newRecordingOpMetrics(t)
-	c.metrics = m
+// TestCommitMetricsCountStageFailure checks the label of a commit call whose
+// staging fails, before the commit reaches the catalog. Such an error can be
+// transient, for example a failed manifest write to object storage, so it
+// must not count as a catalog rejection. When an earlier attempt of the call
+// may have landed, unknown_state wins.
+func TestCommitMetricsCountStageFailure(t *testing.T) {
+	tests := []struct {
+		name     string
+		outcomes []commitOutcome
+		want     map[string]int64
+	}{
+		{
+			name:     "first attempt fails to stage",
+			outcomes: nil,
+			want: map[string]int64{
+				"iceberg_commits_total{outcome=stage_failed}": 1,
+				"iceberg_commit_failures_total":               1,
+			},
+		},
+		{
+			name:     "ambiguous attempt, then the retry fails to stage",
+			outcomes: []commitOutcome{commitUnknownNoLand},
+			want: map[string]int64{
+				"iceberg_commits_total{outcome=unknown_state}": 1,
+				"iceberg_commit_failures_total":                1,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, cat := newScriptedCommitter(t, tt.outcomes...)
+			m, rec := newRecordingOpMetrics(t)
+			c.metrics = m
+			df := synthDataFile(t, cat.snapshot().Spec(), fmt.Sprintf("%s/data/file.parquet", cat.location))
 
-	c.commitMu.Lock()
-	_, err := c.commitLocked(t.Context(), "id", true, func(*table.Transaction, iceberg.Properties, bool) error {
-		return fmt.Errorf("stage failed")
-	})
-	c.commitMu.Unlock()
-	require.Error(t, err)
-	assert.Equal(t, map[string]int64{
-		"iceberg_commits_total{outcome=rejected}": 1,
-		"iceberg_commit_failures_total":           1,
-	}, rec.countersWithPrefix("iceberg_commit"))
+			// The first stage succeeds only when the script has a catalog
+			// outcome for it. Every other stage fails.
+			stages := 0
+			c.commitMu.Lock()
+			_, err := c.commitLocked(t.Context(), "id", true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
+				stages++
+				if stages <= len(tt.outcomes) {
+					return txn.AddDataFiles(t.Context(), []iceberg.DataFile{df}, props)
+				}
+				return errors.New("writing manifest: connection reset")
+			})
+			c.commitMu.Unlock()
+			require.Error(t, err)
+			assert.Equal(t, "writing manifest: connection reset", strings.SplitN(err.Error(), "\n", 2)[0],
+				"the stage error text must not change")
+			assert.Equal(t, tt.want, rec.countersWithPrefix("iceberg_commit"))
+		})
+	}
 }
 
 // TestCommitOutcomeLabel checks the outcome label for each error class that a
@@ -444,7 +478,22 @@ func TestCommitOutcomeLabel(t *testing.T) {
 		},
 		{
 			name: "stage failure",
-			err:  errors.New("stage failed"),
+			err:  &stageError{err: errors.New("writing manifest: connection reset")},
+			want: "stage_failed",
+		},
+		{
+			name: "stage failure that wraps a conflict sentinel",
+			err:  &stageError{err: fmt.Errorf("checking files: %w", table.ErrCommitFailed)},
+			want: "stage_failed",
+		},
+		{
+			name: "earlier unknown state joined into a stage failure",
+			err:  errors.Join(&stageError{err: errors.New("writing manifest: connection reset")}, rest.ErrCommitStateUnknown),
+			want: "unknown_state",
+		},
+		{
+			name: "unclassified error",
+			err:  errors.New("something else"),
 			want: "rejected",
 		},
 	}

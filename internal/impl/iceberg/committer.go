@@ -747,16 +747,17 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				c.logger.Warnf("Upgrading iceberg table to format version %d to support row-level deletes; this change is irreversible", CurrentIcebergVersion)
 			})
 			if err := txn.UpgradeFormatVersion(CurrentIcebergVersion); err != nil {
-				return attempt > 1, fmt.Errorf("upgrading version: %w", joinUnresolvedUnknown(err, unresolvedUnknown))
+				return attempt > 1, fmt.Errorf("upgrading version: %w", joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown))
 			}
 		}
 		if err := stage(txn, props, reloaded); err != nil {
-			// Stage failures ARE commit failures for observability (the
-			// deferred recordCommit counts them as rejected): a deterministic
-			// stage error (e.g. a config-vs-table conflict) stalls the
-			// pipeline exactly like a rejected commit, and a dashboard
-			// watching the commit metrics must see it.
-			return attempt > 1, joinUnresolvedUnknown(err, unresolvedUnknown)
+			// Stage failures ARE commit failures for observability: they
+			// stall the pipeline like a rejected commit, and a dashboard
+			// watching the commit metrics must see them. stageError keeps
+			// them apart from catalog rejections, because staging also reads
+			// and writes manifests in object storage, and that can fail for
+			// a short time.
+			return attempt > 1, joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown)
 		}
 		tbl, err := txn.Commit(ctx)
 		// ambiguous is THE classification for this attempt's outcome; the
@@ -966,6 +967,17 @@ func isDefinitiveCommitRejection(err error) bool {
 	return len(parseProhibitedPropertyKeys(err)) > 0
 }
 
+// stageError marks an error that commitLocked got before it sent the
+// commit: from the stage callback or from the format version upgrade. The
+// catalog never saw the commit. It keeps the text and the error chain of the
+// error it wraps, so error messages and callers' errors.Is checks do not
+// change.
+type stageError struct{ err error }
+
+func (e *stageError) Error() string { return e.err.Error() }
+
+func (e *stageError) Unwrap() error { return e.err }
+
 // commitOutcomeLabel maps the error that commitLocked returned to the outcome
 // label of iceberg_commits_total. The labels are error classes, not HTTP
 // status codes: the catalog client maps each status to a sentinel error and
@@ -991,6 +1003,13 @@ func commitOutcomeLabel(err error) string {
 		// joins this sentinel into the error it returns, even when a later
 		// attempt failed with a 409 or a 400. The possible landing wins.
 		return "unknown_state"
+	case errors.As(err, new(*stageError)):
+		// Staging failed, so the catalog never saw the commit and the spec
+		// does not apply. The cause can be transient (a manifest read or
+		// write in object storage) or lasting (a config that does not fit
+		// the table). This case comes before conflict and rejected, because
+		// a stage error can wrap their sentinels without a catalog response.
+		return "stage_failed"
 	case errors.Is(err, table.ErrCommitFailed):
 		// The last attempt lost to a concurrent writer, and nothing landed.
 		// The spec defines 409 as CommitFailedException: "one or more
@@ -1001,11 +1020,11 @@ func commitOutcomeLabel(err error) string {
 		// is used up.
 		return "conflict"
 	default:
-		// The catalog refused the commit, or staging failed before the
-		// commit was sent. Nothing landed, and the same error usually comes
-		// back until an operator acts. This covers the 4xx codes of the spec
-		// (400, 401, 403, 404, 419) and table.ErrCommitDiverged, which does
-		// not wrap table.ErrCommitFailed and is not retried.
+		// The catalog refused the commit. Nothing landed, and the same error
+		// usually comes back until an operator acts. This covers the 4xx
+		// codes of the spec (400, 401, 403, 404, 419) and
+		// table.ErrCommitDiverged, which does not wrap table.ErrCommitFailed
+		// and is not retried.
 		return "rejected"
 	}
 }
