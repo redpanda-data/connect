@@ -391,6 +391,102 @@ storage:
 	require.EqualError(t, err, "storage: specify at most one of aws_s3, gcp_cloud_storage or azure_blob_storage, got aws_s3, gcp_cloud_storage")
 }
 
+// TestIdempotencyHeadersLint pins that catalog.headers cannot set an
+// idempotency header. With one of these headers, net/http treats the commit
+// POST as replayable and can send it again after the first send was written.
+// A second send of a commit that landed gets a conflict, which the output
+// reads as "did not land".
+func TestIdempotencyHeadersLint(t *testing.T) {
+	linter := service.GlobalEnvironment().NewComponentConfigLinter()
+	cases := []struct {
+		name      string
+		yaml      string
+		wantLints []string
+	}{
+		{
+			name: "api key",
+			yaml: `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+    headers:
+      X-Api-Key: k
+  namespace: ns
+  table: t
+`,
+			wantLints: nil,
+		},
+		{
+			name: "idempotency key",
+			yaml: `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+    headers:
+      Idempotency-Key: k
+  namespace: ns
+  table: t
+`,
+			wantLints: []string{"header Idempotency-Key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+		},
+		{
+			name: "x idempotency key",
+			yaml: `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+    headers:
+      X-Idempotency-Key: k
+  namespace: ns
+  table: t
+`,
+			wantLints: []string{"header X-Idempotency-Key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+		},
+		{
+			name: "lower case idempotency key",
+			yaml: `
+iceberg:
+  catalog:
+    url: http://localhost:8181/api/catalog
+    headers:
+      idempotency-key: k
+  namespace: ns
+  table: t
+`,
+			wantLints: []string{"header idempotency-key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lints, err := linter.LintOutputYAML([]byte(tc.yaml))
+			require.NoError(t, err)
+			var got []string
+			for _, l := range lints {
+				got = append(got, l.What)
+			}
+			assert.Equal(t, tc.wantLints, got)
+		})
+	}
+}
+
+// TestParseCatalogConfigRejectsIdempotencyHeader pins that the parser also
+// rejects an idempotency header, so the config fails when lint does not run.
+func TestParseCatalogConfigRejectsIdempotencyHeader(t *testing.T) {
+	conf, err := icebergOutputConfig().ParseYAML(`
+catalog:
+  url: http://localhost:8181/api/catalog
+  headers:
+    X-Api-Key: k
+    x-idempotency-key: k
+namespace: ns
+table: t
+`, nil)
+	require.NoError(t, err)
+
+	_, err = parseCatalogConfig(conf)
+	require.EqualError(t, err, "catalog.headers: header x-idempotency-key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it")
+}
+
 // TestRuntimeNoticeWiring pins the startup log notices wired in
 // newIcebergOutputFromConfig (currently 0% covered): the max_in_flight ordering
 // WARNING, the copy-on-write write-amplification INFO, and the

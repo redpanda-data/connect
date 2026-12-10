@@ -11,6 +11,9 @@ package iceberg
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/apache/iceberg-go"
@@ -298,6 +301,19 @@ func parseCatalogConfig(conf *service.ParsedConfig) (catalogx.Config, error) {
 		cfg.Headers, err = conf.FieldStringMap(ioFieldCatalog, ioFieldCatalogHeaders)
 		if err != nil {
 			return cfg, err
+		}
+		// net/http treats a POST with one of these headers as replayable: on a
+		// reused HTTP/1.1 connection that fails, it sends the request again,
+		// also after the first send was written (http.Request.isReplayable).
+		// If the first send of a commit applied, the second gets a conflict,
+		// which the committer reads as "did not land". This checks only the
+		// client config: iceberg-go also adds header.* properties that the
+		// catalog's /v1/config returns, and the catalog is trusted.
+		for _, k := range slices.Sorted(maps.Keys(cfg.Headers)) {
+			switch http.CanonicalHeaderKey(k) {
+			case "Idempotency-Key", "X-Idempotency-Key":
+				return cfg, fmt.Errorf("%s.%s: header %s %s", ioFieldCatalog, ioFieldCatalogHeaders, k, replayableHeaderReason)
+			}
 		}
 	}
 

@@ -34,6 +34,11 @@ const (
 	ioFieldCatalogHeaders     = "headers"
 	ioFieldCatalogTLSSkipVer  = "tls_skip_verify"
 
+	// replayableHeaderReason is the error text for a catalog.headers entry
+	// that makes net/http treat a commit POST as replayable. Lint and parse
+	// errors share it, so they read the same.
+	replayableHeaderReason = "is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"
+
 	// Table fields
 	ioFieldNamespace            = "namespace"
 	ioFieldTable                = "table"
@@ -353,7 +358,7 @@ array:list
 				).Description("Authentication configuration for the REST catalog. Only one authentication method can be active at a time.").
 					Optional(),
 				service.NewStringMapField(ioFieldCatalogHeaders).
-					Description("Custom HTTP headers to include in all requests to the catalog.").
+					Description("Custom HTTP headers to include in all requests to the catalog. The headers `Idempotency-Key` and `X-Idempotency-Key` are not allowed: with them, the HTTP client can send a commit request again after the catalog applied it, and the output then reads the commit as failed.").
 					Example(map[string]string{"X-Api-Key": "your-api-key"}).
 					Optional().
 					Advanced(),
@@ -361,7 +366,8 @@ array:list
 					Description("Skip TLS certificate verification. Not recommended for production.").
 					Default(false).
 					Advanced(),
-			).Description("REST catalog configuration."),
+			).Description("REST catalog configuration.").
+				LintRule(`root = this.`+ioFieldCatalogHeaders+`.or({}).keys().catch([]).filter(k -> ["idempotency-key", "x-idempotency-key"].contains(k.lowercase())).map_each(k -> "header " + k + `+strconv.Quote(" "+replayableHeaderReason)+`)`),
 
 			// Table identification
 			service.NewInterpolatedStringField(ioFieldNamespace).
