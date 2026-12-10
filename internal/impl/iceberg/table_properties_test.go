@@ -265,7 +265,7 @@ func (c *hadoopTestCatalog) CreateTable(ctx context.Context, ident table.Identif
 	c.mu.Lock()
 	var offending []string
 	for _, k := range c.prohibited {
-		if _, ok := cfg.Properties[k]; ok {
+		if _, exists := cfg.Properties[k]; exists {
 			offending = append(offending, k)
 		}
 	}

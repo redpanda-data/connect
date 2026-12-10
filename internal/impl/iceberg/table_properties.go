@@ -96,7 +96,7 @@ func learnProhibitedCreateKeys(err error, configured iceberg.Properties, prohibi
 		// A trailing dot ends the sentence that lists the keys ("... keys:
 		// owner. Remove them."), so the words after it are prose.
 		key, endOfList := strings.CutSuffix(tok, ".")
-		if _, ok := configured[key]; ok && prohibited.add(key) {
+		if _, exists := configured[key]; exists && prohibited.add(key) {
 			learned = append(learned, key)
 		}
 		if endOfList {
