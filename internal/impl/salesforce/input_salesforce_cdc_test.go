@@ -163,6 +163,30 @@ func TestSnapshotMidPageAckKeepsPageCursor(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:  "leftover row flushed mid-page",
+			count: 2,
+			steps: []step{
+				{
+					rows:        page("a", "b", "c"),
+					cursor:      page1,
+					next:        page2,
+					wantBatches: [][]string{{"a", "b"}},
+					wantCursors: []salesforcehttp.Cursor{page1},
+				},
+				{
+					// "c" from the first page goes out with "d" before the
+					// second page is done, so acking it must persist the
+					// second page's own cursor: page1 would redeliver the
+					// whole first page and page3 would drop "e" and "f".
+					rows:        page("d", "e", "f"),
+					cursor:      page2,
+					next:        page3,
+					wantBatches: [][]string{{"c", "d"}, {"e", "f"}},
+					wantCursors: []salesforcehttp.Cursor{page2, page3},
+				},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
