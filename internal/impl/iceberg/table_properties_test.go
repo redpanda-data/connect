@@ -190,7 +190,7 @@ func TestTablePropertiesStampedOnExistingTable(t *testing.T) {
 	props := cat.meta.Properties()
 	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
 	assert.Equal(t, "2", props["write.metadata.previous-versions-max"])
-	assert.Equal(t, 1, strings.Count(logs.String(), "Set table properties"),
+	assert.Equal(t, 1, strings.Count(logs.String(), "Set the missing table_properties keys"),
 		"one line for the landed stamp, got:\n%s", logs.String())
 }
 
@@ -241,52 +241,6 @@ func TestTablePropertiesNothingToStage(t *testing.T) {
 	require.NoError(t, appendOne(t, ctx, c))
 
 	assert.Equal(t, 1, cat.commits, "only the data commit reaches the catalog")
-}
-
-// TestTablePropertiesProhibitedKeyLearned: a catalog that refuses one
-// configured key, and names it, gets that key once. The other keys land at
-// the next pass.
-func TestTablePropertiesProhibitedKeyLearned(t *testing.T) {
-	ctx := t.Context()
-	_, mem := newTestTable(t)
-	cat := &prohibitingCatalog{memCatalog: mem, prohibited: []string{"write.metadata.previous-versions-max"}}
-	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
-		MaxRetries: 1,
-		TableProperties: iceberg.Properties{
-			"write.metadata.delete-after-commit.enabled": "true",
-			"write.metadata.previous-versions-max":       "2",
-		},
-	})
-
-	for range 3 {
-		require.NoError(t, appendOne(t, ctx, c))
-		c.maint.releasePass()
-	}
-
-	props := cat.meta.Properties()
-	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
-	assert.NotContains(t, props, "write.metadata.previous-versions-max")
-	assert.Equal(t, 1, cat.rejections, "a learned key is not sent again")
-}
-
-// TestTablePropertiesStagingErrorNamesKeys: when the keys cannot be staged,
-// the warning names them. format-version can reach the committer only from a
-// CommitConfig built in code, because startup rejects it, and iceberg-go
-// refuses to stage it.
-func TestTablePropertiesStagingErrorNamesKeys(t *testing.T) {
-	ctx := t.Context()
-	_, cat := newTestTable(t)
-	var logs lockedBuffer
-	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
-		MaxRetries: 1,
-		TableProperties: iceberg.Properties{
-			"format-version": "2",
-		},
-	}, capturedLogger(&logs))
-
-	require.NoError(t, appendOne(t, ctx, c))
-
-	assert.Contains(t, logs.String(), "Could not set table properties [format-version] on")
 }
 
 // TestTablePropertiesValueCaseIgnored: a value that differs only in case,
