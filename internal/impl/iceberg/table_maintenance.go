@@ -362,9 +362,9 @@ func (c *committer) stageTableProperties(txn *table.Transaction) (string, error)
 		if c.stripper.strip.has(k) {
 			continue
 		}
-		cur, ok := tableProps[k]
+		cur, exists := tableProps[k]
 		switch {
-		case !ok:
+		case !exists:
 			missing[k] = v
 		// Case is ignored, so "TRUE" written by another engine matches a
 		// configured "true".
