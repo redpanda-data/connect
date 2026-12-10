@@ -34,6 +34,11 @@ type faultCache struct {
 	mu     sync.Mutex
 	items  map[string][]byte
 	faults map[string]int // "op:key" to the failures left, negative for always
+
+	// missingDeleteErr, if set, is what Delete returns for a key that does not
+	// exist instead of service.ErrKeyNotFound, as the file, gcp_cloud_storage
+	// and couchbase caches do. Get still returns service.ErrKeyNotFound.
+	missingDeleteErr error
 }
 
 func (c *faultCache) fail(op, key string, times int) {
@@ -91,6 +96,9 @@ func (c *faultCache) Delete(_ context.Context, key string) error {
 		return err
 	}
 	if _, ok := c.items[key]; !ok {
+		if c.missingDeleteErr != nil {
+			return c.missingDeleteErr
+		}
 		return service.ErrKeyNotFound
 	}
 	delete(c.items, key)

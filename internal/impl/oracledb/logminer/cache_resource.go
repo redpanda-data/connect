@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"math"
 	"strconv"
@@ -433,12 +432,12 @@ func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID 
 	var delErr error
 	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
 		for i := 0; i <= eventCount; i++ {
-			if err := cache.Delete(ctx, c.toEventKey(txnID, i)); err != nil && !isKeyMissing(err) {
+			if err := deleteKey(ctx, cache, c.toEventKey(txnID, i)); err != nil {
 				delErr = fmt.Errorf("deleting event key %d: %w", i, err)
 				return
 			}
 		}
-		if err := cache.Delete(ctx, c.toMetaKey(txnID)); err != nil && !isKeyMissing(err) {
+		if err := deleteKey(ctx, cache, c.toMetaKey(txnID)); err != nil {
 			delErr = fmt.Errorf("deleting metadata key: %w", err)
 		}
 	}); err != nil {
@@ -447,11 +446,20 @@ func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID 
 	return delErr
 }
 
-// isKeyMissing reports whether err means the key does not exist. The file
-// cache returns the filesystem error for a missing key on Delete rather than
-// service.ErrKeyNotFound.
-func isKeyMissing(err error) bool {
-	return errors.Is(err, service.ErrKeyNotFound) || errors.Is(err, fs.ErrNotExist)
+// deleteKey deletes key and treats a missing key as success. Caches disagree
+// on the error Delete returns for a missing key (file returns the filesystem
+// error, gcp_cloud_storage and couchbase their client's not-found error), but
+// Get returns service.ErrKeyNotFound on all of them, so a failed delete is
+// confirmed with a Get.
+func deleteKey(ctx context.Context, cache service.Cache, key string) error {
+	err := cache.Delete(ctx, key)
+	if err == nil || errors.Is(err, service.ErrKeyNotFound) {
+		return nil
+	}
+	if _, getErr := cache.Get(ctx, key); errors.Is(getErr, service.ErrKeyNotFound) {
+		return nil
+	}
+	return err
 }
 
 // Serialise DLMEvent.Data and OldValues to ensure the types survive
