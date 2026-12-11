@@ -172,6 +172,50 @@ func TestPrometheusMetrics(t *testing.T) {
 	assert.Contains(t, body, "\ngaugethree 10.452")
 }
 
+func TestPrometheusInvalidUTF8LabelValues(t *testing.T) {
+	const invalid = "caf\xe9\xff"
+	const sanitized = "caf\uFFFD"
+
+	for _, histogram := range []bool{false, true} {
+		t.Run(fmt.Sprintf("histogram_%v", histogram), func(t *testing.T) {
+			nm := promFromYAML(t, "use_histogram_timing: %v", histogram)
+			handler := nm.HandlerFunc()
+
+			labelValues := []string{"valid", invalid}
+
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("counterutf", "label1", "label2")(labelValues...).Incr(3)
+				nm.NewGaugeCtor("gaugeutf", "label1", "label2")(labelValues...).Set(4)
+				nm.NewTimerCtor("timerutf", "label1", "label2")(labelValues...).Timing(5)
+			})
+			assert.Equal(t, []string{"valid", invalid}, labelValues, "the caller's label values must not be modified")
+
+			body := getPage(t, handler)
+			labels := `{label1="valid",label2="` + sanitized + `"}`
+			assert.Contains(t, body, "\ncounterutf"+labels+" 3")
+			assert.Contains(t, body, "\ngaugeutf"+labels+" 4")
+			assert.Contains(t, body, "\ntimerutf_count"+labels+" 1")
+
+			// The same invalid value resolves to the same series.
+			nm.NewCounterCtor("counterutf", "label1", "label2")("valid", invalid).Incr(1)
+			assert.Contains(t, getPage(t, handler), "\ncounterutf"+labels+" 4")
+		})
+	}
+}
+
+func TestValidLabelValues(t *testing.T) {
+	valid := []string{"a", "h\u00e9llo", ""}
+	out := validLabelValues(valid)
+	assert.Same(t, &valid[0], &out[0], "valid values are returned without copying")
+
+	assert.Empty(t, validLabelValues(nil))
+
+	assert.Equal(t,
+		[]string{"a", "b\uFFFD", "c", "\uFFFD(d"},
+		validLabelValues([]string{"a", "b\xff\xfe", "c", "\xc3\x28d"}),
+	)
+}
+
 func TestPrometheusDeleteSeriesPartialMatch(t *testing.T) {
 	nm, handler := getTestProm(t)
 
