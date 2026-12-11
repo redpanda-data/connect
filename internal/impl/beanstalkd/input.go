@@ -66,12 +66,12 @@ func newBeanstalkdReaderFromConfig(conf *service.ParsedConfig, log *service.Logg
 	return &bs, nil
 }
 
-func (bs *beanstalkdReader) Connect(context.Context) error {
+func (bs *beanstalkdReader) Connect(ctx context.Context) error {
 	dialer := &net.Dialer{
 		Timeout:   beanstalk.DefaultDialTimeout,
 		KeepAlive: beanstalk.DefaultKeepAlivePeriod,
 	}
-	conn, err := dialer.Dial("tcp", bs.address)
+	conn, err := dialer.DialContext(ctx, "tcp", bs.address)
 	if err != nil {
 		return err
 	}
