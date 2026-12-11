@@ -283,3 +283,61 @@ func TestUnorderedTimedFlushTracksInOffsetOrder(t *testing.T) {
 	assert.Equal(t, expected, rec.offsetsFor("t", 0),
 		"acknowledging batches in offset order must commit each batch's last offset in turn")
 }
+
+// TestUnorderedRecordsOfRevokedPartitionAreDropped covers records that were
+// polled just before their partition was revoked and reach the tracker after
+// the revoke callback ran. They must not be delivered: a tracker created for
+// them is not flagged as revoked, so acknowledging them would commit an offset
+// for a partition that another group member may already own.
+func TestUnorderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
+	rec := newCommitRecorder()
+	batchChan := make(chan batchWithAckFn, 100)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{})
+	ct.trackAssignments()
+
+	ctx := context.Background()
+	const limit = 1024
+
+	// Nothing is assigned yet, so nothing is tracked.
+	assert.False(t, ct.addRecord(ctx, unorderedRecord("t", 0, 0), limit))
+	require.Empty(t, batchChan)
+
+	ct.assignTopicPartitions(map[string][]int32{"t": {0, 1}})
+	ct.addRecord(ctx, unorderedRecord("t", 0, 5), limit)
+	(<-batchChan).onAck()
+	require.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
+
+	// Partition 0 moves to another member while offsets 6 and 7 of the last
+	// poll are still waiting to be added.
+	ct.removeTopicPartitions(ctx, map[string][]int32{"t": {0}})
+	assert.False(t, ct.addRecord(ctx, unorderedRecord("t", 0, 6), limit))
+	assert.False(t, ct.addRecord(ctx, unorderedRecord("t", 0, 7), limit))
+	ct.addRecord(ctx, unorderedRecord("t", 1, 3), limit)
+
+	batches := drainBatches(batchChan, 1)
+	require.Empty(t, batchChan, "records of the revoked partition must not be delivered")
+	batches[0].onAck()
+
+	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0), "no offset may be committed for the revoked partition")
+	assert.Equal(t, []int64{3}, rec.offsetsFor("t", 1), "the partition still assigned commits normally")
+	assert.False(t, ct.pauseFetch("t", 0, 1), "no tracker may be left behind for the revoked partition")
+
+	// Once the partition is assigned to this member again its records flow.
+	ct.assignTopicPartitions(map[string][]int32{"t": {0}})
+	ct.addRecord(ctx, unorderedRecord("t", 0, 6), limit)
+	(<-batchChan).onAck()
+	assert.Equal(t, []int64{5, 6}, rec.offsetsFor("t", 0))
+}
+
+// TestUnorderedUnmanagedPartitionsAreAlwaysTracked checks that without a
+// consumer group, where no assignment is ever announced, every partition is
+// tracked.
+func TestUnorderedUnmanagedPartitionsAreAlwaysTracked(t *testing.T) {
+	rec := newCommitRecorder()
+	batchChan := make(chan batchWithAckFn, 100)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{})
+
+	ct.addRecord(context.Background(), unorderedRecord("t", 0, 5), 1024)
+	(<-batchChan).onAck()
+	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
+}

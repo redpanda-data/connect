@@ -375,6 +375,13 @@ type partitionState struct {
 	mut    sync.Mutex
 	topics map[string]map[int32]*partitionCache
 
+	// groupManaged is set when partitions are handed out by a consumer group.
+	// The tracked partitions are then exactly the ones currently assigned to
+	// this member: assignTopicPartitions adds them and removeTopicPartitions
+	// drops them. Records of any other partition are discarded by addRecords,
+	// see there for why.
+	groupManaged bool
+
 	commitFn func(r *kgo.Record)
 }
 
@@ -411,6 +418,19 @@ func (c *partitionState) addRecords(topic string, partition int32, batch *batchW
 
 	partCache := topicTracker[partition]
 	if partCache == nil {
+		if c.groupManaged {
+			// The partition is not assigned to this member. The records were
+			// polled just before the partition was revoked or lost, and the
+			// rebalance callback ran before they got here. Caching them would
+			// create a cache that is not flagged as revoked, so acknowledging
+			// them would commit offsets for a partition that another member
+			// may already own, moving its committed offset under it. The
+			// records were never committed, so the new owner reads them.
+			if len(topicTracker) == 0 {
+				delete(c.topics, topic)
+			}
+			return false
+		}
 		partCache = newPartitionCache(c.commitFn)
 		topicTracker[partition] = partCache
 	}
@@ -419,6 +439,32 @@ func (c *partitionState) addRecords(topic string, partition int32, batch *batchW
 		return partCache.push(bufferSize, maxBatchSize, batch)
 	}
 	return partCache.pauseFetch(bufferSize)
+}
+
+// assignTopicPartitions starts tracking partitions the consumer group assigned
+// to this member, and from then on restricts addRecords to assigned
+// partitions. It must be called from the OnPartitionsAssigned callback, which
+// franz-go runs before it fetches from the new partitions.
+func (c *partitionState) assignTopicPartitions(m map[string][]int32) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	c.groupManaged = true
+	for topic, parts := range m {
+		topicTracker := c.topics[topic]
+		if topicTracker == nil {
+			topicTracker = map[int32]*partitionCache{}
+			c.topics[topic] = topicTracker
+		}
+		for _, part := range parts {
+			if topicTracker[part] == nil {
+				topicTracker[part] = newPartitionCache(c.commitFn)
+			}
+		}
+		if len(topicTracker) == 0 {
+			delete(c.topics, topic)
+		}
+	}
 }
 
 func (c *partitionState) pauseFetch(topic string, partition int32, limit uint64) bool {
@@ -521,6 +567,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 	}
 
 	checkpoints := newPartitionState(commitFn)
+	checkpoints.groupManaged = f.consumerGroup != ""
 	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
 
 	if f.consumerGroup != "" {
@@ -538,12 +585,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				starts.forget(m)
 			}),
 			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
-				for topic, parts := range m {
-					for _, part := range parts {
-						// Adds the partition to our checkpointer
-						checkpoints.addRecords(topic, part, nil, f.cacheLimit, f.batchMaxSize)
-					}
-				}
+				checkpoints.assignTopicPartitions(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
