@@ -546,6 +546,7 @@ func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 		return
 	}
 	rows := buildTxnRows(state, events)
+	state.splitTakenOver(rows)
 
 	var (
 		groups = make(map[rowColumn][]lobMember)
@@ -569,6 +570,107 @@ func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	rows.accCount = len(state.Accumulators)
 	rows.rebind(state.Accumulators)
 	state.rows = rows
+}
+
+// splitTakenOver moves the writes of an accumulator that were made before a
+// row gave up its locator key into an accumulator of that row. Another row
+// inserted under the key later would otherwise share the accumulator, as both
+// locators carry the same key. Writes with an unknown position stay with the
+// latest holder of the key, as before.
+func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
+	if len(rows.takeovers) == 0 {
+		return
+	}
+	for _, key := range sortedLobKeys(s.Accumulators) {
+		acc := s.Accumulators[key]
+		tks := rows.takeovers[fingerprint{tableRef{acc.Schema, acc.Table}, FormatPKString(acc.PKValues)}]
+		if len(tks) == 0 {
+			continue
+		}
+		// segment is the index of the first boundary that the position is
+		// before, or len(tks) when it is after all of them or unknown.
+		segment := func(rsid string, ssn int64) int {
+			for i, tk := range tks {
+				if positionBefore(rsid, ssn, tk.boundary) {
+					return i
+				}
+			}
+			return len(tks)
+		}
+		parts := make([]*LobAccumulator, len(tks))
+		part := func(i int) *LobAccumulator {
+			if parts[i] == nil {
+				parts[i] = &LobAccumulator{Schema: acc.Schema, Table: acc.Table, Column: acc.Column, IsBinary: acc.IsBinary, PKValues: maps.Clone(acc.PKValues)}
+			}
+			return parts[i]
+		}
+		var frags []LobFragment
+		for _, f := range acc.Fragments {
+			if i := segment(f.rsid, f.ssn); i < len(tks) {
+				p := part(i)
+				p.Fragments = append(p.Fragments, f)
+				p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, f.rsid, f.ssn))
+				continue
+			}
+			frags = append(frags, f)
+		}
+		var (
+			trims      []lobTrim
+			movedZero  bool
+			remainZero bool
+		)
+		for _, t := range acc.trims {
+			if i := segment(t.rsid, t.ssn); i < len(tks) {
+				p := part(i)
+				p.trims = append(p.trims, t)
+				p.emptied = p.emptied || t.n == 0
+				p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, t.rsid, t.ssn))
+				movedZero = movedZero || t.n == 0
+				continue
+			}
+			trims = append(trims, t)
+			remainZero = remainZero || t.n == 0
+		}
+		moved := false
+		for _, p := range parts {
+			moved = moved || p != nil
+		}
+		if !moved {
+			continue
+		}
+		acc.Fragments, acc.trims = frags, trims
+		if movedZero && !remainZero {
+			acc.emptied = false
+		}
+		if slices.ContainsFunc(tks, func(tk keyTakeover) bool {
+			return positionBefore(acc.lastWriteRSID, acc.lastWriteSSN, tk.boundary)
+		}) {
+			acc.lastWriteRSID, acc.lastWriteSSN = "", 0
+			for _, f := range acc.Fragments {
+				acc.lastWriteRSID, acc.lastWriteSSN = maxPosition(acc.lastWriteRSID, acc.lastWriteSSN, f.rsid, f.ssn)
+			}
+			for _, t := range acc.trims {
+				acc.lastWriteRSID, acc.lastWriteSSN = maxPosition(acc.lastWriteRSID, acc.lastWriteSSN, t.rsid, t.ssn)
+			}
+		}
+		for i, p := range parts {
+			if p == nil {
+				continue
+			}
+			partKey := LobKey{Schema: key.Schema, Table: key.Table, Column: key.Column, PKString: fmt.Sprintf("%s\x00%d", key.PKString, i)}
+			s.Accumulators[partKey] = p
+			rows.accRow[p] = tks[i].from
+		}
+	}
+}
+
+// maxPosition returns the later of two redo positions, where an unknown
+// position loses to a known one.
+func maxPosition(aRSID string, aSSN int64, bRSID string, bSSN int64) (string, int64) {
+	if bRSID == "" || (aRSID != "" && !redoBefore(aRSID, aSSN, bRSID, bSSN)) {
+		return aRSID, aSSN
+	}
+	return bRSID, bSSN
 }
 
 // lobMember is an accumulator with the key it is stored under.
@@ -791,7 +893,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 					continue
 				}
 				if byRow && rows.sameRow(acc, ev) ||
-					!byRow && acc.matchesIdentity(func(pk map[string]any) bool { return pkMatches(ev.Data, pk) }) {
+					!byRow && !rows.apart(acc, ev) && acc.matchesIdentity(func(pk map[string]any) bool { return pkMatches(ev.Data, pk) }) {
 					insert = ev
 					break
 				}

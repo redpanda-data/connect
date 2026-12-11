@@ -43,6 +43,18 @@ type txnRow struct {
 	// locs are the locator fingerprints the row has had, which is what a
 	// DELETE of the row is remembered under.
 	locs []fingerprint
+
+	// locFp is the locator fingerprint of the row's current image, if any.
+	locFp    fingerprint
+	locKeyed bool
+}
+
+// keyTakeover is an INSERT that took a locator fingerprint over from another
+// row that had left it. Writes of the fingerprint before boundary belong to
+// from, those after it, up to the next takeover, to to.
+type keyTakeover struct {
+	boundary *DMLEvent
+	from, to int
 }
 
 // keyDelete is a DELETE and its order among the transaction's events.
@@ -74,10 +86,13 @@ type tableColumns struct {
 // supplemental logging, which the connector requires: then every non-NULL
 // column is in the WHERE.
 //
-// The resolver only adds matches. The same row id is enough to call an event
-// and an accumulator the same row, but a different or missing row id never
-// rules a match out: the callers then fall back to matching by value, so a
-// resolver miss never blocks that match.
+// The resolver mostly adds matches. The same row id is enough to call an event
+// and an accumulator the same row, but a different or missing row id does not
+// rule a match out: the callers then fall back to matching by value, so a
+// resolver miss never blocks that match. The one veto is for rows that are
+// known to be apart: an INSERT that takes a locator key over from a row that
+// left it (by a key update or a DELETE) is a distinct row, and a value match
+// must not join the two (see apart).
 //
 // It is built at commit, from the events in redo order, so that it does not
 // depend on what was buffered while the transaction ran.
@@ -99,6 +114,14 @@ type TxnRows struct {
 	// deletes is the latest DELETE seen for each locator fingerprint, which
 	// tells the writes of a key's earlier life from those of a re-insert.
 	deletes map[fingerprint]keyDelete
+
+	// vacated is the event by which a row left a locator fingerprint, until
+	// another row takes it. takeovers lists, per fingerprint and in order, the
+	// INSERTs that took it over, and apartRows the pairs of rows that held it.
+	vacated   map[fingerprint]*DMLEvent
+	takeovers map[fingerprint][]keyTakeover
+	holders   map[fingerprint][]int
+	apartRows map[[2]int]struct{}
 
 	// events and accCount are what the resolver was built from, to tell when
 	// it is stale.
@@ -162,10 +185,53 @@ func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) bool {
 	return accKnown && evRow == accRow
 }
 
+// apart reports whether the resolver knows acc and ev to be different rows
+// that held the same locator key one after the other, so that matching them by
+// value would mix the writes of two rows.
+func (r *TxnRows) apart(acc *LobAccumulator, ev *DMLEvent) bool {
+	if r == nil || len(r.apartRows) == 0 {
+		return false
+	}
+	evRow, evKnown := r.eventRow[ev]
+	accRow, accKnown := r.accRow[acc]
+	if !evKnown || !accKnown || evRow == accRow {
+		return false
+	}
+	_, exists := r.apartRows[apartKey(evRow, accRow)]
+	return exists
+}
+
+func apartKey(a, b int) [2]int {
+	return [2]int{min(a, b), max(a, b)}
+}
+
+// takeOver records that the INSERT of row to took fp over from the row that
+// holds it, which left it at the vacated event.
+func (r *TxnRows) takeOver(fp fingerprint, to int) {
+	boundary, vacated := r.vacated[fp]
+	prev, held := r.history[fp]
+	if !vacated || !held || prev == to {
+		return
+	}
+	r.takeovers[fp] = append(r.takeovers[fp], keyTakeover{boundary: boundary, from: prev, to: to})
+	delete(r.vacated, fp)
+	if len(r.holders[fp]) == 0 {
+		r.holders[fp] = append(r.holders[fp], prev)
+	}
+	for _, other := range r.holders[fp] {
+		if other != to {
+			r.apartRows[apartKey(other, to)] = struct{}{}
+		}
+	}
+	r.holders[fp] = append(r.holders[fp], to)
+}
+
 // deleteOf returns the latest DELETE of an earlier row that had one of the
 // identities of acc, or nil. A DELETE of the accumulator's own row is not
 // returned: the key was not inserted again, so the writes before the DELETE
-// belong to that row and go into its earlier events.
+// belong to that row and go into its earlier events. Neither is the DELETE of
+// a row apart from acc's: the split of the accumulators already separated
+// their writes.
 func (r *TxnRows) deleteOf(acc *LobAccumulator) *DMLEvent {
 	if r == nil || len(r.deletes) == 0 {
 		return nil
@@ -173,7 +239,7 @@ func (r *TxnRows) deleteOf(acc *LobAccumulator) *DMLEvent {
 	ref := tableRef{acc.Schema, acc.Table}
 	var latest keyDelete
 	acc.matchesIdentity(func(pk map[string]any) bool {
-		if del, exists := r.deletes[fingerprint{ref, FormatPKString(pk)}]; exists && (latest.ev == nil || del.seq > latest.seq) {
+		if del, exists := r.deletes[fingerprint{ref, FormatPKString(pk)}]; exists && !r.apart(acc, del.ev) && (latest.ev == nil || del.seq > latest.seq) {
 			latest = del
 		}
 		return false
@@ -195,8 +261,12 @@ func (r *TxnRows) accumulatorFor(row int, column string) *LobAccumulator {
 // belongsToRow reports whether ev is a change of the row acc belongs to: the
 // resolver gave them one row id, or byValue holds for an identity the
 // accumulator had. A different or missing row id is not a veto, because the
-// fingerprints of one real row do not always line up.
+// fingerprints of one real row do not always line up. Rows known to be apart
+// are the exception: they never match.
 func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func(pk map[string]any) bool) bool {
+	if rows.apart(acc, ev) {
+		return false
+	}
 	return rows.sameRow(acc, ev) || acc.matchesIdentity(byValue)
 }
 
@@ -209,6 +279,10 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		accRow:      make(map[*LobAccumulator]int),
 		accByRowCol: make(map[rowColumn]*LobAccumulator),
 		deletes:     make(map[fingerprint]keyDelete),
+		vacated:     make(map[fingerprint]*DMLEvent),
+		takeovers:   make(map[fingerprint][]keyTakeover),
+		holders:     make(map[fingerprint][]int),
+		apartRows:   make(map[[2]int]struct{}),
 		events:      events,
 	}
 	var (
@@ -229,6 +303,9 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			row := r.newRow(ref, ev.Data)
 			r.rows[row].insert = ev
 			r.eventRow[ev] = row
+			if fp, ok := r.locatorOf(row); ok {
+				r.takeOver(fp, row)
+			}
 			r.index(row)
 		case OpUpdate, OpDelete:
 			if len(ev.OldValues) == 0 {
@@ -246,8 +323,15 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			r.index(row)
 			if ev.Operation == OpUpdate {
 				maps.Copy(r.rows[row].image, ev.Data)
+				prev, wasKeyed := r.rows[row].locFp, r.rows[row].locKeyed
 				r.index(row)
+				if now := r.rows[row]; wasKeyed && (!now.locKeyed || now.locFp != prev) {
+					r.vacated[prev] = ev
+				}
 				continue
+			}
+			if cur := r.rows[row]; cur.locKeyed {
+				r.vacated[cur.locFp] = ev
 			}
 			// Remember the DELETE under every identity the row had, so that the
 			// writes of the key's earlier life can be told from a re-insert's.
@@ -351,6 +435,16 @@ func (r *TxnRows) resolveDML(ref tableRef, oldValues map[string]any) (int, bool)
 	return row, exists
 }
 
+// locatorOf returns the locator fingerprint of the row's image.
+func (r *TxnRows) locatorOf(id int) (fingerprint, bool) {
+	row := r.rows[id]
+	tc := r.columns[row.table]
+	if tc == nil {
+		return fingerprint{}, false
+	}
+	return fingerprintOf(row.table, tc.loc, row.image)
+}
+
 // index records the fingerprints of the row's image after a change: the
 // locator one in the history, which keeps the identities the row had before, and
 // the DML one in the current index.
@@ -361,8 +455,11 @@ func (r *TxnRows) index(id int) {
 	if tc == nil {
 		return
 	}
+	row.locKeyed = false
 	if fp, ok := fingerprintOf(row.table, tc.loc, row.image); ok {
 		r.history[fp] = id
+		delete(r.vacated, fp)
+		row.locFp, row.locKeyed = fp, true
 		if !slices.Contains(row.locs, fp) {
 			row.locs = append(row.locs, fp)
 		}

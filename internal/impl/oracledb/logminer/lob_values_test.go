@@ -1286,3 +1286,108 @@ func TestLOBValuesReview5DeleteThenReinsert(t *testing.T) {
 	assertLOBDoc(t, lobValuesShorter, last.doc)
 	assertLOBFinal(t, lobValuesShorter, msgs)
 }
+
+// ---- Review 6 ----
+
+const (
+	lobValuesMoveKey = `update "TESTDB"."T" set "ID" = '11' where "ID" = '10' and "TAG" = 't';`
+)
+
+// lobValuesWriteAll writes value as LOB_WRITEs of at most 1022 characters, the
+// way Oracle chunks a large value.
+func lobValuesWriteAll(c *lobClock, value string) []any {
+	var evs []any
+	for off := 0; off < len(value); off += 1022 {
+		evs = append(evs, c.write(value[off:min(off+1022, len(value))], off+1))
+	}
+	return evs
+}
+
+// lobValuesInserts returns the DOC of every INSERT delivered, in order.
+func lobValuesInserts(msgs []lobValuesMsg) []any {
+	var docs []any
+	for _, m := range msgs {
+		if m.op == "insert" {
+			docs = append(docs, m.doc)
+		}
+	}
+	return docs
+}
+
+// A key is moved away and reused in one transaction: row A (id 10) has its id
+// updated to 11 and row B is inserted under id 10. Each row keeps its own CLOB.
+// The key-change UPDATE carries no CLOB of an inserted row, so A's value is
+// that of its INSERT; the value of a committed row that was rewritten is that
+// of its UPDATE.
+func TestLOBValuesReview6KeyMovedThenReused(t *testing.T) {
+	valueA := strings.Repeat("A123456789", 2000)
+	for _, bLen := range []struct {
+		name string
+		n    int
+	}{{"large B", 15000}, {"small B", 50}} {
+		valueB := strings.Repeat("b123456789", 1500)[:bLen.n]
+
+		t.Run("inserted A, "+bLen.name, func(t *testing.T) {
+			c := &lobClock{}
+			parts := []any{c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)), c.locator("t")}
+			parts = append(parts, lobValuesWriteAll(c, valueA)...)
+			parts = append(parts, c.update(lobValuesMoveKey), c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)), c.locator("t"))
+			parts = append(parts, lobValuesWriteAll(c, valueB)...)
+			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 2, "%v", msgs["10"])
+			assertLOBDoc(t, valueA, inserts[0])
+			assertLOBDoc(t, valueB, inserts[1])
+			assertLOBFinal(t, valueB, msgs["10"][1:])
+			require.NotEmpty(t, msgs["11"], "the key-change UPDATE was not delivered")
+			for _, m := range msgs["11"] {
+				if m.hasDoc {
+					assertLOBDoc(t, valueA, m.doc)
+				}
+			}
+		})
+
+		t.Run("committed A rewritten, "+bLen.name, func(t *testing.T) {
+			c := &lobClock{}
+			var parts []any
+			// A's CLOB is rewritten: a keyed EMPTY_CLOB(), a locator, the new value.
+			parts = append(parts, c.update(lobValuesKeyed(`"DOC" = EMPTY_CLOB()`, "t")), c.locator("t"))
+			parts = append(parts, lobValuesWriteAll(c, valueA)...)
+			parts = append(parts, c.update(lobValuesMoveKey), c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)), c.locator("t"))
+			parts = append(parts, lobValuesWriteAll(c, valueB)...)
+			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 1, "%v", msgs["10"])
+			assertLOBDoc(t, valueB, inserts[0])
+			assertLOBFinal(t, valueB, msgs["10"][len(msgs["10"])-1:])
+			a, found := lastLOBDoc(msgs["11"])
+			require.True(t, found, "A's new value was never delivered: %v", msgs)
+			assertLOBDoc(t, valueA, a)
+		})
+	}
+
+	// The key is reused twice: A moves to 11, B takes id 10 and moves to 12, C takes id 10.
+	t.Run("key reused twice", func(t *testing.T) {
+		valueB, valueC := strings.Repeat("b123456789", 1500), strings.Repeat("c123456789", 1200)
+		c := &lobClock{}
+		ins := func(value string) []any {
+			parts := []any{c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)), c.locator("t")}
+			return append(parts, lobValuesWriteAll(c, value)...)
+		}
+		var parts []any
+		parts = append(parts, ins(valueA)...)
+		parts = append(parts, c.update(lobValuesMoveKey))
+		parts = append(parts, ins(valueB)...)
+		parts = append(parts, c.update(strings.Replace(lobValuesMoveKey, "'11'", "'12'", 1)))
+		parts = append(parts, ins(valueC)...)
+		msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+		inserts := lobValuesInserts(msgs["10"])
+		require.Len(t, inserts, 3, "%v", msgs["10"])
+		assertLOBDoc(t, valueA, inserts[0])
+		assertLOBDoc(t, valueB, inserts[1])
+		assertLOBDoc(t, valueC, inserts[2])
+	})
+}

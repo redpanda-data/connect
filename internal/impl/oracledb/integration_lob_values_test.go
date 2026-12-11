@@ -80,6 +80,10 @@ type lvStep struct {
 	// deleted marks a sql step that deletes row id. The row is then not expected
 	// in the database, and the last operation delivered for it must be a delete.
 	deleted bool
+	// moveTo, when non-zero, makes the step "UPDATE $T SET id = moveTo WHERE id
+	// = id": the row changes its primary key. The row's expected value then
+	// belongs to moveTo, and id is free for a later INSERT.
+	moveTo int64
 }
 
 // lvLocate opens a locator on the CLOB of the row :1 for a PL/SQL block that
@@ -403,6 +407,44 @@ func lvScenarios() []lvScenario {
 			{insert: true, id: 142, clob: lvClob("p142a", 20000)},
 			{id: 142, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
 			{insert: true, id: 142, clob: lvClob("p142b", 7000)},
+		}}},
+		// A key moves away and is reused in the same transaction: A's id is
+		// updated and B is inserted under A's old id. Each row must keep its own
+		// value: A's must not be lost and B must not inherit A's tail.
+		{"insert large A, move its key, insert large B under the old key", [][]lvStep{{
+			{insert: true, id: 150, clob: lvClob("p150a", 20000)},
+			{id: 150, moveTo: 151},
+			{insert: true, id: 150, clob: lvClob("p150b", 15000)},
+		}}},
+		{"insert large A, move its key, insert small B under the old key", [][]lvStep{{
+			{insert: true, id: 152, clob: lvClob("p152a", 20000)},
+			{id: 152, moveTo: 153},
+			{insert: true, id: 152, clob: lvClob("p152b", 50)},
+		}}},
+		{"committed A rewritten large, key moved, large B under the old key", [][]lvStep{
+			{{insert: true, id: 154, clob: lvClob("p154a", 9000)}},
+			{
+				{insert: false, id: 154, clob: lvClob("p154c", 20000)},
+				{id: 154, moveTo: 155},
+				{insert: true, id: 154, clob: lvClob("p154b", 15000)},
+			},
+		}},
+		{"committed A rewritten large, key moved, small B under the old key", [][]lvStep{
+			{{insert: true, id: 156, clob: lvClob("p156a", 9000)}},
+			{
+				{insert: false, id: 156, clob: lvClob("p156c", 20000)},
+				{id: 156, moveTo: 157},
+				{insert: true, id: 156, clob: lvClob("p156b", 50)},
+			},
+		}},
+		// The key is reused twice: A moves away, B takes the key and moves away,
+		// C takes it.
+		{"key reused twice in one transaction", [][]lvStep{{
+			{insert: true, id: 158, clob: lvClob("p158a", 20000)},
+			{id: 158, moveTo: 159},
+			{insert: true, id: 158, clob: lvClob("p158b", 15000)},
+			{id: 158, moveTo: 160},
+			{insert: true, id: 158, clob: lvClob("p158c", 12000)},
 		}}},
 	}
 }
@@ -757,11 +799,22 @@ oracledb_cdc:
 	// step deleted: those are not in want and must end with a delete event.
 	want := map[int64]*string{}
 	deleted := map[int64]bool{}
+	// A key-change UPDATE carries only the new key, not the row's CLOB. When a
+	// row is inserted and moved to a new id in one transaction, the CLOB it
+	// holds is delivered by its INSERT, the nth INSERT delivered for the old id,
+	// where n counts the INSERTs of that id. movedFrom records that. A committed
+	// row that is moved has its CLOB delivered by an UPDATE, as for any rewrite.
+	type lvMoved struct{ id, nth int64 }
+	var (
+		movedFrom = map[int64]lvMoved{}
+		inserts   = map[int64]int64{}
+	)
 	prefixID := int64(lvPrefixFirstID)
 	for _, sc := range lvScenarios() {
 		for _, txn := range sc.txns {
 			tx, err := conn.BeginTx(ctx, nil)
 			require.NoError(t, err)
+			insertedHere := map[int64]bool{}
 			if v.prefixInsert {
 				// An unrelated row, not part of want and never asserted.
 				_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, 'p', :2)", prefixID, *lvClob("pfx", 50))
@@ -774,6 +827,8 @@ oracledb_cdc:
 					arg = *st.clob
 				}
 				switch {
+				case st.moveTo != 0:
+					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET id = :1 WHERE id = :2", st.moveTo, st.id)
 				case st.sql != "":
 					_, err = tx.ExecContext(ctx, strings.ReplaceAll(st.sql, "$T", full), st.id)
 				case st.tagOnly:
@@ -797,6 +852,13 @@ oracledb_cdc:
 				}
 				require.NoError(t, err)
 				switch {
+				case st.moveTo != 0:
+					want[st.moveTo] = want[st.id]
+					delete(want, st.id)
+					if insertedHere[st.id] {
+						movedFrom[st.moveTo] = lvMoved{st.id, inserts[st.id]}
+					}
+					insertedHere[st.id] = false
 				case st.deleted:
 					delete(want, st.id)
 					deleted[st.id] = true
@@ -806,6 +868,8 @@ oracledb_cdc:
 					// is expected in the database, and its last CLOB is checked.
 					if st.insert {
 						delete(deleted, st.id)
+						inserts[st.id]++
+						insertedHere[st.id] = true
 					}
 				}
 			}
@@ -849,11 +913,30 @@ oracledb_cdc:
 		}
 		return ""
 	}
+	// delivered is the CLOB the consumer ends with for id: that of the last
+	// message carrying one, or for a row moved after its INSERT in the same
+	// transaction, that of its INSERT.
+	delivered := func(id int64) (*string, bool) {
+		mv, ok := movedFrom[id]
+		if !ok {
+			return lastClob(id)
+		}
+		var n int64
+		for _, e := range events[mv.id] {
+			if e.op != "insert" {
+				continue
+			}
+			if n++; n == mv.nth {
+				return e.clob, e.hasClob
+			}
+		}
+		return nil, false
+	}
 	converged := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for id, w := range want {
-			if got, seen := lastClob(id); !seen || lvDiff(w, got) != "" {
+			if got, seen := delivered(id); !seen || lvDiff(w, got) != "" {
 				return false
 			}
 		}
@@ -880,22 +963,25 @@ oracledb_cdc:
 			checked := map[int64]bool{}
 			for _, txn := range sc.txns {
 				for _, st := range txn {
-					if checked[st.id] {
-						continue
-					}
-					checked[st.id] = true
-					evs := events[st.id]
-					if !assert.NotEmptyf(t, evs, "id %d never delivered", st.id) {
-						continue
-					}
-					if deleted[st.id] {
-						// A deleted row ends with its DELETE, and no CLOB event follows.
-						assert.Equalf(t, "delete", lastOp(st.id), "id %d (%d events): the last event must be the delete", st.id, len(evs))
-						continue
-					}
-					got, _ := lastClob(st.id)
-					if d := lvDiff(want[st.id], got); d != "" {
-						assert.Failf(t, "wrong LOB value", "id %d (%d events): %s", st.id, len(evs), d)
+					// A step that moves a key also checks the id the row moved to.
+					for _, id := range []int64{st.id, st.moveTo} {
+						if id == 0 || checked[id] {
+							continue
+						}
+						checked[id] = true
+						evs := events[id]
+						if !assert.NotEmptyf(t, evs, "id %d never delivered", id) {
+							continue
+						}
+						if deleted[id] {
+							// A deleted row ends with its DELETE, and no CLOB event follows.
+							assert.Equalf(t, "delete", lastOp(id), "id %d (%d events): the last event must be the delete", id, len(evs))
+							continue
+						}
+						got, _ := delivered(id)
+						if d := lvDiff(want[id], got); d != "" {
+							assert.Failf(t, "wrong LOB value", "id %d (%d events): %s", id, len(evs), d)
+						}
 					}
 				}
 			}
