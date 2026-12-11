@@ -1,0 +1,106 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/v4/blob/main/licenses/rcl.md
+
+package pglogicalstream
+
+import (
+	"fmt"
+	"sync"
+)
+
+// Postgres restarts decoding at the confirmed position and skips each
+// transaction whose commit record starts below it. So the stream must never
+// confirm past a commit whose transaction has rows the consumer has not
+// acknowledged. This file holds the rules for that position: the stamp of
+// a frame, the highest acknowledgement, the position to confirm, and how it
+// goes on the wire. The commit stamp on the last row of a batch is set in
+// streamBatch.take.
+
+// frameLSN gives the stamp of the change in an XLogData frame: its WALStart
+// plus the length of its payload. CON-1009 tracks that the payload length is
+// not a WAL distance.
+func frameLSN(xld XLogData) LSN {
+	return xld.WALStart + LSN(len(xld.WALData))
+}
+
+// ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
+// has acknowledged, and the highest position the stream may confirm.
+// Acknowledgements run on many goroutines and a lower position can arrive
+// last, so it never goes back.
+type ackedPosition struct {
+	mu  sync.Mutex
+	lsn LSN
+}
+
+func (a *ackedPosition) raise(lsn LSN) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lsn = max(a.lsn, lsn)
+}
+
+func (a *ackedPosition) load() LSN {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lsn
+}
+
+// confirmLedger decides which WAL position the reader loop confirms to
+// Postgres, and when. Only the reader goroutine uses it.
+//
+// The position is the acknowledged stamp, with one exception: when the stamp
+// is that of the last batch handed over, every commit the reader passed
+// since then emitted nothing, so the ledger confirms the newest of those
+// commits. That keeps the slot moving on commits of untracked tables and on
+// heartbeats.
+type confirmLedger struct {
+	// lastHandedOverAck is the stamp of the last row of the last batch that
+	// the consumer received.
+	lastHandedOverAck LSN
+	// lastPassedCommit is the newest commit that the reader processed up to
+	// the last hand-over, emitted or not. It moves only on a hand-over, also
+	// an empty one, so a commit is not confirmed before the rows ahead of it
+	// reach the consumer.
+	lastPassedCommit LSN
+	// confirmed is the position of the last status update that Postgres got.
+	confirmed LSN
+}
+
+func newConfirmLedger(start LSN) *confirmLedger {
+	return &confirmLedger{lastHandedOverAck: start, lastPassedCommit: start, confirmed: start}
+}
+
+// handedOver records a hand-over to the consumer: whether it had rows, the
+// stamp of the last row, and the newest commit processed up to it. A
+// hand-over with no rows is a commit that emitted nothing, so only the commit
+// moves.
+func (l *confirmLedger) handedOver(hasRows bool, ack, commit LSN) {
+	if hasRows {
+		l.lastHandedOverAck = ack
+	}
+	l.lastPassedCommit = commit
+}
+
+// confirm sends a status update for the position that acked allows (see
+// confirmLedger), when it is later than the last one or when force is set.
+// It reports whether it sent one. After a failed send the position stays
+// unconfirmed, so the next call sends it again.
+func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUpdate) error) (bool, error) {
+	target := acked
+	if acked == l.lastHandedOverAck {
+		target = l.lastPassedCommit
+	}
+	if !force && target <= l.confirmed {
+		return false, nil
+	}
+	// CON-1009 tracks the + 1: Postgres takes the position as it is.
+	if err := send(StandbyStatusUpdate{WALWritePosition: target + 1, ReplyRequested: true}); err != nil {
+		return false, fmt.Errorf("sending standby status message at LSN %s: %w", target, err)
+	}
+	l.confirmed = target
+	return true, nil
+}
