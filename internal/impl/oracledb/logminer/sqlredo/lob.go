@@ -491,7 +491,7 @@ func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
 		}
 	}
 	cur.trims = append(slices.Clone(a.trims), cur.trims...)
-	cur.Fragments = append(a.Fragments[:len(a.Fragments):len(a.Fragments)], cur.Fragments...)
+	cur.Fragments = append(slices.Clip(a.Fragments), cur.Fragments...)
 	// With no fragments left, emptied decides between an empty and no value.
 	cur.emptied = cur.emptied || a.emptied
 	prior := slices.Clone(a.priorPKValues)
