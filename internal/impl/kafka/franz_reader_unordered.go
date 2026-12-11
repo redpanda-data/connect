@@ -180,6 +180,11 @@ func (f *FranzReaderUnordered) recordToMessage(record *kgo.Record, consumerLag *
 //------------------------------------------------------------------------------
 
 type partitionTracker struct {
+	// batcherLock guards the batcher and topBatchRecord. A batch flushed from
+	// the batcher must also be registered with the checkpointer (see track)
+	// before this lock is released, otherwise the timed flush in loop and a
+	// flush triggered by add could register their batches in the opposite
+	// order to the one they were flushed in.
 	batcherLock    sync.Mutex
 	topBatchRecord *kgo.Record
 	batcher        *service.Batcher
@@ -232,7 +237,11 @@ func (p *partitionTracker) loop() {
 			return
 		}
 
+		// The batcher is not safe for concurrent use, and add is feeding it
+		// from the fetch loop while this runs.
+		p.batcherLock.Lock()
 		tNext, exists := p.batcher.UntilNext()
+		p.batcherLock.Unlock()
 		if !exists {
 			if flushBatchTicker != nil {
 				flushBatchTicker.Stop()
@@ -257,7 +266,7 @@ func (p *partitionTracker) loop() {
 		select {
 		case <-flushBatch:
 			var sendBatch service.MessageBatch
-			var sendRecord *kgo.Record
+			var releaseFn func() **kgo.Record
 
 			// Wrap this in a closure to make locking/unlocking easier.
 			func() {
@@ -275,12 +284,12 @@ func (p *partitionTracker) loop() {
 				if sendBatch, _ = p.batcher.Flush(closeAtLeisureCtx); len(sendBatch) == 0 {
 					return
 				}
-				sendRecord = p.topBatchRecord
+				releaseFn = p.track(sendBatch, p.topBatchRecord)
 				p.topBatchRecord = nil
 			}()
 
 			if len(sendBatch) > 0 {
-				if err := p.sendBatch(closeAtLeisureCtx, sendBatch, sendRecord); err != nil {
+				if err := p.sendBatch(closeAtLeisureCtx, sendBatch, releaseFn); err != nil {
 					return
 				}
 			}
@@ -290,11 +299,20 @@ func (p *partitionTracker) loop() {
 	}
 }
 
-func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch, r *kgo.Record) error {
+// track registers a flushed batch with the checkpointer, with r as the record
+// to commit once the batch and every batch registered before it are
+// acknowledged. The checkpointer assumes batches are registered in offset
+// order, so when a batcher is in use this must be called while still holding
+// the batcherLock that the batch was flushed under. Registering after the lock
+// is released lets a later batch get in first, and acknowledging that batch
+// would then commit an offset beyond the earlier, still unacknowledged, one.
+func (p *partitionTracker) track(b service.MessageBatch, r *kgo.Record) func() **kgo.Record {
 	p.checkpointerLock.Lock()
-	releaseFn := p.checkpointer.Track(r, int64(len(b)))
-	p.checkpointerLock.Unlock()
+	defer p.checkpointerLock.Unlock()
+	return p.checkpointer.Track(r, int64(len(b)))
+}
 
+func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch, releaseFn func() **kgo.Record) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -325,6 +343,7 @@ func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch
 
 func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
 	var sendBatch service.MessageBatch
+	var releaseFn func() **kgo.Record
 	if p.batcher != nil {
 		// Wrap this in a closure to make locking/unlocking easier.
 		func() {
@@ -333,7 +352,12 @@ func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int)
 
 			if p.batcher.Add(m.msg) {
 				// Batch triggered, we flush it here synchronously.
-				sendBatch, _ = p.batcher.Flush(ctx)
+				if sendBatch, _ = p.batcher.Flush(ctx); len(sendBatch) > 0 {
+					releaseFn = p.track(sendBatch, m.r)
+				}
+				// The flush took every pending message with it, so the timed
+				// flush has nothing left that this record would represent.
+				p.topBatchRecord = nil
 			} else {
 				// Otherwise store the latest record as the representative of the
 				// pending batch offset. This will be used by the timer based
@@ -343,13 +367,14 @@ func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int)
 		}()
 	} else {
 		sendBatch = service.MessageBatch{m.msg}
+		releaseFn = p.track(sendBatch, m.r)
 	}
 
 	if len(sendBatch) > 0 {
 		// Ignoring in the error here is fine, it implies shut down has been
 		// triggered and we would only acknowledge the message by committing it
 		// if it were successfully delivered.
-		_ = p.sendBatch(ctx, sendBatch, m.r)
+		_ = p.sendBatch(ctx, sendBatch, releaseFn)
 	}
 
 	p.checkpointerLock.Lock()
