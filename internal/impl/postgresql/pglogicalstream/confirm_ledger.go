@@ -16,17 +16,10 @@ import (
 // Postgres restarts decoding at the confirmed position and skips each
 // transaction whose commit record starts below it. So the stream must never
 // confirm past a commit whose transaction has rows the consumer has not
-// acknowledged. This file holds the rules for that position: the stamp of
-// a frame, the highest acknowledgement, the position to confirm, and how it
-// goes on the wire. The commit stamp on the last row of a batch is set in
-// streamBatch.take.
-
-// frameLSN gives the stamp of the change in an XLogData frame: its WALStart,
-// the LSN of the change record (the end LSN of the transaction for a commit).
-// The payload length is not a WAL distance.
-func frameLSN(xld XLogData) LSN {
-	return xld.WALStart
-}
+// acknowledged. This file holds the rules for that position: the highest
+// acknowledgement, the position to confirm, and how it goes on the wire. The
+// stamp of a change is set in Stream.streamMessages, and the commit stamp on
+// the last row of a batch in streamBatch.take.
 
 // ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
 // has acknowledged, and the highest position the stream may confirm.

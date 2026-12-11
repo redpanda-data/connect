@@ -2463,6 +2463,7 @@ func TestIntegrationPostgresRestartAfterTOASTRowKeepsTheTransaction(t *testing.T
 
 	const (
 		slot   = "test_slot_toast_restart"
+		none   = 0 // no row has this id, so holding it back holds back nothing
 		toast  = 1 // acknowledged before the restart
 		small  = 2 // in the same transaction, not acknowledged
 		marker = 3 // a later transaction, to know the restart caught up
@@ -2548,7 +2549,7 @@ postgres_cdc:
 	// the marker after it, so the test ends with an assertion, not a timeout.
 	db.MustExec(t, `SELECT pg_switch_wal()`)
 
-	stopSecond := run(consume(0))
+	stopSecond := run(consume(none))
 	db.MustExec(t, `INSERT INTO toast_restart VALUES ($1, 'marker')`, marker)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Contains(c, delivered(), marker)

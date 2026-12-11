@@ -606,7 +606,10 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 			if err != nil {
 				return fmt.Errorf("parsing XLogData: %w", err)
 			}
-			msgLSN := frameLSN(xld)
+			// The stamp of the change is its WALStart: the LSN of the change
+			// record, or the end LSN of the transaction for a commit. The
+			// payload length is not a WAL distance, so it does not move it.
+			msgLSN := xld.WALStart
 			message, result, err := s.processChange(ctx, msgLSN, xld, relations, typeMap, schemaCache, &currentTxnCommitTime, &currentTxnXid)
 			if err != nil {
 				return fmt.Errorf("decoding postgres changes failed: %w", err)

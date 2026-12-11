@@ -74,14 +74,6 @@ func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
 	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false), "the failed position is sent again")
 }
 
-// TestFrameLSNIsTheWALStart: the payload length of a frame is not a WAL
-// distance, so it must not move the stamp.
-func TestFrameLSNIsTheWALStart(t *testing.T) {
-	xld := XLogData{WALStart: 0x10, WALData: make([]byte, 26)}
-
-	assert.Equal(t, LSN(0x10), frameLSN(xld))
-}
-
 // confirmNow calls confirm with acked and force, and returns the write
 // positions of the status updates that it sent.
 func confirmNow(t *testing.T, l *confirmLedger, acked LSN, force bool) []LSN {
