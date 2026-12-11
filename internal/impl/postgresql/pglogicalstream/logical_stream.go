@@ -502,16 +502,15 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 		batch = newStreamBatch(s.streamMaxRows, streamBatchMaxBytes, startLSN)
 	)
 
-	sendStatusUpdate := func(u StandbyStatusUpdate) error {
-		// SendStandbyStatusUpdate writes synchronously and ignores its
-		// context, so there is nothing for a cancellable one to interrupt.
-		return SendStandbyStatusUpdate(context.Background(), s.pgConn, u)
-	}
-	commitLSN := func(force bool) (committed bool, err error) {
-		return ledger.confirm(s.acked.load(), force, sendStatusUpdate)
+	confirm := func(force bool) (sent bool, err error) {
+		return ledger.confirm(s.acked.load(), force, func(u StandbyStatusUpdate) error {
+			// SendStandbyStatusUpdate writes synchronously and ignores its
+			// context, so there is nothing for a cancellable one to interrupt.
+			return SendStandbyStatusUpdate(context.Background(), s.pgConn, u)
+		})
 	}
 	defer func() {
-		if _, err := commitLSN(false); err != nil {
+		if _, err := confirm(false); err != nil {
 			s.logger.Errorf("unable to acknowledge LSN on stream shutdown: %v", err)
 		}
 	}()
@@ -519,10 +518,10 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 	ctx, done := s.shutSig.SoftStopCtx(context.Background())
 	defer done()
 
-	// flush hands the pending batch to the consumer and promotes the LSN
-	// bookkeeping. It promotes after a successful send, or immediately when
-	// there is nothing to send, so a suppressed commit with no pending rows
-	// still advances lastEmittedCommitLSN.
+	// flush hands the pending batch to the consumer and tells the ledger. It
+	// tells the ledger after a successful send, or at once when there is
+	// nothing to send, so a suppressed commit with no pending rows still moves
+	// the commit that the ledger can confirm.
 	flush := func() error {
 		msgs, promotedAck, promotedCommit := batch.take()
 		if len(msgs) > 0 {
@@ -538,11 +537,7 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 				return ctx.Err()
 			}
 		}
-		if len(msgs) > 0 {
-			ledger.handedOver(promotedAck, promotedCommit)
-		} else {
-			ledger.passedCommit(promotedCommit)
-		}
+		ledger.handedOver(len(msgs), promotedAck, promotedCommit)
 		return nil
 	}
 
@@ -557,9 +552,9 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 	)
 	defer func() { recvCancel() }()
 	for !s.shutSig.IsSoftStopSignalled() {
-		if committed, err := commitLSN(time.Now().After(nextStandbyMessageDeadline)); err != nil {
+		if sent, err := confirm(time.Now().After(nextStandbyMessageDeadline)); err != nil {
 			return err
-		} else if committed {
+		} else if sent {
 			nextStandbyMessageDeadline = time.Now().Add(s.standbyMessageTimeout)
 		}
 		if recvCtx == nil || !recvDeadline.Equal(nextStandbyMessageDeadline) {

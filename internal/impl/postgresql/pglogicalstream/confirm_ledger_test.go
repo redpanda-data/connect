@@ -32,7 +32,7 @@ func TestConfirmLedgerForcedUpdateRepeatsTheConfirmedPosition(t *testing.T) {
 
 func TestConfirmLedgerConfirmsTheAckedStamp(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
-	l.handedOver(0x150, 0x150)
+	l.handedOver(1, 0x150, 0x150)
 
 	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
 	assert.Empty(t, confirmNow(t, l, 0x150, false), "the position is already confirmed")
@@ -44,8 +44,8 @@ func TestConfirmLedgerConfirmsTheAckedStamp(t *testing.T) {
 // that commit, so it is confirmed.
 func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
-	l.handedOver(0x150, 0x150)
-	l.passedCommit(0x200)
+	l.handedOver(1, 0x150, 0x150)
+	l.handedOver(0, 0x150, 0x200)
 
 	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
 }
@@ -55,16 +55,16 @@ func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 // that are not acknowledged, so the ledger confirms only the stamp.
 func TestConfirmLedgerConfirmsAnOlderStampAsItIs(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
-	l.handedOver(0x150, 0x150)
-	l.handedOver(0x250, 0x250)
-	l.passedCommit(0x300)
+	l.handedOver(1, 0x150, 0x150)
+	l.handedOver(1, 0x250, 0x250)
+	l.handedOver(0, 0x250, 0x300)
 
 	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
 }
 
 func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
-	l.handedOver(0x150, 0x150)
+	l.handedOver(1, 0x150, 0x150)
 
 	errSend := errors.New("connection closed")
 	sent, err := l.confirm(0x150, false, func(StandbyStatusUpdate) error { return errSend })
