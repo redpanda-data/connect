@@ -878,15 +878,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		//
 		// Form B — dbms_lob.trim(loc_b, N)
 		//   Emitted when a SELECT_LOB_LOCATOR has already established the active key.
-		//   No schema/table/column info is present. The value held so far is cut to N
-		//   and later LOB_WRITEs are laid on top:
-		//     - Full rewrite: LOB_WRITEs, then LOB_TRIM(new length) drops the old tail.
-		//     - BASICFILE clear then write: LOB_TRIM(0), then LOB_WRITEs.
-		//     - DBMS_LOB.TRIM(l, N): shortens the value.
-		//     - Patch or append: no LOB_TRIM, so the rest of the value is kept.
+		//   No schema/table/column info is present. The value held so far is cut to N,
+		//   whether it follows the LOB_WRITEs of a full rewrite (SecureFile), precedes
+		//   them (BASICFILE clear then write), or is a plain DBMS_LOB.TRIM.
 		//
 		//   N>0 with no fragment held at or before N cannot be applied, because the
-		//   value Oracle trims is not held. A warning is logged.
+		//   value Oracle trims is not held. A warning is logged at commit.
 		if redoEvent.SQLRedo.Valid && redoEvent.SQLRedo.String != "" {
 			if info, err := sqlredo.ParseSelectLobLocator(redoEvent.SQLRedo.String); err == nil {
 				// Form A: establish (or reset) the accumulator for this LOB column.
@@ -910,7 +907,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				return nil
 			}
 		}
-		// Form B: the active key was established by SELECT_LOB_LOCATOR.
+		// Form B: the active key was set by SELECT_LOB_LOCATOR.
 		state, exists := lm.lobStates[redoEvent.TransactionID]
 		if !exists || state.ActiveKey == nil {
 			return nil
@@ -926,8 +923,8 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if acc == nil {
 			return nil
 		}
-		// A trim with nothing held is reported at commit, once coalescing
-		// has had the chance to apply it to a split accumulator.
+		// A trim with nothing held is reported at commit, after coalescing may
+		// have applied it to a split accumulator.
 		acc.TrimToAt(trimLen, redoEvent.RSID.String, redoEvent.SSN.Int64)
 		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
@@ -998,8 +995,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
 					sqlredo.CoalesceRekeyedLOBs(state, txn.Events)
 					unmerged := sqlredo.MergeLOBsIntoDMLEvents(state, txn.Events, lm.log)
-					// After the merge, which applies a trim to an inline value set
-					// earlier in the transaction and so leaves nothing to warn about.
+					// After the merge, which can apply a trim to an earlier inline value.
 					for _, acc := range state.Accumulators {
 						if n, unapplied := acc.FirstUnappliedTrim(); unapplied {
 							lm.log.Warnf("LOB_TRIM to non-zero length %d with no LOB_WRITE held for its first %[1]d bytes/chars of %s.%s.%s (txn=%s): assembled value may be incomplete", n, acc.Schema, acc.Table, acc.Column, redoEvent.TransactionID)
@@ -1065,9 +1061,8 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				// separate UPDATE whose SET clause carries the real LOB data. We must propagate
 				// those values into the INSERT event before suppressing the UPDATE.
 				//
-				// The INSERT is found by row, which follows the row through the
-				// transaction's UPDATEs of its other columns. The resolver is built
-				// on the first such UPDATE, so ordinary transactions do not pay for it.
+				// The INSERT is found by row, which follows it through UPDATEs of its
+				// other columns. The resolver is built lazily on the first such UPDATE.
 				state := lm.lobStates[redoEvent.TransactionID]
 				var rows *sqlredo.TxnRows
 				for _, dmlEvent := range txn.Events {
@@ -1080,11 +1075,10 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 					if rows == nil {
 						rows = sqlredo.ResolveRows(state, txn.Events)
 					}
-					// Drop inline values that a later out-of-row write replaced.
+					// Drop inline values a later out-of-row write replaced.
 					inlineData := dmlEvent.Data
 					if state != nil {
-						// The merge already put the final value on the INSERT, so
-						// this UPDATE adds nothing.
+						// The INSERT already holds the final value.
 						if state.CoveredByInsert(dmlEvent) {
 							mergedIntoInsert[dmlEvent] = true
 							continue

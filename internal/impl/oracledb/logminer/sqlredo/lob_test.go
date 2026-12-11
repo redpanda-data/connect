@@ -465,7 +465,8 @@ func lobFrag(offset int64, data string) LobFragment {
 }
 
 // TestLobAccumulatorTrimTo checks that a trim keeps the first N units: fragments
-// past N are dropped and a fragment across N is cut.
+// past N are dropped and a fragment across N is cut. A trim that Oracle applied
+// to a base value the accumulator does not hold returns false.
 func TestLobAccumulatorTrimTo(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -473,7 +474,7 @@ func TestLobAccumulatorTrimTo(t *testing.T) {
 		frags  []LobFragment
 		n      int64
 		wantOK bool
-		want   any
+		want   any // nil: the accumulator holds no value
 	}{
 		{name: "zero without fragments is empty", n: 0, wantOK: true, want: ""},
 		{name: "zero without fragments is empty, binary", binary: true, n: 0, wantOK: true, want: []byte{}},
@@ -501,6 +502,8 @@ func TestLobAccumulatorTrimTo(t *testing.T) {
 		},
 		{name: "a gap inside the kept range is space-filled", frags: []LobFragment{lobFrag(1, "ab"), lobFrag(6, "cd")}, n: 7, wantOK: true, want: "ab   cd"},
 		{name: "no fragments, base unknown", n: 5, wantOK: false, want: nil},
+		// The value is unknown, not 50 spaces.
+		{name: "every fragment starts past N, base unknown", frags: []LobFragment{lobFrag(100, "late"), lobFrag(200, "later")}, n: 50, wantOK: false, want: nil},
 		{name: "negative length", frags: []LobFragment{lobFrag(1, "hello")}, n: -1, wantOK: false, want: "hello"},
 		{name: "binary cut", binary: true, frags: []LobFragment{{Offset: 1, Data: []byte{1, 2, 3, 4}}}, n: 2, wantOK: true, want: []byte{1, 2}},
 		{name: "binary cut across fragments", binary: true, frags: []LobFragment{{Offset: 1, Data: []byte{1, 2}}, {Offset: 3, Data: []byte{3, 4}}}, n: 3, wantOK: true, want: []byte{1, 2, 3}},
@@ -516,40 +519,32 @@ func TestLobAccumulatorTrimTo(t *testing.T) {
 			acc := &LobAccumulator{IsBinary: test.binary, Fragments: test.frags}
 			assert.Equal(t, test.wantOK, acc.TrimTo(test.n))
 			assert.Equal(t, test.want, acc.Assemble())
+			assert.Equal(t, test.want != nil, acc.hasValue())
 		})
 	}
 }
 
-// When every fragment starts past N, the value Oracle trims is not held. The
-// accumulator reports no value and TrimTo returns false, so the caller warns.
-func TestLobAccumulatorTrimToAllFragmentsBeyond(t *testing.T) {
-	acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(100, "late"), lobFrag(200, "later")}}
-	ok := acc.TrimTo(50)
-	assert.Nil(t, acc.Assemble(), "the value is unknown, not 50 spaces")
-	assert.False(t, acc.hasValue())
-	assert.False(t, ok, "the base value of the first 50 units is not known")
-}
-
-// A write after a trim is laid on the trimmed value.
+// TestLobAccumulatorWriteAfterTrim checks that a write after a trim is laid on
+// the trimmed value.
 func TestLobAccumulatorWriteAfterTrim(t *testing.T) {
-	t.Run("overwrite inside the kept value", func(t *testing.T) {
-		acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "aaaaaaaaaa")}}
-		require.True(t, acc.TrimTo(4))
-		acc.AddFragment(3, []byte("ZZ"))
-		assert.Equal(t, "aaZZ", acc.Assemble())
-	})
-	t.Run("append continues at the end", func(t *testing.T) {
-		acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "aaaaaaaaaa")}}
-		require.True(t, acc.TrimTo(4))
-		acc.AddFragment(5, []byte("ZZ"))
-		assert.Equal(t, "aaaaZZ", acc.Assemble())
-	})
-	t.Run("write past the end pads with spaces", func(t *testing.T) {
-		acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "aaaaaaaaaa")}}
-		require.True(t, acc.TrimTo(4))
-		acc.AddFragment(8, []byte("Z"))
-		assert.Equal(t, "aaaa   Z", acc.Assemble())
-	})
+	tests := []struct {
+		name   string
+		offset int64
+		data   string
+		want   string
+	}{
+		{name: "overwrite inside the kept value", offset: 3, data: "ZZ", want: "aaZZ"},
+		{name: "append continues at the end", offset: 5, data: "ZZ", want: "aaaaZZ"},
+		{name: "write past the end pads with spaces", offset: 8, data: "Z", want: "aaaa   Z"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "aaaaaaaaaa")}}
+			require.True(t, acc.TrimTo(4))
+			acc.AddFragment(test.offset, []byte(test.data))
+			assert.Equal(t, test.want, acc.Assemble())
+		})
+	}
 	t.Run("clear then write", func(t *testing.T) {
 		acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "old value that is long")}}
 		require.True(t, acc.TrimTo(0))
@@ -564,12 +559,11 @@ func TestLobAccumulatorWriteAfterTrim(t *testing.T) {
 		acc.AddFragment(1, []byte{9})
 		assert.Equal(t, []byte{9}, acc.Assemble())
 	})
-	t.Run("trim twice", func(t *testing.T) {
+	t.Run("a longer trim does not bring the cut tail back", func(t *testing.T) {
 		acc := &LobAccumulator{Fragments: []LobFragment{lobFrag(1, "abcdefghij")}}
 		require.True(t, acc.TrimTo(6))
 		require.True(t, acc.TrimTo(3))
 		assert.Equal(t, "abc", acc.Assemble())
-		// A later, longer trim does not bring the cut tail back.
 		require.True(t, acc.TrimTo(8))
 		assert.Equal(t, "abc", acc.Assemble())
 	})
@@ -592,21 +586,28 @@ func stateOf(accs ...*LobAccumulator) *TxnLOBState {
 	return state
 }
 
-// TestMergeFinalInlineLOBValues checks that inline values, including NULL and
-// an empty LOB, are applied to the row's INSERT, and that MergeInlineLOBValues
-// still skips the empty placeholder.
+// TestMergeFinalInlineLOBValues checks which inline values are applied to the
+// INSERT of row 10 by MergeFinalInlineLOBValues and by MergeInlineLOBValues,
+// which skips an empty LOB placeholder. A keyless placeholder UPDATE is how
+// Oracle logs the savepoint rollback of a LOB write: it must not blank the
+// column of every INSERT of the table.
 func TestMergeFinalInlineLOBValues(t *testing.T) {
+	row10 := map[string]any{"ID": "10"}
 	tests := []struct {
-		name      string
-		lob       map[string]any
-		wantFinal any
-		// wantPlain is the INSERT's value after MergeInlineLOBValues.
-		wantPlain any
+		name string
+		lob  map[string]any
+		pk   map[string]any
+		// wantFinal and wantPlain are the DOC of row 10 and of row 11 after
+		// MergeFinalInlineLOBValues and after MergeInlineLOBValues.
+		wantFinal, wantPlain [2]any
 	}{
-		{name: "string", lob: map[string]any{"DOC": "small"}, wantFinal: "small", wantPlain: "small"},
-		{name: "NULL", lob: map[string]any{"DOC": nil}, wantFinal: nil, wantPlain: nil},
-		{name: "empty CLOB", lob: map[string]any{"DOC": []byte{}}, wantFinal: []byte{}, wantPlain: "placeholder"},
-		{name: "empty string", lob: map[string]any{"DOC": ""}, wantFinal: "", wantPlain: ""},
+		{name: "string", lob: map[string]any{"DOC": "small"}, pk: row10, wantFinal: [2]any{"small", "other-row"}, wantPlain: [2]any{"small", "other-row"}},
+		{name: "NULL", lob: map[string]any{"DOC": nil}, pk: row10, wantFinal: [2]any{nil, "other-row"}, wantPlain: [2]any{nil, "other-row"}},
+		{name: "empty string", lob: map[string]any{"DOC": ""}, pk: row10, wantFinal: [2]any{"", "other-row"}, wantPlain: [2]any{"", "other-row"}},
+		{name: "empty CLOB, only the final merge applies it", lob: map[string]any{"DOC": []byte{}}, pk: row10, wantFinal: [2]any{[]byte{}, "other-row"}, wantPlain: [2]any{"placeholder", "other-row"}},
+		{name: "empty CLOB without key values is not applied", lob: map[string]any{"DOC": []byte{}}, pk: map[string]any{}, wantFinal: [2]any{"placeholder", "other-row"}, wantPlain: [2]any{"placeholder", "other-row"}},
+		{name: "empty CLOB with nil key values is not applied", lob: map[string]any{"DOC": []byte{}}, pk: nil, wantFinal: [2]any{"placeholder", "other-row"}, wantPlain: [2]any{"placeholder", "other-row"}},
+		{name: "string without key values applies to every INSERT", lob: map[string]any{"DOC": "new"}, pk: map[string]any{}, wantFinal: [2]any{"new", "new"}, wantPlain: [2]any{"new", "new"}},
 	}
 	newInserts := func() []*DMLEvent {
 		return []*DMLEvent{
@@ -616,14 +617,21 @@ func TestMergeFinalInlineLOBValues(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			evs := newInserts()
-			assert.True(t, MergeFinalInlineLOBValues(test.lob, "S", "T", map[string]any{"ID": "10"}, evs, nil))
-			assert.Equal(t, test.wantFinal, evs[0].Data["DOC"])
-			assert.Equal(t, "other-row", evs[1].Data["DOC"], "another row must be left alone")
-
-			evs = newInserts()
-			assert.True(t, MergeInlineLOBValues(test.lob, "S", "T", map[string]any{"ID": "10"}, evs, nil))
-			assert.Equal(t, test.wantPlain, evs[0].Data["DOC"])
+			for _, final := range []bool{true, false} {
+				evs := newInserts()
+				var merged bool
+				want, name := test.wantPlain, "MergeInlineLOBValues"
+				if final {
+					merged = MergeFinalInlineLOBValues(test.lob, "S", "T", test.pk, evs, nil)
+					want, name = test.wantFinal, "MergeFinalInlineLOBValues"
+				} else {
+					merged = MergeInlineLOBValues(test.lob, "S", "T", test.pk, evs, nil)
+				}
+				// An INSERT of the table matched, even when the placeholder was not applied.
+				assert.True(t, merged, name)
+				assert.Equal(t, want[0], evs[0].Data["DOC"], "%s: row 10", name)
+				assert.Equal(t, want[1], evs[1].Data["DOC"], "%s: row 11", name)
+			}
 		})
 	}
 
@@ -634,111 +642,106 @@ func TestMergeFinalInlineLOBValues(t *testing.T) {
 	})
 }
 
-// TestMergeFinalInlineLOBValuesEmptyPlaceholder checks when an empty LOB
-// placeholder (EMPTY_CLOB()/EMPTY_BLOB()) is applied. A savepoint rollback of a
-// LOB write is logged as a LOB-only UPDATE with no key values, which must not
-// blank the column on every INSERT of the table.
-func TestMergeFinalInlineLOBValuesEmptyPlaceholder(t *testing.T) {
-	tests := []struct {
-		name     string
-		lob      map[string]any
-		pk       map[string]any
-		wantRow1 any
-		wantRow2 any
-	}{
-		{
-			name:     "empty pkValues and empty placeholder is not applied",
-			lob:      map[string]any{"C1": []byte{}},
-			pk:       nil,
-			wantRow1: "value-1",
-			wantRow2: "value-2",
-		},
-		{
-			name:     "non-empty pkValues and empty placeholder applies to the matching row",
-			lob:      map[string]any{"C1": []byte{}},
-			pk:       map[string]any{"ID": "1"},
-			wantRow1: []byte{},
-			wantRow2: "value-2",
-		},
-		{
-			name:     "empty pkValues and non-empty value applies to every INSERT",
-			lob:      map[string]any{"C1": "new"},
-			pk:       map[string]any{},
-			wantRow1: "new",
-			wantRow2: "new",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			evs := []*DMLEvent{
-				{Operation: OpInsert, Schema: "S", Table: "T", Data: map[string]any{"ID": "1", "C1": "value-1"}},
-				{Operation: OpInsert, Schema: "S", Table: "T", Data: map[string]any{"ID": "2", "C1": "value-2"}},
-			}
-			// An INSERT of the table matched in every case, even when the
-			// placeholder itself was not applied.
-			assert.True(t, MergeFinalInlineLOBValues(test.lob, "S", "T", test.pk, evs, nil))
-			assert.Equal(t, test.wantRow1, evs[0].Data["C1"])
-			assert.Equal(t, test.wantRow2, evs[1].Data["C1"])
-		})
+// assertInlineDropped checks that DropSupersededInlineLOBs removed the DOC
+// column of ev, or kept want.
+func assertInlineDropped(t *testing.T, kept map[string]any, dropped bool, want map[string]any) {
+	t.Helper()
+	if dropped {
+		assert.NotContains(t, kept, "DOC")
+	} else {
+		assert.Equal(t, want, kept)
 	}
 }
 
-// TestDropSupersededInlineLOBsOrdering checks which of an inline UPDATE and an
-// out-of-row write to the same column is final, for a string, a NULL, an empty
-// LOB and an unknown redo position.
-func TestDropSupersededInlineLOBsOrdering(t *testing.T) {
+// TestDropSupersededInlineLOBs checks when an inline UPDATE of a column is
+// dropped because an out-of-row write to the same column is final.
+func TestDropSupersededInlineLOBs(t *testing.T) {
 	pk := map[string]any{"ID": "10"}
-	values := map[string]any{"string": "small", "NULL": nil, "empty LOB": []byte{}}
-	tests := []struct {
-		name              string
-		writeRS, inlineRS string
-		dropped           bool
-	}{
-		{name: "inline before the write", writeRS: lobRSLate, inlineRS: lobRSEarly, dropped: true},
-		{name: "inline after the write", writeRS: lobRSEarly, inlineRS: lobRSLate, dropped: false},
-		{name: "write position unknown", writeRS: "", inlineRS: lobRSLate, dropped: true},
-		{name: "inline position unknown", writeRS: lobRSEarly, inlineRS: "", dropped: true},
-		{name: "both unknown", writeRS: "", inlineRS: "", dropped: true},
-	}
-	for name, value := range values {
+
+	t.Run("redo position", func(t *testing.T) {
+		values := map[string]any{"string": "small", "NULL": nil, "empty LOB": []byte{}}
+		tests := []struct {
+			name              string
+			writeRS, inlineRS string
+			dropped           bool
+		}{
+			{name: "inline before the write", writeRS: lobRSLate, inlineRS: lobRSEarly, dropped: true},
+			{name: "inline after the write", writeRS: lobRSEarly, inlineRS: lobRSLate, dropped: false},
+			{name: "write position unknown", writeRS: "", inlineRS: lobRSLate, dropped: true},
+			{name: "inline position unknown", writeRS: lobRSEarly, inlineRS: "", dropped: true},
+			{name: "both unknown", writeRS: "", inlineRS: "", dropped: true},
+		}
+		for name, value := range values {
+			for _, test := range tests {
+				t.Run(name+"/"+test.name, func(t *testing.T) {
+					state := stateOf(newLobAcc(false, "10", test.writeRS, lobFrag(1, "large")))
+					ev := lobDMLUpdate(test.inlineRS, 0, pk, map[string]any{"DOC": value})
+					assertInlineDropped(t, DropSupersededInlineLOBs(state, ev), test.dropped, map[string]any{"DOC": value})
+				})
+			}
+		}
+
+		t.Run("an accumulator that holds no value does not supersede", func(t *testing.T) {
+			state := stateOf(newLobAcc(false, "10", lobRSLate))
+			ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small"})
+			assert.Equal(t, map[string]any{"DOC": "small"}, DropSupersededInlineLOBs(state, ev))
+		})
+		t.Run("a trim to zero supersedes", func(t *testing.T) {
+			acc := newLobAcc(false, "10", lobRSLate, lobFrag(1, "large"))
+			require.True(t, acc.TrimTo(0))
+			ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small"})
+			assert.NotContains(t, DropSupersededInlineLOBs(stateOf(acc), ev), "DOC")
+		})
+		t.Run("only the superseded column is dropped", func(t *testing.T) {
+			state := stateOf(newLobAcc(false, "10", lobRSLate, lobFrag(1, "large")))
+			ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small", "OTHER": "x"})
+			assert.Equal(t, map[string]any{"OTHER": "x"}, DropSupersededInlineLOBs(state, ev))
+			assert.Equal(t, map[string]any{"DOC": "small", "OTHER": "x"}, ev.Data, "the event is not modified")
+		})
+		t.Run("same record, SSN decides", func(t *testing.T) {
+			acc := newLobAcc(false, "10", lobRSEarly, lobFrag(1, "large"))
+			acc.SetLastWrite(lobRSEarly, 1)
+			ev := lobDMLUpdate(lobRSEarly, 2, pk, map[string]any{"DOC": "small"})
+			assert.Equal(t, map[string]any{"DOC": "small"}, DropSupersededInlineLOBs(stateOf(acc), ev))
+			acc.SetLastWrite(lobRSEarly, 3)
+			assert.NotContains(t, DropSupersededInlineLOBs(stateOf(acc), ev), "DOC")
+		})
+	})
+
+	// The lookup by key and the scan must agree, and an UPDATE whose WHERE
+	// cannot be matched keeps its inline value.
+	t.Run("key lookup", func(t *testing.T) {
+		tests := []struct {
+			name string
+			// accPK is the PK of the locator, evPK the WHERE of the UPDATE.
+			accPK, evPK map[string]any
+			dropped     bool
+		}{
+			{name: "same PK formatting, direct lookup", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10"}, dropped: true},
+			{name: "int64 against string, direct lookup", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": int64(10)}, dropped: true},
+			{name: "WHERE has more columns, scan", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10", "TAG": "t"}, dropped: true},
+			{name: "WHERE has ROWID too, scan", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10", "ROWID": "AAAB"}, dropped: true},
+			{name: "locator has more columns, no match", accPK: map[string]any{"ID": "10", "TAG": "t"}, evPK: map[string]any{"ID": "10"}, dropped: false},
+			{name: "different row", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "11"}, dropped: false},
+			{name: "ROWID only in the WHERE", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ROWID": "AAAB"}, dropped: false},
+			{name: "ROWID only in the locator", accPK: map[string]any{}, evPK: map[string]any{"ID": "10"}, dropped: false},
+			{name: "ROWID only on both sides", accPK: map[string]any{}, evPK: map[string]any{"ROWID": "AAAB"}, dropped: false},
+			// An UPDATE with no WHERE values has the key "", which matches nothing.
+			{name: "no WHERE columns, locator without PK", accPK: map[string]any{}, evPK: nil, dropped: false},
+			{name: "no WHERE columns, locator with PK", accPK: map[string]any{"ID": "10"}, evPK: nil, dropped: false},
+		}
 		for _, test := range tests {
-			t.Run(name+"/"+test.name, func(t *testing.T) {
-				state := stateOf(newLobAcc(false, "10", test.writeRS, lobFrag(1, "large")))
-				ev := lobDMLUpdate(test.inlineRS, 0, pk, map[string]any{"DOC": value})
-				kept := DropSupersededInlineLOBs(state, ev)
-				if test.dropped {
-					assert.NotContains(t, kept, "DOC")
-				} else {
-					assert.Equal(t, map[string]any{"DOC": value}, kept)
-				}
+			t.Run(test.name, func(t *testing.T) {
+				acc := newLobAcc(false, "x", lobRSLate, lobFrag(1, "large"))
+				acc.PKValues = test.accPK
+				state := stateOf(acc)
+				ev := lobDMLUpdate(lobRSEarly, 0, test.evPK, map[string]any{"DOC": "small"})
+				assertInlineDropped(t, DropSupersededInlineLOBs(state, ev), test.dropped, map[string]any{"DOC": "small"})
+
+				scanned := state.scanForInlineLOB(ev, "DOC")
+				assert.Equal(t, test.dropped, scanned != nil && scanned.supersedes(ev), "the scan and the direct lookup disagree")
 			})
 		}
-	}
-
-	t.Run("an accumulator that holds no value does not supersede", func(t *testing.T) {
-		state := stateOf(newLobAcc(false, "10", lobRSLate))
-		ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small"})
-		assert.Equal(t, map[string]any{"DOC": "small"}, DropSupersededInlineLOBs(state, ev))
-	})
-	t.Run("a trim to zero supersedes", func(t *testing.T) {
-		acc := newLobAcc(false, "10", lobRSLate, lobFrag(1, "large"))
-		require.True(t, acc.TrimTo(0))
-		ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small"})
-		assert.NotContains(t, DropSupersededInlineLOBs(stateOf(acc), ev), "DOC")
-	})
-	t.Run("only the superseded column is dropped", func(t *testing.T) {
-		state := stateOf(newLobAcc(false, "10", lobRSLate, lobFrag(1, "large")))
-		ev := lobDMLUpdate(lobRSEarly, 0, pk, map[string]any{"DOC": "small", "OTHER": "x"})
-		assert.Equal(t, map[string]any{"OTHER": "x"}, DropSupersededInlineLOBs(state, ev))
-		assert.Equal(t, map[string]any{"DOC": "small", "OTHER": "x"}, ev.Data, "the event is not modified")
-	})
-	t.Run("same record, SSN decides", func(t *testing.T) {
-		acc := newLobAcc(false, "10", lobRSEarly, lobFrag(1, "large"))
-		acc.SetLastWrite(lobRSEarly, 1)
-		ev := lobDMLUpdate(lobRSEarly, 2, pk, map[string]any{"DOC": "small"})
-		assert.Equal(t, map[string]any{"DOC": "small"}, DropSupersededInlineLOBs(stateOf(acc), ev))
-		acc.SetLastWrite(lobRSEarly, 3)
-		assert.NotContains(t, DropSupersededInlineLOBs(stateOf(acc), ev), "DOC")
 	})
 }
 
@@ -779,9 +782,8 @@ func TestMergeLOBsInlineLaterWins(t *testing.T) {
 
 				if test.insert {
 					// Pass 1 puts the assembled value into the INSERT. A later write
-					// also replaces the inline value, so that the UPDATE cannot
-					// deliver a stale one. Otherwise the caller applies the inline
-					// value over the INSERT.
+					// also replaces the inline value, so the UPDATE cannot deliver a
+					// stale one.
 					assert.Equal(t, "large", events[0].Data["DOC"])
 					if test.wantLarge {
 						assert.Equal(t, "large", inline.Data["DOC"])
@@ -801,76 +803,33 @@ func TestMergeLOBsInlineLaterWins(t *testing.T) {
 	}
 }
 
-// TestMergeLOBsCommittedRowInlineThenOtherColumnUpdate: a committed row's CLOB
-// is written out of row, set inline, and then another column is updated. No
-// event after the inline one may carry the out-of-row value.
+// TestMergeLOBsCommittedRowInlineThenOtherColumnUpdate checks that a committed
+// row's CLOB, written out of row and then set inline, is not carried by an
+// UPDATE of another column, whichever side of the inline UPDATE it falls on.
 func TestMergeLOBsCommittedRowInlineThenOtherColumnUpdate(t *testing.T) {
 	pk := map[string]any{"ID": "10", "TAG": "t"}
-	tag := func(rs string) *DMLEvent {
-		return lobDMLUpdate(rs, 0, pk, map[string]any{"TAG": "t2"})
-	}
-	t.Run("large, small, tag", func(t *testing.T) {
-		acc := newLobAcc(false, "10", lobRSEarly, lobFrag(1, "large"))
-		acc.PKValues = pk
-		small := lobDMLUpdate(lobRSLate, 0, pk, map[string]any{"DOC": "small"})
-		tagEv := tag("0x000003.00011d30.0010")
-		unmerged := MergeLOBsIntoDMLEvents(stateOf(acc), []*DMLEvent{small, tagEv}, nil)
-		assert.Empty(t, unmerged)
-		assert.Equal(t, "small", small.Data["DOC"])
-		assert.NotContains(t, tagEv.Data, "DOC", "the TAG update must not carry the earlier large value after the inline value")
-	})
-	t.Run("large, tag, small", func(t *testing.T) {
-		acc := newLobAcc(false, "10", lobRSEarly, lobFrag(1, "large"))
-		acc.PKValues = pk
-		tagEv := tag("0x000003.00011d10.0010")
-		small := lobDMLUpdate(lobRSLate, 0, pk, map[string]any{"DOC": "small"})
-		unmerged := MergeLOBsIntoDMLEvents(stateOf(acc), []*DMLEvent{tagEv, small}, nil)
-		assert.Empty(t, unmerged)
-		assert.Equal(t, "small", small.Data["DOC"])
-		assert.NotContains(t, tagEv.Data, "DOC")
-	})
-}
-
-// TestDropSupersededInlineLOBsLookup checks that the lookup by key and the
-// scan agree, and that a row whose WHERE clause cannot be matched keeps its
-// inline value.
-func TestDropSupersededInlineLOBsLookup(t *testing.T) {
 	tests := []struct {
-		name string
-		// accPK is the PK of the locator, evPK the WHERE of the UPDATE.
-		accPK, evPK map[string]any
-		dropped     bool
+		name     string
+		tagFirst bool
 	}{
-		{name: "same PK formatting, direct lookup", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10"}, dropped: true},
-		{name: "int64 against string, direct lookup", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": int64(10)}, dropped: true},
-		{name: "WHERE has more columns, scan", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10", "TAG": "t"}, dropped: true},
-		{name: "WHERE has ROWID too, scan", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "10", "ROWID": "AAAB"}, dropped: true},
-		{name: "locator has more columns, no match", accPK: map[string]any{"ID": "10", "TAG": "t"}, evPK: map[string]any{"ID": "10"}, dropped: false},
-		{name: "different row", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ID": "11"}, dropped: false},
-		{name: "ROWID only in the WHERE", accPK: map[string]any{"ID": "10"}, evPK: map[string]any{"ROWID": "AAAB"}, dropped: false},
-		{name: "ROWID only in the locator", accPK: map[string]any{}, evPK: map[string]any{"ID": "10"}, dropped: false},
-		{name: "ROWID only on both sides", accPK: map[string]any{}, evPK: map[string]any{"ROWID": "AAAB"}, dropped: false},
-		// An UPDATE with no WHERE values has the key "", which must match
-		// nothing, as in the scan.
-		{name: "no WHERE columns, locator without PK", accPK: map[string]any{}, evPK: nil, dropped: false},
-		{name: "no WHERE columns, locator with PK", accPK: map[string]any{"ID": "10"}, evPK: nil, dropped: false},
+		{name: "large, small, tag"},
+		{name: "large, tag, small", tagFirst: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			acc := newLobAcc(false, "x", lobRSLate, lobFrag(1, "large"))
-			acc.PKValues = test.accPK
-			state := stateOf(acc)
-			ev := lobDMLUpdate(lobRSEarly, 0, test.evPK, map[string]any{"DOC": "small"})
-			kept := DropSupersededInlineLOBs(state, ev)
-			if test.dropped {
-				assert.NotContains(t, kept, "DOC")
-			} else {
-				assert.Equal(t, map[string]any{"DOC": "small"}, kept)
+			acc := newLobAcc(false, "10", lobRSEarly, lobFrag(1, "large"))
+			acc.PKValues = pk
+			small := lobDMLUpdate(lobRSLate, 0, pk, map[string]any{"DOC": "small"})
+			tagEv := lobDMLUpdate("0x000003.00011d30.0010", 0, pk, map[string]any{"TAG": "t2"})
+			events := []*DMLEvent{small, tagEv}
+			if test.tagFirst {
+				tagEv.RSID = "0x000003.00011d10.0010"
+				events = []*DMLEvent{tagEv, small}
 			}
-
-			// The scan alone must agree.
-			scanned := state.scanForInlineLOB(ev, "DOC")
-			assert.Equal(t, test.dropped, scanned != nil && scanned.supersedes(ev), "the scan and the direct lookup disagree")
+			unmerged := MergeLOBsIntoDMLEvents(stateOf(acc), events, nil)
+			assert.Empty(t, unmerged)
+			assert.Equal(t, "small", small.Data["DOC"])
+			assert.NotContains(t, tagEv.Data, "DOC", "the TAG update must not carry the earlier large value")
 		})
 	}
 }
