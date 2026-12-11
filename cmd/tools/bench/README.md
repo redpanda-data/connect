@@ -128,6 +128,8 @@ A pipeline that cannot be wrapped can be stopped from outside instead: with `IDL
 
 Every pipeline has a [`benchmark` processor](https://docs.redpanda.com/redpanda-connect/components/processors/benchmark/) with `interval: 1s` and `count_bytes: true`. Its `rolling stats` lines are the samples and its `total stats` line, logged at shutdown, is the total. Either log format works.
 
+A suite that writes somewhere (an output, or a pipeline into Kafka) counts what reached the destination as well, since the `benchmark` processor only sees what the pipeline processed. It sets `VERIFY`, a top-level variable of its Taskfile, to a shell command that prints that count, for example `VERIFY: 'docker exec mysql mysql -N -e "SELECT COUNT(*) FROM bench_events"'`. After an `ok` run the helper runs it in the suite's directory, records the count as `delivered`, and warns when it is not `messages`, the number the pipeline processed. When the pipeline drained its source, `messages` is itself checked against `dataset.rows` (see `warnings`), so a run that stopped at `max_duration` is compared with what it processed, not with what was loaded. `bench:reset` must then also empty the destination.
+
 A scenario that must write while the pipeline reads (CDC streaming where the pipeline starts first) starts its writer from inside `bench:run`. The contract only asks that `bench:run` exits by itself and logs its stats.
 
 ### The manifest
@@ -196,12 +198,13 @@ The values above are an illustration of the shape, not a measurement.
 | `status` | `ok`: messages were measured. `no_samples`: the run logged no sample with messages. `failed`: the pipeline failed or the run was interrupted, see `error`. |
 | `stop_reason` | Why the run ended: `exited` (the pipeline stopped by itself), `idle`, `max_duration` or `interrupted`. |
 | `connect_version`, `build_sha`, `git_dirty` | The tree that was measured: `git describe`, the commit, and whether tracked files had uncommitted changes. |
-| `warnings` | Present when an `ok` result may not mean what its labels say. Today there is one: the pipeline drained its source but `messages` is not `dataset.rows`, which happens when a run is given another `SCENARIO` or `ROWS` than the load. A result with a warning cannot be recorded. |
+| `warnings` | Present when an `ok` result may not mean what its labels say. There are three: the pipeline drained its source but `messages` is not `dataset.rows`, which happens when a run is given another `SCENARIO` or `ROWS` than the load; the `VERIFY` count is not `messages`; or that count could not be read. A result with a warning cannot be recorded. |
 | `started_at`, `finished_at`, `duration_seconds` | The run of the pipeline only, without setup, the build of Connect, and teardown. It includes the idle timeout at the end. |
 | `dataset` | The effective `ROWS` and `ROW_BYTES` of the run. Left out for a suite that has neither. |
 | `env` | `gomaxprocs` (from `CORES`, else `GOMAXPROCS`, else the CPU count) and `gomemlimit` when `GOMEMLIMIT` is set. |
 | `vars` | The suite's own knobs, from its `BENCH_VAR_*` exports, with `cores` and `idle_timeout`. |
 | `messages` | The sum of the one-second samples: the number of messages the pipeline processed. |
+| `delivered` | What the suite's `VERIFY` command counted at the destination after the run. Left out for a suite without one, and when the count failed. |
 | `samples` | One entry per `rolling stats` line. `t` is the index of the sample, which is seconds with the required `interval: 1s`. |
 | `summary` | Aggregates over the **active window**: the samples from the first to the last one that saw messages. Warm-up and the idle tail are left out, a stall in the middle is not. `samples` is the size of that window. |
 | `total` | The lifetime average the processor logs at shutdown. It includes warm-up and the idle timeout, so it is much lower than the summary. Absent when the pipeline was killed before it logged it. |

@@ -37,45 +37,9 @@ services:
       MYSQL_ROOT_PASSWORD: password
       MYSQL_DATABASE: benchdb
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-u", "root", "-ppassword", "--silent"]
+      # Over TCP: the image first runs a temporary server without networking,
+      # before the database exists, and a socket ping would pass on it.
+      test: ["CMD", "mysql", "-h", "127.0.0.1", "-u", "root", "-ppassword", "-e", "SELECT 1"]
       interval: 5s
       timeout: 5s
       retries: 12
-
-  # ── Create bench-events Kafka topic ──────────────────────────────────────────
-  kafka-setup:
-    image: confluentinc/cp-kafka:7.7.8
-    container_name: myrpc-kafka-setup
-    depends_on:
-      kafka:
-        condition: service_healthy
-    entrypoint: /bin/bash
-    command:
-      - -c
-      - |
-        kafka-topics --bootstrap-server kafka:29092 \
-          --create --if-not-exists \
-          --topic bench-events \
-          --partitions 16 \
-          --replication-factor 1
-        echo "topic ready"
-
-  # ── Create bench_events table in MySQL ───────────────────────────────────────
-  mysql-setup:
-    image: mysql:8.0
-    container_name: myrpc-mysql-setup
-    depends_on:
-      mysql:
-        condition: service_healthy
-    entrypoint: /bin/sh
-    command:
-      - -c
-      - |
-        mysql -h mysql -u root -ppassword benchdb -e "
-          CREATE TABLE IF NOT EXISTS bench_events (
-            id       BIGINT,
-            category VARCHAR(50),
-            value    DOUBLE,
-            ts       BIGINT
-          );"
-        echo "table ready"

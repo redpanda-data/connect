@@ -227,6 +227,8 @@ Key configuration points:
           CONFIG: ./benchmark_config.yaml
 ```
 
+A suite that writes somewhere (an output, or a pipeline into Kafka) also sets `VERIFY`, a top-level variable of its Taskfile, to a shell command that prints how many messages reached the destination. After the run the helper records that count and warns when it differs from what the pipeline processed, so lost or duplicated writes do not go unnoticed. `bench:reset` must then also empty the destination. See [How a run stops](../cmd/tools/bench/README.md#how-a-run-stops) for the details, and the [MySQL write suite](../internal/impl/mysql/bench/mysql-write/rpcn/Taskfile.yaml) for an example.
+
 The whole sequence is then one command, from the suite's directory or from the repository root:
 
 ```bash

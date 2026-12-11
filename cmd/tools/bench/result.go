@@ -93,6 +93,11 @@ type Result struct {
 	// Messages is the sum of the one-second samples: the number of messages
 	// the pipeline processed.
 	Messages int64 `json:"messages"`
+	// Delivered is what the suite's verify command counted at the
+	// destination after the run, for a suite that writes somewhere: the rows
+	// in the table, the records in the topic. Nil when the suite has no
+	// verify command or the count failed.
+	Delivered *int64 `json:"delivered,omitempty"`
 	// Summary aggregates the active window of the run.
 	Summary Summary `json:"summary"`
 	// Total is the lifetime average the benchmark processor logs at shutdown.

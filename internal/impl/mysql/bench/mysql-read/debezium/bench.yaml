@@ -1,0 +1,3 @@
+name: mysql_debezium_kafka_connect
+kind: comparison
+summary: Debezium MySQL source connector on Kafka Connect, reading MySQL 8.0 into Kafka, compared with mysql_cdc_kafka; run by hand

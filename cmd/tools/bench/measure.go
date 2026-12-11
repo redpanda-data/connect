@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +44,9 @@ const (
 	stopGrace = 30 * time.Second
 )
 
+// verifyTimeout bounds the suite's verify command. A variable for the tests.
+var verifyTimeout = 2 * time.Minute
+
 // measureOptions describes one run of a suite's pipeline.
 type measureOptions struct {
 	Suite    *Suite
@@ -59,6 +63,10 @@ type measureOptions struct {
 	// Command is the pipeline, run in Dir with Environ.
 	Command []string
 	Dir     string
+	// Verify, when set, is a shell command run in Dir with Environ after an ok
+	// run. It prints how many messages reached the destination, which the
+	// result records as delivered.
+	Verify string
 	// Environ is the environment of the pipeline, and where the dataset and
 	// the knobs of the run are read from. Nil means the helper's own.
 	Environ []string
@@ -139,6 +147,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 				"the pipeline processed %d messages but the run is labelled with %d rows: if the data was loaded with another SCENARIO, ROWS or ROW_BYTES than this run was given, the scenario and the dataset of this result are wrong",
 				res.Messages, res.Dataset.Rows))
 		}
+		verifyDelivered(ctx, opts, res)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(opts.Stderr, "warning: "+w)
@@ -152,6 +161,48 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		return nil, err
 	}
 	return res, nil
+}
+
+// verifyDelivered runs the suite's verify command, records the count it
+// prints, and warns when it is not the number of messages the pipeline
+// processed. The rows check in measure already compares those messages with
+// the rows loaded. A count that cannot be read is a warning too, since the
+// result then says nothing about what arrived.
+func verifyDelivered(ctx context.Context, opts measureOptions, res *Result) {
+	if opts.Verify == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", opts.Verify)
+	// A killed sh can leave children holding stdout open: stop waiting for
+	// them shortly after.
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Dir = opts.Dir
+	cmd.Env = opts.Environ
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		var n int64
+		if n, err = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err == nil {
+			res.Delivered = &n
+		}
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		res.Warnings = append(res.Warnings, fmt.Sprintf(
+			"could not count what the pipeline delivered: the verify command %q: %s", opts.Verify, msg))
+		return
+	}
+	if *res.Delivered != res.Messages {
+		res.Warnings = append(res.Warnings, fmt.Sprintf(
+			"the destination holds %d messages after the run, not the %d the pipeline processed: the pipeline lost or duplicated messages, or the destination was not empty",
+			*res.Delivered, res.Messages))
+	}
 }
 
 // runPipeline runs the command and feeds its output to the stats collector.
@@ -297,6 +348,7 @@ func cmdMeasure(args []string, stdout, stderr io.Writer) error {
 	scenarioName := fs.String("scenario", "", "Scenario that runs (default: the first one of the suite)")
 	outDir := fs.String("out", "", "Directory for result.json and run.log (default: target/bench/<suite>/<scenario>/<timestamp>)")
 	maxDuration := fs.Duration("max-duration", 0, "Interrupt the pipeline after this long (default: the scenario's max_duration, or 10m)")
+	verify := fs.String("verify", "", "Shell command, run in the suite's directory after an ok run, that prints how many messages reached the destination")
 	idleSamples := fs.Int("idle-samples", 0, "Interrupt the pipeline after this many samples in a row without a message, once messages have flowed (0: the pipeline stops by itself)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: bench measure --suite DIR [flags] -- <command> [args...]")
@@ -335,6 +387,7 @@ func cmdMeasure(args []string, stdout, stderr io.Writer) error {
 		OutDir:      *outDir,
 		MaxDuration: *maxDuration,
 		IdleSamples: *idleSamples,
+		Verify:      *verify,
 		Command:     fs.Args(),
 		// The helper is started from the repository root; the pipeline's
 		// paths are relative to its suite.

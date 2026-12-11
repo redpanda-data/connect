@@ -1,24 +1,39 @@
 cache_resources:
   - label: checkpoint
     file:
-      directory: ${CHECKPOINT_DIR:/tmp/rpcns_bench_checkpoint}
+      directory: ${BENCH_MYSQL_CHECKPOINT_DIR:/tmp/rpcns_bench_checkpoint}
 
+# The pipeline the snapshot scenario measures: a snapshot of cart into a Kafka
+# topic, the counterpart of the Debezium comparison in ../debezium.
 input:
-  mysql_cdc:
-    dsn: root:password@tcp(localhost:3306)/benchdb
-    tables:
-      - cart
-    checkpoint_cache: checkpoint
-    stream_snapshot: ${STREAM_SNAPSHOT:true}
-    batching:
-      count: ${BATCH_SIZE:1000}
-      period: 1s
+  # After the snapshot the input streams the binlog and never ends:
+  # read_until closes it once no message has arrived for the idle timeout, so
+  # the run stops by itself and the benchmark processor logs its total. See
+  # cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      mysql_cdc:
+        dsn: root:password@tcp(localhost:3306)/benchdb
+        tables:
+          - cart
+        checkpoint_cache: checkpoint
+        stream_snapshot: true
+        batching:
+          count: ${BENCH_VAR_BATCH:1000}
+          period: 1s
 
 output:
+  # The benchmark processor counts what the pipeline hands to the output; the
+  # Taskfile's VERIFY counts what reached the topic.
+  processors:
+    - benchmark:
+        interval: 1s
+        count_bytes: true
   kafka_franz:
     seed_brokers:
       - localhost:9092
-    topic: ${KAFKA_TOPIC:rpcns-bench-cart}
+    topic: ${BENCH_KAFKA_TOPIC:rpcns-bench-cart}
 
 logger:
-  level: WARN
+  level: INFO
