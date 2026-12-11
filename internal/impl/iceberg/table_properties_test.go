@@ -10,6 +10,7 @@ package iceberg
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/iceberg/icebergx"
 )
@@ -116,6 +119,115 @@ table_properties:
 	_, err = newIcebergOutputFromConfig(conf, service.MockResources())
 
 	require.ErrorContains(t, err, `table_properties: key "format-version" is reserved by Iceberg`)
+}
+
+// TestDiffTableProperties pins which configured keys the maintenance pass
+// stages on an existing table and which it reports as kept table values.
+func TestDiffTableProperties(t *testing.T) {
+	cases := []struct {
+		name           string
+		want           iceberg.Properties
+		have           iceberg.Properties
+		stripped       []string
+		wantMissing    iceberg.Properties
+		wantMismatched []string
+	}{
+		{
+			name: "key absent from the table",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{},
+			wantMissing: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+		},
+		{
+			name: "same value",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "value differs only in case",
+			want: iceberg.Properties{
+				"write.metadata.delete-after-commit.enabled": "true",
+			},
+			have: iceberg.Properties{
+				"write.metadata.delete-after-commit.enabled": "TRUE",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "value differs",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{
+				"write.metadata.previous-versions-max": "50",
+			},
+			wantMissing: iceberg.Properties{},
+			wantMismatched: []string{
+				"write.metadata.previous-versions-max",
+			},
+		},
+		{
+			name: "stripped key absent from the table",
+			want: iceberg.Properties{
+				"commit.manifest-merge.enabled": "true",
+			},
+			have: iceberg.Properties{},
+			stripped: []string{
+				"commit.manifest-merge.enabled",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "stripped key with another table value",
+			want: iceberg.Properties{
+				"commit.manifest-merge.enabled": "true",
+			},
+			have: iceberg.Properties{
+				"commit.manifest-merge.enabled": "false",
+			},
+			stripped: []string{
+				"commit.manifest-merge.enabled",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "several mismatched keys are sorted",
+			want: iceberg.Properties{
+				"write.parquet.compression-codec":      "snappy",
+				"write.metadata.previous-versions-max": "2",
+				"history.expire.max-snapshot-age-ms":   "3600000",
+			},
+			have: iceberg.Properties{
+				"write.parquet.compression-codec":      "zstd",
+				"write.metadata.previous-versions-max": "50",
+				"history.expire.max-snapshot-age-ms":   "60000",
+			},
+			wantMissing: iceberg.Properties{},
+			wantMismatched: []string{
+				"history.expire.max-snapshot-age-ms",
+				"write.metadata.previous-versions-max",
+				"write.parquet.compression-codec",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			skip := func(k string) bool { return slices.Contains(tc.stripped, k) }
+			missing, mismatched := diffTableProperties(tc.want, tc.have, skip)
+			assert.Equal(t, tc.wantMissing, missing)
+			assert.Equal(t, tc.wantMismatched, mismatched)
+		})
+	}
 }
 
 // TestRouterCreatesTableWithTableProperties: a table that the output creates
@@ -289,23 +401,4 @@ func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
 	assert.NotContains(t, props, "write.metadata.previous-versions-max")
 	assert.Equal(t, passes, cat.rejections, "each pass sends the refused key again")
 	assert.False(t, c.stripper.strip.has("write.metadata.previous-versions-max"))
-}
-
-// TestTablePropertiesValueCaseIgnored: a value that differs only in case,
-// such as "TRUE" written by another engine, is not a difference, so nothing
-// is logged.
-func TestTablePropertiesValueCaseIgnored(t *testing.T) {
-	_, cat := newTestTable(t)
-	setByAnotherTool(t, cat, iceberg.Properties{"write.metadata.delete-after-commit.enabled": "TRUE"})
-	var logs lockedBuffer
-	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
-		MaxRetries: 1,
-		TableProperties: iceberg.Properties{
-			"write.metadata.delete-after-commit.enabled": "true",
-		},
-	}, capturedLogger(&logs))
-
-	commitAndMaintain(t, c, 1)
-
-	assert.NotContains(t, logs.String(), "keeping the table's values")
 }

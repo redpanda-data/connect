@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -342,34 +341,14 @@ func (c *committer) tableName() string { return strings.Join(c.table.Identifier(
 
 // stageTableProperties stages the table_properties keys that the table does
 // not have, in one set-properties update. A key that the table has keeps the
-// table's value, like commit.manifest-merge.enabled: another tool or engine
-// may have set it on purpose. The difference is logged once per table.
+// table's value, like commit.manifest-merge.enabled. The difference is logged
+// once per table. diffTableProperties decides which keys are which.
 //
 // The bool reports whether a set-properties update was staged on txn.
 func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
-	tableProps := c.table.Properties()
-	missing := iceberg.Properties{}
-	var mismatched []string
-	for k, v := range c.cfg.TableProperties {
-		// A key the stripper learned (commit.manifest-merge.enabled, through
-		// the merge step) is not staged: the stripper would remove it below
-		// iceberg-go's empty-commit check and send a commit with no updates.
-		if c.stripper.strip.has(k) {
-			continue
-		}
-		cur, exists := tableProps[k]
-		switch {
-		case !exists:
-			missing[k] = v
-		// Case is ignored, so "TRUE" written by another engine matches a
-		// configured "true".
-		case !strings.EqualFold(cur, v):
-			mismatched = append(mismatched, k)
-		}
-	}
+	missing, mismatched := diffTableProperties(c.cfg.TableProperties, c.table.Properties(), c.stripper.strip.has)
 	if len(mismatched) > 0 {
 		c.maint.tablePropsWarnOnce.Do(func() {
-			slices.Sort(mismatched)
 			c.logger.Warnf("Table %s has table properties %v with values other than %s; keeping the table's values. Change the properties on the table to use the configured values.", c.tableName(), mismatched, ioFieldTableProperties)
 		})
 	}
