@@ -1126,42 +1126,18 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 	if m.collectionScope && helloReply["msg"] == "isdbgrid" {
 		return fmt.Errorf("`%s: %s` does not support a sharded cluster (mongos), use `%s: %s`", fieldStreamScope, streamScopeCollection, fieldStreamScope, streamScopeDatabase)
 	}
-	ts, hasTS := bsonGetPath(helloReply, "lastWrite", "majorityOpTime", "ts").(bson.Timestamp)
-	// Capture the current change stream position as a resume token when a
-	// snapshot is about to run, because only a token can be persisted to the
-	// checkpoint cache once that snapshot completes - the oplog timestamp
-	// cannot. Sharded clusters (mongos) report no oplog timestamp at all, so
-	// there the token is fetched regardless as the only usable start position.
-	// Otherwise the oplog timestamp positions the stream as before, and nothing
-	// needs a token: without a snapshot there is nothing to checkpoint early,
-	// and when a checkpoint already exists the stream resumes from it.
-	var initialResumeToken bson.Raw = nil
-	if resumeToken == nil && (m.readsSnapshot() || !hasTS) {
-		token, err := m.getCurrentResumeToken(ctx)
-		switch {
-		case err == nil:
-			initialResumeToken = token
-		case !hasTS:
-			return fmt.Errorf("unable to compute stream start position: %w (%s)", err, helloReply.String())
-		default:
-			// Replica sets before 4.0.7 may not report a post-batch resume
-			// token. The oplog timestamp still positions this run, but there is
-			// nothing storable, so the post-snapshot checkpoint is skipped and
-			// a failure re-runs the snapshot as before.
-			m.logger.Debugf("unable to capture a pre-snapshot resume token, a completed snapshot will not be checkpointed: %v", err)
-		}
-	}
-	// snapshotTime is the operation_time of the blocking snapshot reads. Without an oplog time (always on mongos),
-	// it is the cluster time of the token that the stream starts from, so it is not zero.
-	snapshotTime := ts
-	blockingSnapshot := m.snapshotParallelism > 0 && !m.incremental
-	if !hasTS && initialResumeToken != nil && blockingSnapshot {
-		if tokenTS, err := resumeTokenTimestamp(initialResumeToken); err != nil {
-			// A Warn, not an error: only the operation_time of the snapshot reads depends on it.
-			m.logger.Warnf("Unable to read the stream start from its resume token, so snapshot reads have a zero operation_time: %v", err)
-		} else {
-			snapshotTime = tokenTS
-		}
+	majority, hasMajority := bsonGetPath(helloReply, "lastWrite", "majorityOpTime", "ts").(bson.Timestamp)
+	// Read the local resumeToken, not the one in m.position: acks advance
+	// that one while the stream runs.
+	plan, err := planStreamStart(startFacts{
+		stored:        resumeToken,
+		majority:      majority,
+		hasMajority:   hasMajority,
+		readsSnapshot: m.readsSnapshot(),
+		incremental:   m.incremental,
+	}, func() (bson.Raw, error) { return m.getCurrentResumeToken(ctx) }, m.logger)
+	if err != nil {
+		return fmt.Errorf("unable to compute stream start position: %w (%s)", err, helloReply.String())
 	}
 	// Tier 1: pre-fetch $jsonSchema validators for all watched collections
 	// during Connect() so the stream goroutine is not delayed.
@@ -1178,16 +1154,6 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		}
 	}
 
-	// start is the resume token the change stream opens from: the checkpoint
-	// token, else the token captured above. Nil starts the stream at the
-	// operation after the majority committed oplog time (ts).
-	// Read the local resumeToken, not the one in m.position: acks advance
-	// that one while the stream runs.
-	start := resumeToken
-	if start == nil {
-		start = initialResumeToken
-	}
-
 	var incRun *incSnapshotRun
 	if m.readsIncrementally() {
 		// Without incremental_snapshot.enabled, incResume marks every
@@ -1199,8 +1165,8 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 		// The chunk reads must see every write the stream skips: refer to
 		// incSnapshotDeps.Prepare. Without a token the stream starts after
 		// the majority optime, so it skips no write a majority read misses.
-		if start != nil {
-			at, err := resumeTokenTimestamp(start)
+		if plan.from.after != nil {
+			at, err := resumeTokenTimestamp(plan.from.after)
 			if err != nil {
 				// A Warn, not an error: a token format this code cannot read would then stop the input on each
 				// connect. Without the wait, a chunk can miss a write that the stream also skips.
@@ -1244,35 +1210,12 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				opts = opts.SetShowExpandedEvents(true)
 			}
 		}
-		var from streamStart
-		if start != nil {
-			// This used to carry a TODO about the resume token being invalidated by a
-			// collection drop or rename. Measured against a mongo:7 replica set, that
-			// does not happen to the stream this input opens: the watch is
-			// database-level (m.db.Watch below), and a database-level stream is not
-			// invalidated by a collection being dropped or renamed - the change
-			// arrives as an ordinary `drop`/`rename` event, which the event switch
-			// skips, and the stream carries on. Resuming from a token captured before
-			// either operation is accepted by the server and simply replays it.
-			// Dropping the whole database does end the stream, but the `invalidate`
-			// event is filtered out by the ns.coll $match, so the cursor just closes
-			// and the next connection resumes from the last position, again
-			// successfully. See TestIntegrationMongoCDCCollectionDropAndRename.
-			// With stream_scope: collection, collectionChangeStream reopens a
-			// stream that a drop or rename invalidates.
-			from.after = start
-		} else {
-			// If there are no writes between snapshot and streaming, we want to skip the last
-			// document that will be read in the snapshot.
-			nextTS := nextTimestamp(ts)
-			from.at = &nextTS
-		}
 		cp := checkpoint.NewCapped[streamPosition](int64(m.checkpointLimit))
-		if resumeToken == nil && !m.incremental {
+		if plan.snapshotPhase {
 			g, gctx := errgroup.WithContext(ctx)
 			for _, name := range m.collections {
 				coll := m.db.Collection(name)
-				g.Go(func() error { return m.readSnapshot(gctx, coll, snapshotTime, cp) })
+				g.Go(func() error { return m.readSnapshot(gctx, coll, plan.snapshotTime, cp) })
 			}
 			if err := g.Wait(); err != nil {
 				select {
@@ -1284,7 +1227,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 			// CONTRIBUTING §5.4.1: checkpoint as soon as the snapshot completes
 			// rather than waiting for the first streamed message, so that a
 			// restart resumes the stream instead of re-running the snapshot.
-			if !m.position.storeSnapshotCheckpoint(ctx, tokenEpoch, cp, initialResumeToken) {
+			if !m.position.storeSnapshotCheckpoint(ctx, tokenEpoch, cp, plan.storeAtStart) {
 				return
 			}
 			if m.snapshotParallelism > 0 && m.cc.AssumesRole() {
@@ -1313,7 +1256,7 @@ func (m *mongoCDC) Connect(ctx context.Context) error {
 				}
 			}
 		}
-		if err := m.watchStream(ctx, tokenEpoch, cp, opts, from, incRun); err != nil {
+		if err := m.watchStream(ctx, tokenEpoch, cp, opts, plan.from, incRun); err != nil {
 			if isUnresumableTokenError(err) {
 				m.recoverFromUnresumablePosition(ctx, err)
 			}
