@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -22,7 +23,6 @@ import (
 	"time"
 
 	"github.com/Jeffail/checkpoint"
-	"github.com/Jeffail/shutdown"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
@@ -63,7 +63,9 @@ import (
 // records that follow each other with no gap.
 //
 // The model has no transaction without rows and no heartbeat, so the stream
-// never confirms a commit that emitted nothing. The check of the status
+// never confirms a commit that emitted nothing. Postgres before 15 sends such
+// a transaction for a write to an unpublished table, so the model covers
+// Postgres 15 and later. The check of the status
 // updates depends on that, see recordingWalSender.
 //
 // CI runs only the seeds. To fuzz:
@@ -137,7 +139,7 @@ type walScenario struct {
 	startLSN LSN
 	// txns holds the committed transactions with at least one row, in commit
 	// order. A transaction that writes only to an unpublished table is not in
-	// it, because pgoutput sends nothing for it.
+	// it, because pgoutput from Postgres 15 sends nothing for it.
 	txns []walTxn
 	// rowCap is the row cap of the stream batch.
 	rowCap int
@@ -514,10 +516,10 @@ func callAckLSN(i int) ackOp {
 	return ackOp{kind: opCallAckLSN, choice: i}
 }
 
-// ackPosition is a position that the checkpoint tracker resolves: the
+// resolvedPosition is a position that the checkpoint tracker resolves: the
 // AckLSN stamp of the last row of a batch, and the number of rows up to and
 // including that row.
-type ackPosition struct {
+type resolvedPosition struct {
 	lsn  string
 	rows int
 }
@@ -529,21 +531,21 @@ type ackPosition struct {
 type pipeline struct {
 	// unacked holds the resolve function of each batch that the pipeline
 	// did not acknowledge yet, in stream order.
-	unacked []func() *ackPosition
+	unacked []func() *resolvedPosition
 	// queued holds the resolved positions whose AckLSN call is not made yet.
-	queued []ackPosition
+	queued []resolvedPosition
 }
 
 func newPipeline(ctx context.Context, t *testing.T, batches [][]StreamMessage) *pipeline {
 	t.Helper()
-	tracker := checkpoint.NewCapped[ackPosition](math.MaxInt64)
+	tracker := checkpoint.NewCapped[resolvedPosition](math.MaxInt64)
 	p := &pipeline{}
 	rows := 0
 	for _, batch := range batches {
 		rows += len(batch)
 		last := batch[len(batch)-1]
 		require.NotNil(t, last.AckLSN)
-		resolve, err := tracker.Track(ctx, ackPosition{lsn: *last.AckLSN, rows: rows}, int64(len(batch)))
+		resolve, err := tracker.Track(ctx, resolvedPosition{lsn: *last.AckLSN, rows: rows}, int64(len(batch)))
 		require.NoError(t, err)
 		p.unacked = append(p.unacked, resolve)
 	}
@@ -551,27 +553,26 @@ func newPipeline(ctx context.Context, t *testing.T, batches [][]StreamMessage) *
 }
 
 func (p *pipeline) ackBatch(choice int) {
-	if len(p.unacked) == 0 {
+	resolve, ok := takeAt(&p.unacked, choice)
+	if !ok {
 		return
 	}
-	i := choice % len(p.unacked)
-	resolve := p.unacked[i]
-	p.unacked = append(p.unacked[:i], p.unacked[i+1:]...)
 	if pos := resolve(); pos != nil {
 		p.queued = append(p.queued, *pos)
 	}
 }
 
-// takeQueued removes one queued position and returns it, or returns false
-// if none is queued.
-func (p *pipeline) takeQueued(choice int) (ackPosition, bool) {
-	if len(p.queued) == 0 {
-		return ackPosition{}, false
+// takeAt removes the element at choice, modulo the length of s, and returns
+// it. It returns false if s is empty.
+func takeAt[T any](s *[]T, choice int) (T, bool) {
+	if len(*s) == 0 {
+		var zero T
+		return zero, false
 	}
-	i := choice % len(p.queued)
-	pos := p.queued[i]
-	p.queued = append(p.queued[:i], p.queued[i+1:]...)
-	return pos, true
+	i := choice % len(*s)
+	v := (*s)[i]
+	*s = slices.Delete(*s, i, i+1)
+	return v, true
 }
 
 // ---------------------------------------------------------------------------
@@ -604,9 +605,8 @@ func playScenario(t *testing.T, sc walScenario, schedule ackSchedule) streamRun 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	srv := newRecordingWalSender(t, sc.frames())
-	s, streamDone := startStream(ctx, t, srv, sc)
-	batches := receiveBatches(ctx, t, s, streamDone, sc.rowCount())
+	fs := startFuzzStream(ctx, t, sc)
+	batches := fs.receiveBatches(ctx, sc.rowCount())
 
 	var (
 		run       = streamRun{delivered: rowIDs(t, batches)}
@@ -617,92 +617,136 @@ func playScenario(t *testing.T, sc walScenario, schedule ackSchedule) streamRun 
 	// at the top of its loop. The first poll waits for that check, so that an
 	// AckLSN call cannot reach it. It also confirms the start position, the
 	// first position that the later polls must not go below.
-	run.polls = append(run.polls, statusPoll{confirmed: srv.requestStatusUpdate(ctx, t, streamDone)})
+	run.polls = append(run.polls, statusPoll{confirmed: fs.requestStatusUpdate(ctx)})
 	for _, op := range schedule {
 		switch op.kind {
 		case opAckBatch:
 			pipe.ackBatch(op.choice)
 		case opCallAckLSN:
-			pos, ok := pipe.takeQueued(op.choice)
+			pos, ok := takeAt(&pipe.queued, op.choice)
 			if !ok {
 				continue
 			}
-			require.NoError(t, s.AckLSN(ctx, pos.lsn))
+			require.NoError(t, fs.s.AckLSN(ctx, pos.lsn))
 			ackedRows = max(ackedRows, pos.rows)
 			run.polls = append(run.polls, statusPoll{
-				confirmed: srv.requestStatusUpdate(ctx, t, streamDone),
+				confirmed: fs.requestStatusUpdate(ctx),
 				ackedRows: ackedRows,
 			})
 		}
 	}
 
-	stopStream(ctx, t, s, streamDone)
-	srv.requireNoUnrequestedUpdate(ctx, t)
+	fs.stop(ctx)
+	fs.requireNoUnrequestedUpdate(ctx)
 	return run
 }
 
-func startStream(ctx context.Context, t *testing.T, srv *recordingWalSender, sc walScenario) (*Stream, <-chan error) {
+// fuzzStream is one run of the real streamMessages against a
+// recordingWalSender. Its methods fail t when the stream or the walsender
+// does not answer before their ctx ends.
+type fuzzStream struct {
+	t   *testing.T
+	s   *Stream
+	srv *recordingWalSender
+	// done receives what streamMessages returns.
+	done chan error
+}
+
+func startFuzzStream(ctx context.Context, t *testing.T, sc walScenario) *fuzzStream {
 	t.Helper()
+	srv := newRecordingWalSender(t, sc.frames())
 	cfg, err := pgconn.ParseConfig("postgres://fuzz@127.0.0.1/fuzz?sslmode=disable")
 	require.NoError(t, err)
 	cfg.DialFunc = srv.dial
-	pgConn, err := pgconn.ConnectConfig(ctx, cfg)
-	require.NoError(t, err)
 
-	s := &Stream{
-		pgConn:   pgConn,
-		shutSig:  shutdown.NewSignaller(),
-		messages: make(chan []StreamMessage, streamChannelDepth),
-		errors:   make(chan error, 1),
-		slotName: "fuzz",
-		// The stream starts acknowledged at its start position, as
-		// NewPgStream sets it.
-		acked: ackedPosition{lsn: sc.startLSN},
-		// Long enough that no timer sends a status update: the stream sends
-		// one only when the walsender asks for it.
-		standbyMessageTimeout: time.Hour,
-		streamMaxRows:         sc.rowCap,
-	}
-	require.NoError(t, StartReplication(ctx, pgConn, "fuzz", sc.startLSN, StartReplicationOptions{
-		PluginArgs: []string{"proto_version '1'", "publication_names 'fuzz'"},
-	}))
-	streamDone := make(chan error, 1)
-	go func() { streamDone <- s.streamMessages(sc.startLSN) }()
-	return s, streamDone
+	s := startTestStream(ctx, t, cfg, "fuzz", sc.startLSN)
+	// The stream starts acknowledged at its start position, as NewPgStream
+	// sets it.
+	s.acked.raise(sc.startLSN)
+	// Long enough that no timer sends a status update: the stream sends one
+	// only when the walsender asks for it.
+	s.standbyMessageTimeout = time.Hour
+	s.streamMaxRows = sc.rowCap
+
+	fs := &fuzzStream{t: t, s: s, srv: srv, done: make(chan error, 1)}
+	go func() { fs.done <- s.streamMessages(sc.startLSN) }()
+	return fs
 }
 
-func receiveBatches(ctx context.Context, t *testing.T, s *Stream, streamDone <-chan error, wantRows int) [][]StreamMessage {
-	t.Helper()
+func (fs *fuzzStream) receiveBatches(ctx context.Context, wantRows int) [][]StreamMessage {
+	fs.t.Helper()
 	var (
 		batches [][]StreamMessage
 		rows    int
 	)
 	for rows < wantRows {
 		select {
-		case batch := <-s.messages:
+		case batch := <-fs.s.messages:
 			batches = append(batches, batch)
 			rows += len(batch)
-		case err := <-streamDone:
-			t.Fatalf("streamMessages exited after %d of %d rows: %v", rows, wantRows, err)
+		case err := <-fs.done:
+			fs.t.Fatalf("streamMessages exited after %d of %d rows: %v", rows, wantRows, err)
 		case <-ctx.Done():
-			t.Fatalf("timed out after %d of %d rows", rows, wantRows)
+			fs.t.Fatalf("timed out after %d of %d rows", rows, wantRows)
 		}
 	}
 	return batches
 }
 
-// stopStream stops the stream and closes the connection.
-func stopStream(ctx context.Context, t *testing.T, s *Stream, streamDone <-chan error) {
-	t.Helper()
-	s.shutSig.TriggerSoftStop()
+// requestStatusUpdate has the walsender send a keepalive that asks for a
+// reply, and returns the flush position of the status update that the stream
+// sends for it.
+func (fs *fuzzStream) requestStatusUpdate(ctx context.Context) LSN {
+	fs.t.Helper()
+	select {
+	case <-fs.srv.framesSent:
+		require.NoError(fs.t, fs.srv.sendErr)
+	case <-ctx.Done():
+		fs.t.Fatal("timed out waiting for the frames to go out")
+	}
+	fs.srv.backend.Send(&pgproto3.CopyData{Data: replyRequestedKeepalive()})
+	require.NoError(fs.t, fs.srv.backend.Flush())
+	select {
+	case flush := <-fs.srv.updates:
+		return flush
+	case err := <-fs.done:
+		fs.t.Fatalf("streamMessages exited before it sent a status update: %v", err)
+	case <-ctx.Done():
+		fs.t.Fatal("timed out waiting for a status update")
+	}
+	return 0
+}
+
+// stop stops the stream and closes the connection.
+func (fs *fuzzStream) stop(ctx context.Context) {
+	fs.t.Helper()
+	fs.s.shutSig.TriggerSoftStop()
 	select {
 	// The stop cancels the blocked receive, so streamMessages can return that
 	// error. The checks read what the walsender received, not this error.
-	case <-streamDone: //nolint:errcheck // see above
+	case <-fs.done: //nolint:errcheck // see above
 	case <-ctx.Done():
-		t.Fatal("timed out waiting for streamMessages to stop")
+		fs.t.Fatal("timed out waiting for streamMessages to stop")
 	}
-	require.NoError(t, s.pgConn.Close(ctx))
+	require.NoError(fs.t, fs.s.pgConn.Close(ctx))
+}
+
+// requireNoUnrequestedUpdate waits until the client has closed the
+// connection, and checks that the stream sent no status update that the test
+// did not ask for.
+func (fs *fuzzStream) requireNoUnrequestedUpdate(ctx context.Context) {
+	fs.t.Helper()
+	select {
+	case <-fs.srv.done:
+	case <-ctx.Done():
+		fs.t.Fatal("timed out waiting for the fake walsender")
+	}
+	select {
+	case flush := <-fs.srv.updates:
+		fs.t.Fatalf("the stream sent a status update (flush %s) that the test did not ask for, "+
+			"so the test cannot pair status updates with AckLSN calls", flush)
+	default:
+	}
 }
 
 func rowIDs(t *testing.T, batches [][]StreamMessage) []int64 {
@@ -866,58 +910,6 @@ func (srv *recordingWalSender) readStatusUpdates(be *pgproto3.Backend) {
 			return
 		}
 	}
-}
-
-// requestStatusUpdate sends a keepalive that asks for a reply, and returns
-// the flush position of the status update that the stream sends for it.
-func (srv *recordingWalSender) requestStatusUpdate(ctx context.Context, t *testing.T, streamDone <-chan error) LSN {
-	t.Helper()
-	select {
-	case <-srv.framesSent:
-		require.NoError(t, srv.sendErr)
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for the frames to go out")
-	}
-	srv.backend.Send(&pgproto3.CopyData{Data: replyRequestedKeepalive()})
-	require.NoError(t, srv.backend.Flush())
-	select {
-	case flush := <-srv.updates:
-		return flush
-	case err := <-streamDone:
-		t.Fatalf("streamMessages exited before it sent a status update: %v", err)
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for a status update")
-	}
-	return 0
-}
-
-// requireNoUnrequestedUpdate waits until the client has closed the
-// connection, and checks that the stream sent no status update that the test
-// did not ask for.
-func (srv *recordingWalSender) requireNoUnrequestedUpdate(ctx context.Context, t *testing.T) {
-	t.Helper()
-	select {
-	case <-srv.done:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for the fake walsender")
-	}
-	select {
-	case flush := <-srv.updates:
-		t.Fatalf("the stream sent a status update (flush %s) that the test did not ask for, "+
-			"so the test cannot pair status updates with AckLSN calls", flush)
-	default:
-	}
-}
-
-func sendFrames(be *pgproto3.Backend, frames [][]byte) error {
-	if len(frames) == 0 {
-		// A write of no bytes on net.Pipe waits for a reader.
-		return nil
-	}
-	for _, fr := range frames {
-		be.Send(&pgproto3.CopyData{Data: fr})
-	}
-	return be.Flush()
 }
 
 // replyRequestedKeepalive is a primary keepalive message that asks for a

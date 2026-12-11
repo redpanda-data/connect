@@ -523,10 +523,19 @@ func TestFlushBatchAcksCanReachTheStreamOutOfOrder(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- first.ackFn(t.Context(), nil) }()
-	<-acker.held
+	select {
+	case <-acker.held:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the first acknowledgement did not reach AckLSN")
+	}
 	require.NoError(t, second.ackFn(t.Context(), nil))
 	close(acker.release)
-	require.NoError(t, <-firstDone)
+	select {
+	case err := <-firstDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the first acknowledgement did not return")
+	}
 
 	require.Equal(t, []string{"0/20", "0/10"}, acker.acked(), "the lower position reaches the stream last")
 }
