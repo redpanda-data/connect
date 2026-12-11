@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,6 +502,61 @@ func TestFlushBatchAcksTheStampNotTheRowLSN(t *testing.T) {
 	got := <-p.msgChan
 	require.NoError(t, got.ackFn(t.Context(), nil))
 	require.Equal(t, []string{"0/15"}, acker.acked(), "the commit record is confirmed, not the row below it")
+}
+
+// TestFlushBatchAcksCanReachTheStreamOutOfOrder: two acknowledgements run at
+// the same time. The first resolves 0/10 but is held before it calls AckLSN.
+// The second then resolves 0/20 and calls AckLSN first. The input does not
+// order these calls, so the stream gets 0/20 and then 0/10, and it must not
+// go back. FuzzConfirmedLSN in pglogicalstream depends on this: its ack
+// schedule delivers positions to AckLSN in any order.
+func TestFlushBatchAcksCanReachTheStreamOutOfOrder(t *testing.T) {
+	p := newTestInput(t, 2)
+	cp := newCheckpointTracker(10, &p.checkpointSeq)
+	acker := newFirstAckHeldBack()
+
+	for _, lsn := range []string{"0/10", "0/20"} {
+		msg, stamp := streamRow(lsn, lsn)
+		require.NoError(t, p.flushBatch(t.Context(), acker, cp, service.MessageBatch{msg}, stamp, nil, false))
+	}
+	first, second := <-p.msgChan, <-p.msgChan
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first.ackFn(t.Context(), nil) }()
+	<-acker.held
+	require.NoError(t, second.ackFn(t.Context(), nil))
+	close(acker.release)
+	require.NoError(t, <-firstDone)
+
+	require.Equal(t, []string{"0/20", "0/10"}, acker.acked(), "the lower position reaches the stream last")
+}
+
+// firstAckHeldBack is an lsnAcker that holds the first AckLSN call before it
+// records the position, until the test closes release. It closes held when
+// that call arrives. Later calls are recorded at once. It stands for a
+// goroutine that resolved its checkpoint and then was descheduled before it
+// reached the stream.
+type firstAckHeldBack struct {
+	ackRecorder
+	held    chan struct{}
+	release chan struct{}
+	calls   atomic.Int64
+}
+
+func newFirstAckHeldBack() *firstAckHeldBack {
+	return &firstAckHeldBack{held: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (a *firstAckHeldBack) AckLSN(ctx context.Context, lsn string) error {
+	if a.calls.Add(1) == 1 {
+		close(a.held)
+		select {
+		case <-a.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return a.ackRecorder.AckLSN(ctx, lsn)
 }
 
 // TestFlushBatcherAcksTheLastRowAddedUnderABatchingPolicy: the reviewer's
