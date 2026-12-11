@@ -11,8 +11,11 @@ package oracledb_test
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -32,6 +35,13 @@ import (
 
 	oracledbtest "github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
+
+// updateGolden rewrites testdata/schema_golden.json from the precise-mode
+// snapshot phase's schema instead of comparing against it. Only use it when an
+// intentional change to the emitted schema has been made.
+var updateGolden = flag.Bool("update", false, "rewrite testdata/schema_golden.json from the precise-mode snapshot schema instead of comparing")
+
+const schemaGoldenPath = "testdata/schema_golden.json"
 
 // capturedMessage holds a single emitted CDC message decoded for type analysis
 // alongside the common schema that travelled with it in metadata.
@@ -176,6 +186,10 @@ func runDataTypeConsistency(t *testing.T, mode numberMode) map[string]schema.Com
 		dt          DATE,
 		ts          TIMESTAMP,
 		ts_tz       TIMESTAMP WITH TIME ZONE,
+		ts_ltz      TIMESTAMP WITH LOCAL TIME ZONE,
+		ts_9        TIMESTAMP(9),
+		ts_frac     TIMESTAMP(6),
+		nch         NCHAR(5),
 		rw          RAW(16)
 	)`
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), fullTable, create))
@@ -184,7 +198,7 @@ func runDataTypeConsistency(t *testing.T, mode numberMode) map[string]schema.Com
 	// LogMiner SQL_REDO reports. Used once before launch (snapshot) and once
 	// after launch (streaming).
 	insertSQL := `INSERT INTO ` + db.Schema + `.all_types
-		(num_plain, num_38, num_38_0, num_38_2, num_10_2, num_5_0, num_star_2, num_neg, num_int, flt, bin_float, bin_double, vc, ch, nvc, dt, ts, ts_tz, rw)
+		(num_plain, num_38, num_38_0, num_38_2, num_10_2, num_5_0, num_star_2, num_neg, num_int, flt, bin_float, bin_double, vc, ch, nvc, dt, ts, ts_tz, ts_ltz, ts_9, ts_frac, nch, rw)
 		VALUES (
 			12345.678,
 			123456789012345678901234567890,
@@ -202,6 +216,10 @@ func runDataTypeConsistency(t *testing.T, mode numberMode) map[string]schema.Com
 			TO_DATE('2024-01-15','YYYY-MM-DD'),
 			TO_TIMESTAMP('2024-01-15 10:30:00','YYYY-MM-DD HH24:MI:SS'),
 			TO_TIMESTAMP_TZ('2024-01-15 10:30:00.000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+			TO_TIMESTAMP_TZ('2024-01-15 10:30:00.000000 +05:00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+			TO_TIMESTAMP('2024-01-15 10:30:00.123456789','YYYY-MM-DD HH24:MI:SS.FF9'),
+			TO_TIMESTAMP('2024-01-15 10:30:00.123456','YYYY-MM-DD HH24:MI:SS.FF6'),
+			N'nch',
 			HEXTORAW('48656C6C6F')
 		)`
 
@@ -456,8 +474,45 @@ oracledb_cdc:
 			"unbounded column %q schema (a Float64 child must be optional with no Logical)", col)
 	}
 
+	// The golden pins the absolute emitted schema of the default (precise)
+	// mode; float64 mode's schema is pinned relative to it by the caller.
+	var golden map[string]string
+	if !isFloat64 {
+		if *updateGolden {
+			writeSchemaGolden(t, refSchema)
+		}
+		golden = loadSchemaGolden(t)
+	}
+
+	// The per-column check below only visits published columns, so a golden
+	// column that drops out of a phase's schema must be caught here.
+	for _, p := range phaseNames {
+		published := childSchemaMap(phases[p].schema)
+		for col := range golden {
+			_, ok := published[col]
+			assert.Truef(t, ok, "golden column %q is missing from the schema published in phase %q", col, p)
+		}
+	}
+
 	for _, col := range sortedCols {
 		t.Run(col, func(t *testing.T) {
+			if golden != nil {
+				for _, p := range phaseNames {
+					got, ok := childSchemaMap(phases[p].schema)[col]
+					if !ok {
+						continue
+					}
+					want, ok := golden[col]
+					if !assert.Truef(t, ok, "column %q (phase %q) has no entry in %s", col, p, schemaGoldenPath) {
+						continue
+					}
+					assert.Equalf(t, want, schemaGoldenJSON(t, got),
+						"emitted schema for column %q changed in phase %q. This alters the schema that "+
+							"schema_registry_encode registers. If intended, rerun with -update and describe "+
+							"the change as an upgrade note in the commit message and PR description", col, p)
+				}
+			}
+
 			// The FULL column schema — type, optionality, and logical decimal
 			// precision/scale — must agree across all phases that carry one.
 			// Comparing only the CommonType would let a Decimal(38,2) vs
@@ -549,6 +604,33 @@ oracledb_cdc:
 					}
 				}
 			}
+
+			// The streamed value comes from an offset-less TO_TIMESTAMP_TZ rendered
+			// in the session zone (UTC), not from the insert's +05:00 offset.
+			if col == "TS_LTZ" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T05:30:00Z", phases[p].body[col],
+						"ts_ltz in phase %q not normalised to UTC", p)
+				}
+			}
+
+			// The schema declares microseconds, but the published value keeps all
+			// nine digits in every phase.
+			if col == "TS_9" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T10:30:00.123456789Z", phases[p].body[col],
+						"ts_9 in phase %q lost fractional seconds", p)
+				}
+			}
+
+			// Checks the snapshot/LogMiner parse path, not the Avro micros fix,
+			// which the golden unit pins.
+			if col == "TS_FRAC" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T10:30:00.123456Z", phases[p].body[col],
+						"ts_frac in phase %q lost fractional seconds", p)
+				}
+			}
 		})
 	}
 	return refSchema
@@ -582,4 +664,65 @@ func describeColumnSchema(c schema.Common) string {
 		return fmt.Sprintf("%s(%d,%d)", c.Type.String(), c.Logical.Decimal.Precision, c.Logical.Decimal.Scale)
 	}
 	return c.Type.String()
+}
+
+// schemaGoldenJSON renders a column schema as canonical JSON via ToAny(),
+// dropping the derived "fingerprint" key (recursively) to keep diffs quiet.
+// Decimal precision/scale and timestamp unit/adjust_to_utc are included.
+func schemaGoldenJSON(t *testing.T, c schema.Common) string {
+	t.Helper()
+	b, err := json.MarshalIndent(stripFingerprint(c.ToAny()), "", "  ")
+	require.NoError(t, err)
+	return string(b)
+}
+
+func stripFingerprint(v any) any {
+	switch m := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(m))
+		for k, e := range m {
+			if k == "fingerprint" {
+				continue
+			}
+			out[k] = stripFingerprint(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(m))
+		for i, e := range m {
+			out[i] = stripFingerprint(e)
+		}
+		return out
+	}
+	return v
+}
+
+func writeSchemaGolden(t *testing.T, cols map[string]schema.Common) {
+	t.Helper()
+	out := make(map[string]json.RawMessage, len(cols))
+	for name, c := range cols {
+		out[name] = json.RawMessage(schemaGoldenJSON(t, c))
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(schemaGoldenPath), 0o755))
+	require.NoError(t, os.WriteFile(schemaGoldenPath, append(b, '\n'), 0o644))
+	t.Logf("rewrote %s", schemaGoldenPath)
+}
+
+// loadSchemaGolden returns the golden per-column schemas, re-indented to the
+// same canonical form as schemaGoldenJSON.
+func loadSchemaGolden(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(schemaGoldenPath)
+	require.NoError(t, err, "reading golden schema; generate it with -update")
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(b, &raw))
+	out := make(map[string]string, len(raw))
+	for name, v := range raw {
+		nb, err := json.MarshalIndent(v, "", "  ")
+		require.NoError(t, err)
+		out[name] = string(nb)
+	}
+	return out
 }
