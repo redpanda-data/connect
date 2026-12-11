@@ -502,7 +502,7 @@ func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, lim
 	defer c.mut.Unlock()
 
 	if c.assigned != nil {
-		if _, ok := c.assigned[m.r.Topic][m.r.Partition]; !ok {
+		if _, exists := c.assigned[m.r.Topic][m.r.Partition]; !exists {
 			// The partition is not assigned to this member. The record was
 			// polled just before the partition was revoked or lost, and the
 			// rebalance callback ran before it got here. Tracking it would
