@@ -47,11 +47,15 @@ type txnRow struct {
 	// locFp is the locator fingerprint of the row's current image, if any.
 	locFp    fingerprint
 	locKeyed bool
+
+	// deleted is set once a DELETE removed the row.
+	deleted bool
 }
 
-// keyTakeover is an INSERT that took a locator fingerprint over from another
-// row that had left it. Writes of the fingerprint before boundary belong to
-// from, those after it, up to the next takeover, to to.
+// keyTakeover is an INSERT or an UPDATE that took a locator fingerprint over
+// from another row that had left it. Writes of the fingerprint before boundary
+// belong to from, those after it, up to the next takeover, to to. A row may be
+// to of one takeover and from or to of others.
 type keyTakeover struct {
 	boundary *DMLEvent
 	from, to int
@@ -87,7 +91,9 @@ type tableColumns struct {
 // different or missing one rules nothing out: callers fall back to matching by
 // value. The one veto is apart: an INSERT that takes a locator key over from a
 // row that left it (by a key update or a DELETE) is a distinct row, which a
-// value match must not join to the earlier one.
+// value match must not join to the earlier one. An UPDATE that moves a row onto
+// such a key does the same, unless it may be the same row under another
+// resolver id (see takeOverByUpdate).
 //
 // It is built at commit from the events in redo order, so it does not depend on
 // what was buffered while the transaction ran.
@@ -111,8 +117,8 @@ type TxnRows struct {
 	deletes map[fingerprint]keyDelete
 
 	// vacated is the event by which a row left a locator fingerprint, until
-	// another row takes it. takeovers lists the INSERTs that took each one
-	// over, in order, and apartRows the pairs of rows that held one.
+	// another row takes it. takeovers lists the INSERTs and UPDATEs that took
+	// each one over, in order, and apartRows the pairs of rows that held one.
 	vacated   map[fingerprint]*DMLEvent
 	takeovers map[fingerprint][]keyTakeover
 	holders   map[fingerprint][]int
@@ -198,8 +204,9 @@ func apartKey(a, b int) [2]int {
 	return [2]int{min(a, b), max(a, b)}
 }
 
-// takeOver records that the INSERT of row to took fp over from the row that
-// left it at the vacated event.
+// takeOver records that row to took fp over from the row that left it at the
+// vacated event. A row that leaves a key and returns to it with nobody in
+// between records nothing.
 func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	boundary, vacated := r.vacated[fp]
 	prev, held := r.history[fp]
@@ -208,7 +215,7 @@ func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	}
 	r.takeovers[fp] = append(r.takeovers[fp], keyTakeover{boundary: boundary, from: prev, to: to})
 	delete(r.vacated, fp)
-	if len(r.holders[fp]) == 0 {
+	if !slices.Contains(r.holders[fp], prev) {
 		r.holders[fp] = append(r.holders[fp], prev)
 	}
 	for _, other := range r.holders[fp] {
@@ -216,7 +223,26 @@ func (r *TxnRows) takeOver(fp fingerprint, to int) {
 			r.apartRows[apartKey(other, to)] = struct{}{}
 		}
 	}
-	r.holders[fp] = append(r.holders[fp], to)
+	if !slices.Contains(r.holders[fp], to) {
+		r.holders[fp] = append(r.holders[fp], to)
+	}
+}
+
+// takeOverByUpdate records that the UPDATE of row to moved it onto fp, from
+// the locator fingerprint before. The resolver can split one real row in two,
+// and recording a takeover between them would cut its writes apart, so it is
+// recorded only when the previous holder of fp is provably another row. One row
+// is at one locator at a time, so a live holder at the locator to is leaving is
+// to itself; a deleted holder cannot be the row being updated.
+func (r *TxnRows) takeOverByUpdate(fp fingerprint, to int, before fingerprint) {
+	prev, held := r.history[fp]
+	if !held || prev == to {
+		return
+	}
+	if holder := r.rows[prev]; !holder.deleted && holder.locKeyed && holder.locFp == before {
+		return
+	}
+	r.takeOver(fp, to)
 }
 
 // deleteOf returns the latest DELETE of an earlier row that had one of acc's
@@ -314,6 +340,9 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			if ev.Operation == OpUpdate {
 				maps.Copy(r.rows[row].image, ev.Data)
 				prev, wasKeyed := r.rows[row].locFp, r.rows[row].locKeyed
+				if fp, ok := r.locatorOf(row); ok && wasKeyed && fp != prev {
+					r.takeOverByUpdate(fp, row, prev)
+				}
 				r.index(row)
 				if now := r.rows[row]; wasKeyed && (!now.locKeyed || now.locFp != prev) {
 					r.vacated[prev] = ev
@@ -323,6 +352,7 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			if cur := r.rows[row]; cur.locKeyed {
 				r.vacated[cur.locFp] = ev
 			}
+			r.rows[row].deleted = true
 			// Remember the DELETE under every identity the row had.
 			for _, fp := range r.rows[row].locs {
 				r.deletes[fp] = keyDelete{ev: ev, seq: seq}
