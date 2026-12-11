@@ -872,11 +872,10 @@ func TestLOBValuesTrimOfInlineValue(t *testing.T) {
 }
 
 // An inline value set by an UPDATE is the base of the writes that follow it.
-// BASICFILE storage in row logs the small value only in the UPDATE's SET
-// clause. DBMS_LOB.WRITEAPPEND then grows it past the in-row limit and Oracle
-// logs only the appended part, as a LOB_WRITE at offset 31 here (51 in the
-// captured redo). The delivered value must keep the inline part instead of
-// padding it with spaces.
+// BASICFILE in row logs a small value only in the UPDATE's SET clause. When
+// DBMS_LOB.WRITEAPPEND grows it past the in-row limit, Oracle logs only the
+// appended part, as a LOB_WRITE at offset 31 here (51 in the captured redo).
+// The delivered value must keep the inline part, not pad it with spaces.
 func TestLOBValuesWriteAfterInlineValue(t *testing.T) {
 	const (
 		tail  = "TAILTAILTAILTAILTAILTAILTAILTAIL"
@@ -908,8 +907,8 @@ func TestLOBValuesWriteAfterInlineValue(t *testing.T) {
 	add("write before the inline value is ignored", lobValuesInline30+tail, func(c *lobClock, inserted bool) []any {
 		return append(c.oldValue(inserted), c.locator("t"), c.write("zzzzzzzz", 31), inlineUpdate(c), c.locator("t"), c.write(tail, first))
 	})
-	// With no inline value in the transaction the value before the write is not
-	// in the redo, so it is padded. This is the documented limitation.
+	// With no inline value in the transaction the base is not in the redo, so
+	// it is padded (a documented limitation).
 	tests = append(tests,
 		lobScenario{
 			name: "no inline value, inserted row",
@@ -1207,8 +1206,7 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		})
 	}
 
-	// Rows are redone under ids "10", "11", "12" and "99". Each helper returns the
-	// redo of one statement of row id.
+	// Each helper returns the redo of one statement, for rows "10", "11", "12" and "99".
 	keyRedo := func(c *lobClock) (ins func(id, value string) []any, move func(from, to string) *sqlredo.RedoEvent, trimmed func(id string, n int) []any) {
 		ins = func(id, value string) []any {
 			redo := strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)
@@ -1230,8 +1228,7 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		if trim {
 			suffix = " then both trimmed"
 		}
-		// A is moved away and B is updated onto A's old key, then both are
-		// trimmed to the same length (Oracle tests different ones).
+		// Both are trimmed to the same length here; the Oracle test uses different ones.
 		t.Run("another row updated onto the vacated key"+suffix, func(t *testing.T) {
 			c := &lobClock{}
 			ins, move, trimmed := keyRedo(c)
@@ -1255,7 +1252,6 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 			assertLOBDoc(t, wantB, inserts[0])
 		})
 
-		// The primary keys of two inserted rows are swapped through a temporary id.
 		t.Run("primary keys swapped through a temporary id"+suffix, func(t *testing.T) {
 			c := &lobClock{}
 			ins, move, trimmed := keyRedo(c)
@@ -1280,8 +1276,8 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		})
 	}
 
-	// The original row returns to its key: A is moved away, B is inserted under
-	// A's key and deleted, A is moved back and trimmed. B's value must not reach A.
+	// A moves away, B is inserted under A's key and deleted, A moves back and is
+	// trimmed. B's value must not reach A.
 	t.Run("original row returns to its key", func(t *testing.T) {
 		c := &lobClock{}
 		ins, move, trimmed := keyRedo(c)
@@ -1321,9 +1317,8 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 }
 
 // lobKeyScript builds the redo of a transaction that moves and reuses primary
-// keys on table T, row ids being the slots of a scenario. A value of up to
-// lobInlineMax characters is logged inline, as the SET clause of an UPDATE,
-// and a longer one as LOB_WRITEs.
+// keys on table T. A value of up to lobInlineMax characters is logged inline,
+// as the SET clause of an UPDATE, and a longer one as LOB_WRITEs.
 type lobKeyScript struct {
 	c     *lobClock
 	parts []any
@@ -1400,13 +1395,11 @@ func docsOf(msgs []lobValuesMsg, op string) []string {
 
 // A small value that Oracle logs inline belongs to the row it was set on, even
 // when another row of the transaction carries the same key at another time.
-// Matching by key value delivered it on that other row's INSERT, or dropped it.
 func TestLOBValuesKeyReuseInline(t *testing.T) {
 	val := strings.Repeat
 
 	t.Run("committed row moves away and returns, rewritten small", func(t *testing.T) {
-		// The committed row (id 3) is not in the transaction's events until
-		// it is moved.
+		// The committed row (id 3) has no event until it is moved.
 		b := val("b", 11984)
 		s := &lobKeyScript{c: &lobClock{}}
 		s.mv("3", "6").ins("3", b).mv("3", "0").mv("6", "3").rw("3", val("x", 50))

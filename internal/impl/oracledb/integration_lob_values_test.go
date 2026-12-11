@@ -453,9 +453,8 @@ func lvScenarios() []lvScenario {
 	}, append(append(lvRekeyScenarios(), lvReviewerScenarios()...), lvRandomFindings()...)...)
 }
 
-// lvReviewerScenarios are shapes a reviewer found: keys move and are reused in
-// one transaction and the rows are then rewritten or trimmed to different
-// lengths.
+// lvReviewerScenarios move and reuse keys in one transaction, then rewrite or
+// trim the rows to different lengths.
 func lvReviewerScenarios() []lvScenario {
 	var (
 		a200, b200 = lvClob("rv200a", 20000), lvClob("rv200b", 15000)
@@ -466,8 +465,6 @@ func lvReviewerScenarios() []lvScenario {
 		a230, b230 = lvClob("rv230a", 20000), lvClob("rv230b", 15000)
 	)
 	return []lvScenario{
-		// a. A moves away, B is updated onto A's old id and rewritten with a
-		// shorter value.
 		{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
 			{insert: true, id: 200, clob: a200},
 			{insert: true, id: 201, clob: b200},
@@ -475,8 +472,6 @@ func lvReviewerScenarios() []lvScenario {
 			{id: 201, moveTo: 200},
 			{insert: false, id: 200, clob: b200n},
 		}}},
-		// b. Two inserted rows swap ids through a temporary id, then are trimmed
-		// to 100 and 200.
 		{"primary keys of inserted rows swapped then trimmed to 100 and 200", [][]lvStep{{
 			{insert: true, id: 210, clob: a210},
 			{insert: true, id: 211, clob: b210},
@@ -486,8 +481,6 @@ func lvReviewerScenarios() []lvScenario {
 			lvTrim(211, a210, 100),
 			lvTrim(210, b210, 200),
 		}}},
-		// c. Three inserted rows rotate ids through a temporary id, then are
-		// trimmed to 100, 200 and 300.
 		{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
 			{insert: true, id: 220, clob: a220},
 			{insert: true, id: 221, clob: b220},
@@ -500,8 +493,6 @@ func lvReviewerScenarios() []lvScenario {
 			lvTrim(222, b220, 200),
 			lvTrim(220, c220, 300),
 		}}},
-		// d. A returns to its key: A moves away, B is inserted under A's old id and
-		// moves to another id, A moves back, then A and B are trimmed.
 		{"inserted A moved away, B inserted under its id and moved on, A moved back then trimmed", [][]lvStep{{
 			{insert: true, id: 230, clob: a230},
 			{id: 230, moveTo: 231},
@@ -515,17 +506,15 @@ func lvReviewerScenarios() []lvScenario {
 }
 
 // lvTrim is a step that trims the CLOB of the row now at id to n characters.
-// full is the value the row holds before. The step addresses the row by its
-// current id.
+// full is the value the row holds before.
 func lvTrim(id int64, full *string, n int) lvStep {
 	return lvStep{id: id, sql: lvPatch(fmt.Sprintf(`DBMS_LOB.TRIM(l, %d);`, n)), clob: new((*full)[:n])}
 }
 
-// lvRekeyScenarios are scenarios where rows move onto keys other rows left. Rows
-// A and B hold large CLOBs, and the keys move in one transaction. Trims go to
-// different lengths for A and B (300 and 200). The ids of a scenario are x and
-// y (the ids of A and B) and x+2 (a free id: where A moves to, or the temporary
-// id of a swap).
+// lvRekeyScenarios move rows onto keys other rows left, in one transaction. A
+// and B hold large CLOBs and, when trimmed, are cut to 300 and 200. A scenario
+// uses the ids x and x+1 (of A and B) and x+2 (where A moves to, or the
+// temporary id of a swap).
 func lvRekeyScenarios() []lvScenario {
 	var out []lvScenario
 	suffixOf := func(trim bool) string {
@@ -535,14 +524,14 @@ func lvRekeyScenarios() []lvScenario {
 		return " without trims"
 	}
 	for _, trim := range []bool{true, false} {
-		// trims appends the trims of A and B, which are at idA and idB, if wanted.
+		// trims appends the trims of A and B, at idA and idB, when wanted.
 		trims := func(txn []lvStep, idA, idB int64, a, b *string) []lvStep {
 			if !trim {
 				return txn
 			}
 			return append(txn, lvTrim(idA, a, 300), lvTrim(idB, b, 200))
 		}
-		// 1. A moves away and B is updated onto A's old id. A ends at x+2, B at x.
+		// A ends at x+2, B at x.
 		x := int64(173)
 		if trim {
 			x = 170
@@ -555,8 +544,7 @@ func lvRekeyScenarios() []lvScenario {
 			{id: x + 1, moveTo: x},
 		}, x+2, x, a, b)}})
 
-		// 2. A primary-key swap of two inserted rows through a temporary id. A ends
-		// at x+1, B at x.
+		// A ends at x+1, B at x.
 		x = 179
 		if trim {
 			x = 176
@@ -571,8 +559,7 @@ func lvRekeyScenarios() []lvScenario {
 		}, x+1, x, a, b)}})
 	}
 
-	// 3. The original row returns to its key: A moves away, B is inserted under
-	// A's id and deleted, A moves back and is trimmed.
+	// B's value must not reach A when A returns to its key.
 	a, b := lvClob("rk182a", 20000), lvClob("rk182b", 15000)
 	out = append(out, lvScenario{"inserted A moved, B inserted under its id and deleted, A moved back and trimmed", [][]lvStep{{
 		{insert: true, id: 182, clob: a},
@@ -583,8 +570,7 @@ func lvRekeyScenarios() []lvScenario {
 		lvTrim(182, a, 100),
 	}}})
 
-	// 4. Committed rows, each rewritten with a large value in the transaction that
-	// then moves the keys.
+	// Committed rows, each rewritten large in the transaction that moves the keys.
 	for _, swap := range []bool{false, true} {
 		for _, trim := range []bool{true, false} {
 			x := map[[2]bool]int64{{false, true}: 184, {true, true}: 187, {false, false}: 190, {true, false}: 193}[[2]bool{swap, trim}]
@@ -914,17 +900,14 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 			}
 			op, _ := msg.MetaGet("operation")
 			// An UPDATE that only changes TAG does not touch the CLOB: its
-			// CLOBCOL:null is the batcher's padding of absent columns. These tags
-			// are only set by such UPDATEs ("i" is the tag of an INSERT that
-			// tag-only statements change away from and back to). No scenario
-			// relies on observing a real "SET clobcol = NULL" under them, so the
-			// harness need not tell the two apart.
+			// CLOBCOL:null is the batcher's padding of absent columns. Only such
+			// UPDATEs set these tags, so no real "SET clobcol = NULL" is mistaken
+			// for padding.
 			if op == "update" && (tag == "" || slices.Contains([]string{"t2", "a", "b", "m", "i"}, tag)) && clob == nil {
 				hasClob = false
 			}
-			// The generated scenarios never set a CLOB to NULL, so an UPDATE
-			// without a CLOB value is one that does not write the CLOB (a move of
-			// the key, a change of TAG): its CLOBCOL:null is padding.
+			// Generated scenarios never set a CLOB to NULL, so a CLOBCOL:null in an
+			// UPDATE of theirs is padding (a key move, a TAG change).
 			if op == "update" && clob == nil && lvGenerated(id) {
 				hasClob = false
 			}
@@ -947,19 +930,19 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 	want := map[int64]*string{}
 	deleted := map[int64]bool{}
 	// A key-change UPDATE carries no CLOB. A row inserted and moved in one
-	// transaction has its CLOB delivered by its INSERT, the nth INSERT of the old
-	// id (movedFrom); a moved committed row has it delivered by an UPDATE.
+	// transaction has its CLOB delivered by its INSERT, the nth of the old id
+	// (movedFrom); a moved committed row has it delivered by an UPDATE.
 	type lvMoved struct{ id, nth int64 }
 	var (
 		movedFrom = map[int64]lvMoved{}
 		inserts   = map[int64]int64{}
 	)
-	// untouched holds the ids of rows that moved in their transaction without
-	// the CLOB of the row being written in it. No message carries their CLOB,
-	// and an UPDATE of the new key must carry none.
+	// untouched holds the ids of rows that moved in a transaction that did not
+	// write their CLOB: no message carries it, and the UPDATE of the new key
+	// must carry none.
 	untouched := map[int64]bool{}
-	// relocated holds the ids of rows of generated scenarios that moved in their
-	// transaction after their CLOB was written there, or before. See verdict.
+	// relocated holds the ids of rows that moved in a transaction that wrote
+	// their CLOB. See verdict.
 	relocated := map[int64]bool{}
 	prefixID := int64(lvPrefixFirstID)
 	for _, sc := range scenarios {
@@ -967,7 +950,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 			tx, err := conn.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			insertedHere := map[int64]bool{}
-			// clean holds the ids of the rows whose CLOB this transaction has not written.
+			// clean holds the ids of rows whose CLOB this transaction has not written.
 			clean := map[int64]bool{}
 			for id := range want {
 				clean[id] = true
@@ -1013,11 +996,9 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				case st.moveTo != 0:
 					want[st.moveTo] = want[st.id]
 					delete(want, st.id)
-					// The row now at moveTo has its CLOB delivered by the INSERT it
-					// started with, if it was inserted in this transaction (also when
-					// it has moved before). The row may move onto an id that another
-					// row, or the same row earlier, held, and an id that a DELETE
-					// emptied is occupied again.
+					// A row inserted in this transaction, even if it has moved
+					// before, has its CLOB delivered by that INSERT. Moving onto an
+					// id occupies it again, also one a DELETE emptied.
 					origin, inserted := movedFrom[st.id]
 					if !inserted && insertedHere[st.id] {
 						origin, inserted = lvMoved{st.id, inserts[st.id]}, true
@@ -1103,8 +1084,8 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		return ""
 	}
 	// delivered is the CLOB the consumer ends with for id: that of the last
-	// message carrying one, or for a row moved after its INSERT in the same
-	// transaction, that of its INSERT.
+	// message carrying one, or for a row inserted and moved in one transaction,
+	// that of its INSERT.
 	delivered := func(id int64) (*string, bool) {
 		mv, ok := movedFrom[id]
 		if !ok {
@@ -1122,12 +1103,17 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		return nil, false
 	}
 	// verdict is "" when the consumer ends with the expected CLOB for id, and
-	// otherwise says what differs. An empty list of events is a difference.
+	// otherwise says what differs. Three kinds of row are judged differently:
+	//   - A moved row whose CLOB was not written must end with an UPDATE that
+	//     carries no CLOB.
+	//   - A moved row of a generated scenario whose CLOB was written is judged
+	//     on the last message anywhere in its block that carries its data. Where
+	//     that message lands is not checked: a key update names no old key, so
+	//     its CLOB may arrive on an id the row left.
+	//   - Any other row is judged on delivered.
 	verdict := func(id int64) string {
 		evs := events[id]
 		if untouched[id] {
-			// The CLOB of the row was not written, so the UPDATE that moved it
-			// must not carry one.
 			switch {
 			case len(evs) == 0:
 				return "no event delivered for the moved row"
@@ -1137,12 +1123,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 			return ""
 		}
 		if relocated[id] && lvGenerated(id) && want[id] != nil {
-			// A key update carries no old key, so the messages of a row that moved
-			// cannot be told by id from those of the rows that held its ids: an
-			// INSERT or an UPDATE at an id the row left may carry its CLOB. What
-			// is judged is that the last message anywhere in the block carrying
-			// the row's data (its values start with the same unique prefix) holds
-			// the exact CLOB the database holds for the row.
+			// The data of a row starts with its unique lvOwner prefix.
 			w := *want[id]
 			var last *lvEvent
 			for bid := id - id%10; bid < id-id%10+lvBlockSlots; bid++ {

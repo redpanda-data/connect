@@ -1085,9 +1085,8 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 						}
 						inlineData = sqlredo.DropSupersededInlineLOBs(state, dmlEvent)
 					}
-					// A row the resolver knows is final: with no INSERT of its
-					// own (a committed row) the UPDATE is published, not merged
-					// into the INSERT of another row that has the same key.
+					// A row the resolver knows is final: with no INSERT of its own
+					// the UPDATE is published, not merged into another row's.
 					merged, rowKnown := sqlredo.MergeFinalInlineLOBValuesByRow(rows, dmlEvent, inlineData, lm.log)
 					if rowKnown {
 						mergedIntoInsert[dmlEvent] = merged
