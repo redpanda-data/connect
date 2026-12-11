@@ -295,7 +295,7 @@ func TestUnorderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
 	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{})
 	ct.trackAssignments()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	const limit = 1024
 
 	// Nothing is assigned yet, so nothing is tracked.
@@ -337,7 +337,7 @@ func TestUnorderedUnmanagedPartitionsAreAlwaysTracked(t *testing.T) {
 	batchChan := make(chan batchWithAckFn, 100)
 	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{})
 
-	ct.addRecord(context.Background(), unorderedRecord("t", 0, 5), 1024)
+	ct.addRecord(t.Context(), unorderedRecord("t", 0, 5), 1024)
 	(<-batchChan).onAck()
 	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
 }
