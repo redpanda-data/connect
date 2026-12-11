@@ -10,6 +10,8 @@ package logminer
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -869,6 +871,64 @@ func TestLOBValuesTrimOfInlineValue(t *testing.T) {
 	runLOBScenarios(t, tests)
 }
 
+// An inline value set by an UPDATE is the base of the writes that follow it.
+// BASICFILE storage in row logs the small value only in the UPDATE's SET
+// clause. DBMS_LOB.WRITEAPPEND then grows it past the in-row limit and Oracle
+// logs only the appended part, as a LOB_WRITE at offset 31 here (51 in the
+// captured redo). The delivered value must keep the inline part instead of
+// padding it with spaces.
+func TestLOBValuesWriteAfterInlineValue(t *testing.T) {
+	const (
+		tail  = "TAILTAILTAILTAILTAILTAILTAILTAIL"
+		first = len(lobValuesInline30) + 1
+	)
+	inlineUpdate := func(c *lobClock) *sqlredo.RedoEvent {
+		return c.update(lobValuesKeyed(`"DOC" = '`+lobValuesInline30+`'`, "t"))
+	}
+	var tests []lobScenario
+	add := func(name, want string, events func(c *lobClock, inserted bool) []any) {
+		tests = append(tests, bothRows(lobScenario{name: name, want: want}, events)...)
+	}
+	add("append", lobValuesInline30+tail, func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.write(tail, first))
+	})
+	add("append, then trim", lobValuesInline30+tail[:10], func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.write(tail, first),
+			c.locator("t"), c.trim(len(lobValuesInline30)+10))
+	})
+	add("trim into the inline value, then append", lobValuesInline30[:20]+tail, func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.trim(20), c.locator("t"), c.write(tail, 21))
+	})
+	add("write inside the inline value", lobValuesInline30[:10]+"XXXXX"+lobValuesInline30[15:], func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.write("XXXXX", 11))
+	})
+	add("write across the end of the inline value", lobValuesInline30[:24]+tail, func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.write(tail, 25))
+	})
+	add("write before the inline value is ignored", lobValuesInline30+tail, func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), c.locator("t"), c.write("zzzzzzzz", 31), inlineUpdate(c), c.locator("t"), c.write(tail, first))
+	})
+	// With no inline value in the transaction the value before the write is not
+	// in the redo, so it is padded. This is the documented limitation.
+	tests = append(tests,
+		lobScenario{
+			name: "no inline value, inserted row",
+			want: strings.Repeat(" ", len(lobValuesInline30)) + tail,
+			events: func(c *lobClock) []any {
+				return []any{c.insert(lobValuesInsert), c.locator("t"), c.write(tail, first)}
+			},
+		},
+		lobScenario{
+			name: "no inline value, committed row",
+			want: strings.Repeat(" ", len(lobValuesInline30)) + tail,
+			events: func(c *lobClock) []any {
+				return []any{c.locator("t"), c.write(tail, first)}
+			},
+		},
+	)
+	runLOBScenarios(t, tests)
+}
+
 // A committed row is rewritten in a transaction with and without an unrelated
 // INSERT (row 99) as its first event. The INSERT must not change which row the
 // UPDATEs and locators belong to.
@@ -1257,5 +1317,127 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		assertLOBDoc(t, valueA, inserts[0])
 		assertLOBDoc(t, valueB, inserts[1])
 		assertLOBDoc(t, valueC, inserts[2])
+	})
+}
+
+// lobKeyScript builds the redo of a transaction that moves and reuses primary
+// keys on table T, row ids being the slots of a scenario. A value of up to
+// lobInlineMax characters is logged inline, as the SET clause of an UPDATE,
+// and a longer one as LOB_WRITEs.
+type lobKeyScript struct {
+	c     *lobClock
+	parts []any
+}
+
+const lobInlineMax = 4000
+
+func (s *lobKeyScript) set(id, value string) {
+	if len(value) <= lobInlineMax {
+		s.parts = append(s.parts, s.c.update(`update "TESTDB"."T" set "DOC" = '`+value+`' where "ID" = '`+id+`' and "TAG" = 't';`))
+		return
+	}
+	s.parts = append(s.parts, s.c.update(`update "TESTDB"."T" set "DOC" = EMPTY_CLOB() where "ID" = '`+id+`' and "TAG" = 't';`),
+		s.c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))))
+	s.parts = append(s.parts, s.c.writeAll(value)...)
+}
+
+func (s *lobKeyScript) ins(id, value string) *lobKeyScript {
+	s.parts = append(s.parts, s.c.insert(strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)))
+	if len(value) <= lobInlineMax {
+		s.set(id, value)
+		return s
+	}
+	s.parts = append(s.parts, s.c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))))
+	s.parts = append(s.parts, s.c.writeAll(value)...)
+	return s
+}
+
+func (s *lobKeyScript) rw(id, value string) *lobKeyScript {
+	s.set(id, value)
+	return s
+}
+
+func (s *lobKeyScript) mv(from, to string) *lobKeyScript {
+	s.parts = append(s.parts, s.c.update(`update "TESTDB"."T" set "ID" = '`+to+`' where "ID" = '`+from+`' and "TAG" = 't';`))
+	return s
+}
+
+func (s *lobKeyScript) trim(id string, n int) *lobKeyScript {
+	s.parts = append(s.parts, s.c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))), s.c.trim(n))
+	return s
+}
+
+func (s *lobKeyScript) msgs(t *testing.T) []lobValuesMsg {
+	t.Helper()
+	var all []lobValuesMsg
+	byID := lobValuesAllMsgs(t, lobSeq(s.parts...)...)
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		all = append(all, byID[id]...)
+	}
+	return all
+}
+
+// lobBrief describes a value of one repeated character as "c*n", so that a
+// failure stays readable.
+func lobBrief(v any) string {
+	str, isString := lobDoc(v).(string)
+	if !isString || str == "" || strings.Count(str, str[:1]) != len(str) {
+		return fmt.Sprintf("%.20v", v)
+	}
+	return fmt.Sprintf("%s*%d", str[:1], len(str))
+}
+
+// docsOf returns the DOC of every message of the given operation, as lobBrief.
+func docsOf(msgs []lobValuesMsg, op string) []string {
+	var docs []string
+	for _, m := range msgs {
+		if m.op == op && m.hasDoc {
+			docs = append(docs, lobBrief(m.doc))
+		}
+	}
+	return docs
+}
+
+// A small value that Oracle logs inline belongs to the row it was set on, even
+// when another row of the transaction carries the same key at another time.
+// Matching by key value delivered it on that other row's INSERT, or dropped it.
+func TestLOBValuesKeyReuseInline(t *testing.T) {
+	val := strings.Repeat
+
+	t.Run("committed row moves away and returns, rewritten small", func(t *testing.T) {
+		// The committed row (id 3) is not in the transaction's events until
+		// it is moved.
+		b := val("b", 11984)
+		s := &lobKeyScript{c: &lobClock{}}
+		s.mv("3", "6").ins("3", b).mv("3", "0").mv("6", "3").rw("3", val("x", 50))
+		msgs := s.msgs(t)
+		require.Equal(t, []string{lobBrief(b)}, docsOf(msgs, "insert"), "B's INSERT must carry B's own value")
+		assert.Contains(t, docsOf(msgs, "update"), lobBrief(val("x", 50)), "the rewrite of the committed row must be delivered")
+	})
+
+	t.Run("two inserts under the id of a committed row", func(t *testing.T) {
+		x, y := val("x", 11524), val("y", 9291)
+		s := &lobKeyScript{c: &lobClock{}}
+		s.ins("5", x).mv("5", "7").ins("5", y).mv("5", "0").mv("6", "5").rw("5", val("c", 50))
+		msgs := s.msgs(t)
+		assert.ElementsMatch(t, []string{lobBrief(x), lobBrief(y)}, docsOf(msgs, "insert"))
+		assert.Contains(t, docsOf(msgs, "update"), lobBrief(val("c", 50)))
+	})
+
+	t.Run("committed row rewritten small, moved, key reused", func(t *testing.T) {
+		n := val("n", 19572)
+		s := &lobKeyScript{c: &lobClock{}}
+		s.rw("5", val("r", 50)).mv("5", "4").ins("5", n)
+		msgs := s.msgs(t)
+		assert.Equal(t, []string{lobBrief(n)}, docsOf(msgs, "insert"))
+		assert.Contains(t, docsOf(msgs, "update"), lobBrief(val("r", 50)), "the 50 characters of the moved row were lost")
+	})
+
+	t.Run("small insert under the key of a row that returns and is trimmed", func(t *testing.T) {
+		a, small := val("a", 14874), val("s", 50)
+		s := &lobKeyScript{c: &lobClock{}}
+		s.ins("5", a).mv("5", "6").ins("5", small).mv("5", "2").mv("6", "5").trim("5", 87)
+		msgs := s.msgs(t)
+		assert.ElementsMatch(t, []string{lobBrief(a[:87]), lobBrief(small)}, docsOf(msgs, "insert"))
 	})
 }

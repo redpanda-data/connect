@@ -87,13 +87,15 @@ type tableColumns struct {
 // locator or an UPDATE lists. This relies on ALL COLUMNS supplemental logging,
 // which the connector requires, so that every non-NULL column is in the WHERE.
 //
-// A shared row id is enough to match an event and an accumulator, but a
-// different or missing one rules nothing out: callers fall back to matching by
-// value. The one veto is apart: an INSERT that takes a locator key over from a
-// row that left it (by a key update or a DELETE) is a distinct row, which a
-// value match must not join to the earlier one. An UPDATE that moves a row onto
-// such a key does the same, unless it may be the same row under another
-// resolver id (see takeOverByUpdate).
+// Where the resolver has a row id for both an event and an accumulator (or two
+// events), it decides: equal ids are the same row and different ids are not,
+// whatever their key values say. Under key reuse two rows carry the same key at
+// different times, so a value match would write one row's data into the other.
+// Callers match by value only when one side has no row id, and a resolver miss
+// then degrades to the value landing on a later event of the row the resolver
+// did assign, or on a synthesized UPDATE. Where one row left a locator key and
+// another took it over, apartRows records the pairs, which deleteOf needs to
+// tell a DELETE of the key's other holder from one of an earlier row of acc's.
 //
 // It is built at commit from the events in redo order, so it does not depend on
 // what was buffered while the transaction ran.
@@ -185,8 +187,19 @@ func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) bool {
 	return accKnown && evRow == accRow
 }
 
+// differ reports whether the resolver knows the rows of both acc and ev and
+// they are not the same, so no value match may join them.
+func (r *TxnRows) differ(acc *LobAccumulator, ev *DMLEvent) bool {
+	if r == nil {
+		return false
+	}
+	evRow, evKnown := r.eventRow[ev]
+	accRow, accKnown := r.accRow[acc]
+	return evKnown && accKnown && evRow != accRow
+}
+
 // apart reports whether acc and ev are known to be different rows that held
-// the same locator key in turn, which a value match would mix up.
+// the same locator key in turn.
 func (r *TxnRows) apart(acc *LobAccumulator, ev *DMLEvent) bool {
 	if r == nil || len(r.apartRows) == 0 {
 		return false
@@ -275,15 +288,15 @@ func (r *TxnRows) accumulatorFor(row int, column string) *LobAccumulator {
 	return r.accByRowCol[rowColumn{row, column}]
 }
 
-// belongsToRow reports whether ev changes the row acc belongs to: they share a
-// row id, or byValue holds for an identity the accumulator had. A different or
-// missing row id is no veto, as the fingerprints of one row do not always line
-// up, but rows known to be apart never match.
+// belongsToRow reports whether ev changes the row acc belongs to. When the
+// resolver has a row id for both, it decides. Otherwise byValue is tried against
+// the identities the accumulator had, as an UPDATE with no key in its WHERE
+// clause or an accumulator with no PK values has no row id to compare.
 func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func(pk map[string]any) bool) bool {
-	if rows.apart(acc, ev) {
-		return false
+	if rows.sameRow(acc, ev) {
+		return true
 	}
-	return rows.sameRow(acc, ev) || acc.matchesIdentity(byValue)
+	return !rows.differ(acc, ev) && acc.matchesIdentity(byValue)
 }
 
 func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
@@ -554,18 +567,21 @@ func compareLobKeys(a, b LobKey) int {
 }
 
 // MergeFinalInlineLOBValuesByRow merges the inline LOB values of the LOB-only
-// UPDATE ev into the INSERT of the same row. It reports false when the
-// resolver knows no such INSERT, and the caller falls back to
-// MergeFinalInlineLOBValues. As there, an empty []byte placeholder is applied
-// only when the UPDATE has key values.
-func MergeFinalInlineLOBValuesByRow(rows *TxnRows, ev *DMLEvent, lobData map[string]any, log *service.Logger) bool {
+// UPDATE ev into the INSERT of the same row. rowKnown reports whether the
+// resolver knows the row of ev, in which case the outcome is final: merged is
+// false when the row has no INSERT in the transaction (a committed row), and
+// the caller must not look for another row's INSERT by key value, which under
+// key reuse is a different row. Only when rowKnown is false does the caller
+// fall back to MergeFinalInlineLOBValues. As there, an empty []byte
+// placeholder is applied only when the UPDATE has key values.
+func MergeFinalInlineLOBValuesByRow(rows *TxnRows, ev *DMLEvent, lobData map[string]any, log *service.Logger) (merged, rowKnown bool) {
 	row, exists := rows.RowOfEvent(ev)
 	if !exists {
-		return false
+		return false, false
 	}
 	insert := rows.InsertOf(row)
 	if insert == nil {
-		return false
+		return false, true
 	}
 	applyEmpty := len(ev.OldValues) > 0
 	for col, val := range lobData {
@@ -577,5 +593,5 @@ func MergeFinalInlineLOBValuesByRow(rows *TxnRows, ev *DMLEvent, lobData map[str
 	if log != nil {
 		log.Debugf("inline LOB merge: set %d LOB columns into INSERT of the same row for %s.%s (pks=%v)", len(lobData), ev.Schema, ev.Table, ev.OldValues)
 	}
-	return true
+	return true, true
 }

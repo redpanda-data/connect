@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,6 +85,9 @@ type lvStep struct {
 	// = id": the row changes its primary key. The row's expected value then
 	// belongs to moveTo, and id is free for a later INSERT.
 	moveTo int64
+	// noWrite marks a sql step that does not write the CLOB (it changes another
+	// column). clob is then the value the row holds.
+	noWrite bool
 }
 
 // lvLocate opens a locator on the CLOB of the row :1 for a PL/SQL block that
@@ -446,7 +450,68 @@ func lvScenarios() []lvScenario {
 			{id: 158, moveTo: 160},
 			{insert: true, id: 158, clob: lvClob("p158c", 12000)},
 		}}},
-	}, lvRekeyScenarios()...)
+	}, append(append(lvRekeyScenarios(), lvReviewerScenarios()...), lvRandomFindings()...)...)
+}
+
+// lvReviewerScenarios are shapes a reviewer found: keys move and are reused in
+// one transaction and the rows are then rewritten or trimmed to different
+// lengths.
+func lvReviewerScenarios() []lvScenario {
+	var (
+		a200, b200 = lvClob("rv200a", 20000), lvClob("rv200b", 15000)
+		b200n      = lvClob("rv200c", 7000)
+		a210, b210 = lvClob("rv210a", 20000), lvClob("rv210b", 15000)
+		a220, b220 = lvClob("rv220a", 20000), lvClob("rv220b", 15000)
+		c220       = lvClob("rv220c", 12000)
+		a230, b230 = lvClob("rv230a", 20000), lvClob("rv230b", 15000)
+	)
+	return []lvScenario{
+		// a. A moves away, B is updated onto A's old id and rewritten with a
+		// shorter value.
+		{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
+			{insert: true, id: 200, clob: a200},
+			{insert: true, id: 201, clob: b200},
+			{id: 200, moveTo: 202},
+			{id: 201, moveTo: 200},
+			{insert: false, id: 200, clob: b200n},
+		}}},
+		// b. Two inserted rows swap ids through a temporary id, then are trimmed
+		// to 100 and 200.
+		{"primary keys of inserted rows swapped then trimmed to 100 and 200", [][]lvStep{{
+			{insert: true, id: 210, clob: a210},
+			{insert: true, id: 211, clob: b210},
+			{id: 210, moveTo: 212},
+			{id: 211, moveTo: 210},
+			{id: 212, moveTo: 211},
+			lvTrim(211, a210, 100),
+			lvTrim(210, b210, 200),
+		}}},
+		// c. Three inserted rows rotate ids through a temporary id, then are
+		// trimmed to 100, 200 and 300.
+		{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
+			{insert: true, id: 220, clob: a220},
+			{insert: true, id: 221, clob: b220},
+			{insert: true, id: 222, clob: c220},
+			{id: 222, moveTo: 223},
+			{id: 221, moveTo: 222},
+			{id: 220, moveTo: 221},
+			{id: 223, moveTo: 220},
+			lvTrim(221, a220, 100),
+			lvTrim(222, b220, 200),
+			lvTrim(220, c220, 300),
+		}}},
+		// d. A returns to its key: A moves away, B is inserted under A's old id and
+		// moves to another id, A moves back, then A and B are trimmed.
+		{"inserted A moved away, B inserted under its id and moved on, A moved back then trimmed", [][]lvStep{{
+			{insert: true, id: 230, clob: a230},
+			{id: 230, moveTo: 231},
+			{insert: true, id: 230, clob: b230},
+			{id: 230, moveTo: 232},
+			{id: 231, moveTo: 230},
+			lvTrim(230, a230, 100),
+			lvTrim(232, b230, 200),
+		}}},
+	}
 }
 
 // lvTrim is a step that trims the CLOB of the row now at id to n characters.
@@ -544,6 +609,7 @@ func lvRekeyScenarios() []lvScenario {
 }
 
 type lvEvent struct {
+	seq     int // order of delivery over the variant
 	op      string
 	clob    *string
 	hasClob bool // the message carried a CLOBCOL key (UPDATEs of other columns do not)
@@ -814,7 +880,9 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 	var (
 		mu     sync.Mutex
 		events = map[int64][]lvEvent{}
+		seq    int
 	)
+	scenarios := lvScenariosFor(v)
 	consume := func(_ context.Context, mb service.MessageBatch) error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -854,7 +922,14 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 			if op == "update" && (tag == "" || slices.Contains([]string{"t2", "a", "b", "m", "i"}, tag)) && clob == nil {
 				hasClob = false
 			}
-			events[id] = append(events[id], lvEvent{op, clob, hasClob})
+			// The generated scenarios never set a CLOB to NULL, so an UPDATE
+			// without a CLOB value is one that does not write the CLOB (a move of
+			// the key, a change of TAG): its CLOBCOL:null is padding.
+			if op == "update" && clob == nil && lvGenerated(id) {
+				hasClob = false
+			}
+			seq++
+			events[id] = append(events[id], lvEvent{seq, op, clob, hasClob})
 		}
 		return nil
 	}
@@ -879,12 +954,25 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		movedFrom = map[int64]lvMoved{}
 		inserts   = map[int64]int64{}
 	)
+	// untouched holds the ids of rows that moved in their transaction without
+	// the CLOB of the row being written in it. No message carries their CLOB,
+	// and an UPDATE of the new key must carry none.
+	untouched := map[int64]bool{}
+	// relocated holds the ids of rows of generated scenarios that moved in their
+	// transaction after their CLOB was written there, or before. See verdict.
+	relocated := map[int64]bool{}
 	prefixID := int64(lvPrefixFirstID)
-	for _, sc := range lvScenarios() {
+	for _, sc := range scenarios {
 		for _, txn := range sc.txns {
 			tx, err := conn.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			insertedHere := map[int64]bool{}
+			// clean holds the ids of the rows whose CLOB this transaction has not written.
+			clean := map[int64]bool{}
+			for id := range want {
+				clean[id] = true
+			}
+			moved := map[int64]bool{}
 			if v.prefixInsert {
 				// An unrelated row, not part of want and never asserted.
 				_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, 'p', :2)", prefixID, *lvClob("pfx", 50))
@@ -935,6 +1023,9 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 						origin, inserted = lvMoved{st.id, inserts[st.id]}, true
 					}
 					delete(movedFrom, st.id)
+					clean[st.moveTo], moved[st.moveTo] = clean[st.id], true
+					delete(clean, st.id)
+					delete(moved, st.id)
 					insertedHere[st.id] = false
 					if inserted {
 						movedFrom[st.moveTo] = origin
@@ -944,9 +1035,14 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 					delete(deleted, st.moveTo)
 				case st.deleted:
 					delete(want, st.id)
+					delete(clean, st.id)
+					delete(moved, st.id)
 					deleted[st.id] = true
 				case !st.tagOnly:
 					want[st.id] = st.clob
+					if !st.noWrite {
+						clean[st.id] = false
+					}
 					// A row inserted again after a delete is a normal row: it
 					// is expected in the database, and its last CLOB is checked.
 					if st.insert {
@@ -958,6 +1054,15 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				}
 			}
 			require.NoError(t, tx.Commit())
+			// The ids this transaction wrote or moved onto.
+			for id, c := range clean {
+				if !c {
+					untouched[id], relocated[id] = false, false
+				}
+			}
+			for id := range moved {
+				untouched[id], relocated[id] = clean[id], !clean[id]
+			}
 		}
 	}
 
@@ -1016,11 +1121,53 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		}
 		return nil, false
 	}
+	// verdict is "" when the consumer ends with the expected CLOB for id, and
+	// otherwise says what differs. An empty list of events is a difference.
+	verdict := func(id int64) string {
+		evs := events[id]
+		if untouched[id] {
+			// The CLOB of the row was not written, so the UPDATE that moved it
+			// must not carry one.
+			switch {
+			case len(evs) == 0:
+				return "no event delivered for the moved row"
+			case evs[len(evs)-1].op != "update" || evs[len(evs)-1].clob != nil:
+				return fmt.Sprintf("the CLOB of the row was not written, but its last event is %s with %s", evs[len(evs)-1].op, lvLen(evs[len(evs)-1].clob))
+			}
+			return ""
+		}
+		if relocated[id] && lvGenerated(id) && want[id] != nil {
+			// A key update carries no old key, so the messages of a row that moved
+			// cannot be told by id from those of the rows that held its ids: an
+			// INSERT or an UPDATE at an id the row left may carry its CLOB. What
+			// is judged is that the last message anywhere in the block carrying
+			// the row's data (its values start with the same unique prefix) holds
+			// the exact CLOB the database holds for the row.
+			w := *want[id]
+			var last *lvEvent
+			for bid := id - id%10; bid < id-id%10+lvBlockSlots; bid++ {
+				for i, e := range events[bid] {
+					if e.clob != nil && lvOwner(*e.clob) == lvOwner(w) && (last == nil || e.seq > last.seq) {
+						last = &events[bid][i]
+					}
+				}
+			}
+			if last == nil {
+				return fmt.Sprintf("the row moved and no message carries its CLOB (data of %q)", lvOwner(w))
+			}
+			return lvDiff(want[id], last.clob)
+		}
+		got, seen := delivered(id)
+		if !seen {
+			return "no CLOB delivered"
+		}
+		return lvDiff(want[id], got)
+	}
 	converged := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		for id, w := range want {
-			if got, seen := delivered(id); !seen || lvDiff(w, got) != "" {
+		for id := range want {
+			if verdict(id) != "" {
 				return false
 			}
 		}
@@ -1032,7 +1179,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		return true
 	}
 	t.Log("Then: the last delivered CLOB of every id converges to the expected value")
-	if assert.Eventually(t, converged, 90*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
+	if assert.Eventually(t, converged, time.Duration(lvEnvInt("LV_CONVERGE_SECONDS", 90))*time.Second, 200*time.Millisecond, "not every row reached its expected value") {
 		// Let a stray later event, which would make the last value wrong, arrive.
 		time.Sleep(3 * time.Second)
 	}
@@ -1040,8 +1187,16 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 	mu.Lock()
 	defer mu.Unlock()
 	t.Log("Then: each CLOB scenario delivered its expected value")
-	for _, sc := range lvScenarios() {
+	dump := os.Getenv("LV_DUMP")
+	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			// On a failure, or when asked for, log the operations and the events of
+			// every id of the scenario.
+			defer func() {
+				if t.Failed() || (dump != "" && strings.Contains(sc.name, dump)) {
+					lvLogScenario(t, sc, events, want, deleted)
+				}
+			}()
 			// Check each id once, whatever the number of its steps, and report
 			// every failing id: a scenario may hold many rows.
 			checked := map[int64]bool{}
@@ -1065,8 +1220,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 							assert.Equalf(t, "delete", lastOp(id), "id %d (%d events): the last event must be the delete", id, len(evs))
 							continue
 						}
-						got, _ := delivered(id)
-						if d := lvDiff(want[id], got); d != "" {
+						if d := verdict(id); d != "" {
 							assert.Failf(t, "wrong LOB value", "id %d (%d events): %s", id, len(evs), d)
 						}
 					}
@@ -1096,6 +1250,59 @@ func lvDiff(want, got *string) string {
 	}
 	tail := func(s string) string { return s[max(0, len(s)-20):] }
 	head := func(s string, from int) string { return s[min(from, len(s)):min(from+20, len(s))] }
-	return fmt.Sprintf("want len=%d, got len=%d, first difference at index %d: want [%q] got [%q]; want head=%.20q tail=%q; got head=%.20q tail=%q",
-		len(w), len(g), i, head(w, i), head(g, i), w, tail(w), g, tail(g))
+	owner := func(s string) string {
+		o, _, _ := strings.Cut(s[:min(len(s), 24)], "|")
+		return o
+	}
+	return fmt.Sprintf("want len=%d (data of %q), got len=%d (data of %q), first difference at index %d: want [%q] got [%q]; want head=%.20q tail=%q; got head=%.20q tail=%q",
+		len(w), owner(w), len(g), owner(g), i, head(w, i), head(g, i), w, tail(w), g, tail(g))
+}
+
+// lvLogScenario logs the operations of sc and, for each id it touches, the
+// events delivered and the CLOB expected.
+func lvLogScenario(t *testing.T, sc lvScenario, events map[int64][]lvEvent, want map[int64]*string, deleted map[int64]bool) {
+	t.Helper()
+	t.Logf("operations: %s", lvDescribe(sc))
+	seen := map[int64]bool{}
+	var ids []int64
+	for _, txn := range sc.txns {
+		for _, st := range txn {
+			for _, id := range []int64{st.id, st.moveTo} {
+				if id != 0 && !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		var evs []string
+		for _, e := range events[id] {
+			c := "-"
+			if e.hasClob {
+				c = lvLen(e.clob)
+				if e.clob != nil {
+					c += "(" + lvOwner(*e.clob) + ")"
+				}
+			}
+			evs = append(evs, fmt.Sprintf("#%d %s %s", e.seq, e.op, c))
+		}
+		exp := "none"
+		switch w, held := want[id]; {
+		case deleted[id]:
+			exp = "deleted"
+		case held && w == nil:
+			exp = "NULL"
+		case held:
+			exp = lvLen(w) + "(" + lvOwner(*w) + ")"
+		}
+		t.Logf("id %s: expected %s; events: %s", lvShortID(id), exp, strings.Join(evs, ", "))
+	}
+}
+
+// lvOwner returns the unique prefix of a CLOB made by lvClob.
+func lvOwner(s string) string {
+	o, _, _ := strings.Cut(s[:min(len(s), 24)], "|")
+	return o
 }

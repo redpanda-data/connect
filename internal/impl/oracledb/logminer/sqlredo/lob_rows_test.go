@@ -336,7 +336,9 @@ func TestTxnRowsMergeFinalInlineByRow(t *testing.T) {
 		events := []*DMLEvent{insert, other, tagA, inline, tagT}
 
 		rows := ResolveRows(nil, events)
-		assert.True(t, MergeFinalInlineLOBValuesByRow(rows, inline, rowMap{"DOC": "inline"}, nil))
+		merged, known := MergeFinalInlineLOBValuesByRow(rows, inline, rowMap{"DOC": "inline"}, nil)
+		assert.True(t, merged)
+		assert.True(t, known)
 		assert.Equal(t, "inline", insert.Data["DOC"])
 		assert.Equal(t, []byte{}, other.Data["DOC"], "another row must be left alone")
 	})
@@ -345,7 +347,8 @@ func TestTxnRowsMergeFinalInlineByRow(t *testing.T) {
 		insert := rowInsert(rowMap{"ID": "1", "DOC": "value"})
 		withKeys := rowUpdate(rowMap{"ID": "1"}, rowMap{"DOC": []byte{}})
 		rows := ResolveRows(nil, []*DMLEvent{insert, withKeys})
-		assert.True(t, MergeFinalInlineLOBValuesByRow(rows, withKeys, rowMap{"DOC": []byte{}}, nil))
+		merged, _ := MergeFinalInlineLOBValuesByRow(rows, withKeys, rowMap{"DOC": []byte{}}, nil)
+		assert.True(t, merged)
 		assert.Equal(t, []byte{}, insert.Data["DOC"])
 	})
 
@@ -354,7 +357,9 @@ func TestTxnRowsMergeFinalInlineByRow(t *testing.T) {
 		committed := rowUpdate(rowMap{"ID": "2", "TAG": "t"}, rowMap{"DOC": "inline"})
 		committedTag := rowUpdate(rowMap{"ID": "2", "TAG": "t"}, rowMap{"TAG": "a"})
 		rows := ResolveRows(nil, []*DMLEvent{insert, committed, committedTag})
-		assert.False(t, MergeFinalInlineLOBValuesByRow(rows, committed, rowMap{"DOC": "inline"}, nil))
+		merged, known := MergeFinalInlineLOBValuesByRow(rows, committed, rowMap{"DOC": "inline"}, nil)
+		assert.False(t, merged)
+		assert.True(t, known, "a known row without an INSERT is final: no fallback by value")
 		assert.Equal(t, []byte{}, insert.Data["DOC"], "the INSERT of another row must be left alone")
 	})
 
@@ -362,8 +367,12 @@ func TestTxnRowsMergeFinalInlineByRow(t *testing.T) {
 		insert := rowInsert(rowMap{"ID": "1", "DOC": []byte{}})
 		keyless := rowUpdate(nil, rowMap{"DOC": "inline"})
 		rows := ResolveRows(nil, []*DMLEvent{insert, keyless})
-		assert.False(t, MergeFinalInlineLOBValuesByRow(rows, keyless, rowMap{"DOC": "inline"}, nil))
-		assert.False(t, MergeFinalInlineLOBValuesByRow(nil, keyless, rowMap{"DOC": "inline"}, nil))
+		merged, known := MergeFinalInlineLOBValuesByRow(rows, keyless, rowMap{"DOC": "inline"}, nil)
+		assert.False(t, merged)
+		assert.False(t, known)
+		merged, known = MergeFinalInlineLOBValuesByRow(nil, keyless, rowMap{"DOC": "inline"}, nil)
+		assert.False(t, merged)
+		assert.False(t, known)
 		assert.Equal(t, []byte{}, insert.Data["DOC"])
 	})
 }
