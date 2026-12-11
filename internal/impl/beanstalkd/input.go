@@ -17,6 +17,7 @@ package beanstalkd
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -65,16 +66,26 @@ func newBeanstalkdReaderFromConfig(conf *service.ParsedConfig, log *service.Logg
 	return &bs, nil
 }
 
-func (bs *beanstalkdReader) Connect(context.Context) error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	conn, err := beanstalk.Dial("tcp", bs.address)
+func (bs *beanstalkdReader) Connect(ctx context.Context) error {
+	dialer := &net.Dialer{
+		Timeout:   beanstalk.DefaultDialTimeout,
+		KeepAlive: beanstalk.DefaultKeepAlivePeriod,
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", bs.address)
 	if err != nil {
 		return err
 	}
 
-	bs.connection = conn
+	bs.connMut.Lock()
+	defer bs.connMut.Unlock()
+
+	if bs.connection != nil {
+		// Replaced after an invalid server reply, see Read. Acks still pending
+		// on the old connection fail, and the server makes their jobs ready
+		// again once it sees the connection close.
+		_ = bs.connection.Close()
+	}
+	bs.connection = beanstalk.NewConn(newReplyGuardConn(conn))
 	return nil
 }
 
@@ -92,14 +103,27 @@ func (bs *beanstalkdReader) disconnect() error {
 }
 
 func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.AckFunc, error) {
-	if bs.connection == nil {
+	// Connect can replace the connection while acks are in flight, so take it
+	// once and keep using it: a job can only be deleted or released on the
+	// connection that reserved it.
+	bs.connMut.Lock()
+	conn := bs.connection
+	bs.connMut.Unlock()
+
+	if conn == nil {
 		return nil, nil, service.ErrNotConnected
 	}
 
-	id, body, err := bs.connection.Reserve(time.Millisecond * 200)
+	id, body, err := conn.Reserve(time.Millisecond * 200)
 	if err != nil {
 		if errors.Is(err, beanstalk.ErrTimeout) {
-			err = context.Canceled
+			return nil, nil, context.Canceled
+		}
+		if errors.Is(err, errInvalidReply) {
+			// The reply stream is out of step with the protocol, so this
+			// connection is unusable: ask for a new one.
+			bs.log.Errorf("Dropping the connection to %v: %v", bs.address, err)
+			return nil, nil, service.ErrNotConnected
 		}
 		return nil, nil, err
 	}
@@ -107,9 +131,9 @@ func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.Ack
 	msg := service.NewMessage(body)
 	return msg, func(_ context.Context, res error) error {
 		if res == nil {
-			return bs.connection.Delete(id)
+			return conn.Delete(id)
 		}
-		return bs.connection.Release(id, 2, time.Millisecond*200)
+		return conn.Release(id, 2, time.Millisecond*200)
 	}, nil
 }
 
