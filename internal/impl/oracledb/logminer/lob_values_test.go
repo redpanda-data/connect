@@ -1014,3 +1014,176 @@ func TestLOBValuesReview3IntermediateIdentityInline(t *testing.T) {
 		})
 	}
 }
+
+// ---- Review 4 ----
+
+// lobNullCols is the number of nullable columns N1..N4 of the many-rows tests.
+const lobNullCols = 4
+
+// lobNullSet reports which of N1..N4 row i sets to 'x': bit k-1 of i is Nk.
+// Rows 1..10 therefore all have a different pattern.
+func lobNullSet(i int) [lobNullCols]bool {
+	var set [lobNullCols]bool
+	for k := range set {
+		set[k] = i&(1<<k) != 0
+	}
+	return set
+}
+
+// lobNullInsert is the INSERT of row i with an empty CLOB. A NULL column is a
+// NULL value of the INSERT.
+func lobNullInsert(i int) string {
+	vals := make([]string, lobNullCols)
+	for k, set := range lobNullSet(i) {
+		vals[k] = "NULL"
+		if set {
+			vals[k] = "'x'"
+		}
+	}
+	return fmt.Sprintf(`insert into "TESTDB"."T"("ID","TAG","N1","N2","N3","N4","DOC") values ('%d','t',%s,EMPTY_CLOB());`, i, strings.Join(vals, ","))
+}
+
+// lobNullWhere is the WHERE clause of row i with the given TAG: a NULL column
+// reads "NK" IS NULL.
+func lobNullWhere(i int, tag string) string {
+	preds := []string{fmt.Sprintf(`"ID" = '%d'`, i), fmt.Sprintf(`"TAG" = '%s'`, tag)}
+	for k, set := range lobNullSet(i) {
+		if set {
+			preds = append(preds, fmt.Sprintf(`"N%d" = 'x'`, k+1))
+		} else {
+			preds = append(preds, fmt.Sprintf(`"N%d" IS NULL`, k+1))
+		}
+	}
+	return strings.Join(preds, " and ")
+}
+
+// lobNullLocator is the SELECT_LOB_LOCATOR of row i with the given TAG.
+func lobNullLocator(i int, tag string) string {
+	return strings.Replace(lobValuesLocator, `"ID" = '10' and "TAG" = 't'`, lobNullWhere(i, tag), 1)
+}
+
+func (c *lobClock) nullInsert(i int) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpInsert, lobNullInsert(i)))
+}
+
+func (c *lobClock) nullLocator(i int, tag string) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpSelectLobLocator, lobNullLocator(i, tag)))
+}
+
+// nullTagUpdate changes the TAG of row i from t to t2.
+func (c *lobClock) nullTagUpdate(i int) *sqlredo.RedoEvent {
+	return c.update(fmt.Sprintf(`update "TESTDB"."T" set "TAG" = 't2' where %s;`, lobNullWhere(i, "t")))
+}
+
+func (c *lobClock) nullDelete(i int) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpDelete, fmt.Sprintf(`delete from "TESTDB"."T" where %s;`, lobNullWhere(i, "t"))))
+}
+
+// lobNullValue is the 20000 character CLOB of row i.
+func lobNullValue(i int) string {
+	return strings.Repeat(string(rune('a'+i)), 20000)
+}
+
+// lobNullInserts inserts rows 1..10, each with a 20000 character CLOB written
+// by one LOB_WRITE (odd rows) or two (even rows).
+func lobNullInserts(c *lobClock) []any {
+	var parts []any
+	for i := 1; i <= 10; i++ {
+		v := lobNullValue(i)
+		parts = append(parts, c.nullInsert(i), c.nullLocator(i, "t"))
+		if i%2 == 1 {
+			parts = append(parts, c.write(v, 1))
+			continue
+		}
+		parts = append(parts, c.write(v[:10000], 1), c.write(v[10000:], 10001))
+	}
+	return parts
+}
+
+// lobValuesAllMsgs commits events and returns the messages of every row in
+// delivery order, by row ID.
+func lobValuesAllMsgs(t *testing.T, events ...*sqlredo.RedoEvent) map[string][]lobValuesMsg {
+	t.Helper()
+	out := map[string][]lobValuesMsg{}
+	for _, m := range publishLOBValuesTxn(t, events...) {
+		data, ok := m.Data.(map[string]any)
+		require.True(t, ok)
+		id := fmt.Sprint(data["ID"])
+		doc, has := data["DOC"]
+		out[id] = append(out[id], lobValuesMsg{m.Operation.String(), lobDoc(doc), has})
+	}
+	return out
+}
+
+// lastLOBDoc returns the last DOC a row's messages carry.
+func lastLOBDoc(msgs []lobValuesMsg) (doc any, found bool) {
+	for _, m := range msgs {
+		if m.hasDoc {
+			doc, found = m.doc, true
+		}
+	}
+	return doc, found
+}
+
+// One transaction inserts ten rows with a 20000 character CLOB and a different
+// NULL pattern over N1..N4. A locator does not capture a column that reads IS
+// NULL, so every pattern gives the locator its own set of columns. Each row must
+// keep its own value.
+func TestLOBValuesReview4ManyNullPatterns(t *testing.T) {
+	c := &lobClock{}
+	msgs := lobValuesAllMsgs(t, lobSeq(lobNullInserts(c)...)...)
+	for i := 1; i <= 10; i++ {
+		id := strconv.Itoa(i)
+		t.Run("row "+id, func(t *testing.T) {
+			rowMsgs := msgs[id]
+			require.NotEmpty(t, rowMsgs, "row %d was not delivered", i)
+			doc, found := lastLOBDoc(rowMsgs)
+			require.True(t, found, "row %d carries no DOC: %v", i, rowMsgs)
+			assertLOBDoc(t, lobNullValue(i), doc)
+			assertLOBFinal(t, lobNullValue(i), rowMsgs)
+		})
+	}
+}
+
+// As above, then every row's TAG is updated and its CLOB trimmed through a
+// locator that carries the new TAG.
+func TestLOBValuesReview4ManyNullPatternsThenTagAndTrim(t *testing.T) {
+	c := &lobClock{}
+	parts := lobNullInserts(c)
+	trimTo := func(i int) int { return 100 + i }
+	for i := 1; i <= 10; i++ {
+		parts = append(parts, c.nullTagUpdate(i), c.nullLocator(i, "t2"), c.trim(trimTo(i)))
+	}
+	msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+	for i := 1; i <= 10; i++ {
+		id := strconv.Itoa(i)
+		t.Run("row "+id, func(t *testing.T) {
+			require.NotEmpty(t, msgs[id], "row %d was not delivered", i)
+			assertLOBFinal(t, lobNullValue(i)[:trimTo(i)], msgs[id])
+		})
+	}
+}
+
+// As above, then rows 9 and 10 are deleted. Rows 1..8 deliver their full value.
+// Rows 9 and 10 end with the DELETE, with no LOB event after it.
+func TestLOBValuesReview4ManyNullPatternsInsertThenDelete(t *testing.T) {
+	c := &lobClock{}
+	parts := lobNullInserts(c)
+	parts = append(parts, c.nullDelete(9), c.nullDelete(10))
+	msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+	for i := 1; i <= 10; i++ {
+		id := strconv.Itoa(i)
+		t.Run("row "+id, func(t *testing.T) {
+			rowMsgs := msgs[id]
+			require.NotEmpty(t, rowMsgs, "row %d was not delivered", i)
+			if i <= 8 {
+				assertLOBFinal(t, lobNullValue(i), rowMsgs)
+				return
+			}
+			assert.Equal(t, "delete", rowMsgs[len(rowMsgs)-1].op, "row %d must end with its DELETE: %v", i, rowMsgs)
+			for _, m := range rowMsgs[:len(rowMsgs)-1] {
+				assert.NotEqual(t, "delete", m.op, "row %d: DELETE delivered more than once: %v", i, rowMsgs)
+			}
+		})
+	}
+}

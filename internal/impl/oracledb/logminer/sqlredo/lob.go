@@ -304,8 +304,9 @@ func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
 // DropSupersededInlineLOBs returns the data of the inline LOB-only UPDATE ev
 // without the columns that an out-of-row write to the same row supersedes. The
 // row is resolved by its row id when the state holds a resolver that knows ev,
-// and otherwise by the key of the UPDATE's WHERE clause, then by a scan in case
-// the UPDATE and the locator format the PK differently.
+// and otherwise, or when that finds nothing, by the key of the UPDATE's WHERE
+// clause, then by a scan in case the UPDATE and the locator format the PK
+// differently. A match the resolver placed on another row is rejected.
 func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	if state == nil || len(state.Accumulators) == 0 {
 		return ev.Data
@@ -321,15 +322,23 @@ func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	}
 	for col := range ev.Data {
 		var acc *LobAccumulator
-		switch {
-		case byRow:
+		if byRow {
 			acc = rows.accumulatorFor(row, col)
-		case pkString != "":
+		}
+		// The resolver may know the UPDATE but not its accumulator, so the
+		// lookups by value still apply, unless the resolver placed the
+		// accumulator on another row.
+		if acc == nil && pkString != "" {
 			// An empty key matches nothing, as in pkMatches.
 			acc = state.Accumulators[LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString}]
 		}
-		if acc == nil && !byRow {
+		if acc == nil {
 			acc = state.scanForInlineLOB(ev, col)
+		}
+		if acc != nil {
+			if same, known := rows.sameRow(acc, ev); known && !same {
+				acc = nil
+			}
 		}
 		if acc == nil || !acc.supersedes(ev) {
 			continue
@@ -511,7 +520,7 @@ type tableRef struct {
 // The rows are resolved over the whole transaction (see TxnRows), then the
 // accumulators of one row and column are folded into one, in the order of their
 // first write (see foldInto). The survivor reports the row as it is after the
-// transaction's updates. The work is O((events + accumulators) x column sets).
+// transaction's updates. The work is O(events + accumulators).
 func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	if state == nil || len(state.Accumulators) == 0 {
 		return

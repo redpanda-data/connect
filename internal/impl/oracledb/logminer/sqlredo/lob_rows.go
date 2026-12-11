@@ -18,20 +18,10 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-// maxColumnSetsPerTable bounds the column sets a table is identified by, so
-// that a transaction with many differently shaped WHERE clauses stays cheap.
-const maxColumnSetsPerTable = 8
-
-// columnSet is a set of columns that identifies a row, sorted by name.
-type columnSet struct {
-	cols []string
-	id   string
-}
-
-// fingerprint is the value of one column set of a row.
+// fingerprint is the value of a row restricted to the columns of one family
+// (locator or DML) of a table.
 type fingerprint struct {
 	table tableRef
-	set   string
 	value string
 }
 
@@ -44,12 +34,26 @@ type rowColumn struct {
 type txnRow struct {
 	table  tableRef
 	image  map[string]any
-	keys   []fingerprint
 	insert *DMLEvent
 
-	// seen holds every value a key column of the row ever had, which the
-	// history lookups check a candidate against.
-	seen map[string]map[string]struct{}
+	// dmlKey is the DML fingerprint the row is indexed under, if any.
+	dmlKey   fingerprint
+	dmlKeyed bool
+	// opaque marks a row that an UPDATE or DELETE created because it matched
+	// no row, in a table that also has INSERTs. It may be a row the resolver
+	// failed to match to one of them, so neither events nor accumulators are
+	// given its id as a definite answer; they fall back to value matching.
+	opaque bool
+}
+
+// tableColumns are the columns the fingerprints of a table are made of.
+// Fixing them per table, and dropping NULL columns from the fingerprint, keeps
+// the number of fingerprints per row at two however many NULL patterns the
+// table's WHERE clauses have.
+type tableColumns struct {
+	// loc is the union of the columns of the accumulators' PKValues, dml of
+	// the UPDATE and DELETE OldValues.
+	loc, dml map[string]struct{}
 }
 
 // TxnRows resolves the identity of the rows a transaction touches. The redo of
@@ -59,22 +63,32 @@ type txnRow struct {
 // matched, the resolver follows each row through the transaction's DML and
 // gives it one row id, which events and LOB accumulators share.
 //
+// A row has two fingerprints, each its image restricted to the table's
+// locator or DML columns with NULL columns left out, which is what the WHERE
+// clause of a locator or an UPDATE lists. This relies on ALL COLUMNS
+// supplemental logging, which the connector requires: then every non-NULL
+// column is in the WHERE. When a fingerprint does not match anyway, the event
+// or accumulator has no row id and the callers fall back to matching by
+// value, so a resolver miss never blocks that match.
+//
 // It is built at commit, from the events in redo order, so that it does not
 // depend on what was buffered while the transaction ran.
 type TxnRows struct {
-	sets map[tableRef][]columnSet
-	rows []*txnRow
+	columns map[tableRef]*tableColumns
+	rows    []*txnRow
 
-	// keyCols are the columns of the column sets of a table.
-	keyCols map[tableRef]map[string]struct{}
-
-	// current maps the fingerprints a row has now, history every fingerprint a
-	// row ever had, the latest row winning.
+	// current maps the DML fingerprints a row has now, history every locator
+	// fingerprint a row ever had, the latest row winning.
 	current map[fingerprint]int
 	history map[fingerprint]int
 
-	eventRow    map[*DMLEvent]int
+	eventRow map[*DMLEvent]int
+
+	// accRow groups the accumulators of one row, which placed narrows to those
+	// the resolver matched to a row of the DML. Only placed ones answer
+	// sameRow, the others are matched by value.
 	accRow      map[*LobAccumulator]int
+	placed      map[*LobAccumulator]struct{}
 	accByRowCol map[rowColumn]*LobAccumulator
 
 	// events and accCount are what the resolver was built from, to tell when
@@ -133,11 +147,13 @@ func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) (same, known bool) 
 		return false, false
 	}
 	evRow, evKnown := r.eventRow[ev]
-	accRow, accKnown := r.accRow[acc]
-	if !evKnown || !accKnown {
+	if !evKnown {
 		return false, false
 	}
-	return evRow == accRow, true
+	if _, placed := r.placed[acc]; !placed {
+		return false, false
+	}
+	return evRow == r.accRow[acc], true
 }
 
 // accumulatorFor returns the accumulator of the column of the row.
@@ -159,10 +175,12 @@ func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func
 
 func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	r := &TxnRows{
+		columns:     make(map[tableRef]*tableColumns),
 		current:     make(map[fingerprint]int),
 		history:     make(map[fingerprint]int),
 		eventRow:    make(map[*DMLEvent]int),
 		accRow:      make(map[*LobAccumulator]int),
+		placed:      make(map[*LobAccumulator]struct{}),
 		accByRowCol: make(map[rowColumn]*LobAccumulator),
 		events:      events,
 	}
@@ -175,7 +193,7 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		keys = sortedLobKeys(accs)
 		r.accCount = len(accs)
 	}
-	r.collectColumnSets(keys, accs, events)
+	hasInsert := r.collectColumns(keys, accs, events)
 
 	for _, ev := range events {
 		ref := tableRef{ev.Schema, ev.Table}
@@ -184,24 +202,27 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			row := r.newRow(ref, ev.Data)
 			r.rows[row].insert = ev
 			r.eventRow[ev] = row
-			r.reindex(row)
+			r.index(row)
 		case OpUpdate, OpDelete:
 			if len(ev.OldValues) == 0 {
 				continue
 			}
-			row, found := r.resolve(ref, ev.OldValues, false)
+			row, found := r.resolveDML(ref, ev.OldValues)
 			if found {
-				r.assign(row, ev.OldValues)
+				maps.Copy(r.rows[row].image, ev.OldValues)
 			} else {
 				row = r.newRow(ref, ev.OldValues)
+				r.rows[row].opaque = hasInsert[ref]
 			}
-			r.eventRow[ev] = row
+			if !r.rows[row].opaque {
+				r.eventRow[ev] = row
+			}
 			// Index the row as the WHERE clause names it, before the UPDATE
 			// changes it, so that a locator of that identity finds the row.
-			r.reindex(row)
+			r.index(row)
 			if ev.Operation == OpUpdate {
-				r.assign(row, ev.Data)
-				r.reindex(row)
+				maps.Copy(r.rows[row].image, ev.Data)
+				r.index(row)
 				continue
 			}
 			r.unindex(row)
@@ -210,7 +231,7 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 
 	// An accumulator that matches no row had no DML in this transaction, such
 	// as a committed row whose CLOB is rewritten. Those with the same identity
-	// are one row.
+	// are grouped as one row, which no event answers to.
 	own := make(map[rowIndexKey]int)
 	for _, key := range keys {
 		acc := accs[key]
@@ -218,13 +239,19 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			continue
 		}
 		ref := tableRef{acc.Schema, acc.Table}
-		row, found := r.resolve(ref, acc.PKValues, true)
-		if !found {
-			ik := rowIndexKey{acc.Schema, acc.Table, FormatPKString(acc.PKValues)}
-			if row, found = own[ik]; !found {
-				row = r.newRow(ref, acc.PKValues)
-				own[ik] = row
+		pkString := FormatPKString(acc.PKValues)
+		if row, found := r.history[fingerprint{ref, pkString}]; found {
+			r.accRow[acc] = row
+			if !r.rows[row].opaque {
+				r.placed[acc] = struct{}{}
 			}
+			continue
+		}
+		ik := rowIndexKey{acc.Schema, acc.Table, pkString}
+		row, found := own[ik]
+		if !found {
+			row = r.newRow(ref, acc.PKValues)
+			own[ik] = row
 		}
 		r.accRow[acc] = row
 	}
@@ -232,162 +259,106 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	return r
 }
 
-// collectColumnSets picks the column sets rows are identified by: the key sets
-// of the accumulators, then of the UPDATE and DELETE WHERE clauses, up to
-// maxColumnSetsPerTable per table.
-func (r *TxnRows) collectColumnSets(keys []LobKey, accs map[LobKey]*LobAccumulator, events []*DMLEvent) {
-	r.sets = make(map[tableRef][]columnSet)
-	r.keyCols = make(map[tableRef]map[string]struct{})
-	seen := make(map[tableRef]map[string]struct{})
-	add := func(ref tableRef, values map[string]any) {
-		if len(values) == 0 {
-			return
+// collectColumns gathers the columns of the fingerprints of each table, and
+// reports the tables that have an INSERT.
+func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator, events []*DMLEvent) map[tableRef]bool {
+	hasInsert := make(map[tableRef]bool)
+	columnsOf := func(ref tableRef) *tableColumns {
+		tc := r.columns[ref]
+		if tc == nil {
+			tc = &tableColumns{loc: make(map[string]struct{}), dml: make(map[string]struct{})}
+			r.columns[ref] = tc
 		}
-		cols := slices.Sorted(maps.Keys(values))
-		id := strings.Join(cols, "\x00")
-		if _, exists := seen[ref][id]; exists || len(r.sets[ref]) >= maxColumnSetsPerTable {
-			return
-		}
-		if seen[ref] == nil {
-			seen[ref] = make(map[string]struct{})
-		}
-		seen[ref][id] = struct{}{}
-		r.sets[ref] = append(r.sets[ref], columnSet{cols: cols, id: id})
-		if r.keyCols[ref] == nil {
-			r.keyCols[ref] = make(map[string]struct{})
-		}
-		for _, col := range cols {
-			r.keyCols[ref][col] = struct{}{}
-		}
+		return tc
 	}
 	for _, key := range keys {
 		acc := accs[key]
-		add(tableRef{acc.Schema, acc.Table}, acc.PKValues)
-	}
-	for _, ev := range events {
-		if ev.Operation == OpUpdate || ev.Operation == OpDelete {
-			add(tableRef{ev.Schema, ev.Table}, ev.OldValues)
+		tc := columnsOf(tableRef{acc.Schema, acc.Table})
+		for col := range acc.PKValues {
+			tc.loc[col] = struct{}{}
 		}
 	}
-	// The widest set is the most specific, so it is tried first. The sort is
-	// stable to keep the priority above among sets of the same width.
-	for _, sets := range r.sets {
-		slices.SortStableFunc(sets, func(a, b columnSet) int { return cmp.Compare(len(b.cols), len(a.cols)) })
+	for _, ev := range events {
+		ref := tableRef{ev.Schema, ev.Table}
+		switch ev.Operation {
+		case OpInsert:
+			hasInsert[ref] = true
+		case OpUpdate, OpDelete:
+			tc := columnsOf(ref)
+			for col := range ev.OldValues {
+				tc.dml[col] = struct{}{}
+			}
+		}
 	}
+	return hasInsert
 }
 
 func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
-	r.rows = append(r.rows, &txnRow{
-		table: ref,
-		image: make(map[string]any, len(image)),
-		seen:  make(map[string]map[string]struct{}),
-	})
-	row := len(r.rows) - 1
-	r.assign(row, image)
-	return row
+	r.rows = append(r.rows, &txnRow{table: ref, image: maps.Clone(image)})
+	if r.rows[len(r.rows)-1].image == nil {
+		r.rows[len(r.rows)-1].image = make(map[string]any)
+	}
+	return len(r.rows) - 1
 }
 
-// assign overlays values onto the row's image.
-func (r *TxnRows) assign(id int, values map[string]any) {
-	row := r.rows[id]
-	maps.Copy(row.image, values)
-	for col := range r.keyCols[row.table] {
-		val, exists := values[col]
-		if !exists {
-			continue
+// fingerprintOf formats the non-NULL columns of image that are in cols.
+func fingerprintOf(ref tableRef, cols map[string]struct{}, image map[string]any) (fingerprint, bool) {
+	restricted := make(map[string]any, len(cols))
+	for col := range cols {
+		if val := image[col]; val != nil {
+			restricted[col] = val
 		}
-		if row.seen[col] == nil {
-			row.seen[col] = make(map[string]struct{})
-		}
-		row.seen[col][fmt.Sprint(val)] = struct{}{}
 	}
+	if len(restricted) == 0 {
+		return fingerprint{}, false
+	}
+	return fingerprint{table: ref, value: FormatPKString(restricted)}, true
 }
 
-// consistent reports whether values contradict no key column of the row: with
-// the row's current image for a lookup of the current index, with any value the
-// column ever had for a lookup of the history. It stops a narrower column set
-// from matching a row that the wider set it also holds tells apart.
-func (r *TxnRows) consistent(id int, values map[string]any, history bool) bool {
-	row := r.rows[id]
-	for col := range r.keyCols[row.table] {
-		val, exists := values[col]
-		if !exists {
-			continue
-		}
-		if history {
-			if seen := row.seen[col]; len(seen) > 0 {
-				if _, ok := seen[fmt.Sprint(val)]; !ok {
-					return false
-				}
-			}
-			continue
-		}
-		if cur, known := row.image[col]; known && fmt.Sprint(cur) != fmt.Sprint(val) {
-			return false
-		}
+// resolveDML returns the row that an UPDATE or DELETE names by its OldValues,
+// in the current index.
+func (r *TxnRows) resolveDML(ref tableRef, oldValues map[string]any) (int, bool) {
+	tc := r.columns[ref]
+	if tc == nil {
+		return 0, false
 	}
-	return true
+	fp, ok := fingerprintOf(ref, tc.dml, oldValues)
+	if !ok {
+		return 0, false
+	}
+	row, exists := r.current[fp]
+	return row, exists
 }
 
-func fingerprintOf(ref tableRef, set columnSet, values map[string]any) (fingerprint, bool) {
-	var sb strings.Builder
-	for i, col := range set.cols {
-		val, exists := values[col]
-		if !exists {
-			return fingerprint{}, false
-		}
-		if i > 0 {
-			sb.WriteByte(';')
-		}
-		fmt.Fprintf(&sb, "%s=%v", col, val)
-	}
-	return fingerprint{table: ref, set: set.id, value: sb.String()}, true
-}
-
-// resolve returns the row that values identify under the widest column set
-// that values holds all columns of, looking in the current index or the
-// history.
-func (r *TxnRows) resolve(ref tableRef, values map[string]any, history bool) (int, bool) {
-	index := r.current
-	if history {
-		index = r.history
-	}
-	for _, set := range r.sets[ref] {
-		fp, ok := fingerprintOf(ref, set, values)
-		if !ok {
-			continue
-		}
-		if row, exists := index[fp]; exists && r.consistent(row, values, history) {
-			return row, true
-		}
-	}
-	return 0, false
-}
-
-// reindex records the fingerprints of the row's image after a change.
-func (r *TxnRows) reindex(id int) {
+// index records the fingerprints of the row's image after a change: the
+// locator one in the history, which keeps the identities the row had before, and
+// the DML one in the current index.
+func (r *TxnRows) index(id int) {
 	r.unindex(id)
 	row := r.rows[id]
-	for _, set := range r.sets[row.table] {
-		fp, ok := fingerprintOf(row.table, set, row.image)
-		if !ok {
-			continue
-		}
-		r.current[fp] = id
+	tc := r.columns[row.table]
+	if tc == nil {
+		return
+	}
+	if fp, ok := fingerprintOf(row.table, tc.loc, row.image); ok {
 		r.history[fp] = id
-		row.keys = append(row.keys, fp)
+	}
+	if fp, ok := fingerprintOf(row.table, tc.dml, row.image); ok {
+		r.current[fp] = id
+		row.dmlKey, row.dmlKeyed = fp, true
 	}
 }
 
 // unindex removes the row from the current index, keeping it in the history.
 func (r *TxnRows) unindex(id int) {
 	row := r.rows[id]
-	for _, fp := range row.keys {
-		if cur, exists := r.current[fp]; exists && cur == id {
-			delete(r.current, fp)
-		}
+	if !row.dmlKeyed {
+		return
 	}
-	row.keys = row.keys[:0]
+	if cur, exists := r.current[row.dmlKey]; exists && cur == id {
+		delete(r.current, row.dmlKey)
+	}
+	row.dmlKeyed = false
 }
 
 // rebind rebuilds the accumulator-by-row index from accs.
