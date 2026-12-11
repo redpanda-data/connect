@@ -281,3 +281,55 @@ func TestOrderedReassignedPartitionUsesFreshCache(t *testing.T) {
 	assert.Equal(t, []int64{100}, rec.offsetsFor("t", 0), "stale ack from revoked cache must not commit")
 	assert.NotContains(t, rec.offsetsFor("t", 0), int64(5), "old offset 5 must never be committed")
 }
+
+// TestOrderedRecordsOfRevokedPartitionAreDropped covers records that were
+// polled just before their partition was revoked and reach the partition state
+// after the revoke callback ran. They must not be delivered: a cache created
+// for them is not flagged as revoked, so acknowledging them would commit an
+// offset for a partition that another group member may already own.
+func TestOrderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
+	rec := newCommitRecorder()
+	ps := newPartitionState(rec.commitFunc)
+	ps.groupManaged = true
+	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
+
+	// Nothing is assigned yet, so nothing is cached.
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 0, 1), bufSize, maxBatch))
+	require.Nil(t, ps.pop())
+
+	ps.assignTopicPartitions(map[string][]int32{"t": {0, 1}})
+	ps.addRecords("t", 0, orderedBatch("t", 0, 5, 1), bufSize, maxBatch)
+	ack := ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	require.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
+
+	// Partition 0 moves to another member while offsets 6 and 7 of the last
+	// poll are still waiting to be added.
+	ps.removeTopicPartitions(map[string][]int32{"t": {0}})
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 6, 2), 1, maxBatch))
+	ps.addRecords("t", 1, orderedBatch("t", 1, 3, 1), bufSize, maxBatch)
+
+	ack = ps.pop()
+	require.NotNil(t, ack)
+	require.Len(t, ack.batch, 1)
+	ack.onAck()
+	require.Nil(t, ps.pop(), "records of the revoked partition must not be delivered")
+
+	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0), "no offset may be committed for the revoked partition")
+	assert.Equal(t, []int64{3}, rec.offsetsFor("t", 1), "the partition still assigned commits normally")
+	assert.Equal(t, 1, ps.tallyActivePartitions(nil), "no cache may be left behind for the revoked partition")
+
+	// Losing the last partition of a topic leaves nothing behind either.
+	ps.removeTopicPartitions(map[string][]int32{"t": {1}})
+	assert.False(t, ps.addRecords("t", 1, orderedBatch("t", 1, 4, 1), bufSize, maxBatch))
+	assert.Equal(t, 0, ps.tallyActivePartitions(nil))
+
+	// Once the partition is assigned to this member again its records flow.
+	ps.assignTopicPartitions(map[string][]int32{"t": {0}})
+	ps.addRecords("t", 0, orderedBatch("t", 0, 6, 1), bufSize, maxBatch)
+	ack = ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	assert.Equal(t, []int64{5, 6}, rec.offsetsFor("t", 0))
+}

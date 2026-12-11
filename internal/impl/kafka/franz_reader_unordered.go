@@ -421,6 +421,12 @@ type checkpointTracker struct {
 	mut    sync.Mutex
 	topics map[string]map[int32]*partitionTracker
 
+	// assigned holds the partitions the consumer group currently assigns to
+	// this member. It is nil when partitions are not handed out by a consumer
+	// group, in which case every partition is tracked. Records of a partition
+	// that is not assigned are discarded by addRecord, see there for why.
+	assigned map[string]map[int32]struct{}
+
 	res       *service.Resources
 	batchChan chan<- batchWithAckFn
 	commitFn  func(r *kgo.Record)
@@ -453,9 +459,61 @@ func (c *checkpointTracker) close() {
 	}
 }
 
+// trackAssignments restricts addRecord to the partitions handed over by
+// assignTopicPartitions and not yet removed by removeTopicPartitions. It must
+// be called before the tracker is used, and only when a consumer group manages
+// the partitions.
+func (c *checkpointTracker) trackAssignments() {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	if c.assigned == nil {
+		c.assigned = map[string]map[int32]struct{}{}
+	}
+}
+
+// assignTopicPartitions records partitions the consumer group assigned to this
+// member. It must be called from the OnPartitionsAssigned callback, which
+// franz-go runs before it fetches from the new partitions.
+func (c *checkpointTracker) assignTopicPartitions(m map[string][]int32) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	if c.assigned == nil {
+		c.assigned = map[string]map[int32]struct{}{}
+	}
+	for topic, parts := range m {
+		if len(parts) == 0 {
+			continue
+		}
+		assignedTopic := c.assigned[topic]
+		if assignedTopic == nil {
+			assignedTopic = map[int32]struct{}{}
+			c.assigned[topic] = assignedTopic
+		}
+		for _, part := range parts {
+			assignedTopic[part] = struct{}{}
+		}
+	}
+}
+
 func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
 	c.mut.Lock()
 	defer c.mut.Unlock()
+
+	if c.assigned != nil {
+		if _, exists := c.assigned[m.r.Topic][m.r.Partition]; !exists {
+			// The partition is not assigned to this member. The record was
+			// polled just before the partition was revoked or lost, and the
+			// rebalance callback ran before it got here. Tracking it would
+			// create a tracker that is not flagged as revoked, so
+			// acknowledging it would commit an offset for a partition that
+			// another member may already own, moving its committed offset
+			// under it. The record was never committed, so the new owner
+			// reads it.
+			return false
+		}
+	}
 
 	topicTracker := c.topics[m.r.Topic]
 	if topicTracker == nil {
@@ -501,6 +559,15 @@ func (c *checkpointTracker) removeTopicPartitions(ctx context.Context, m map[str
 	defer c.mut.Unlock()
 
 	for topicName, lostTopic := range m {
+		if assignedTopic, exists := c.assigned[topicName]; exists {
+			for _, lostPartition := range lostTopic {
+				delete(assignedTopic, lostPartition)
+			}
+			if len(assignedTopic) == 0 {
+				delete(c.assigned, topicName)
+			}
+		}
+
 		trackedTopic, exists := c.topics[topicName]
 		if !exists {
 			continue
@@ -574,6 +641,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 	}
 
 	if f.consumerGroup != "" {
+		checkpoints.trackAssignments()
 		clientOpts = append(clientOpts,
 			kgo.OnPartitionsRevoked(func(rctx context.Context, c *kgo.Client, m map[string][]int32) {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
@@ -586,6 +654,9 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 				// No point trying to commit our offsets, just clean up our topic map
 				checkpoints.removeTopicPartitions(rctx, m)
 				starts.forget(m)
+			}),
+			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+				checkpoints.assignTopicPartitions(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
