@@ -125,35 +125,9 @@ func (f *fakeWalSender) serveOnce() error {
 		return err
 	}
 	defer conn.Close()
-	be := pgproto3.NewBackend(conn, conn)
-
-	if _, err := be.ReceiveStartupMessage(); err != nil {
-		return fmt.Errorf("startup: %w", err)
-	}
-	be.Send(&pgproto3.AuthenticationOk{})
-	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
-	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-	if err := be.Flush(); err != nil {
-		return fmt.Errorf("handshake flush: %w", err)
-	}
-
-	for {
-		msg, err := be.Receive()
-		if err != nil {
-			return fmt.Errorf("waiting for START_REPLICATION: %w", err)
-		}
-		q, ok := msg.(*pgproto3.Query)
-		if !ok {
-			continue
-		}
-		if !strings.HasPrefix(q.String, "START_REPLICATION") {
-			return fmt.Errorf("unexpected query %q", q.String)
-		}
-		break
-	}
-	be.Send(&pgproto3.CopyBothResponse{OverallFormat: 0})
-	if err := be.Flush(); err != nil {
-		return fmt.Errorf("copy-both flush: %w", err)
+	be, err := acceptReplication(conn)
+	if err != nil {
+		return err
 	}
 
 	// The client sends StandbyStatusUpdate CopyData frames; drain them so its
@@ -166,8 +140,18 @@ func (f *fakeWalSender) serveOnce() error {
 		}
 	}()
 
+	return sendFrames(be, f.frames)
+}
+
+// sendFrames sends each frame as CopyData, and flushes every 64 frames and at
+// the end.
+func sendFrames(be *pgproto3.Backend, frames [][]byte) error {
+	if len(frames) == 0 {
+		// A write of no bytes on net.Pipe waits for a reader.
+		return nil
+	}
 	const flushEvery = 64
-	for i, fr := range f.frames {
+	for i, fr := range frames {
 		be.Send(&pgproto3.CopyData{Data: fr})
 		if i%flushEvery == flushEvery-1 {
 			if err := be.Flush(); err != nil {
@@ -176,6 +160,62 @@ func (f *fakeWalSender) serveOnce() error {
 		}
 	}
 	return be.Flush()
+}
+
+// startTestStream connects to a fake walsender with cfg, and starts
+// replication on slot from start, with pgoutput proto_version 1. It returns a
+// Stream with the fields that every test needs. The caller sets the others
+// before it starts streamMessages, and closes the connection.
+func startTestStream(ctx context.Context, tb testing.TB, cfg *pgconn.Config, slot string, start LSN) *Stream {
+	tb.Helper()
+	pgConn, err := pgconn.ConnectConfig(ctx, cfg)
+	require.NoError(tb, err)
+	require.NoError(tb, StartReplication(ctx, pgConn, slot, start, StartReplicationOptions{
+		PluginArgs: []string{"proto_version '1'", "publication_names '" + slot + "'"},
+	}))
+	return &Stream{
+		pgConn:   pgConn,
+		shutSig:  shutdown.NewSignaller(),
+		messages: make(chan []StreamMessage, streamChannelDepth),
+		errors:   make(chan error, 1),
+		slotName: slot,
+	}
+}
+
+// acceptReplication plays the server side of the startup handshake and of
+// START_REPLICATION on conn, and returns the backend in COPY BOTH mode.
+func acceptReplication(conn net.Conn) (*pgproto3.Backend, error) {
+	be := pgproto3.NewBackend(conn, conn)
+
+	if _, err := be.ReceiveStartupMessage(); err != nil {
+		return nil, fmt.Errorf("startup: %w", err)
+	}
+	be.Send(&pgproto3.AuthenticationOk{})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
+	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	if err := be.Flush(); err != nil {
+		return nil, fmt.Errorf("handshake flush: %w", err)
+	}
+
+	for {
+		msg, err := be.Receive()
+		if err != nil {
+			return nil, fmt.Errorf("waiting for START_REPLICATION: %w", err)
+		}
+		q, ok := msg.(*pgproto3.Query)
+		if !ok {
+			continue
+		}
+		if !strings.HasPrefix(q.String, "START_REPLICATION") {
+			return nil, fmt.Errorf("unexpected query %q", q.String)
+		}
+		break
+	}
+	be.Send(&pgproto3.CopyBothResponse{OverallFormat: 0})
+	if err := be.Flush(); err != nil {
+		return nil, fmt.Errorf("copy-both flush: %w", err)
+	}
+	return be, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -235,22 +275,10 @@ func BenchmarkStreamMessages(b *testing.B) {
 
 	cfg, err := pgconn.ParseConfig("postgres://bench@" + srv.addr() + "/bench?sslmode=disable")
 	require.NoError(b, err)
-	pgConn, err := pgconn.ConnectConfig(ctx, cfg)
-	require.NoError(b, err)
-	defer func() { _ = pgConn.Close(context.Background()) }()
-
-	s := &Stream{
-		pgConn:                pgConn,
-		shutSig:               shutdown.NewSignaller(),
-		messages:              make(chan []StreamMessage, streamChannelDepth),
-		errors:                make(chan error, 1),
-		slotName:              "bench",
-		standbyMessageTimeout: time.Second,
-		streamMaxRows:         streamBatchMaxRows,
-	}
-	require.NoError(b, StartReplication(ctx, pgConn, "bench", startLSN, StartReplicationOptions{
-		PluginArgs: []string{"proto_version '1'", "publication_names 'bench'"},
-	}))
+	s := startTestStream(ctx, b, cfg, "bench", startLSN)
+	defer func() { _ = s.pgConn.Close(context.Background()) }()
+	s.standbyMessageTimeout = time.Second
+	s.streamMaxRows = streamBatchMaxRows
 
 	gotAll := make(chan struct{})
 	go func() {
