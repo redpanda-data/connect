@@ -11,8 +11,8 @@ package pglogicalstream
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"slices"
@@ -854,19 +854,14 @@ func newRecordingWalSender(t *testing.T, frames [][]byte) *recordingWalSender {
 	return srv
 }
 
-// dial gives pgconn the client end of the pipe. A later dial is the cancel
-// request that pgconn sends when a context ends during a receive: it gets a
-// pipe of its own, which the server reads and drops.
+// dial gives pgconn the client end of the pipe. The stream dials once: pgconn
+// cancels a receive with a deadline, not with a new connection. So a second
+// dial is an unplanned reconnect, and it fails.
 func (srv *recordingWalSender) dial(context.Context, string, string) (net.Conn, error) {
-	if srv.dialed.CompareAndSwap(false, true) {
-		return srv.client, nil
+	if !srv.dialed.CompareAndSwap(false, true) {
+		return nil, errors.New("the fake walsender accepts one connection")
 	}
-	client, conn := net.Pipe()
-	go func() {
-		_, _ = io.Copy(io.Discard, conn)
-		_ = conn.Close()
-	}()
-	return client, nil
+	return srv.client, nil
 }
 
 func (srv *recordingWalSender) serve(conn net.Conn, frames [][]byte) {
