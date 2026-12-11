@@ -199,6 +199,40 @@ func lvScenarios() []lvScenario {
 			{{insert: true, id: 53, clob: lvClob("p53a", 9000)}},
 			{{insert: false, id: 53, clob: lvClob("p53b", 20000)}, {insert: false, id: 53, clob: nil}, {insert: false, id: 53, tagOnly: true}},
 		}},
+
+		// A large value, then NULL, then a shorter large value. The new value is a
+		// new LOB, so no LOB_TRIM follows it and the tail of the first must not remain.
+		{"committed row update large then null then shorter large", [][]lvStep{
+			{{insert: true, id: 70, clob: lvClob("p70a", 9000)}},
+			{{insert: false, id: 70, clob: lvClob("p70b", 15000)}, {insert: false, id: 70, clob: nil}, {insert: false, id: 70, clob: lvClob("p70c", 7000)}},
+		}},
+		{"insert large then null then shorter large", [][]lvStep{{
+			{insert: true, id: 71, clob: lvClob("p71a", 15000)}, {insert: false, id: 71, clob: nil}, {insert: false, id: 71, clob: lvClob("p71b", 7000)},
+		}}},
+
+		// A change of TAG between two operations on the LOB. The locator of the
+		// later operation carries the new TAG, and must still reach the same row.
+		{"insert large then tag then trim", [][]lvStep{{
+			{insert: true, id: 72, clob: lvClob("p72", 20000)},
+			{insert: false, id: 72, tagOnly: true},
+			{id: 72, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p72", 20000))[:100])},
+		}}},
+		{"committed row large then tag then trim", [][]lvStep{
+			{{insert: true, id: 73, clob: lvClob("p73a", 9000)}},
+			{
+				{insert: false, id: 73, clob: lvClob("p73b", 20000)},
+				{insert: false, id: 73, tagOnly: true},
+				{id: 73, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p73b", 20000))[:100])},
+			},
+		}},
+		{"insert large then tag then writeappend", [][]lvStep{{
+			{insert: true, id: 74, clob: lvClob("p74", 20000)},
+			{insert: false, id: 74, tagOnly: true},
+			{id: 74, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p74", 20000) + "ZZZZZ")},
+		}}},
+		{"insert large then tag then update shorter", [][]lvStep{{
+			{insert: true, id: 75, clob: lvClob("p75a", 20000)}, {insert: false, id: 75, tagOnly: true}, {insert: false, id: 75, clob: lvClob("p75b", 6000)},
+		}}},
 	}
 }
 

@@ -926,9 +926,9 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if acc == nil {
 			return nil
 		}
-		if !acc.TrimTo(trimLen) {
-			lm.log.Warnf("LOB_TRIM to non-zero length %d with no LOB_WRITE held for its first %[1]d bytes/chars (scn=%d, txn=%s): assembled value may be incomplete", trimLen, redoEvent.SCN, redoEvent.TransactionID)
-		}
+		// A trim with nothing held is reported at commit, once coalescing
+		// has had the chance to apply it to a split accumulator.
+		acc.TrimTo(trimLen)
 		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
 	case sqlredo.OpLobWrite:
@@ -961,7 +961,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			lm.log.Warnf("Failed to parse LOB_WRITE SQL (scn=%d, txn=%s): %v\nSQL: %.500s", redoEvent.SCN, redoEvent.TransactionID, err, redoEvent.SQLRedo.String)
 			return nil
 		}
-		acc.AddFragment(writeInfo.Offset, writeInfo.Data)
+		acc.AddFragmentAt(writeInfo.Offset, writeInfo.Data, redoEvent.RSID.String, redoEvent.SSN.Int64)
 		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
 	case sqlredo.OpCommit:
@@ -996,6 +996,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 
 				// Merge any accumulated LOB data into DML events before publishing.
 				if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
+					sqlredo.CoalesceRekeyedLOBs(state, txn.Events)
+					for _, acc := range state.Accumulators {
+						if n, unapplied := acc.FirstUnappliedTrim(); unapplied {
+							lm.log.Warnf("LOB_TRIM to non-zero length %d with no LOB_WRITE held for its first %[1]d bytes/chars of %s.%s.%s (txn=%s): assembled value may be incomplete", n, acc.Schema, acc.Table, acc.Column, redoEvent.TransactionID)
+						}
+					}
 					unmerged := sqlredo.MergeLOBsIntoDMLEvents(state, txn.Events, lm.log)
 					// Synthesize UPDATE events for LOB accumulators that had no matching DML
 					// event. This handles Oracle SecureFile out-of-row LOBs where Oracle does
