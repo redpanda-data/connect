@@ -73,23 +73,21 @@ func newConfirmLedger(start LSN) *confirmLedger {
 	return &confirmLedger{lastHandedOverAck: start, lastPassedCommit: start, confirmed: start}
 }
 
-// handedOver records a batch that reached the consumer: the stamp of its last
-// row, and the newest commit processed up to it.
-func (l *confirmLedger) handedOver(ack, commit LSN) {
-	l.lastHandedOverAck = ack
+// handedOver records a hand-over to the consumer: the number of rows, the
+// stamp of the last row, and the newest commit processed up to it. A
+// hand-over with no rows is a commit that emitted nothing, so only the commit
+// moves.
+func (l *confirmLedger) handedOver(rows int, ack, commit LSN) {
+	if rows > 0 {
+		l.lastHandedOverAck = ack
+	}
 	l.lastPassedCommit = commit
 }
 
-// passedCommit records a hand-over with no rows: the reader processed a
-// commit that emitted nothing.
-func (l *confirmLedger) passedCommit(commit LSN) {
-	l.lastPassedCommit = commit
-}
-
-// confirm sends a status update for acked when it confirms a later position
-// than the last one, or when force is set. It reports whether it sent one.
-// After a failed send the position stays unconfirmed, so the next call
-// sends it again.
+// confirm sends a status update for the position that acked allows (see
+// confirmLedger), when it is later than the last one or when force is set.
+// It reports whether it sent one. After a failed send the position stays
+// unconfirmed, so the next call sends it again.
 func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUpdate) error) (bool, error) {
 	target := acked
 	if acked == l.lastHandedOverAck {
