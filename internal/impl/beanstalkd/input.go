@@ -17,6 +17,7 @@ package beanstalkd
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -69,12 +70,20 @@ func (bs *beanstalkdReader) Connect(context.Context) error {
 	bs.connMut.Lock()
 	defer bs.connMut.Unlock()
 
-	conn, err := beanstalk.Dial("tcp", bs.address)
+	dialer := &net.Dialer{
+		Timeout:   beanstalk.DefaultDialTimeout,
+		KeepAlive: beanstalk.DefaultKeepAlivePeriod,
+	}
+	conn, err := dialer.Dial("tcp", bs.address)
 	if err != nil {
 		return err
 	}
 
-	bs.connection = conn
+	if bs.connection != nil {
+		// Replaced after an invalid server reply, see Read.
+		_ = bs.connection.Close()
+	}
+	bs.connection = beanstalk.NewConn(newReplyGuardConn(conn))
 	return nil
 }
 
@@ -99,7 +108,13 @@ func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.Ack
 	id, body, err := bs.connection.Reserve(time.Millisecond * 200)
 	if err != nil {
 		if errors.Is(err, beanstalk.ErrTimeout) {
-			err = context.Canceled
+			return nil, nil, context.Canceled
+		}
+		if errors.Is(err, errInvalidReply) {
+			// The reply stream is out of step with the protocol, so this
+			// connection is unusable: ask for a new one.
+			bs.log.Errorf("Dropping the connection to %v: %v", bs.address, err)
+			return nil, nil, service.ErrNotConnected
 		}
 		return nil, nil, err
 	}
