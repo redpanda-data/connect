@@ -1,0 +1,19 @@
+# A LONG RAW column.
+#
+# Intended: BYTE_ARRAY in the schema in every phase, and the same value in
+# every phase.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id  NUMBER(10) PRIMARY KEY,
+  lgr LONG RAW
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, HEXTORAW('0102'));
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"LGR","optional":true,"type":"BYTE_ARRAY"}
+-- want.values.jsonl --
+{"LGR":"AQI="}

@@ -1,0 +1,20 @@
+# A LONG column (a table can have only one LONG family column, so LONG RAW is in
+# 10_long_raw).
+#
+# Intended: STRING in the schema in every phase, and the same value in every
+# phase.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id NUMBER(10) PRIMARY KEY,
+  lg LONG
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, 'long text');
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"LG","optional":true,"type":"STRING"}
+-- want.values.jsonl --
+{"LG":"long text"}

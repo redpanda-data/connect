@@ -1,0 +1,28 @@
+# RAW columns of different lengths, with a value that is not valid UTF-8, an
+# empty value (stored as NULL) and a value of the full length.
+#
+# Intended: every RAW is a BYTE_ARRAY in the schema in every phase, and its
+# value is the same base64 text in every phase.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id      NUMBER(10) PRIMARY KEY,
+  r16     RAW(16),
+  r2000   RAW(2000),
+  r_empty RAW(8)
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, HEXTORAW('48656C6C6FFF00FE'), HEXTORAW(RPAD('AB', 4000, 'AB')), HEXTORAW(''));
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET r16 = HEXTORAW('0A0B') WHERE id = ${ID};
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID};
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"R16","optional":true,"type":"BYTE_ARRAY"}
+  {"name":"R2000","optional":true,"type":"BYTE_ARRAY"}
+  {"name":"R_EMPTY","optional":true,"type":"BYTE_ARRAY"}
+-- want.values.jsonl --
+{"R16":"SGVsbG//AP4=","R2000":{"len":2668,"sha256":"75c8e22264abbbd1930f205253e3ab53e7db5cbddaab624abfde73c1dd94162c"},"R_EMPTY":null}

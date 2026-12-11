@@ -1,0 +1,30 @@
+# INTERVAL YEAR TO MONTH and INTERVAL DAY TO SECOND.
+#
+# Intended: the connector has no dedicated mapping for INTERVAL, so each column
+# is a STRING in the schema, and its value is the same text in every phase.
+#
+# NOTE: The values diverge. The snapshot publishes the interval as text
+# ("+02-03", "+04 05:06:07.123456") and streaming publishes the raw redo
+# function call ("TO_YMINTERVAL('+0002-03')",
+# "TO_DSINTERVAL('+004 05:06:07.123456')"), also after a restart. The schema is
+# a STRING in every phase, so nothing marks the streamed text as wrong. The
+# golden records both: want.values.snapshot and want.values.insert+restart.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id     NUMBER(10) PRIMARY KEY,
+  iv_ym  INTERVAL YEAR(4) TO MONTH,
+  iv_ds  INTERVAL DAY(3) TO SECOND(6)
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, INTERVAL '2-3' YEAR TO MONTH, INTERVAL '4 05:06:07.123456' DAY TO SECOND);
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"IV_YM","optional":true,"type":"STRING"}
+  {"name":"IV_DS","optional":true,"type":"STRING"}
+-- want.values.insert+restart.jsonl --
+{"IV_DS":"TO_DSINTERVAL('+004 05:06:07.123456')","IV_YM":"TO_YMINTERVAL('+0002-03')"}
+-- want.values.snapshot.jsonl --
+{"IV_DS":"+04 05:06:07.123456","IV_YM":"+02-03"}

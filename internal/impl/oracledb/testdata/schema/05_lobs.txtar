@@ -1,0 +1,43 @@
+# CLOB, NCLOB and BLOB columns with small values, and an update of each.
+#
+# Intended: CLOB and NCLOB are STRING and BLOB is BYTE_ARRAY in the schema, in
+# every phase, and the published values are the same in every phase. With
+# lob_enabled=false the connector still publishes the columns (see the field
+# description) but without values; the schema does not change.
+#
+# NOTE: With lob_enabled=false the values diverge between the phases. The
+# snapshot publishes null for each LOB column, and streaming (insert and
+# restart) publishes the empty value ("" for CLOB, NCLOB and BLOB). Both are
+# "no value", but a consumer sees null in one phase and an empty string in the
+# other. With lob_enabled=true the phases agree. The schema is the same in all
+# phases and variants.
+
+-- config.yaml --
+lob_enabled: [true, false]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id   NUMBER(10) PRIMARY KEY,
+  c    CLOB,
+  nc   NCLOB,
+  b    BLOB
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, 'clob text', TO_NCLOB('nclob text'), HEXTORAW('DEADBEEF'));
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET c = 'clob changed', b = HEXTORAW('0102') WHERE id = ${ID};
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID};
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"C","optional":true,"type":"STRING"}
+  {"name":"NC","optional":true,"type":"STRING"}
+  {"name":"B","optional":true,"type":"BYTE_ARRAY"}
+-- want.values.insert+restart.lob_enabled=false.jsonl --
+{"B":"","C":"","NC":""}
+-- want.values.snapshot.lob_enabled=false.jsonl --
+{"B":null,"C":null,"NC":null}
+-- want.values.lob_enabled=true.jsonl --
+{"B":"3q2+7w==","C":"clob text","NC":"nclob text"}

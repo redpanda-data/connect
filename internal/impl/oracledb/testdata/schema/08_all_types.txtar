@@ -1,0 +1,117 @@
+# A wide table with one column of each family: numbers (bounded, unbounded and
+# floating point), character, date/time, RAW and the three LOBs.
+#
+# Intended: the schema and the published values are the same in every phase.
+# unbounded_number_handling changes the typing of the unbounded NUMBER and
+# FLOAT columns only, and lob_enabled changes the LOB values only.
+#
+# NOTE: The schema agrees in every phase, but the values diverge as in the
+# narrower scenarios. TS_LTZ (TIMESTAMP WITH LOCAL TIME ZONE) is published as
+# the raw redo text "TO_TIMESTAMP_TZ('...')" while streaming, see 03_datetime.
+# With lob_enabled=false the LOB columns are null in the snapshot and "" while
+# streaming, see 05_lobs.
+
+-- config.yaml --
+unbounded_number_handling: [precise, float64]
+lob_enabled: [true, false]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id         NUMBER(10) PRIMARY KEY,
+  n_plain    NUMBER,
+  n_p10      NUMBER(10),
+  n_p19      NUMBER(19),
+  n_p12_s2   NUMBER(12,2),
+  n_neg_s    NUMBER(5,-2),
+  n_float    FLOAT,
+  bin_float  BINARY_FLOAT,
+  bin_double BINARY_DOUBLE,
+  vc         VARCHAR2(100),
+  ch         CHAR(5),
+  nvc        NVARCHAR2(100),
+  nch        NCHAR(5),
+  d          DATE,
+  ts         TIMESTAMP,
+  ts_tz      TIMESTAMP WITH TIME ZONE,
+  ts_ltz     TIMESTAMP WITH LOCAL TIME ZONE,
+  r          RAW(16),
+  c          CLOB,
+  nc         NCLOB,
+  b          BLOB
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (
+  ${ID}, 12345.678, 1234567890, 1234567890123456789, 1234567890.12, 1234, 3.5, 1.5, 3.14159265358979,
+  'hello', 'abc', UNISTR('w\00F6rld'), 'xy',
+  TO_DATE('2024-01-15 13:45:10', 'YYYY-MM-DD HH24:MI:SS'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6'),
+  TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456 +05:30', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6'),
+  HEXTORAW('48656C6C6F'), 'clob text', TO_NCLOB('nclob text'), HEXTORAW('DEADBEEF'));
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET vc = 'updated', n_p12_s2 = 5 WHERE id = ${ID};
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID};
+-- want.schema.unbounded_number_handling=float64.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"N_PLAIN","optional":true,"type":"FLOAT64"}
+  {"name":"N_P10","optional":true,"type":"INT64"}
+  {"name":"N_P19","optional":true,"precision":19,"scale":0,"type":"DECIMAL"}
+  {"name":"N_P12_S2","optional":true,"precision":12,"scale":2,"type":"DECIMAL"}
+  {"name":"N_NEG_S","optional":true,"type":"FLOAT64"}
+  {"name":"N_FLOAT","optional":true,"type":"FLOAT64"}
+  {"name":"BIN_FLOAT","optional":true,"type":"FLOAT32"}
+  {"name":"BIN_DOUBLE","optional":true,"type":"FLOAT64"}
+  {"name":"VC","optional":true,"type":"STRING"}
+  {"name":"CH","optional":true,"type":"STRING"}
+  {"name":"NVC","optional":true,"type":"STRING"}
+  {"name":"NCH","optional":true,"type":"STRING"}
+  {"name":"D","optional":true,"type":"TIMESTAMP"}
+  {"adjust_to_utc":true,"name":"TS","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_TZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_LTZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"name":"R","optional":true,"type":"BYTE_ARRAY"}
+  {"name":"C","optional":true,"type":"STRING"}
+  {"name":"NC","optional":true,"type":"STRING"}
+  {"name":"B","optional":true,"type":"BYTE_ARRAY"}
+-- want.schema.unbounded_number_handling=precise.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"N_PLAIN","optional":true,"type":"BIG_DECIMAL"}
+  {"name":"N_P10","optional":true,"type":"INT64"}
+  {"name":"N_P19","optional":true,"precision":19,"scale":0,"type":"DECIMAL"}
+  {"name":"N_P12_S2","optional":true,"precision":12,"scale":2,"type":"DECIMAL"}
+  {"name":"N_NEG_S","optional":true,"type":"BIG_DECIMAL"}
+  {"name":"N_FLOAT","optional":true,"type":"BIG_DECIMAL"}
+  {"name":"BIN_FLOAT","optional":true,"type":"FLOAT32"}
+  {"name":"BIN_DOUBLE","optional":true,"type":"FLOAT64"}
+  {"name":"VC","optional":true,"type":"STRING"}
+  {"name":"CH","optional":true,"type":"STRING"}
+  {"name":"NVC","optional":true,"type":"STRING"}
+  {"name":"NCH","optional":true,"type":"STRING"}
+  {"name":"D","optional":true,"type":"TIMESTAMP"}
+  {"adjust_to_utc":true,"name":"TS","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_TZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_LTZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"name":"R","optional":true,"type":"BYTE_ARRAY"}
+  {"name":"C","optional":true,"type":"STRING"}
+  {"name":"NC","optional":true,"type":"STRING"}
+  {"name":"B","optional":true,"type":"BYTE_ARRAY"}
+-- want.values.insert+restart.unbounded_number_handling=float64,lob_enabled=false.jsonl --
+{"B":"","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"","NCH":"xy   ","NVC":"wörld","N_FLOAT":3.5,"N_NEG_S":1200,"N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":12345.678,"R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.snapshot.unbounded_number_handling=float64,lob_enabled=false.jsonl --
+{"B":null,"BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":null,"CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":null,"NCH":"xy   ","NVC":"wörld","N_FLOAT":3.5,"N_NEG_S":1200,"N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":12345.678,"R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"2024-01-15T10:30:00.123456Z","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.insert+restart.unbounded_number_handling=float64,lob_enabled=true.jsonl --
+{"B":"3q2+7w==","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"clob text","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"nclob text","NCH":"xy   ","NVC":"wörld","N_FLOAT":3.5,"N_NEG_S":1200,"N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":12345.678,"R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.snapshot.unbounded_number_handling=float64,lob_enabled=true.jsonl --
+{"B":"3q2+7w==","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"clob text","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"nclob text","NCH":"xy   ","NVC":"wörld","N_FLOAT":3.5,"N_NEG_S":1200,"N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":12345.678,"R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"2024-01-15T10:30:00.123456Z","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.insert+restart.unbounded_number_handling=precise,lob_enabled=false.jsonl --
+{"B":"","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"","NCH":"xy   ","NVC":"wörld","N_FLOAT":"3.5","N_NEG_S":"1200","N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":"12345.678","R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.snapshot.unbounded_number_handling=precise,lob_enabled=false.jsonl --
+{"B":null,"BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":null,"CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":null,"NCH":"xy   ","NVC":"wörld","N_FLOAT":"3.5","N_NEG_S":"1200","N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":"12345.678","R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"2024-01-15T10:30:00.123456Z","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.insert+restart.unbounded_number_handling=precise,lob_enabled=true.jsonl --
+{"B":"3q2+7w==","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"clob text","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"nclob text","NCH":"xy   ","NVC":"wörld","N_FLOAT":"3.5","N_NEG_S":"1200","N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":"12345.678","R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}
+-- want.values.snapshot.unbounded_number_handling=precise,lob_enabled=true.jsonl --
+{"B":"3q2+7w==","BIN_DOUBLE":3.14159265358979,"BIN_FLOAT":1.5,"C":"clob text","CH":"abc  ","D":"2024-01-15T13:45:10Z","NC":"nclob text","NCH":"xy   ","NVC":"wörld","N_FLOAT":"3.5","N_NEG_S":"1200","N_P10":1234567890,"N_P12_S2":"1234567890.12","N_P19":"1234567890123456789","N_PLAIN":"12345.678","R":"SGVsbG8=","TS":"2024-01-15T10:30:00.123456Z","TS_LTZ":"2024-01-15T10:30:00.123456Z","TS_TZ":"2024-01-15T10:30:00.123456+05:30","VC":"hello"}

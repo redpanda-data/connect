@@ -1,0 +1,29 @@
+# A BOOLEAN column (Oracle 23ai and later).
+#
+# Intended: the column is published with one schema and one value in every
+# phase, whatever the connector maps BOOLEAN to.
+#
+# NOTE: Streaming publishes nothing for this table. The snapshot publishes the
+# row, with BL typed BIG_DECIMAL and the value "1" for TRUE. The insert while
+# streaming and the insert after a restart publish no event at all, and the
+# connector logs no warning. The cause was not investigated, see 11_json. The
+# golden records the missing events as "(no event published)".
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id NUMBER(10) PRIMARY KEY,
+  bl BOOLEAN
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, TRUE);
+-- want.schema.insert+restart.jsonl --
+(no event published)
+-- want.schema.snapshot.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"BL","optional":true,"type":"BIG_DECIMAL"}
+-- want.values.insert+restart.jsonl --
+(no event published)
+-- want.values.snapshot.jsonl --
+{"BL":"1"}

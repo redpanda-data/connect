@@ -1,0 +1,63 @@
+# DATE and the TIMESTAMP family: fractional precision 0, 3, 6 and 9, with a
+# fixed offset, with a named region, and with local time zone.
+#
+# Intended: every column is a TIMESTAMP in the schema, and it is the same in
+# every phase. DATE is a millisecond timestamp, and the TIMESTAMP types are
+# microsecond timestamps (see TYPES.md). The published value is the same in
+# every phase. The database host runs in Asia/Kolkata (+05:30), so a value that
+# a phase converts from the wrong zone shows as a shifted time here.
+#
+# NOTE: TIMESTAMP WITH LOCAL TIME ZONE (TS_LTZ) diverges. The schema is the
+# same, but the streaming insert (and the insert after a restart) publishes the
+# raw redo text "TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')" as the value,
+# where the snapshot publishes "2024-01-15T10:30:00.123456Z". A consumer that
+# decodes the TIMESTAMP column by its schema fails on the streamed row. The
+# other columns agree. The golden records both: want.values.snapshot and
+# want.values.insert+restart.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id        NUMBER(10) PRIMARY KEY,
+  d         DATE,
+  ts        TIMESTAMP,
+  ts0       TIMESTAMP(0),
+  ts3       TIMESTAMP(3),
+  ts9       TIMESTAMP(9),
+  ts_tz     TIMESTAMP WITH TIME ZONE,
+  ts_tz_neg TIMESTAMP(3) WITH TIME ZONE,
+  ts_region TIMESTAMP(6) WITH TIME ZONE,
+  ts_ltz    TIMESTAMP WITH LOCAL TIME ZONE
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (
+  ${ID},
+  TO_DATE('2024-01-15 13:45:10', 'YYYY-MM-DD HH24:MI:SS'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6'),
+  TO_TIMESTAMP('2024-01-15 10:30:01', 'YYYY-MM-DD HH24:MI:SS'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123', 'YYYY-MM-DD HH24:MI:SS.FF3'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123456789', 'YYYY-MM-DD HH24:MI:SS.FF9'),
+  TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456 +05:30', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+  TO_TIMESTAMP_TZ('2024-07-01 23:59:59.999 -08:00', 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM'),
+  TO_TIMESTAMP_TZ('2024-07-01 12:00:00.5 Europe/Paris', 'YYYY-MM-DD HH24:MI:SS.FF TZR'),
+  TO_TIMESTAMP('2024-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6'));
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET d = TO_DATE('2025-02-03 04:05:06', 'YYYY-MM-DD HH24:MI:SS') WHERE id = ${ID};
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID};
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"D","optional":true,"type":"TIMESTAMP"}
+  {"adjust_to_utc":true,"name":"TS","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS0","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS3","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS9","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_TZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_TZ_NEG","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_REGION","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+  {"adjust_to_utc":true,"name":"TS_LTZ","optional":true,"type":"TIMESTAMP","unit":"MICROS"}
+-- want.values.insert+restart.jsonl --
+{"D":"2024-01-15T13:45:10Z","TS":"2024-01-15T10:30:00.123456Z","TS0":"2024-01-15T10:30:01Z","TS3":"2024-01-15T10:30:00.123Z","TS9":"2024-01-15T10:30:00.123456789Z","TS_LTZ":"TO_TIMESTAMP_TZ('2024-01-15 10:30:00.123456000')","TS_REGION":"2024-07-01T12:00:00.5+02:00","TS_TZ":"2024-01-15T10:30:00.123456+05:30","TS_TZ_NEG":"2024-07-01T23:59:59.999-08:00"}
+-- want.values.snapshot.jsonl --
+{"D":"2024-01-15T13:45:10Z","TS":"2024-01-15T10:30:00.123456Z","TS0":"2024-01-15T10:30:01Z","TS3":"2024-01-15T10:30:00.123Z","TS9":"2024-01-15T10:30:00.123456789Z","TS_LTZ":"2024-01-15T10:30:00.123456Z","TS_REGION":"2024-07-01T12:00:00.5+02:00","TS_TZ":"2024-01-15T10:30:00.123456+05:30","TS_TZ_NEG":"2024-07-01T23:59:59.999-08:00"}

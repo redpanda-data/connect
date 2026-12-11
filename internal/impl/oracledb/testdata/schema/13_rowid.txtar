@@ -1,0 +1,28 @@
+# ROWID and UROWID columns, with a valid extended rowid.
+#
+# Intended: STRING in the schema in every phase, and the same rowid text in
+# every phase.
+#
+# NOTE: UROWID diverges. The snapshot publishes the rowid text for URID, and
+# streaming (insert and restart) publishes null for it. ROWID (RID) and the
+# schema agree. The golden records both: want.values.snapshot and
+# want.values.insert+restart.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id   NUMBER(10) PRIMARY KEY,
+  rid  ROWID,
+  urid UROWID(100)
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (${ID}, 'AAAWbzAAEAAAACXAAA', 'AAAWbzAAEAAAACXAAA');
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"RID","optional":true,"type":"STRING"}
+  {"name":"URID","optional":true,"type":"STRING"}
+-- want.values.insert+restart.jsonl --
+{"RID":"AAAWbzAAEAAAACXAAA","URID":null}
+-- want.values.snapshot.jsonl --
+{"RID":"AAAWbzAAEAAAACXAAA","URID":"AAAWbzAAEAAAACXAAA"}

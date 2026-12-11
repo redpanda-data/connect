@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -28,8 +27,8 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
 
-var updateLOBScenarios = flag.Bool("update", false,
-	"rewrite the want sections of testdata/lob/*.txtar from the actual output")
+var updateScenarios = flag.Bool("update", false,
+	"rewrite the want sections of testdata/lob/*.txtar and testdata/schema/*.txtar from the actual output")
 
 // TestIntegrationOracleDBCDCLOBScenarios runs each testdata/lob/*.txtar file
 // against the shared Oracle container, and compares the events that the
@@ -58,10 +57,10 @@ func TestIntegrationOracleDBCDCLOBScenarios(t *testing.T) {
 			outputs := map[string]string{}
 			for vi, v := range sc.variants {
 				t.Run(v.name(), func(t *testing.T) {
-					table := lobTableName(si, base, vi)
+					table := scenarioTableName("LS", si, base, vi)
 					got := runLOBScenario(t, connStr, db, sc, v, table)
 					outputs[v.name()] = got
-					if *updateLOBScenarios {
+					if *updateScenarios {
 						return
 					}
 					want, ok := selectWant(sc.archive, v)
@@ -71,26 +70,11 @@ func TestIntegrationOracleDBCDCLOBScenarios(t *testing.T) {
 					}
 				})
 			}
-			if *updateLOBScenarios && !t.Failed() {
+			if *updateScenarios && !t.Failed() {
 				require.NoError(t, os.WriteFile(file, withWantSections(sc.archive, sc.variants, outputs), 0o644))
 			}
 		})
 	}
-}
-
-var nonIdent = regexp.MustCompile(`[^A-Z0-9]+`)
-
-// lobTableName returns a table name that is unique per scenario and variant.
-// It is at most 25 bytes, so that the marker table name, which adds "_MARK",
-// is at most 30. A scenario table with a longer name publishes no events at
-// all (see the README).
-func lobTableName(scenarioIdx int, base string, variantIdx int) string {
-	prefix := fmt.Sprintf("LS%d_%d_", scenarioIdx, variantIdx)
-	name := strings.Trim(nonIdent.ReplaceAllString(strings.ToUpper(base), "_"), "_")
-	if room := 25 - len(prefix); len(name) > room {
-		name = name[:room]
-	}
-	return prefix + name
 }
 
 // runLOBScenario runs one variant of a scenario and returns the published
@@ -100,18 +84,18 @@ func lobTableName(scenarioIdx int, base string, variantIdx int) string {
 // session. The marker table is part of the include list, so the connector
 // publishes the marker row after the events of txn.sql, which tells this
 // function that the output is complete.
-func runLOBScenario(t *testing.T, connStr string, db *oracledbtest.TestDB, sc *lobScenario, v lobVariant, table string) string {
+func runLOBScenario(t *testing.T, connStr string, db *oracledbtest.TestDB, sc *lobScenario, v scenarioVariant, table string) string {
 	t.Helper()
 	ctx := t.Context()
 	marker := table + "_MARK"
 
 	setup, err := splitSQL(lobPlaceholders(sc.setup, db.Schema, table, v))
 	require.NoError(t, err, "setup.sql")
-	setupStmts, err := lobBinds(setup)
+	setupStmts, err := expandBinds(setup)
 	require.NoError(t, err, "setup.sql")
 	txn, err := splitSQL(lobPlaceholders(sc.txn, db.Schema, table, v))
 	require.NoError(t, err, "txn.sql")
-	txnStmts, err := lobBinds(txn)
+	txnStmts, err := expandBinds(txn)
 	require.NoError(t, err, "txn.sql")
 
 	for _, stmt := range setupStmts {
@@ -188,7 +172,7 @@ oracledb_cdc:
 // commits after each statement outside a transaction, so this function opens a
 // transaction on the first statement, and ends it at a bare COMMIT or
 // ROLLBACK. A transaction that is still open at the end is an error.
-func runLOBTxn(t *testing.T, db *sql.DB, stmts []lobStmt) {
+func runLOBTxn(t *testing.T, db *sql.DB, stmts []sqlStmt) {
 	t.Helper()
 	ctx := t.Context()
 	conn, err := db.Conn(ctx)

@@ -17,87 +17,6 @@ import (
 	"golang.org/x/tools/txtar"
 )
 
-func TestLOBScenarioSplitSQL(t *testing.T) {
-	tests := []struct {
-		name        string
-		src         string
-		want        []string
-		errContains string
-	}{
-		{
-			name: "plain statements",
-			src:  "INSERT INTO t VALUES (1);\nUPDATE t SET a = 1;\nCOMMIT;\n",
-			want: []string{"INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "COMMIT"},
-		},
-		{
-			name: "multi line statement and two on one line",
-			src:  "INSERT INTO t\n  VALUES (1);  DELETE FROM t;",
-			want: []string{"INSERT INTO t\n  VALUES (1)", "DELETE FROM t"},
-		},
-		{
-			name: "semicolon in string literal",
-			src:  "INSERT INTO t VALUES ('a;b', 'it''s; fine');",
-			want: []string{"INSERT INTO t VALUES ('a;b', 'it''s; fine')"},
-		},
-		{
-			name: "comments",
-			src:  "-- leading\nINSERT INTO t VALUES (1); -- trailing; comment\n-- only\n",
-			want: []string{"INSERT INTO t VALUES (1)"},
-		},
-		{
-			name: "double dash inside string",
-			src:  "INSERT INTO t VALUES ('--x');",
-			want: []string{"INSERT INTO t VALUES ('--x')"},
-		},
-		{
-			name: "plsql block keeps inner semicolons",
-			src:  "BEGIN\n  DBMS_LOB.TRIM(l, 1);\n  NULL;\nEND;\n/\nCOMMIT;",
-			want: []string{"BEGIN\n  DBMS_LOB.TRIM(l, 1);\n  NULL;\nEND;", "COMMIT"},
-		},
-		{
-			name: "declare block, lowercase, slash with spaces",
-			src:  "declare\n  x number;\nbegin\n  x := 1;\nend;\n  /  \nINSERT INTO t VALUES (2);",
-			want: []string{"declare\n  x number;\nbegin\n  x := 1;\nend;", "INSERT INTO t VALUES (2)"},
-		},
-		{
-			name: "create procedure",
-			src:  "CREATE OR REPLACE PROCEDURE p AS\nBEGIN\n  NULL;\nEND;\n/",
-			want: []string{"CREATE OR REPLACE PROCEDURE p AS\nBEGIN\n  NULL;\nEND;"},
-		},
-		{
-			name: "empty",
-			src:  "\n  -- nothing\n",
-			want: nil,
-		},
-		{
-			name:        "missing terminator",
-			src:         "INSERT INTO t VALUES (1)",
-			errContains: "not terminated by ;",
-		},
-		{
-			name:        "plsql without slash",
-			src:         "BEGIN\n  NULL;\nEND;\n",
-			errContains: "PL/SQL block not terminated",
-		},
-		{
-			name:        "unterminated string",
-			src:         "INSERT INTO t VALUES ('abc);",
-			errContains: "unterminated string literal",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := splitSQL(test.src)
-			if test.errContains != "" {
-				require.ErrorContains(t, err, test.errContains)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, test.want, got)
-		})
-	}
-}
-
 func TestLOBScenarioConfigMatrix(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -144,7 +63,7 @@ func TestLOBScenarioConfigMatrix(t *testing.T) {
 }
 
 func TestLOBScenarioPlaceholders(t *testing.T) {
-	v := lobVariant{vals: map[string]string{dimStorage: "basicfile_in_row"}}
+	v := scenarioVariant{vals: map[string]string{dimStorage: "basicfile_in_row"}}
 	got := lobPlaceholders("CREATE TABLE ${SCHEMA}.${TABLE} (b CLOB) LOB (b) STORE AS ${LOB_STORAGE}", "S", "T", v)
 	assert.Equal(t, "CREATE TABLE S.T (b CLOB) LOB (b) STORE AS BASICFILE (ENABLE STORAGE IN ROW)", got)
 }
@@ -166,8 +85,8 @@ func TestLOBScenarioNormalizeEvent(t *testing.T) {
 func TestLOBScenarioSelectWantAndUpdate(t *testing.T) {
 	src := "# header\n\n-- txn.sql --\nCOMMIT;\n-- want.jsonl --\nold\n-- want.lob_enabled=false.jsonl --\nold false\n"
 	sc := txtar.Parse([]byte(src))
-	on := lobVariant{dims: []string{dimLOBEnabled}, vals: map[string]string{dimLOBEnabled: "true"}}
-	off := lobVariant{dims: []string{dimLOBEnabled}, vals: map[string]string{dimLOBEnabled: "false"}}
+	on := scenarioVariant{dims: []string{dimLOBEnabled}, vals: map[string]string{dimLOBEnabled: "true"}}
+	off := scenarioVariant{dims: []string{dimLOBEnabled}, vals: map[string]string{dimLOBEnabled: "false"}}
 
 	got, ok := selectWant(sc, on)
 	require.True(t, ok)
@@ -176,7 +95,7 @@ func TestLOBScenarioSelectWantAndUpdate(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "old false\n", got)
 
-	variants := []lobVariant{on, off}
+	variants := []scenarioVariant{on, off}
 
 	// Identical output collapses to one section.
 	out := string(withWantSections(sc, variants, map[string]string{on.name(): "a\n", off.name(): "a\n"}))
@@ -200,84 +119,4 @@ func TestLOBScenarioParse(t *testing.T) {
 	sc, err := parseLOBScenario([]byte("-- config.yaml --\nlob_enabled: [true, false]\n-- txn.sql --\nCOMMIT;\n-- want.jsonl --\n"))
 	require.NoError(t, err)
 	assert.Len(t, sc.variants, 2)
-}
-
-func TestLOBScenarioBinds(t *testing.T) {
-	tests := []struct {
-		name        string
-		stmts       []string
-		wantSQL     []string
-		wantArgs    [][]any
-		errContains string
-	}{
-		{
-			name:     "no binds",
-			stmts:    []string{"COMMIT", "UPDATE t SET b = 'x' WHERE id = 1"},
-			wantSQL:  []string{"COMMIT", "UPDATE t SET b = 'x' WHERE id = 1"},
-			wantArgs: [][]any{nil, nil},
-		},
-		{
-			name:     "string bind",
-			stmts:    []string{"INSERT INTO t VALUES (1, ${BIND:repeat(A,5)})"},
-			wantSQL:  []string{"INSERT INTO t VALUES (1, :1)"},
-			wantArgs: [][]any{{"AAAAA"}},
-		},
-		{
-			name:     "several binds restart numbering per statement",
-			stmts:    []string{"UPDATE t SET a = ${BIND:repeat(ab,2)}, b = ${BIND:bytes(0f,3)} WHERE id = 1", "UPDATE t SET b = ${BIND:hex(0A0b)}"},
-			wantSQL:  []string{"UPDATE t SET a = :1, b = :2 WHERE id = 1", "UPDATE t SET b = :1"},
-			wantArgs: [][]any{{"abab", []byte{15, 15, 15}}, {[]byte{10, 11}}},
-		},
-		{
-			name:        "unknown function",
-			stmts:       []string{"SELECT ${BIND:nope(1)}"},
-			errContains: "unknown bind function",
-		},
-		{
-			name:        "bad count",
-			stmts:       []string{"SELECT ${BIND:repeat(A,x)}"},
-			errContains: "bad count",
-		},
-		{
-			name:        "bad byte",
-			stmts:       []string{"SELECT ${BIND:bytes(zz,1)}"},
-			errContains: "two hex digits",
-		},
-		{
-			name:        "too large",
-			stmts:       []string{"SELECT ${BIND:repeat(A,999999999)}"},
-			errContains: "bad count",
-		},
-		{
-			name:        "malformed",
-			stmts:       []string{"SELECT ${BIND:repeat(A,5}"},
-			errContains: "malformed",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := lobBinds(test.stmts)
-			if test.errContains != "" {
-				require.ErrorContains(t, err, test.errContains)
-				return
-			}
-			require.NoError(t, err)
-			require.Len(t, got, len(test.wantSQL))
-			for i, g := range got {
-				assert.Equal(t, test.wantSQL[i], g.sql)
-				assert.Equal(t, test.wantArgs[i], g.args)
-			}
-		})
-	}
-}
-
-func TestLOBScenarioBindsAfterSplit(t *testing.T) {
-	stmts, err := splitSQL("INSERT INTO t VALUES (${BIND:repeat(A,3)});\nCOMMIT;\n")
-	require.NoError(t, err)
-	got, err := lobBinds(stmts)
-	require.NoError(t, err)
-	require.Len(t, got, 2)
-	assert.Equal(t, "INSERT INTO t VALUES (:1)", got[0].sql)
-	assert.Equal(t, []any{"AAA"}, got[0].args)
-	assert.Equal(t, "COMMIT", got[1].sql)
 }

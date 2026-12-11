@@ -1,0 +1,41 @@
+# Character columns: VARCHAR2 (byte and char length semantics), NVARCHAR2,
+# CHAR and NCHAR, with an apostrophe, non-ASCII text, a blank-padded CHAR, an
+# empty string (which Oracle stores as NULL) and a 2000-character value.
+#
+# Intended: every character type is a STRING in the schema in every phase, and
+# the published text is the same in every phase, including the padding of CHAR
+# and NCHAR (the table row is read back by Oracle with the same padding as the
+# redo carries).
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id       NUMBER(10) PRIMARY KEY,
+  vc       VARCHAR2(100),
+  vc_chars VARCHAR2(10 CHAR),
+  vc_big   VARCHAR2(4000),
+  nvc      NVARCHAR2(100),
+  ch       CHAR(10),
+  nch      NCHAR(10),
+  vc_empty VARCHAR2(10)
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (
+  ${ID}, 'it''s a "quote"', 'abc', RPAD('x', 2000, 'x'),
+  UNISTR('Zo\00EB \00F1 \20AC'), 'abc', UNISTR('\00E9t\00E9'), '');
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET vc = 'changed', ch = 'zz' WHERE id = ${ID};
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID};
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"VC","optional":true,"type":"STRING"}
+  {"name":"VC_CHARS","optional":true,"type":"STRING"}
+  {"name":"VC_BIG","optional":true,"type":"STRING"}
+  {"name":"NVC","optional":true,"type":"STRING"}
+  {"name":"CH","optional":true,"type":"STRING"}
+  {"name":"NCH","optional":true,"type":"STRING"}
+  {"name":"VC_EMPTY","optional":true,"type":"STRING"}
+-- want.values.jsonl --
+{"CH":"abc       ","NCH":"été       ","NVC":"Zoë ñ €","VC":"it's a \"quote\"","VC_BIG":{"len":2000,"sha256":"5c0e0ea421571c300b5df6aec0a118b5c3dc02e0683a546341d5efc689df2f58"},"VC_CHARS":"abc","VC_EMPTY":null}

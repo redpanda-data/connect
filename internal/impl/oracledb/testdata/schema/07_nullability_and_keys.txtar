@@ -1,0 +1,40 @@
+# NOT NULL and nullable columns, a column with a default, a unique column (NULL, as the key value would differ per phase), and
+# a composite primary key (ID, SEQ). The row has NULLs in nullable columns.
+#
+# Intended: the schema says which columns are required (optional: false for the
+# NOT NULL columns and the key columns) and the same in every phase, and a NULL
+# column is published as null in every phase.
+#
+# NOTE: The connector marks every column optional, NOT NULL and primary key
+# columns included, because it builds the schema from the column name and type
+# only. This is the same in every phase, so it is not a divergence between
+# them, but a consumer cannot tell a required column from a nullable one.
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id       NUMBER(10) NOT NULL,
+  seq      NUMBER(5) NOT NULL,
+  name     VARCHAR2(50) NOT NULL,
+  note     VARCHAR2(50),
+  qty      NUMBER(5) DEFAULT 7 NOT NULL,
+  code     VARCHAR2(20) UNIQUE,
+  CONSTRAINT pk_${TABLE} PRIMARY KEY (id, seq)
+);
+
+-- rows.sql --
+INSERT INTO ${SCHEMA}.${TABLE} (id, seq, name, note, code) VALUES (${ID}, 1, 'required', NULL, NULL);
+
+-- changes.sql --
+UPDATE ${SCHEMA}.${TABLE} SET note = 'now set' WHERE id = ${ID} AND seq = 1;
+UPDATE ${SCHEMA}.${TABLE} SET note = NULL WHERE id = ${ID} AND seq = 1;
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = ${ID} AND seq = 1;
+-- want.schema.jsonl --
+{"name":"${TABLE}","type":"OBJECT"}
+  {"name":"ID","optional":true,"type":"INT64"}
+  {"name":"SEQ","optional":true,"type":"INT64"}
+  {"name":"NAME","optional":true,"type":"STRING"}
+  {"name":"NOTE","optional":true,"type":"STRING"}
+  {"name":"QTY","optional":true,"type":"INT64"}
+  {"name":"CODE","optional":true,"type":"STRING"}
+-- want.values.jsonl --
+{"CODE":null,"NAME":"required","NOTE":null,"QTY":7,"SEQ":1}
