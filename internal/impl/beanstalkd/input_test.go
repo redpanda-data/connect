@@ -17,6 +17,7 @@ package beanstalkd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -33,6 +34,13 @@ import (
 // n-th one with conns[n], in order. It leaves further commands unanswered and
 // keeps the connections open.
 func fakeBeanstalkd(t *testing.T, conns ...[]string) string {
+	t.Helper()
+	return fakeBeanstalkdAnswering(t, "reserve-with-timeout ", conns...)
+}
+
+// fakeBeanstalkdAnswering is fakeBeanstalkd for the commands starting with
+// prefix instead of the reserve commands.
+func fakeBeanstalkdAnswering(t *testing.T, prefix string, conns ...[]string) string {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -53,7 +61,7 @@ func fakeBeanstalkd(t *testing.T, conns ...[]string) string {
 					if err != nil {
 						return
 					}
-					if !strings.HasPrefix(line, "reserve-with-timeout ") || len(replies) == 0 {
+					if !strings.HasPrefix(line, prefix) || len(replies) == 0 {
 						continue
 					}
 					if _, err := conn.Write([]byte(replies[0])); err != nil {
@@ -116,6 +124,112 @@ func TestBeanstalkdInputCraftedReply(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "ok", string(body))
 		})
+	}
+}
+
+func TestBeanstalkdInputCraftedAckReply(t *testing.T) {
+	// The library reads no body after the reply to a delete or a release, so
+	// a reply announcing one must not get the bytes that follow it past the
+	// checks: the library parses them as the next replies.
+	const hidden = "RESERVED 2 -5\r\n"
+
+	tests := []struct {
+		name   string
+		ackErr error
+		reply  string
+	}{
+		{
+			name:  "delete answered with a job",
+			reply: "RESERVED 9 " + strconv.Itoa(len(hidden)) + "\r\n" + hidden + "\r\n",
+		},
+		{
+			name:   "release answered with a job",
+			ackErr: errors.New("nope"),
+			reply:  "RESERVED 9 " + strconv.Itoa(len(hidden)) + "\r\n" + hidden + "\r\n",
+		},
+		{
+			name:  "delete answered with a sized unknown reply",
+			reply: "WHATEVER " + strconv.Itoa(len(hidden)) + "\r\n" + hidden + "\r\n",
+		},
+		{
+			name:  "delete answered with an invalid size",
+			reply: "DELETED -5\r\n",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rdr := newTestReader(t, fakeBeanstalkdAnswering(t, "",
+				[]string{"RESERVED 1 2\r\nok\r\n", test.reply},
+				[]string{"RESERVED 7 4\r\nnext\r\n"},
+			))
+
+			_, ack, err := rdr.Read(t.Context())
+			require.NoError(t, err)
+
+			require.NotPanics(t, func() {
+				require.Error(t, ack(t.Context(), test.ackErr))
+
+				_, _, err := rdr.Read(t.Context())
+				require.ErrorIs(t, err, service.ErrNotConnected)
+			})
+
+			require.NoError(t, rdr.Connect(t.Context()))
+			msg, _, err := rdr.Read(t.Context())
+			require.NoError(t, err)
+			body, err := msg.AsBytes()
+			require.NoError(t, err)
+			assert.Equal(t, "next", string(body))
+		})
+	}
+}
+
+func TestBeanstalkdInputCraftedReplyLineEnding(t *testing.T) {
+	// The library takes "15\r" as the size here, fails the reserve and reads
+	// no body, so the next line is a reply and must be checked as one.
+	rdr := newTestReader(t, fakeBeanstalkd(t, []string{
+		"RESERVED 9 15\r\r\nRESERVED 2 -5\r\n\r\n",
+	}))
+
+	require.NotPanics(t, func() {
+		_, _, err := rdr.Read(t.Context())
+		require.Error(t, err)
+		require.NotErrorIs(t, err, service.ErrNotConnected)
+
+		_, _, err = rdr.Read(t.Context())
+		require.ErrorIs(t, err, service.ErrNotConnected)
+	})
+}
+
+func TestBeanstalkdInputRepliesStayPaired(t *testing.T) {
+	rdr := newTestReader(t, fakeBeanstalkdAnswering(t, "", []string{
+		// The library reads a body after any sized reply to a reserve, then
+		// rejects the reply.
+		"FOUND 1 5\r\nhello\r\n",
+		// It skips these lines without pairing them with a command.
+		"WATCHING 1\r\nUSING default\r\nRESERVED 2 3\r\none\r\n",
+		"DELETED\r\n",
+		"RESERVED 3 3\r\ntwo\r\n",
+		"RELEASED\r\n",
+		"RESERVED 4 3\r\nend\r\n",
+	}))
+
+	_, _, err := rdr.Read(t.Context())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrNotConnected)
+
+	for i, exp := range []string{"one", "two", "end"} {
+		msg, ack, err := rdr.Read(t.Context())
+		require.NoError(t, err)
+		body, err := msg.AsBytes()
+		require.NoError(t, err)
+		assert.Equal(t, exp, string(body))
+
+		switch i {
+		case 0:
+			require.NoError(t, ack(t.Context(), nil))
+		case 1:
+			require.NoError(t, ack(t.Context(), errors.New("nope")))
+		}
 	}
 }
 
