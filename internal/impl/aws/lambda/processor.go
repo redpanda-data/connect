@@ -40,9 +40,9 @@ To map or encode the payload to a specific request body, use the `+"xref:compone
 
 == Error handling
 
-When Redpanda Connect is unable to connect to the AWS endpoint, or is otherwise unable to invoke the target lambda function, it retries the request. The number of attempts is set by the configured number of retries. Once these attempts have been exhausted, the failed message will continue through the pipeline with it's contents unchanged, but flagged as having failed. This allows you to use xref:configuration:error_handling.adoc[standard processor error handling patterns].
+When Redpanda Connect is unable to connect to the AWS endpoint, or is otherwise unable to invoke the target lambda function, it retries the request. The number of attempts is set by the configured number of retries. Once these attempts have been exhausted, the failed message will continue through the pipeline with its contents unchanged, but flagged as having failed. This allows you to use xref:configuration:error_handling.adoc[standard processor error handling patterns].
 
-However, if the invocation of the function is successful but the function itself throws an error, the message will have it's contents updated. The new contents are a JSON payload describing the reason for the failure. A metadata field `+"`lambda_function_error`"+` will also be added to the message. This allows you to detect and handle function errors with a `+"xref:components:processors/branch.adoc[`branch`]"+`:
+However, if the invocation of the function is successful but the function itself throws an error, the message will have its contents updated. The new contents are a JSON payload describing the reason for the failure. A metadata field `+"`lambda_function_error`"+` will also be added to the message. This allows you to detect and handle function errors with a `+"xref:components:processors/branch.adoc[`branch`]"+`:
 
 `+"```yaml"+`
 pipeline:

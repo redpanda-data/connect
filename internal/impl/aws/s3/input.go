@@ -149,9 +149,9 @@ func s3InputSpec() *service.ConfigSpec {
 		Description(`
 == Stream objects on upload with SQS
 
-A common pattern for consuming S3 objects is to emit upload notification events from the bucket. These events go either directly to an SQS queue, or to an SNS topic that is consumed by an SQS queue. Your consumer then listens for events which prompt it to download the newly uploaded objects. More information about this pattern and how to set it up can be found at in the https://docs.aws.amazon.com/AmazonS3/latest/dev/ways-to-add-notification-config-to-bucket.html[Amazon S3 docs].
+A common pattern for consuming S3 objects is to emit upload notification events from the bucket. These events go either directly to an SQS queue, or to an SNS topic that is consumed by an SQS queue. Your consumer then listens for events which prompt it to download the newly uploaded objects. More information about this pattern and how to set it up can be found in the https://docs.aws.amazon.com/AmazonS3/latest/dev/ways-to-add-notification-config-to-bucket.html[Amazon S3 docs].
 
-Redpanda Connect is able to follow this pattern when you configure an `+"`sqs.url`"+`, where it consumes events from SQS and only downloads object keys received within those events. In order for this to work, Redpanda Connect needs to know where within the event the key and bucket names can be found. These are specified as xref:configuration:field_paths.adoc[dot paths] with the fields `+"`sqs.key_path` and `sqs.bucket_path`"+`. The default values for these fields should already be correct when following the guide above.
+Redpanda Connect is able to follow this pattern when you configure an `+"`sqs.url`"+`, where it consumes events from SQS and only downloads object keys received within those events. In order for this to work, Redpanda Connect needs to know where within the event the key and bucket names can be found. Set these locations as xref:configuration:field_paths.adoc[dot paths] in the `+"`sqs.key_path` and `sqs.bucket_path`"+` fields. The default values for these fields should already be correct when following the guide above.
 
 If your notification events are routed to SQS via an SNS topic, the events are enveloped by SNS. In that case, you also need to specify the field `+"`sqs.envelope_path`"+`, which in the case of SNS to SQS will usually be `+"`Message`"+`.
 
