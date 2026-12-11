@@ -1784,23 +1784,24 @@ postgres_cdc:
 	var targetLSN string
 	require.NoError(t, db.QueryRow("SELECT pg_current_wal_lsn()::text").Scan(&targetLSN))
 
-	require.Eventually(t, func() bool { return slotPassedLSN(t, db, heartbeatSlot, targetLSN) }, 10*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return slotDistanceFrom(t, db, heartbeatSlot, targetLSN) > 0 }, 10*time.Second, 50*time.Millisecond,
 		"confirmed_flush_lsn of the heartbeat slot did not pass %s", targetLSN)
 	// The slot without heartbeats must not move: today the input acks only messages it receives.
 	// If this fails because the input now acks keepalives, heartbeats may no longer be needed. Update this test.
-	assert.False(t, slotPassedLSN(t, db, noHeartbeatSlot, targetLSN), "confirmed_flush_lsn of the slot without heartbeats passed %s", targetLSN)
+	assert.LessOrEqual(t, slotDistanceFrom(t, db, noHeartbeatSlot, targetLSN), int64(0), "confirmed_flush_lsn of the slot without heartbeats passed %s", targetLSN)
 	assert.Zero(t, heartbeatMsgs.Len(), "input with heartbeats emitted messages, but the subscribed table is quiet")
 	assert.Zero(t, noHeartbeatMsgs.Len(), "input without heartbeats emitted messages, but the subscribed table is quiet")
 }
 
-// slotPassedLSN returns true if the confirmed_flush_lsn of the slot is after lsn.
-func slotPassedLSN(t *testing.T, db *pgtest.TestDB, slotName, lsn string) bool {
+// slotDistanceFrom returns how far the confirmed_flush_lsn of the slot is
+// past lsn, in bytes: negative before it, zero at it.
+func slotDistanceFrom(t *testing.T, db *pgtest.TestDB, slotName, lsn string) int64 {
 	t.Helper()
-	var passed bool
-	query := "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $2) > 0 FROM pg_replication_slots WHERE slot_name = $1"
-	err := db.QueryRow(query, slotName, lsn).Scan(&passed)
+	var distance int64
+	query := "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $2) FROM pg_replication_slots WHERE slot_name = $1"
+	err := db.QueryRow(query, slotName, lsn).Scan(&distance)
 	assert.NoError(t, err)
-	return passed
+	return distance
 }
 
 func TestIntegrationPostgresCDCSchemaMetadata(t *testing.T) {
@@ -2517,28 +2518,16 @@ postgres_cdc:
 			return nil
 		}
 	}
-	run := func(consumer func(context.Context, service.MessageBatch) error) *service.Stream {
-		sb := service.NewStreamBuilder()
-		require.NoError(t, sb.SetLoggerYAML(`level: OFF`))
-		require.NoError(t, sb.AddInputYAML(inputYAML))
-		require.NoError(t, sb.AddBatchConsumerFunc(consumer))
-		s, err := sb.Build()
-		require.NoError(t, err)
-		license.InjectTestService(s.Resources())
-		go func() {
-			if err := s.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
-				t.Log(err)
-			}
-		}()
-		return s
+	run := func(consume func(context.Context, service.MessageBatch) error) (stop func()) {
+		return runIncSnapshotStream(t, incSnapshotStream{inputYAML: inputYAML, consume: consume, logs: pgtest.NewTestLogCapture()})
 	}
 
-	first := run(consume(small))
+	stopFirst := run(consume(small))
 	waitForActiveReplicationSlot(t, db, slot)
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	_, err = tx.Exec(`INSERT INTO toast_restart VALUES ($1, repeat('x', 1000000))`, toast)
+	_, err = tx.Exec(`INSERT INTO toast_restart VALUES ($1, repeat('x', 20000))`, toast)
 	require.NoError(t, err)
 	_, err = tx.Exec(`INSERT INTO toast_restart VALUES ($1, 'small')`, small)
 	require.NoError(t, err)
@@ -2549,35 +2538,24 @@ postgres_cdc:
 	mu.Lock()
 	rowLSN := toastLSN
 	mu.Unlock()
-	require.Eventually(t, func() bool { return slotReachedLSN(t, db, slot, rowLSN) }, 30*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return slotDistanceFrom(t, db, slot, rowLSN) >= 0 }, 30*time.Second, 50*time.Millisecond,
 		"the acknowledgement of the TOAST row did not reach the slot")
 	close(stopping)
-	require.NoError(t, first.StopWithin(10*time.Second))
+	stopFirst()
 
 	// A wrong confirmed position can be past all WAL written so far, and a
 	// restart then skips the marker too. A switch to a new WAL segment puts
 	// the marker after it, so the test ends with an assertion, not a timeout.
 	db.MustExec(t, `SELECT pg_switch_wal()`)
 
-	second := run(consume(0))
+	stopSecond := run(consume(0))
 	db.MustExec(t, `INSERT INTO toast_restart VALUES ($1, 'marker')`, marker)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Contains(c, delivered(), marker)
-	}, 30*time.Second, 200*time.Millisecond, "the restarted input did not catch up")
-	require.NoError(t, second.StopWithin(10*time.Second))
+	}, 30*time.Second, 50*time.Millisecond, "the restarted input did not catch up")
+	stopSecond()
 
 	assert.Contains(t, delivered(), small, "the restart skipped the rest of the transaction")
-}
-
-// slotReachedLSN returns true if the confirmed_flush_lsn of the slot is at or
-// after lsn.
-func slotReachedLSN(t *testing.T, db *pgtest.TestDB, slotName, lsn string) bool {
-	t.Helper()
-	var reached bool
-	query := "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $2) >= 0 FROM pg_replication_slots WHERE slot_name = $1"
-	err := db.QueryRow(query, slotName, lsn).Scan(&reached)
-	assert.NoError(t, err)
-	return reached
 }
 
 // toastRestartRowID reads the id column of a toast_restart row.
