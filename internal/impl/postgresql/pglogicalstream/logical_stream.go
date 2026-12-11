@@ -39,9 +39,9 @@ type Stream struct {
 
 	shutSig *shutdown.Signaller
 
-	// The LSN acked by the stream, we may not have acked this to postgres yet (ack, ack, ack)
-	ackedLSN   LSN
-	ackedLSNMu sync.Mutex
+	// acked is the highest position the consumer acknowledged. The reader loop
+	// may not have confirmed it to Postgres yet.
+	acked ackedPosition
 
 	standbyMessageTimeout time.Duration
 	messages              chan []StreamMessage
@@ -294,9 +294,7 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 			return nil, fmt.Errorf("replication slot %s already exists with different output plugin: %s", config.ReplicationSlotName, outputPlugin)
 		}
 		if confirmedLSNFromDB > 0 {
-			stream.ackedLSNMu.Lock()
-			stream.ackedLSN = confirmedLSNFromDB
-			stream.ackedLSNMu.Unlock()
+			stream.acked.raise(confirmedLSNFromDB)
 		}
 		if config.StreamOldData {
 			for _, table := range tables {
@@ -426,9 +424,7 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 				return
 			}
 		}
-		stream.ackedLSNMu.Lock()
-		stream.ackedLSN = startLSN
-		stream.ackedLSNMu.Unlock()
+		stream.acked.raise(startLSN)
 		if stream.incSnapshot.coordinator != nil {
 			if err := stream.incSnapshot.coordinator.Start(ctx); err != nil {
 				stream.errors <- fmt.Errorf("starting incremental snapshot: %w", err)
@@ -483,85 +479,36 @@ func (s *Stream) AckLSN(_ context.Context, lsn string) error {
 	if err != nil {
 		return fmt.Errorf("unable to parse LSN: %w", err)
 	}
-	s.ackedLSNMu.Lock()
-	defer s.ackedLSNMu.Unlock()
 	if s.shutSig.IsHardStopSignalled() {
 		return fmt.Errorf("unable to ack LSN %s stream shutting down", lsn)
 	}
-	// Acknowledgements resolve the checkpoint and call AckLSN in two steps,
-	// and they run concurrently, so a lower position can arrive last.
-	s.ackedLSN = max(s.ackedLSN, parsed)
+	s.acked.raise(parsed)
 	return nil
 }
 
-func (s *Stream) getAckedLSN() LSN {
-	s.ackedLSNMu.Lock()
-	ackedLSN := s.ackedLSN
-	s.ackedLSNMu.Unlock()
-	return ackedLSN
-}
-
-func (s *Stream) commitAckedLSN(ctx context.Context, lsn LSN) error {
-	err := SendStandbyStatusUpdate(
-		ctx,
-		s.pgConn,
-		StandbyStatusUpdate{
-			WALWritePosition: lsn + 1,
-			ReplyRequested:   true,
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("sending standby status message at LSN %s: %w", lsn, err)
-	}
-	return nil
-}
-
-func (s *Stream) streamMessages(currentLSN LSN) error {
+func (s *Stream) streamMessages(startLSN LSN) error {
 	var (
 		relations = map[uint32]*RelationMessage{}
 		typeMap   = pgtype.NewMap()
 		// schemaCache maps relation ID to its serialized schema. It is keyed by relation ID
 		// and invalidated whenever a RelationMessage for that ID is received (which PostgreSQL
 		// sends before any DML when the table definition changes).
-		schemaCache = map[uint32]any{}
-		// Every emitted message carries the LSN to acknowledge for it (see
-		// StreamMessage.AckLSN), so the consumer's acks arrive already resolved
-		// to commit records where that matters. These two track the last
-		// emitted message's stamp and the newest commit processed since, so an
-		// ack for that message can be advanced over commits that emitted
-		// nothing (suppressed commits of untracked tables, heartbeats).
-		// "Emitted" means handed to the consumer: both are only advanced when a
-		// batch is flushed.
-		lastEmittedAckLSN    = currentLSN
-		lastEmittedCommitLSN = currentLSN
+		schemaCache          = map[uint32]any{}
+		ledger               = newConfirmLedger(startLSN)
 		currentTxnCommitTime time.Time
 		currentTxnXid        uint32
 		// Decoded rows are accumulated here and handed to the consumer at commit
 		// boundaries or when a cap is hit, instead of one row per channel send.
-		batch = newStreamBatch(s.streamMaxRows, streamBatchMaxBytes, currentLSN)
+		batch = newStreamBatch(s.streamMaxRows, streamBatchMaxBytes, startLSN)
 	)
 
-	commitLSN := func(force bool) (committed bool, err error) {
+	sendStatusUpdate := func(u StandbyStatusUpdate) error {
 		// SendStandbyStatusUpdate writes synchronously and ignores its
 		// context, so there is nothing for a cancellable one to interrupt.
-		ctx := context.Background()
-		ackedLSN := s.getAckedLSN()
-		// The consumer acks the stamp of the last row it processed, which is
-		// already a commit record at transaction boundaries. When that stamp
-		// belongs to the last message emitted, every commit processed since
-		// emitted nothing, so the confirmation can advance to the newest one.
-		if ackedLSN == lastEmittedAckLSN {
-			ackedLSN = lastEmittedCommitLSN
-		}
-		if force || ackedLSN > currentLSN {
-			if err := s.commitAckedLSN(ctx, ackedLSN); err != nil {
-				return false, err
-			}
-			// Update the currentLSN
-			currentLSN = ackedLSN
-			return true, nil
-		}
-		return false, nil
+		return SendStandbyStatusUpdate(context.Background(), s.pgConn, u)
+	}
+	commitLSN := func(force bool) (committed bool, err error) {
+		return ledger.confirm(s.acked.load(), force, sendStatusUpdate)
 	}
 	defer func() {
 		if _, err := commitLSN(false); err != nil {
@@ -592,9 +539,10 @@ func (s *Stream) streamMessages(currentLSN LSN) error {
 			}
 		}
 		if len(msgs) > 0 {
-			lastEmittedAckLSN = promotedAck
+			ledger.handedOver(promotedAck, promotedCommit)
+		} else {
+			ledger.passedCommit(promotedCommit)
 		}
-		lastEmittedCommitLSN = promotedCommit
 		return nil
 	}
 
@@ -661,7 +609,7 @@ func (s *Stream) streamMessages(currentLSN LSN) error {
 			if err != nil {
 				return fmt.Errorf("parsing XLogData: %w", err)
 			}
-			msgLSN := xld.WALStart + LSN(len(xld.WALData))
+			msgLSN := frameLSN(xld)
 			message, result, err := s.processChange(ctx, msgLSN, xld, relations, typeMap, schemaCache, &currentTxnCommitTime, &currentTxnXid)
 			if err != nil {
 				return fmt.Errorf("decoding postgres changes failed: %w", err)
