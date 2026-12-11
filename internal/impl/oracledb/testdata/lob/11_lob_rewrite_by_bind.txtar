@@ -1,0 +1,43 @@
+# INSERT of a 5000 character CLOB, then, in a later transaction, an UPDATE that
+# rewrites the whole CLOB with another 5000 character value. Both values are
+# driver bind parameters, like an application sets them.
+#
+# This is the LOB_TRIM test. For an UPDATE of a whole LOB, Oracle logs
+# SELECT_LOB_LOCATOR, LOB_WRITE (five fragments) and LOB_TRIM. In-row BasicFile
+# logs a second SELECT_LOB_LOCATOR and the BasicFile fragments after the trim
+# in a different order. The connector must not discard the fragments that it
+# collected before the LOB_TRIM, and it must infer the LOB locator of out-of-row
+# BasicFile from the row event.
+#
+# Intended: two events, an insert with 5000 'A' and an update with 5000 'B'.
+# With lob_enabled=false the LOB column is published empty.
+#
+# NOTE: With lob_enabled=false only the insert is published, for every storage.
+# The update changes only the LOB, so a consumer keeps the old value.
+#
+# Covers three Go tests that used default (SecureFile, in-row) storage,
+# BASICFILE (in-row) and BASICFILE (DISABLE STORAGE IN ROW NOCACHE) with an
+# identity column. Their redo has the same operations as this scenario (checked
+# with V$LOGMNR_CONTENTS): INSERT, SELECT_LOB_LOCATOR, 5 LOB_WRITE, COMMIT, then
+# SELECT_LOB_LOCATOR, 5 LOB_WRITE, LOB_TRIM, COMMIT.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (
+  id NUMBER GENERATED ALWAYS AS IDENTITY (NOCACHE) PRIMARY KEY,
+  clobcol CLOB
+) LOB (clobcol) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} (clobcol) VALUES (${BIND:repeat(A,5000)});
+COMMIT;
+UPDATE ${SCHEMA}.${TABLE} SET clobcol = ${BIND:repeat(B,5000)} WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"CLOBCOL":"","ID":"1"}}
+-- want.lob_enabled=true.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"CLOBCOL":{"len":5000,"sha256":"260679791fa8da4dddc6aa3b243c514025e83d3a2f60800b9734b990be5d11a0"},"ID":"1"}}
+{"operation":"update","table":"${TABLE}","data":{"CLOBCOL":{"len":5000,"sha256":"63b754838ed5f7032929f619bc2ab60f941ea81890a6ee84fefea8141549ac14"},"ID":"1"}}

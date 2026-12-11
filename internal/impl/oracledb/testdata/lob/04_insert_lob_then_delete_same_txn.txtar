@@ -1,0 +1,48 @@
+# INSERT with a LOB, LOB write, then DELETE of the same new row, one transaction.
+#
+# Intended: the row never existed outside the transaction. Publishing the
+# insert and the delete, or neither, would be defensible. A LOB value on the
+# delete would not.
+#
+# NOTE: With in-row storage and lob_enabled=true the insert carries
+# 'first', not the value written later in the transaction (same loss as 01).
+# Out-of-row storage carries the final 8000 'x' on the insert. The insert and
+# the delete are both published for a row that no other session ever saw.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'row1', 'first');
+UPDATE ${SCHEMA}.${TABLE} SET body = TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')) WHERE id = 1;
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false,storage=basicfile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=false,storage=basicfile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=false,storage=securefile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=false,storage=securefile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=true,storage=basicfile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"first","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=true,storage=basicfile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"606023a37d97fcdf274ba51ba151162099d397bbe006fcff0868b348c950f51c"},"ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=true,storage=securefile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"first","ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}
+-- want.lob_enabled=true,storage=securefile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"606023a37d97fcdf274ba51ba151162099d397bbe006fcff0868b348c950f51c"},"ID":"1","NAME":"row1"}}
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}

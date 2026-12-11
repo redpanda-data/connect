@@ -1,0 +1,24 @@
+# INSERT then LOB-only UPDATE of the same row in one transaction, with both
+# values small enough to stay in the row for in-row LOBs.
+#
+# Intended: one insert carrying the final value 'second'.
+#
+# NOTE: No difference between storage variants. With lob_enabled=false
+# the LOB column is "".
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'first');
+UPDATE ${SCHEMA}.${TABLE} SET body = 'second' WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1"}}
+-- want.lob_enabled=true.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"second","ID":"1"}}

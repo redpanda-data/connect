@@ -1,0 +1,54 @@
+# Application-style regression test for a nil map panic: one transaction
+# writes a LOB of a row and then deletes the row. Large values are driver bind
+# parameters, and the rows are inserted while the connector streams.
+#
+#   1. INSERT row 1 and INSERT row 2 (5000 'A'), one transaction each.
+#   2. One transaction: LOB-only UPDATE of row 1 (5000 'B'), DELETE row 1.
+#   3. One transaction: UPDATE of row 2 with name = 'changed' and a LOB (5000
+#      'C'), DELETE row 2.
+#   4. INSERT row 3 (5000 'D'), which shows that the pipeline survived.
+#
+# Intended: the sequence insert, insert, delete, update, delete, insert. Oracle
+# does not log LOB values in a DELETE, so no delete carries a DOC, and the
+# update of row 2 carries NAME 'changed' and the 5000 'C'. The LOB-only update
+# of row 1 is not published (the delete follows it in the same transaction).
+#
+# The Go test that this replaces used snapshot_and_stream on an empty table,
+# which is the same as streaming here, and the default (SecureFile, in-row)
+# storage, which is the securefile_in_row variant.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), doc CLOB)
+  LOB (doc) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} (id, name, doc) VALUES (1, 'row1', ${BIND:repeat(A,5000)});
+COMMIT;
+INSERT INTO ${SCHEMA}.${TABLE} (id, name, doc) VALUES (2, 'row2', ${BIND:repeat(A,5000)});
+COMMIT;
+UPDATE ${SCHEMA}.${TABLE} SET doc = ${BIND:repeat(B,5000)} WHERE id = 1;
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 1;
+COMMIT;
+UPDATE ${SCHEMA}.${TABLE} SET name = 'changed', doc = ${BIND:repeat(C,5000)} WHERE id = 2;
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 2;
+COMMIT;
+INSERT INTO ${SCHEMA}.${TABLE} (id, name, doc) VALUES (3, 'row3', ${BIND:repeat(D,5000)});
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"DOC":"","ID":"1","NAME":"row1"}}
+{"operation":"insert","table":"${TABLE}","data":{"DOC":"","ID":"2","NAME":"row2"}}
+{"operation":"delete","table":"${TABLE}","data":{"DOC":null,"ID":"1","NAME":"row1"}}
+{"operation":"update","table":"${TABLE}","data":{"DOC":null,"ID":"2","NAME":"changed"}}
+{"operation":"delete","table":"${TABLE}","data":{"DOC":null,"ID":"2","NAME":"changed"}}
+{"operation":"insert","table":"${TABLE}","data":{"DOC":"","ID":"3","NAME":"row3"}}
+-- want.lob_enabled=true.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"DOC":{"len":5000,"sha256":"260679791fa8da4dddc6aa3b243c514025e83d3a2f60800b9734b990be5d11a0"},"ID":"1","NAME":"row1"}}
+{"operation":"insert","table":"${TABLE}","data":{"DOC":{"len":5000,"sha256":"260679791fa8da4dddc6aa3b243c514025e83d3a2f60800b9734b990be5d11a0"},"ID":"2","NAME":"row2"}}
+{"operation":"delete","table":"${TABLE}","data":{"DOC":null,"ID":"1","NAME":"row1"}}
+{"operation":"update","table":"${TABLE}","data":{"DOC":{"len":5000,"sha256":"0786f809f430e419f278cc0329e3f4ca155586d5effa584b3feaabb4b323f419"},"ID":"2","NAME":"changed"}}
+{"operation":"delete","table":"${TABLE}","data":{"DOC":null,"ID":"2","NAME":"changed"}}
+{"operation":"insert","table":"${TABLE}","data":{"DOC":{"len":5000,"sha256":"e652f948731d411820e17c288f224c37850a208745477429614815862039e302"},"ID":"3","NAME":"row3"}}

@@ -1,0 +1,20 @@
+# A transaction that writes a LOB and rolls back.
+#
+# Intended: no events. This also checks that the runner completes a scenario
+# that publishes nothing.
+#
+# NOTE: No difference between variants.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'first');
+UPDATE ${SCHEMA}.${TABLE} SET body = TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')) WHERE id = 1;
+ROLLBACK;
+-- want.jsonl --

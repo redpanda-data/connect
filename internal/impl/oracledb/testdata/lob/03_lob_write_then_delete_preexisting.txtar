@@ -1,0 +1,25 @@
+# LOB update of a pre-existing row, then DELETE of the row, in one transaction.
+#
+# Intended: the row existed before the connector started (setup.sql), so the
+# transaction publishes only the delete. Oracle does not log LOB values in a
+# DELETE, so the delete carries no LOB value.
+#
+# NOTE: The intermediate LOB update is not published, which is expected. The
+# delete carries BODY null (Oracle does not log LOB values for a delete) for
+# both lob_enabled values and all storage variants.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'row1', 'old value');
+
+-- txn.sql --
+UPDATE ${SCHEMA}.${TABLE} SET body = TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')) WHERE id = 1;
+DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 1;
+COMMIT;
+-- want.jsonl --
+{"operation":"delete","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"row1"}}

@@ -1,0 +1,31 @@
+# INSERT then UPDATE that sets both an ordinary column and the LOB column of
+# the same row, in one transaction.
+#
+# Intended: one insert for the new row, then one update with the new NAME and
+# the new LOB value (8000 'x'). With lob_enabled=false the LOB is empty.
+#
+# NOTE: Answer to "what LOB value does the update event carry?": with
+# lob_enabled=true the update carries the final value (8000 'x') for all four
+# storage variants, and the insert carries 'first' (the value at INSERT time).
+# Compare 01, where the same LOB write without an ordinary column is lost for
+# in-row storage. With lob_enabled=false the insert carries "" but the update
+# carries null for the LOB column, an inconsistency.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'before', 'first');
+UPDATE ${SCHEMA}.${TABLE} SET name = 'after', body = TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')) WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"before"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":null,"ID":"1","NAME":"after"}}
+-- want.lob_enabled=true.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"first","ID":"1","NAME":"before"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"606023a37d97fcdf274ba51ba151162099d397bbe006fcff0868b348c950f51c"},"ID":"1","NAME":"after"}}

@@ -1,0 +1,54 @@
+# BLOB-only UPDATE of a pre-existing row.
+#
+# Intended: one update carrying the new 8000 bytes ('a' x 2000, 'b' x 2000,
+# 'c' x 2000, 'd' x 2000). The connector publishes a BLOB as a base64 string,
+# so len and sha256 describe the base64
+# text, not the bytes. With lob_enabled=false the BLOB is empty.
+#
+# NOTE: Out-of-row storage with lob_enabled=true publishes one update with
+# the right value. In-row storage publishes two updates: one with BODY ""
+# (the UPDATE to EMPTY_BLOB), then one with the value. basicfile_in_row
+# publishes a value of the right length but the wrong content (hash differs
+# from the other variants). With lob_enabled=false, in-row storage publishes
+# the first fragment of the BLOB (2000 bytes, len 2668 in base64) and out-of-row
+# storage publishes nothing.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body BLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'unchanged', UTL_RAW.CAST_TO_RAW('old'));
+
+-- txn.sql --
+UPDATE ${SCHEMA}.${TABLE} SET body = EMPTY_BLOB() WHERE id = 1;
+DECLARE
+  l_body BLOB;
+BEGIN
+  SELECT body INTO l_body FROM ${SCHEMA}.${TABLE} WHERE id = 1 FOR UPDATE;
+  FOR i IN 1..4 LOOP
+    DBMS_LOB.WRITEAPPEND(l_body, 2000, UTL_RAW.CAST_TO_RAW(RPAD(CHR(96 + i), 2000, CHR(96 + i))));
+  END LOOP;
+END;
+/
+COMMIT;
+-- want.lob_enabled=false,storage=basicfile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"unchanged"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":2668,"sha256":"27f8a27ac639ae4883313e1df443af69da26279701b3d0b895b8f8160af4a295"},"ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=false,storage=basicfile_out_of_row.jsonl --
+-- want.lob_enabled=false,storage=securefile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"unchanged"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":2668,"sha256":"27f8a27ac639ae4883313e1df443af69da26279701b3d0b895b8f8160af4a295"},"ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=false,storage=securefile_out_of_row.jsonl --
+-- want.lob_enabled=true,storage=basicfile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"unchanged"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":10668,"sha256":"b16d4fa117202be6476af90abe9ac99874ab6e68af332baa0cc9a8a9c03b4ea6"},"ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=basicfile_out_of_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":10668,"sha256":"d63e45f25e29ec355aaf753e664aa794741fb8684b02c3a359d19c6337686cf0"},"ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=securefile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"unchanged"}}
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":10668,"sha256":"d63e45f25e29ec355aaf753e664aa794741fb8684b02c3a359d19c6337686cf0"},"ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=securefile_out_of_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":10668,"sha256":"d63e45f25e29ec355aaf753e664aa794741fb8684b02c3a359d19c6337686cf0"},"ID":"1","NAME":"unchanged"}}

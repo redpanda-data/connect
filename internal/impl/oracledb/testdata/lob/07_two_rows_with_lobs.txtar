@@ -1,0 +1,38 @@
+# Two rows of the same table each get a LOB in one transaction: a small inline
+# value on row 1 and a 40000 character, ten-fragment value on row 2.
+#
+# Intended: two inserts, one per row, each carrying its final LOB value. Row 2
+# is ten 4000 character runs: 'A' x 4000, 'B' x 4000, ... 'J' x 4000, in order.
+#
+# NOTE: Row 2 is 40000 characters in ten fragments and it is published
+# intact (the hash was checked against 'A'x4000 ... 'J'x4000 computed
+# outside Oracle). No difference between storage variants.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'small', EMPTY_CLOB());
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (2, 'large', EMPTY_CLOB());
+UPDATE ${SCHEMA}.${TABLE} SET body = 'small inline value' WHERE id = 1;
+DECLARE
+  l_body CLOB;
+BEGIN
+  SELECT body INTO l_body FROM ${SCHEMA}.${TABLE} WHERE id = 2 FOR UPDATE;
+  FOR i IN 1..10 LOOP
+    DBMS_LOB.WRITEAPPEND(l_body, 4000, RPAD(CHR(64 + i), 4000, CHR(64 + i)));
+  END LOOP;
+END;
+/
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1","NAME":"small"}}
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"2","NAME":"large"}}
+-- want.lob_enabled=true.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"small inline value","ID":"1","NAME":"small"}}
+{"operation":"insert","table":"${TABLE}","data":{"BODY":{"len":40000,"sha256":"4459efe233721694ced1bd61763a56635c4a32c7396bee09f71ae42ca6874d4b"},"ID":"2","NAME":"large"}}

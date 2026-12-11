@@ -1,0 +1,55 @@
+# Shrinking a 20000 character LOB, in two transactions: DBMS_LOB.TRIM to 100
+# characters, then an UPDATE to a short literal.
+#
+# Intended: one update per transaction, carrying the shrunken value (100 'x',
+# then 'tiny'), and no leftover of the old tail.
+#
+# NOTE: The DBMS_LOB.TRIM transaction publishes no event in any variant,
+# so a trim-only change is lost: a consumer keeps the 20000 character value
+# until the UPDATE that follows. With lob_enabled=false, in-row storage
+# publishes the 'tiny' update, including the LOB value that the setting is
+# meant to blank, and out-of-row storage publishes nothing.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'unchanged', EMPTY_CLOB());
+DECLARE
+  l_body CLOB;
+BEGIN
+  SELECT body INTO l_body FROM ${SCHEMA}.${TABLE} WHERE id = 1 FOR UPDATE;
+  FOR i IN 1..5 LOOP
+    DBMS_LOB.WRITEAPPEND(l_body, 4000, RPAD('x', 4000, 'x'));
+  END LOOP;
+END;
+/
+
+-- txn.sql --
+DECLARE
+  l_body CLOB;
+BEGIN
+  SELECT body INTO l_body FROM ${SCHEMA}.${TABLE} WHERE id = 1 FOR UPDATE;
+  DBMS_LOB.TRIM(l_body, 100);
+END;
+/
+COMMIT;
+UPDATE ${SCHEMA}.${TABLE} SET body = 'tiny' WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false,storage=basicfile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=false,storage=basicfile_out_of_row.jsonl --
+-- want.lob_enabled=false,storage=securefile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=false,storage=securefile_out_of_row.jsonl --
+-- want.lob_enabled=true,storage=basicfile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=basicfile_out_of_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=securefile_in_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}
+-- want.lob_enabled=true,storage=securefile_out_of_row.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":"tiny","ID":"1","NAME":"unchanged"}}

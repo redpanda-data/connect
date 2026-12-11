@@ -1,0 +1,40 @@
+# INSERT then LOB-only UPDATE of the same row in one transaction.
+#
+# Intended: the transaction creates one new row, so the connector publishes
+# one insert that carries the final LOB value (8000 'x'). With
+# lob_enabled=false the LOB column is published empty.
+#
+# NOTE: With lob_enabled=true and in-row storage (securefile_in_row,
+# basicfile_in_row) the published insert carries 'first', not the final value:
+# the LOB-only UPDATE is lost and no later event carries it. Out-of-row storage
+# publishes the final value (len 8000). With lob_enabled=false the insert
+# carries "" for every storage.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+
+-- txn.sql --
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'first');
+UPDATE ${SCHEMA}.${TABLE} SET body = TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')) WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false,storage=basicfile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1"}}
+-- want.lob_enabled=false,storage=basicfile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1"}}
+-- want.lob_enabled=false,storage=securefile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1"}}
+-- want.lob_enabled=false,storage=securefile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"","ID":"1"}}
+-- want.lob_enabled=true,storage=basicfile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"first","ID":"1"}}
+-- want.lob_enabled=true,storage=basicfile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"606023a37d97fcdf274ba51ba151162099d397bbe006fcff0868b348c950f51c"},"ID":"1"}}
+-- want.lob_enabled=true,storage=securefile_in_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":"first","ID":"1"}}
+-- want.lob_enabled=true,storage=securefile_out_of_row.jsonl --
+{"operation":"insert","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"606023a37d97fcdf274ba51ba151162099d397bbe006fcff0868b348c950f51c"},"ID":"1"}}

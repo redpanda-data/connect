@@ -1,0 +1,27 @@
+# LOB-only UPDATE of a row that was inserted and committed before the
+# connector started.
+#
+# setup.sql runs before the connector starts, so its insert is not part of the
+# output. Intended: one update carrying the new LOB value (8000 'y') and the
+# unchanged NAME. With lob_enabled=false the LOB is empty.
+#
+# NOTE: With lob_enabled=false no event is published at all: the row
+# changed, but a LOB-only change is invisible to the consumer. With
+# lob_enabled=true the update carries the whole row (NAME too) and the final
+# value, for every storage variant.
+
+-- config.yaml --
+lob_enabled: [true, false]
+storage: [securefile_in_row, securefile_out_of_row, basicfile_in_row, basicfile_out_of_row]
+
+-- setup.sql --
+CREATE TABLE ${SCHEMA}.${TABLE} (id NUMBER PRIMARY KEY, name VARCHAR2(50), body CLOB)
+  LOB (body) STORE AS ${LOB_STORAGE};
+INSERT INTO ${SCHEMA}.${TABLE} VALUES (1, 'unchanged', TO_CLOB(RPAD('x', 4000, 'x')) || TO_CLOB(RPAD('x', 4000, 'x')));
+
+-- txn.sql --
+UPDATE ${SCHEMA}.${TABLE} SET body = TO_CLOB(RPAD('y', 4000, 'y')) || TO_CLOB(RPAD('y', 4000, 'y')) WHERE id = 1;
+COMMIT;
+-- want.lob_enabled=false.jsonl --
+-- want.lob_enabled=true.jsonl --
+{"operation":"update","table":"${TABLE}","data":{"BODY":{"len":8000,"sha256":"4a8c7ef4d25c48aa6b9b3b1a1fa886af994fbd567b52d02a39e87ce160941b56"},"ID":"1","NAME":"unchanged"}}
