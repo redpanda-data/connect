@@ -39,11 +39,16 @@ type txnRow struct {
 	// dmlKey is the DML fingerprint the row is indexed under, if any.
 	dmlKey   fingerprint
 	dmlKeyed bool
-	// opaque marks a row that an UPDATE or DELETE created because it matched
-	// no row, in a table that also has INSERTs. It may be a row the resolver
-	// failed to match to one of them, so neither events nor accumulators are
-	// given its id as a definite answer; they fall back to value matching.
-	opaque bool
+
+	// locs are the locator fingerprints the row has had, which is what a
+	// DELETE of the row is remembered under.
+	locs []fingerprint
+}
+
+// keyDelete is a DELETE and its order among the transaction's events.
+type keyDelete struct {
+	ev  *DMLEvent
+	seq int
 }
 
 // tableColumns are the columns the fingerprints of a table are made of.
@@ -67,9 +72,12 @@ type tableColumns struct {
 // locator or DML columns with NULL columns left out, which is what the WHERE
 // clause of a locator or an UPDATE lists. This relies on ALL COLUMNS
 // supplemental logging, which the connector requires: then every non-NULL
-// column is in the WHERE. When a fingerprint does not match anyway, the event
-// or accumulator has no row id and the callers fall back to matching by
-// value, so a resolver miss never blocks that match.
+// column is in the WHERE.
+//
+// The resolver only adds matches. The same row id is enough to call an event
+// and an accumulator the same row, but a different or missing row id never
+// rules a match out: the callers then fall back to matching by value, so a
+// resolver miss never blocks that match.
 //
 // It is built at commit, from the events in redo order, so that it does not
 // depend on what was buffered while the transaction ran.
@@ -84,12 +92,13 @@ type TxnRows struct {
 
 	eventRow map[*DMLEvent]int
 
-	// accRow groups the accumulators of one row, which placed narrows to those
-	// the resolver matched to a row of the DML. Only placed ones answer
-	// sameRow, the others are matched by value.
+	// accRow groups the accumulators of one row.
 	accRow      map[*LobAccumulator]int
-	placed      map[*LobAccumulator]struct{}
 	accByRowCol map[rowColumn]*LobAccumulator
+
+	// deletes is the latest DELETE seen for each locator fingerprint, which
+	// tells the writes of a key's earlier life from those of a re-insert.
+	deletes map[fingerprint]keyDelete
 
 	// events and accCount are what the resolver was built from, to tell when
 	// it is stale.
@@ -140,20 +149,39 @@ func (r *TxnRows) InsertOf(row int) *DMLEvent {
 	return r.rows[row].insert
 }
 
-// sameRow reports whether acc and ev are the same row, and whether the
-// resolver knows both.
-func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) (same, known bool) {
+// sameRow reports whether the resolver gave acc and ev the same row id.
+func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) bool {
 	if r == nil {
-		return false, false
+		return false
 	}
 	evRow, evKnown := r.eventRow[ev]
 	if !evKnown {
-		return false, false
+		return false
 	}
-	if _, placed := r.placed[acc]; !placed {
-		return false, false
+	accRow, accKnown := r.accRow[acc]
+	return accKnown && evRow == accRow
+}
+
+// deleteOf returns the latest DELETE of an earlier row that had one of the
+// identities of acc, or nil. A DELETE of the accumulator's own row is not
+// returned: the key was not inserted again, so the writes before the DELETE
+// belong to that row and go into its earlier events.
+func (r *TxnRows) deleteOf(acc *LobAccumulator) *DMLEvent {
+	if r == nil || len(r.deletes) == 0 {
+		return nil
 	}
-	return evRow == r.accRow[acc], true
+	ref := tableRef{acc.Schema, acc.Table}
+	var latest keyDelete
+	acc.matchesIdentity(func(pk map[string]any) bool {
+		if del, exists := r.deletes[fingerprint{ref, FormatPKString(pk)}]; exists && (latest.ev == nil || del.seq > latest.seq) {
+			latest = del
+		}
+		return false
+	})
+	if latest.ev == nil || r.sameRow(acc, latest.ev) {
+		return nil
+	}
+	return latest.ev
 }
 
 // accumulatorFor returns the accumulator of the column of the row.
@@ -164,13 +192,12 @@ func (r *TxnRows) accumulatorFor(row int, column string) *LobAccumulator {
 	return r.accByRowCol[rowColumn{row, column}]
 }
 
-// belongsToRow reports whether ev is a change of the row acc belongs to.
-// Without a row id on both sides it falls back to byValue.
-func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func() bool) bool {
-	if same, known := rows.sameRow(acc, ev); known {
-		return same
-	}
-	return byValue()
+// belongsToRow reports whether ev is a change of the row acc belongs to: the
+// resolver gave them one row id, or byValue holds for an identity the
+// accumulator had. A different or missing row id is not a veto, because the
+// fingerprints of one real row do not always line up.
+func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func(pk map[string]any) bool) bool {
+	return rows.sameRow(acc, ev) || acc.matchesIdentity(byValue)
 }
 
 func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
@@ -180,8 +207,8 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		history:     make(map[fingerprint]int),
 		eventRow:    make(map[*DMLEvent]int),
 		accRow:      make(map[*LobAccumulator]int),
-		placed:      make(map[*LobAccumulator]struct{}),
 		accByRowCol: make(map[rowColumn]*LobAccumulator),
+		deletes:     make(map[fingerprint]keyDelete),
 		events:      events,
 	}
 	var (
@@ -193,9 +220,9 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		keys = sortedLobKeys(accs)
 		r.accCount = len(accs)
 	}
-	hasInsert := r.collectColumns(keys, accs, events)
+	r.collectColumns(keys, accs, events)
 
-	for _, ev := range events {
+	for seq, ev := range events {
 		ref := tableRef{ev.Schema, ev.Table}
 		switch ev.Operation {
 		case OpInsert:
@@ -212,11 +239,8 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 				maps.Copy(r.rows[row].image, ev.OldValues)
 			} else {
 				row = r.newRow(ref, ev.OldValues)
-				r.rows[row].opaque = hasInsert[ref]
 			}
-			if !r.rows[row].opaque {
-				r.eventRow[ev] = row
-			}
+			r.eventRow[ev] = row
 			// Index the row as the WHERE clause names it, before the UPDATE
 			// changes it, so that a locator of that identity finds the row.
 			r.index(row)
@@ -224,6 +248,11 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 				maps.Copy(r.rows[row].image, ev.Data)
 				r.index(row)
 				continue
+			}
+			// Remember the DELETE under every identity the row had, so that the
+			// writes of the key's earlier life can be told from a re-insert's.
+			for _, fp := range r.rows[row].locs {
+				r.deletes[fp] = keyDelete{ev: ev, seq: seq}
 			}
 			r.unindex(row)
 		}
@@ -242,9 +271,6 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		pkString := FormatPKString(acc.PKValues)
 		if row, found := r.history[fingerprint{ref, pkString}]; found {
 			r.accRow[acc] = row
-			if !r.rows[row].opaque {
-				r.placed[acc] = struct{}{}
-			}
 			continue
 		}
 		ik := rowIndexKey{acc.Schema, acc.Table, pkString}
@@ -259,10 +285,8 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	return r
 }
 
-// collectColumns gathers the columns of the fingerprints of each table, and
-// reports the tables that have an INSERT.
-func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator, events []*DMLEvent) map[tableRef]bool {
-	hasInsert := make(map[tableRef]bool)
+// collectColumns gathers the columns of the fingerprints of each table.
+func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator, events []*DMLEvent) {
 	columnsOf := func(ref tableRef) *tableColumns {
 		tc := r.columns[ref]
 		if tc == nil {
@@ -280,17 +304,14 @@ func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator,
 	}
 	for _, ev := range events {
 		ref := tableRef{ev.Schema, ev.Table}
-		switch ev.Operation {
-		case OpInsert:
-			hasInsert[ref] = true
-		case OpUpdate, OpDelete:
-			tc := columnsOf(ref)
-			for col := range ev.OldValues {
-				tc.dml[col] = struct{}{}
-			}
+		if ev.Operation != OpUpdate && ev.Operation != OpDelete {
+			continue
+		}
+		tc := columnsOf(ref)
+		for col := range ev.OldValues {
+			tc.dml[col] = struct{}{}
 		}
 	}
-	return hasInsert
 }
 
 func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
@@ -342,6 +363,9 @@ func (r *TxnRows) index(id int) {
 	}
 	if fp, ok := fingerprintOf(row.table, tc.loc, row.image); ok {
 		r.history[fp] = id
+		if !slices.Contains(row.locs, fp) {
+			row.locs = append(row.locs, fp)
+		}
 	}
 	if fp, ok := fingerprintOf(row.table, tc.dml, row.image); ok {
 		r.current[fp] = id

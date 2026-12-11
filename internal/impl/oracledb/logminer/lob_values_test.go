@@ -1187,3 +1187,102 @@ func TestLOBValuesReview4ManyNullPatternsInsertThenDelete(t *testing.T) {
 		})
 	}
 }
+
+// ---- Review 5 ----
+
+const (
+	lobValuesInsert99 = `insert into "TESTDB"."T"("ID","TAG","DOC") values ('99','p','small99');`
+	lobValuesDelete10 = `delete from "TESTDB"."T" where "ID" = '10' and "TAG" = 't';`
+)
+
+// A committed row's CLOB is rewritten in a transaction, with and without an
+// unrelated INSERT into the same table (row 99) as its first event. The INSERT
+// must not change which row the UPDATEs and locators belong to.
+func TestLOBValuesReview5CommittedRowNextToInsert(t *testing.T) {
+	inline := "0123456789abcdefghijABCDEFGHIJ" // 30 chars
+	shapes := []struct {
+		name   string
+		want   string
+		events func(c *lobClock) []any
+	}{
+		{
+			// large, NULL, shorter large (new LOB, no LOB_TRIM), then another column
+			name: "large then null then shorter large then tag",
+			want: lobValuesShorter,
+			events: func(c *lobClock) []any {
+				parts := c.oldValue(false)
+				return append(parts,
+					c.update(lobValuesKeyed(`"DOC" = NULL`, "t")),
+					c.update(lobValuesKeyed(`"DOC" = EMPTY_CLOB()`, "t")),
+					c.locator("t"), c.write(lobValuesShorter, 1),
+					c.update(lobValuesTagUpdate),
+				)
+			},
+		},
+		{
+			// large, inline value, trim, tag change, trim under the new tag
+			name: "large then small then trim then tag then trim",
+			want: inline[:5],
+			events: func(c *lobClock) []any {
+				parts := c.oldValue(false)
+				return append(parts,
+					c.update(lobValuesKeyed(`"DOC" = '`+inline+`'`, "t")),
+					c.locator("t"), c.trim(20),
+					c.update(lobValuesTagUpdate),
+					c.locator("t2"), c.trim(5),
+				)
+			},
+		},
+	}
+	for _, shape := range shapes {
+		for _, withInsert := range []bool{false, true} {
+			name := shape.name + ", no insert"
+			if withInsert {
+				name = shape.name + ", with insert"
+			}
+			t.Run(name, func(t *testing.T) {
+				c := &lobClock{}
+				var parts []any
+				if withInsert {
+					parts = append(parts, c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert99)))
+				}
+				parts = append(parts, shape.events(c)...)
+				msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+				assertLOBFinal(t, shape.want, msgs["10"])
+				if !withInsert {
+					return
+				}
+				require.NotEmpty(t, msgs["99"])
+				assert.Equal(t, "insert", msgs["99"][0].op)
+				for _, m := range msgs["99"] {
+					if m.hasDoc {
+						assertLOBDoc(t, "small99", m.doc)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A row is inserted with a large CLOB, deleted, and inserted again under the
+// same id with a shorter CLOB, all in one transaction. The last DOC delivered
+// for the id is the shorter value, with no stale tail of the deleted row.
+func TestLOBValuesReview5DeleteThenReinsert(t *testing.T) {
+	c := &lobClock{}
+	parts := c.oldValue(true)
+	parts = append(parts,
+		c.at(lobEv(0, "tx", sqlredo.OpDelete, lobValuesDelete10)),
+		c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)),
+		c.locator("t"), c.write(lobValuesShorter, 1),
+	)
+	msgs := lobValuesRowMsgs(t, lobSeq(parts...)...)
+	var ops []string
+	for _, m := range msgs {
+		ops = append(ops, m.op)
+	}
+	assert.Equal(t, []string{"insert", "delete", "insert"}, ops)
+	last := msgs[len(msgs)-1]
+	require.True(t, last.hasDoc)
+	assertLOBDoc(t, lobValuesShorter, last.doc)
+	assertLOBFinal(t, lobValuesShorter, msgs)
+}
