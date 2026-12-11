@@ -31,8 +31,16 @@ func rowDelete(where rowMap) *DMLEvent {
 	return &DMLEvent{Operation: OpDelete, Schema: "S", Table: "T", OldValues: where}
 }
 
-// TestTxnRowsFollowsOneRow checks that an INSERT and the UPDATEs after it,
-// each naming the row by the WHERE clause Oracle logs at that point, are one row.
+// rowOf returns the row id of ev and fails when the resolver has none.
+func rowOf(t *testing.T, rows *TxnRows, ev *DMLEvent) int {
+	t.Helper()
+	id, ok := rows.RowOfEvent(ev)
+	require.True(t, ok, "event has no row")
+	return id
+}
+
+// TestTxnRowsFollowsOneRow checks that an INSERT and the UPDATEs after it, each
+// naming the row by the WHERE clause Oracle logs at that point, are one row.
 func TestTxnRowsFollowsOneRow(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -94,20 +102,17 @@ func TestTxnRowsFollowsOneRow(t *testing.T) {
 			}
 			rows := ResolveRows(nil, events)
 
-			want, ok := rows.RowOfEvent(insert)
-			require.True(t, ok, "the INSERT has no row")
+			want := rowOf(t, rows, insert)
 			for i, ev := range events[1:] {
-				got, ok := rows.RowOfEvent(ev)
-				require.True(t, ok, "update %d has no row", i)
-				assert.Equal(t, want, got, "update %d is another row than the INSERT", i)
+				assert.Equal(t, want, rowOf(t, rows, ev), "update %d is another row than the INSERT", i)
 			}
 			assert.Same(t, insert, rows.InsertOf(want))
 		})
 	}
 }
 
-// TestTxnRowsKeepsRowsApart checks that different rows never share a row id,
-// and that a row deleted and inserted again is a new row.
+// TestTxnRowsKeepsRowsApart checks that different rows never share a row id and
+// that a row deleted and inserted again is a new row.
 func TestTxnRowsKeepsRowsApart(t *testing.T) {
 	t.Run("rows with the same other columns", func(t *testing.T) {
 		const n = 6
@@ -122,11 +127,8 @@ func TestTxnRowsKeepsRowsApart(t *testing.T) {
 		rows := ResolveRows(nil, events)
 		seen := map[int]int{}
 		for i := range n {
-			ins, ok := rows.RowOfEvent(events[2*i])
-			require.True(t, ok)
-			upd, ok := rows.RowOfEvent(events[2*i+1])
-			require.True(t, ok)
-			assert.Equal(t, ins, upd, "row %d: the UPDATE must follow its INSERT", i)
+			ins := rowOf(t, rows, events[2*i])
+			assert.Equal(t, ins, rowOf(t, rows, events[2*i+1]), "row %d: the UPDATE must follow its INSERT", i)
 			if other, dup := seen[ins]; dup {
 				assert.Failf(t, "rows share an id", "rows %d and %d share row id %d", other, i, ins)
 			}
@@ -135,8 +137,7 @@ func TestTxnRowsKeepsRowsApart(t *testing.T) {
 	})
 
 	t.Run("rows differing only in a column that one WHERE omits", func(t *testing.T) {
-		// Same ID and TAG, so a WHERE without N1 would match both: the rows
-		// were not alive at the same time.
+		// A WHERE without N1 would match both rows, which were not alive together.
 		first := rowInsert(rowMap{"ID": "1", "TAG": "t", "N1": "x"})
 		del := rowDelete(rowMap{"ID": "1", "TAG": "t", "N1": "x"})
 		second := rowInsert(rowMap{"ID": "1", "TAG": "t", "N1": nil})
@@ -159,17 +160,10 @@ func TestTxnRowsKeepsRowsApart(t *testing.T) {
 		upd := rowUpdate(rowMap{"ID": "1", "TAG": "t"}, rowMap{"TAG": "t2"})
 		rows := ResolveRows(nil, []*DMLEvent{first, del, second, upd})
 
-		r1, ok := rows.RowOfEvent(first)
-		require.True(t, ok)
-		rd, ok := rows.RowOfEvent(del)
-		require.True(t, ok)
-		r2, ok := rows.RowOfEvent(second)
-		require.True(t, ok)
-		ru, ok := rows.RowOfEvent(upd)
-		require.True(t, ok)
-		assert.Equal(t, r1, rd, "the DELETE removes the first row")
+		r1, r2 := rowOf(t, rows, first), rowOf(t, rows, second)
+		assert.Equal(t, r1, rowOf(t, rows, del), "the DELETE removes the first row")
 		assert.NotEqual(t, r1, r2, "the second INSERT is a new row")
-		assert.Equal(t, r2, ru, "the UPDATE changes the new row")
+		assert.Equal(t, r2, rowOf(t, rows, upd), "the UPDATE changes the new row")
 		assert.Same(t, first, rows.InsertOf(r1))
 		assert.Same(t, second, rows.InsertOf(r2))
 	})
@@ -208,9 +202,9 @@ func rowNullPattern(i int) rowMap {
 	return pattern
 }
 
-// rowsWithNullPatterns returns, for rows 1..n, the INSERT (with a placeholder
-// DOC) and the accumulator the locator of the row yields: its keys are ID, TAG
-// and the N columns that are not NULL, as a locator does not capture IS NULL.
+// rowsWithNullPatterns returns, for rows 1..n, the INSERT and the accumulator of
+// its locator, keyed by ID, TAG and the N columns that are not NULL (a locator
+// does not capture IS NULL).
 func rowsWithNullPatterns(n int) ([]*DMLEvent, []*LobAccumulator) {
 	var (
 		events []*DMLEvent
@@ -235,10 +229,9 @@ func rowsWithNullPatterns(n int) ([]*DMLEvent, []*LobAccumulator) {
 	return events, accs
 }
 
-// TestTxnRowsManyNullPatterns is the regression at the level of the merge: a
-// transaction inserts many rows whose accumulators have each a different set of
-// key columns. Every accumulator must put its value on its own row's INSERT, and
-// none may be left over.
+// TestTxnRowsManyNullPatterns checks that, with many rows whose accumulators
+// each have a different set of key columns, every accumulator merges into its
+// own row's INSERT and none is left over.
 func TestTxnRowsManyNullPatterns(t *testing.T) {
 	const n = 12
 	for _, coalesce := range []bool{false, true} {
@@ -261,8 +254,7 @@ func TestTxnRowsManyNullPatterns(t *testing.T) {
 		rows := ResolveRows(stateOf(accs...), events)
 		seen := map[int]int{}
 		for i, ev := range events {
-			row, ok := rows.RowOfEvent(ev)
-			require.True(t, ok)
+			row := rowOf(t, rows, ev)
 			if other, dup := seen[row]; dup {
 				assert.Failf(t, "rows share an id", "rows %d and %d share row id %d", other+1, i+1, row)
 			}
@@ -309,8 +301,7 @@ func TestTxnRowsMergeByValue(t *testing.T) {
 	})
 
 	t.Run("key values of another type", func(t *testing.T) {
-		// The INSERT holds the number 1, the locator the text 1: the values
-		// format identically, so they match by value.
+		// The INSERT holds the number 1, the locator the text "1".
 		insert := rowInsert(rowMap{"ID": int64(1), "DOC": nil})
 		other := rowInsert(rowMap{"ID": int64(2), "DOC": nil})
 		acc := newLobAcc(false, "1", lobRSEarly, lobFrag(1, "typed"))
@@ -404,7 +395,7 @@ type posWrite = struct {
 }
 
 // TestTakeoverSplitsAccumulator checks that the writes of a row that gave up a
-// locator key and those of a row inserted under it stay apart.
+// locator key and those of the row inserted under it stay apart.
 func TestTakeoverSplitsAccumulator(t *testing.T) {
 	const (
 		valueA = "AAAAAAAAAAAAAAAA"

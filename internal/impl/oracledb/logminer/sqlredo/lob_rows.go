@@ -63,44 +63,39 @@ type keyDelete struct {
 	seq int
 }
 
-// tableColumns are the columns the fingerprints of a table are made of.
-// Fixing them per table, and dropping NULL columns from the fingerprint, keeps
-// the number of fingerprints per row at two however many NULL patterns the
-// table's WHERE clauses have.
+// tableColumns are the columns the fingerprints of a table are made of. Fixing
+// them per table and dropping NULL columns keeps a row at two fingerprints
+// however many NULL patterns the WHERE clauses have.
 type tableColumns struct {
-	// loc is the union of the columns of the accumulators' PKValues, dml of
-	// the UPDATE and DELETE OldValues.
+	// loc is the union of the accumulators' PKValues columns, dml of the
+	// UPDATE and DELETE OldValues columns.
 	loc, dml map[string]struct{}
 }
 
 // TxnRows resolves the identity of the rows a transaction touches. The redo of
 // one row identifies it by different columns over time: an UPDATE changes a
 // column of the WHERE clause, and a locator omits NULL, DATE and RAW columns.
-// Instead of reconstructing the identity separately wherever rows are
-// matched, the resolver follows each row through the transaction's DML and
-// gives it one row id, which events and LOB accumulators share.
+// The resolver follows each row through the transaction's DML and gives it one
+// row id, which events and LOB accumulators share.
 //
-// A row has two fingerprints, each its image restricted to the table's
-// locator or DML columns with NULL columns left out, which is what the WHERE
-// clause of a locator or an UPDATE lists. This relies on ALL COLUMNS
-// supplemental logging, which the connector requires: then every non-NULL
-// column is in the WHERE.
+// A row has two fingerprints, its image restricted to the table's locator or
+// DML columns with NULL columns left out, which is what the WHERE clause of a
+// locator or an UPDATE lists. This relies on ALL COLUMNS supplemental logging,
+// which the connector requires, so that every non-NULL column is in the WHERE.
 //
-// The resolver mostly adds matches. The same row id is enough to call an event
-// and an accumulator the same row, but a different or missing row id does not
-// rule a match out: the callers then fall back to matching by value, so a
-// resolver miss never blocks that match. The one veto is for rows that are
-// known to be apart: an INSERT that takes a locator key over from a row that
-// left it (by a key update or a DELETE) is a distinct row, and a value match
-// must not join the two (see apart).
+// A shared row id is enough to match an event and an accumulator, but a
+// different or missing one rules nothing out: callers fall back to matching by
+// value. The one veto is apart: an INSERT that takes a locator key over from a
+// row that left it (by a key update or a DELETE) is a distinct row, which a
+// value match must not join to the earlier one.
 //
-// It is built at commit, from the events in redo order, so that it does not
-// depend on what was buffered while the transaction ran.
+// It is built at commit from the events in redo order, so it does not depend on
+// what was buffered while the transaction ran.
 type TxnRows struct {
 	columns map[tableRef]*tableColumns
 	rows    []*txnRow
 
-	// current maps the DML fingerprints a row has now, history every locator
+	// current maps the DML fingerprints rows have now, history every locator
 	// fingerprint a row ever had, the latest row winning.
 	current map[fingerprint]int
 	history map[fingerprint]int
@@ -111,27 +106,26 @@ type TxnRows struct {
 	accRow      map[*LobAccumulator]int
 	accByRowCol map[rowColumn]*LobAccumulator
 
-	// deletes is the latest DELETE seen for each locator fingerprint, which
-	// tells the writes of a key's earlier life from those of a re-insert.
+	// deletes is the latest DELETE of each locator fingerprint, telling a
+	// key's earlier writes from those of a re-insert.
 	deletes map[fingerprint]keyDelete
 
 	// vacated is the event by which a row left a locator fingerprint, until
-	// another row takes it. takeovers lists, per fingerprint and in order, the
-	// INSERTs that took it over, and apartRows the pairs of rows that held it.
+	// another row takes it. takeovers lists the INSERTs that took each one
+	// over, in order, and apartRows the pairs of rows that held one.
 	vacated   map[fingerprint]*DMLEvent
 	takeovers map[fingerprint][]keyTakeover
 	holders   map[fingerprint][]int
 	apartRows map[[2]int]struct{}
 
-	// events and accCount are what the resolver was built from, to tell when
-	// it is stale.
+	// events and accCount are what the resolver was built from, to detect
+	// staleness.
 	events   []*DMLEvent
 	accCount int
 }
 
 // ResolveRows returns the row resolver for the transaction's events, reusing
-// the one held by state when it still describes them. Events appended since
-// are unknown to it. A nil state is allowed.
+// the one held by state when it still describes them. A nil state is allowed.
 func ResolveRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	if state == nil {
 		return buildTxnRows(nil, events)
@@ -185,9 +179,8 @@ func (r *TxnRows) sameRow(acc *LobAccumulator, ev *DMLEvent) bool {
 	return accKnown && evRow == accRow
 }
 
-// apart reports whether the resolver knows acc and ev to be different rows
-// that held the same locator key one after the other, so that matching them by
-// value would mix the writes of two rows.
+// apart reports whether acc and ev are known to be different rows that held
+// the same locator key in turn, which a value match would mix up.
 func (r *TxnRows) apart(acc *LobAccumulator, ev *DMLEvent) bool {
 	if r == nil || len(r.apartRows) == 0 {
 		return false
@@ -206,7 +199,7 @@ func apartKey(a, b int) [2]int {
 }
 
 // takeOver records that the INSERT of row to took fp over from the row that
-// holds it, which left it at the vacated event.
+// left it at the vacated event.
 func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	boundary, vacated := r.vacated[fp]
 	prev, held := r.history[fp]
@@ -226,12 +219,10 @@ func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	r.holders[fp] = append(r.holders[fp], to)
 }
 
-// deleteOf returns the latest DELETE of an earlier row that had one of the
-// identities of acc, or nil. A DELETE of the accumulator's own row is not
-// returned: the key was not inserted again, so the writes before the DELETE
-// belong to that row and go into its earlier events. Neither is the DELETE of
-// a row apart from acc's: the split of the accumulators already separated
-// their writes.
+// deleteOf returns the latest DELETE of an earlier row that had one of acc's
+// identities, or nil. Not returned are a DELETE of acc's own row, whose
+// earlier writes belong to that row, and a DELETE of a row apart from acc's,
+// whose writes splitTakenOver already separated.
 func (r *TxnRows) deleteOf(acc *LobAccumulator) *DMLEvent {
 	if r == nil || len(r.deletes) == 0 {
 		return nil
@@ -258,11 +249,10 @@ func (r *TxnRows) accumulatorFor(row int, column string) *LobAccumulator {
 	return r.accByRowCol[rowColumn{row, column}]
 }
 
-// belongsToRow reports whether ev is a change of the row acc belongs to: the
-// resolver gave them one row id, or byValue holds for an identity the
-// accumulator had. A different or missing row id is not a veto, because the
-// fingerprints of one real row do not always line up. Rows known to be apart
-// are the exception: they never match.
+// belongsToRow reports whether ev changes the row acc belongs to: they share a
+// row id, or byValue holds for an identity the accumulator had. A different or
+// missing row id is no veto, as the fingerprints of one row do not always line
+// up, but rows known to be apart never match.
 func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func(pk map[string]any) bool) bool {
 	if rows.apart(acc, ev) {
 		return false
@@ -318,8 +308,8 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 				row = r.newRow(ref, ev.OldValues)
 			}
 			r.eventRow[ev] = row
-			// Index the row as the WHERE clause names it, before the UPDATE
-			// changes it, so that a locator of that identity finds the row.
+			// Index the row as the WHERE clause names it, so a locator of that
+			// identity finds it.
 			r.index(row)
 			if ev.Operation == OpUpdate {
 				maps.Copy(r.rows[row].image, ev.Data)
@@ -333,8 +323,7 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			if cur := r.rows[row]; cur.locKeyed {
 				r.vacated[cur.locFp] = ev
 			}
-			// Remember the DELETE under every identity the row had, so that the
-			// writes of the key's earlier life can be told from a re-insert's.
+			// Remember the DELETE under every identity the row had.
 			for _, fp := range r.rows[row].locs {
 				r.deletes[fp] = keyDelete{ev: ev, seq: seq}
 			}
@@ -342,9 +331,9 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 		}
 	}
 
-	// An accumulator that matches no row had no DML in this transaction, such
-	// as a committed row whose CLOB is rewritten. Those with the same identity
-	// are grouped as one row, which no event answers to.
+	// An accumulator matching no row had no DML in this transaction, such as a
+	// committed row whose CLOB is rewritten. Those with one identity form a row
+	// no event answers to.
 	own := make(map[rowIndexKey]int)
 	for _, key := range keys {
 		acc := accs[key]
@@ -446,8 +435,8 @@ func (r *TxnRows) locatorOf(id int) (fingerprint, bool) {
 }
 
 // index records the fingerprints of the row's image after a change: the
-// locator one in the history, which keeps the identities the row had before, and
-// the DML one in the current index.
+// locator one in the history, which keeps earlier identities, and the DML one
+// in the current index.
 func (r *TxnRows) index(id int) {
 	r.unindex(id)
 	row := r.rows[id]
@@ -492,10 +481,9 @@ func (r *TxnRows) rebind(accs map[LobKey]*LobAccumulator) {
 	}
 }
 
-// currentIdentity returns pk as the row identifies itself after the
-// transaction's updates, for the columns pk has. A column the image does not
-// know is kept, and one that is NULL is dropped, as a locator does not capture
-// it.
+// currentIdentity returns pk with its columns as the row has them after the
+// transaction's updates. A column the image does not know is kept, and a NULL
+// one is dropped, as a locator does not capture it.
 func (r *TxnRows) currentIdentity(row int, pk map[string]any) map[string]any {
 	image := r.rows[row].image
 	var out map[string]any
@@ -536,12 +524,10 @@ func compareLobKeys(a, b LobKey) int {
 }
 
 // MergeFinalInlineLOBValuesByRow merges the inline LOB values of the LOB-only
-// UPDATE ev into the INSERT of the same row, so that the INSERT ends with the
-// last value. It reports false when the resolver knows no such INSERT, and
-// the caller falls back to MergeFinalInlineLOBValues.
-//
-// As there, an empty []byte placeholder is applied only when the UPDATE has
-// key values.
+// UPDATE ev into the INSERT of the same row. It reports false when the
+// resolver knows no such INSERT, and the caller falls back to
+// MergeFinalInlineLOBValues. As there, an empty []byte placeholder is applied
+// only when the UPDATE has key values.
 func MergeFinalInlineLOBValuesByRow(rows *TxnRows, ev *DMLEvent, lobData map[string]any, log *service.Logger) bool {
 	row, exists := rows.RowOfEvent(ev)
 	if !exists {

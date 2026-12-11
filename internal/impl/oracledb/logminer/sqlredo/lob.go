@@ -55,10 +55,9 @@ type LobFragment struct {
 	ssn  int64
 }
 
-// lobTrim is a LOB_TRIM the accumulator received. applied is false when n > 0
-// and nothing was held to cut at that point, which a later coalescing of a
-// split accumulator can still resolve. rsid and ssn are the redo position of
-// the trim, with an empty rsid meaning unknown.
+// lobTrim is a LOB_TRIM. applied is false when n > 0 and nothing was held to
+// cut, which coalescing a split accumulator can still resolve. An empty rsid
+// means the redo position is unknown.
 type lobTrim struct {
 	n       int64
 	applied bool
@@ -80,9 +79,9 @@ type LobAccumulator struct {
 	// trims records every LOB_TRIM received, in order.
 	trims []lobTrim
 
-	// identities are the PKValues the accumulator and the ones joined into it
-	// had before CoalesceRekeyedLOBs refreshed them to the row's final
-	// identity. The inline UPDATEs and INSERT of the row are keyed by those.
+	// identities are the PKValues the accumulator, and those joined into it,
+	// had before CoalesceRekeyedLOBs refreshed them. The row's inline UPDATEs
+	// and INSERT are keyed by these.
 	identities []map[string]any
 
 	// emptied is set by a trim to zero: the value is empty, not unknown.
@@ -103,19 +102,16 @@ func (a *LobAccumulator) AddFragmentAt(offset int64, data []byte, rsid string, s
 	a.Fragments = append(a.Fragments, LobFragment{Offset: offset, Data: data, rsid: strings.TrimSpace(rsid), ssn: ssn})
 }
 
-// TrimTo applies a LOB_TRIM to length n: fragments that start beyond n are
-// dropped and a fragment that straddles n is cut. n is in fragment offset
-// units: bytes for a BLOB, characters for a CLOB or NCLOB, where a character
-// outside the Basic Multilingual Plane counts as two.
-//
-// A trim to zero makes the value empty. TrimTo reports false when n > 0 and no
-// fragment is held at or before n, because the value Oracle trims is not held.
+// TrimTo applies a LOB_TRIM to length n. n is in offset units: bytes for a
+// BLOB, UTF-16 code units for a CLOB or NCLOB. A trim to zero empties the
+// value. TrimTo reports false when n > 0 and no fragment is held at or before
+// n, because the value Oracle trims is not held.
 func (a *LobAccumulator) TrimTo(n int64) bool {
 	return a.TrimToAt(n, "", 0)
 }
 
-// TrimToAt is TrimTo for a trim at the given redo position. The position lets
-// a later coalescing apply the trim only to the writes that precede it.
+// TrimToAt is TrimTo with the redo position of the trim, so that coalescing
+// applies it only to the writes that precede it.
 func (a *LobAccumulator) TrimToAt(n int64, rsid string, ssn int64) bool {
 	applied := a.trimTo(n)
 	if n >= 0 {
@@ -148,10 +144,9 @@ func (a *LobAccumulator) trimTo(n int64) bool {
 	return applied
 }
 
-// trimFragments cuts the fragments for which applies is true to length n, in
-// place, and keeps the others as they are. It reports whether the trim found
-// something to cut: always for n == 0, otherwise when a fragment it applies to
-// starts at or before n.
+// trimFragments cuts, in place, the fragments for which applies is true to
+// length n. It reports whether anything was cut: always for n == 0, otherwise
+// when an applicable fragment starts at or before n.
 func (a *LobAccumulator) trimFragments(frags []LobFragment, n int64, applies func(LobFragment) bool) ([]LobFragment, bool) {
 	var keptCut bool
 	kept := frags[:0]
@@ -226,9 +221,9 @@ func redoBefore(aRSID string, aSSN int64, bRSID string, bSSN int64) bool {
 }
 
 // dropWritesBefore removes the fragments written before the keyed inline
-// UPDATE ev of this column. The UPDATE replaces the value, so earlier writes
-// belong to a value that no longer exists, and a LOB created afterwards has no
-// LOB_TRIM to cut them. Unknown positions change nothing.
+// UPDATE ev of this column. The UPDATE replaces the value, and a LOB created
+// afterwards has no LOB_TRIM to cut the older writes. Unknown positions change
+// nothing.
 func (a *LobAccumulator) dropWritesBefore(ev *DMLEvent) {
 	kept := a.Fragments[:0]
 	for _, f := range a.Fragments {
@@ -246,8 +241,8 @@ func (a *LobAccumulator) dropWritesBefore(ev *DMLEvent) {
 	if !dropped || len(kept) > 0 {
 		return
 	}
-	// A trim after the UPDATE that cut only the dropped writes found nothing
-	// of the new value to cut, which applyTrimsToInline can still resolve.
+	// Trims after ev cut only the dropped writes, so reopen them for
+	// applyTrimsToInline.
 	for i, t := range a.trims {
 		if t.rsid != "" && !positionBefore(t.rsid, t.ssn, ev) && t.n > 0 {
 			a.trims[i].applied = false
@@ -264,9 +259,8 @@ func (a *LobAccumulator) matchesIdentity(match func(pk map[string]any) bool) boo
 	return slices.ContainsFunc(a.identities, match)
 }
 
-// dropBefore discards what was written before the DELETE ev of the row's
-// key. The writes belong to a life of the key that ended there, and a row
-// inserted again under the key must not inherit them. Unknown positions
+// dropBefore discards the writes and trims before the DELETE ev of the row's
+// key, which belong to a life of the key that ended there. Unknown positions
 // change nothing.
 func (a *LobAccumulator) dropBefore(ev *DMLEvent) {
 	a.trims = slices.DeleteFunc(a.trims, func(t lobTrim) bool {
@@ -281,11 +275,10 @@ func (a *LobAccumulator) hasValue() bool {
 	return len(a.Fragments) > 0 || a.emptied
 }
 
-// applyTrimsToInline cuts the inline value that the UPDATE ev set to the
-// shortest LOB_TRIM recorded after it. A LOB created or replaced by an inline
-// UPDATE has its value in the UPDATE, so the redo of a later trim is a locator
-// and a LOB_TRIM with no LOB_WRITE, and there are no fragments to cut. A trim
-// at an unknown position counts as after ev.
+// applyTrimsToInline cuts the inline value set by the UPDATE ev to the
+// shortest LOB_TRIM recorded after it. The value lives in the UPDATE, so a
+// later trim arrives as a locator and a LOB_TRIM with no LOB_WRITE to cut. A
+// trim at an unknown position counts as after ev.
 func (a *LobAccumulator) applyTrimsToInline(ev *DMLEvent) {
 	if len(a.Fragments) > 0 {
 		return
@@ -320,19 +313,16 @@ func (a *LobAccumulator) applyTrimsToInline(ev *DMLEvent) {
 }
 
 // supersedes reports whether the accumulator's value replaces the one the
-// inline UPDATE ev sets for the same column: the last write in redo order
-// wins.
+// inline UPDATE ev sets for the column, the last write in redo order winning.
 func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
 	return a.hasValue() && a.writtenAtOrAfter(ev)
 }
 
 // DropSupersededInlineLOBs returns the data of the inline LOB-only UPDATE ev
 // without the columns that an out-of-row write to the same row supersedes. The
-// row is resolved by its row id when the state holds a resolver that knows ev,
-// and otherwise, or when that finds nothing, by the key of the UPDATE's WHERE
-// clause, then by a scan in case the UPDATE and the locator format the PK
-// differently. The lookups only add to each other: a row id that differs
-// rules nothing out.
+// accumulator is found by row id when the state's resolver knows ev, then by
+// the key of the UPDATE's WHERE clause, then by a scan in case the UPDATE and
+// the locator format the PK differently. A differing row id rules nothing out.
 func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	if state == nil || len(state.Accumulators) == 0 {
 		return ev.Data
@@ -351,8 +341,7 @@ func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 		if byRow {
 			acc = rows.accumulatorFor(row, col)
 		}
-		// The resolver may know the UPDATE but not its accumulator, so the
-		// lookups by value still apply.
+		// The resolver may know the UPDATE but not its accumulator.
 		if acc == nil && pkString != "" {
 			// An empty key matches nothing, as in pkMatches.
 			acc = state.Accumulators[LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString}]
@@ -500,9 +489,9 @@ type lobColumnRef struct {
 	schema, table, column string
 }
 
-// CoveredByInsert reports whether every column that the UPDATE ev sets has
-// its final value on the row's INSERT, so that publishing ev would only
-// repeat, or contradict, what the INSERT already carries.
+// CoveredByInsert reports whether every column the UPDATE ev sets has its
+// final value on the row's INSERT, so publishing ev would only repeat or
+// contradict the INSERT.
 func (s *TxnLOBState) CoveredByInsert(ev *DMLEvent) bool {
 	if s == nil || len(ev.Data) == 0 || len(s.coveredByInsert) == 0 {
 		return false
@@ -531,16 +520,15 @@ type tableRef struct {
 }
 
 // CoalesceRekeyedLOBs joins the accumulators of one row and column that the
-// locators keyed differently. With ALL COLUMNS supplemental logging the
-// locator's WHERE clause holds the row's non-LOB columns, so after an UPDATE of
-// one of them the next locator of the row carries another key, and a locator
-// omits NULL, DATE and RAW columns, so a column going to or from NULL changes
-// the key set too.
+// locators keyed differently. With ALL COLUMNS supplemental logging a
+// locator's WHERE clause holds the row's non-LOB columns, so an UPDATE of one
+// of them gives the row's next locator another key. A locator also omits NULL,
+// DATE and RAW columns, so a column going to or from NULL changes the key too.
 //
-// The rows are resolved over the whole transaction (see TxnRows), then the
-// accumulators of one row and column are folded into one, in the order of their
-// first write (see foldInto). The survivor reports the row as it is after the
-// transaction's updates. The work is O(events + accumulators).
+// Rows are resolved over the whole transaction (see TxnRows), then each row
+// and column's accumulators are folded into one in order of first write (see
+// foldInto). The survivor carries the row's identity after the transaction's
+// updates.
 func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	if state == nil || len(state.Accumulators) == 0 {
 		return
@@ -572,11 +560,10 @@ func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	state.rows = rows
 }
 
-// splitTakenOver moves the writes of an accumulator that were made before a
-// row gave up its locator key into an accumulator of that row. Another row
-// inserted under the key later would otherwise share the accumulator, as both
-// locators carry the same key. Writes with an unknown position stay with the
-// latest holder of the key, as before.
+// splitTakenOver moves the writes made before a row gave up its locator key
+// into an accumulator of that row. Both rows' locators carry the same key, so
+// they would otherwise share one accumulator. Writes with an unknown position
+// stay with the latest holder of the key.
 func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
 	if len(rows.takeovers) == 0 {
 		return
@@ -587,8 +574,8 @@ func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
 		if len(tks) == 0 {
 			continue
 		}
-		// segment is the index of the first boundary that the position is
-		// before, or len(tks) when it is after all of them or unknown.
+		// segment is the index of the first boundary the position precedes, or
+		// len(tks) when it follows all of them or is unknown.
 		segment := func(rsid string, ssn int64) int {
 			for i, tk := range tks {
 				if positionBefore(rsid, ssn, tk.boundary) {
@@ -739,13 +726,10 @@ func (a *LobAccumulator) firstWrite() (rsid string, ssn int64, known bool) {
 	return rsid, ssn, known
 }
 
-// foldInto merges the accumulator a, whose operations were recorded under
-// another key of the row, into cur. The two sets of operations interleave in
-// redo order, so each trim is applied to the other accumulator's fragments
-// that precede it and the fragments are ordered by redo position, letting the
-// last write win. Where a position is
-// unknown, a is assumed to precede cur: cur's trims apply to all of a's
-// fragments, a's trims to none of cur's, and the order is a then cur.
+// foldInto merges a, recorded under another key of the row, into cur. The two
+// interleave in redo order, so each trim applies to the other accumulator's
+// earlier fragments and fragments are ordered by position, the last write
+// winning. Where a position is unknown, a is assumed to precede cur.
 func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
 	for i, t := range cur.trims {
 		var applied bool
@@ -778,9 +762,8 @@ func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
 	}
 	cur.trims = trims
 
-	// A trim to zero leaves the value empty rather than unknown. A write after
-	// it leaves fragments, which decide the value, and a later trim that cut
-	// them all keeps the emptiness the trim to zero established.
+	// A trim to zero leaves the value empty rather than unknown, and stays so
+	// when a later trim cuts every fragment written after it.
 	cur.emptied = cur.emptied || a.emptied
 	if a.lastWriteRSID != "" && (cur.lastWriteRSID == "" || redoBefore(cur.lastWriteRSID, cur.lastWriteSSN, a.lastWriteRSID, a.lastWriteSSN)) {
 		cur.lastWriteRSID, cur.lastWriteSSN = a.lastWriteRSID, a.lastWriteSSN
@@ -823,16 +806,16 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 	var unmerged []*LobAccumulator
 	rows := state.rowsFor(events)
 
-	// Writes before a DELETE of the key belong to a row that no longer exists,
-	// not to one inserted under the key again.
+	// Writes before a DELETE of the key belong to the deleted row, not to one
+	// inserted under the key again.
 	for _, acc := range state.Accumulators {
 		if del := rows.deleteOf(acc); del != nil {
 			acc.dropBefore(del)
 		}
 	}
 
-	// Snapshot which UPDATEs set a LOB column inline before any merge writes an
-	// assembled value into an event's Data, which would look like an inline one.
+	// Snapshot the inline LOB UPDATEs before a merge writes assembled values
+	// into Data, which would look inline.
 	wanted := make(map[lobColumnRef]struct{}, len(state.Accumulators))
 	for _, acc := range state.Accumulators {
 		wanted[lobColumnRef{acc.Schema, acc.Table, acc.Column}] = struct{}{}
@@ -860,9 +843,9 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 	for _, key := range sortedLobKeys(state.Accumulators) {
 		acc := state.Accumulators[key]
 		ref := lobColumnRef{acc.Schema, acc.Table, acc.Column}
-		// A keyed inline UPDATE of the column replaces the value, so writes
-		// before the last one are stale. Only UPDATEs count: with BASICFILE
-		// storage the LOB_WRITEs can precede their INSERT in redo.
+		// A keyed inline UPDATE replaces the value, so earlier writes are
+		// stale. INSERTs do not count: with BASICFILE storage LOB_WRITEs can
+		// precede their INSERT in redo.
 		var latestInline *DMLEvent
 		for _, ev := range slices.Backward(inlineUpdates[ref]) {
 			if belongsToRow(rows, acc, ev, func(pk map[string]any) bool { return pkMatches(ev.OldValues, pk) }) {
@@ -884,8 +867,8 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 
 		// Pass 1: prefer an INSERT event with matching PK so that Oracle's
 		// LOB-initialisation UPDATE does not shadow the original INSERT. The
-		// INSERT of the accumulator's own row comes first, so that a key that
-		// was deleted and inserted again gets the value on the later row.
+		// accumulator's own row is tried first, so a deleted and re-inserted
+		// key gets the value on the later row.
 		var insert *DMLEvent
 		for _, byRow := range [...]bool{true, false} {
 			for _, ev := range events {
@@ -906,9 +889,8 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 			insert.Data[acc.Column] = assembled
 			merged = true
 			logDebugf("LOB merge: set %s.%s.%s into INSERT (pks=%v, fragments=%d)", acc.Schema, acc.Table, acc.Column, acc.PKValues, len(acc.Fragments))
-			// The INSERT now holds the final value, so an inline UPDATE of the
-			// row that the last write supersedes must not deliver an older one
-			// after it.
+			// An inline UPDATE the last write supersedes must not deliver an
+			// older value after the INSERT.
 			for _, upd := range inlineUpdates[ref] {
 				sameRow := belongsToRow(rows, acc, upd, func(pk map[string]any) bool {
 					return pkMatches(upd.OldValues, pk) || pkMatches(upd.Data, pk) || postImageMatches(upd, pk)
@@ -935,9 +917,8 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 		// An UPDATE also matches on its post-image: the locator's WHERE reflects
 		// the row after earlier updates in the txn, not its pre-update OldValues.
 		//
-		// An inline UPDATE of this column after the last LOB write holds the
-		// final value, so the assembled one is dropped. Otherwise it goes to the
-		// latest matching event.
+		// An inline UPDATE of this column after the last LOB write is final, so
+		// the assembled value is dropped. Otherwise it goes to the latest match.
 		var (
 			deleted bool
 			target  *DMLEvent
@@ -991,9 +972,9 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 		// accumulator is left unmerged so the caller synthesizes a separate UPDATE.
 		// DELETEs count toward the ambiguity check but are never written to.
 		//
-		// An accumulator with PK values that matched nothing belongs to a row with
-		// no DML event in this transaction, such as a committed row whose CLOB is
-		// rewritten. It is left unmerged, not merged into another row's event.
+		// An accumulator with PK values that matched nothing belongs to a row
+		// with no DML in this transaction, such as a committed row whose CLOB is
+		// rewritten. It stays unmerged rather than joining another row's event.
 		var candidates []*DMLEvent
 		if len(acc.PKValues) == 0 {
 			for _, ev := range events {
@@ -1044,12 +1025,9 @@ func MergeInlineLOBValues(lobData map[string]any, schema, table string, pkValues
 }
 
 // MergeFinalInlineLOBValues is MergeInlineLOBValues that also applies empty
-// placeholders. Filter lobData with DropSupersededInlineLOBs first, so that
-// any placeholder left is the final value.
-//
-// A placeholder is applied only when the UPDATE carries key values. A
-// keyless placeholder UPDATE is how Oracle marks a savepoint rollback of a
-// LOB write, and it does not carry the row's value.
+// placeholders. Filter lobData with DropSupersededInlineLOBs first, so any
+// placeholder left is final. A keyless placeholder UPDATE is not applied,
+// because Oracle uses it to mark a savepoint rollback of a LOB write.
 func MergeFinalInlineLOBValues(lobData map[string]any, schema, table string, pkValues map[string]any, events []*DMLEvent, log *service.Logger) bool {
 	return mergeInlineLOBValues(lobData, schema, table, pkValues, events, log, true)
 }

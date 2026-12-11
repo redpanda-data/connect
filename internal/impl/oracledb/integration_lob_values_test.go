@@ -466,27 +466,19 @@ type lvVariant struct {
 	// to the CLOB table after clobcol.
 	cols string
 	// prefixInsert makes every transaction start with an INSERT of an unrelated
-	// row into the same table, as a reviewer's script does. The rows use ids
-	// from lvPrefixFirstID, which no scenario uses, and are never checked.
+	// row into the same table (ids from lvPrefixFirstID, never checked).
 	prefixInsert bool
 }
 
 // lvPrefixFirstID is the first id of the unrelated rows of a prefixInsert variant.
 const lvPrefixFirstID = 1_000_000
 
-// runLOBValuesScenarios runs the LOB scenarios with lob_enabled: true and the
-// redo_volume window strategy, for every storage variant. The LOB in the last
-// message delivered for each id must equal what the database holds. Each
-// variant has its own table and checkpoint table, so it can share the database
-// of the other LOB tests.
-//
-// The test covers how the LogMiner reader reassembles LOB values from redo and
-// matches them to their rows. The scenarios describe what the application
-// writes, not how the changes are captured.
-//
-// Redo differs by storage: SecureFile emits LOB_WRITE(s) then LOB_TRIM(N) on
-// UPDATE; BASICFILE emits LOB_TRIM(0) then LOB_WRITE(s); BASICFILE with
-// DISABLE STORAGE IN ROW emits no SELECT_LOB_LOCATOR, so the locator is inferred.
+// runLOBValuesScenarios runs the LOB scenarios, with lob_enabled: true, for
+// every storage variant. The LOB in the last message delivered for each id must
+// equal what the database holds. Redo differs by storage: SecureFile emits
+// LOB_WRITE(s) then LOB_TRIM(N) on UPDATE; BASICFILE emits LOB_TRIM(0) then
+// LOB_WRITE(s); BASICFILE with DISABLE STORAGE IN ROW emits no
+// SELECT_LOB_LOCATOR, so the locator is inferred.
 func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB) {
 	variants := []lvVariant{
 		{name: "securefile", table: "LOBVALUES_SECUREFILE"},
@@ -517,6 +509,46 @@ func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB
 			runBLOBValuesVariant(t, connStr, db, bv)
 		})
 	}
+}
+
+// lvID returns the id of a message's ID column, or -1 when it has none.
+func lvID(val any) int64 {
+	switch n := val.(type) {
+	case float64:
+		return int64(n)
+	case string:
+		id, _ := strconv.ParseInt(n, 10, 64)
+		return id
+	}
+	return -1
+}
+
+// lvStartPipeline streams the LOB-enabled changes of table full into consume
+// with the redo_volume window strategy, and stops the pipeline at cleanup. Each
+// variant has its own checkpoint table.
+func lvStartPipeline(t *testing.T, connStr string, db *oracledbtest.TestDB, v lvVariant, full string, consume func(context.Context, service.MessageBatch) error) {
+	t.Helper()
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + v.table + `
+  snapshot_mode: none
+  logminer:
+    lob_enabled: true
+    window_strategy: redo_volume
+    min_scn_window_size: 0
+    backoff_interval: 200ms
+    mining_interval: 200ms
+  include: ["` + full + `"]
+  batching:
+    count: 10
+    period: 200ms`
+	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
+	t.Cleanup(func() {
+		if err := stream.StopWithin(10 * time.Second); err != nil {
+			t.Log(err)
+		}
+	})
 }
 
 // lvBlobStep is one statement of a BLOB scenario transaction. A step with sql
@@ -588,12 +620,7 @@ func runBLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB,
 			for k, val := range row {
 				switch strings.ToUpper(k) {
 				case "ID":
-					switch n := val.(type) {
-					case float64:
-						id = int64(n)
-					case string:
-						id, _ = strconv.ParseInt(n, 10, 64)
-					}
+					id = lvID(val)
 				case "BLOBCOL":
 					if str, ok := val.(string); ok {
 						raw, err := base64.StdEncoding.DecodeString(str)
@@ -607,27 +634,7 @@ func runBLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB,
 		return nil
 	}
 
-	cfg := `
-oracledb_cdc:
-  connection_string: ` + connStr + `
-  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + v.table + `
-  snapshot_mode: none
-  logminer:
-    lob_enabled: true
-    window_strategy: redo_volume
-    min_scn_window_size: 0
-    backoff_interval: 200ms
-    mining_interval: 200ms
-  include: ["` + full + `"]
-  batching:
-    count: 10
-    period: 200ms`
-	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
-	t.Cleanup(func() {
-		if err := stream.StopWithin(10 * time.Second); err != nil {
-			t.Log(err)
-		}
-	})
+	lvStartPipeline(t, connStr, db, v, full, consume)
 
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
@@ -735,12 +742,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				case "TAG":
 					tag, _ = val.(string)
 				case "ID":
-					switch n := val.(type) {
-					case float64:
-						id = int64(n)
-					case string:
-						id, _ = strconv.ParseInt(n, 10, 64)
-					}
+					id = lvID(val)
 				case "CLOBCOL":
 					hasClob = true
 					if s, ok := val.(string); ok {
@@ -749,16 +751,12 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				}
 			}
 			op, _ := msg.MetaGet("operation")
-			// An UPDATE that only changes TAG does not touch the CLOB. Its
-			// CLOBCOL:null is the batcher's padding of absent columns. The tags
-			// below are only ever set by such UPDATEs: Oracle logs the TAG part
-			// of "SET clobcol = ..., tag = 'm'" as its own UPDATE. "i" is the tag
-			// of an INSERT that tag-only statements change away from and back to.
-			// An empty tag is a NULL or absent TAG, set by "SET tag = NULL". No
-			// scenario relies on observing a real "SET clobcol = NULL" while the
-			// row's TAG is one of these values (the real NULL-CLOB updates run
-			// under tag "t", apart from id 76, whose NULL update runs under "t2"
-			// and was already ignored), so the harness need not tell them apart.
+			// An UPDATE that only changes TAG does not touch the CLOB: its
+			// CLOBCOL:null is the batcher's padding of absent columns. These tags
+			// are only set by such UPDATEs ("i" is the tag of an INSERT that
+			// tag-only statements change away from and back to). No scenario
+			// relies on observing a real "SET clobcol = NULL" under them, so the
+			// harness need not tell the two apart.
 			if op == "update" && (tag == "" || slices.Contains([]string{"t2", "a", "b", "m", "i"}, tag)) && clob == nil {
 				hasClob = false
 			}
@@ -767,27 +765,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 		return nil
 	}
 
-	cfg := `
-oracledb_cdc:
-  connection_string: ` + connStr + `
-  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + v.table + `
-  snapshot_mode: none
-  logminer:
-    lob_enabled: true
-    window_strategy: redo_volume
-    min_scn_window_size: 0
-    backoff_interval: 200ms
-    mining_interval: 200ms
-  include: ["` + full + `"]
-  batching:
-    count: 10
-    period: 200ms`
-	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, consume)
-	t.Cleanup(func() {
-		if err := stream.StopWithin(10 * time.Second); err != nil {
-			t.Log(err)
-		}
-	})
+	lvStartPipeline(t, connStr, db, v, full, consume)
 
 	// One connection, strictly sequential transactions.
 	conn, err := db.Conn(ctx)
@@ -795,15 +773,13 @@ oracledb_cdc:
 	defer conn.Close()
 
 	t.Logf("When: the CLOB scenario transactions run against %s", full)
-	// want is the CLOB every surviving row ends with, deleted the ids of rows a
-	// step deleted: those are not in want and must end with a delete event.
+	// want is the CLOB every surviving row ends with; deleted holds the ids of
+	// deleted rows, which must end with a delete event.
 	want := map[int64]*string{}
 	deleted := map[int64]bool{}
-	// A key-change UPDATE carries only the new key, not the row's CLOB. When a
-	// row is inserted and moved to a new id in one transaction, the CLOB it
-	// holds is delivered by its INSERT, the nth INSERT delivered for the old id,
-	// where n counts the INSERTs of that id. movedFrom records that. A committed
-	// row that is moved has its CLOB delivered by an UPDATE, as for any rewrite.
+	// A key-change UPDATE carries no CLOB. A row inserted and moved in one
+	// transaction has its CLOB delivered by its INSERT, the nth INSERT of the old
+	// id (movedFrom); a moved committed row has it delivered by an UPDATE.
 	type lvMoved struct{ id, nth int64 }
 	var (
 		movedFrom = map[int64]lvMoved{}
