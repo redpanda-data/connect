@@ -928,7 +928,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		}
 		// A trim with nothing held is reported at commit, once coalescing
 		// has had the chance to apply it to a split accumulator.
-		acc.TrimTo(trimLen)
+		acc.TrimToAt(trimLen, redoEvent.RSID.String, redoEvent.SSN.Int64)
 		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
 
 	case sqlredo.OpLobWrite:
@@ -1072,6 +1072,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 					// Drop inline values that a later out-of-row write replaced.
 					inlineData := dmlEvent.Data
 					if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
+						// The merge already put the final value on the INSERT, so
+						// this UPDATE adds nothing.
+						if state.CoveredByInsert(dmlEvent) {
+							mergedIntoInsert[dmlEvent] = true
+							continue
+						}
 						inlineData = sqlredo.DropSupersededInlineLOBs(state, dmlEvent)
 					}
 					mergedIntoInsert[dmlEvent] = sqlredo.MergeFinalInlineLOBValues(inlineData, dmlEvent.Schema, dmlEvent.Table, dmlEvent.OldValues, txn.Events, lm.log)

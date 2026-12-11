@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,6 +234,30 @@ func lvScenarios() []lvScenario {
 		{"insert large then tag then update shorter", [][]lvStep{{
 			{insert: true, id: 75, clob: lvClob("p75a", 20000)}, {insert: false, id: 75, tagOnly: true}, {insert: false, id: 75, clob: lvClob("p75b", 6000)},
 		}}},
+
+		// The redo after a tag change is keyed by the new TAG: a NULL update, an
+		// EMPTY_CLOB() update and a new locator. The shorter value is the last
+		// one written and no later update may deliver an empty CLOB.
+		{"insert large then tag then null then shorter large", [][]lvStep{{
+			{insert: true, id: 76, clob: lvClob("p76a", 20000)}, {insert: false, id: 76, tagOnly: true}, {insert: false, id: 76, clob: nil}, {insert: false, id: 76, clob: lvClob("p76b", 7000)},
+		}}},
+		// One UPDATE sets a small CLOB and changes the TAG, then a large value follows.
+		{"insert large then small with tag then large", [][]lvStep{{
+			{insert: true, id: 77, clob: lvClob("p77a", 20000)},
+			{id: 77, sql: `UPDATE $T SET clobcol = '` + *lvClob("p77b", 200) + `', tag = 'm' WHERE id = :1`, clob: lvClob("p77b", 200)},
+			{insert: false, id: 77, clob: lvClob("p77c", 7000)},
+		}}},
+		// The TAG changes away and back between two rewrites. The tag-only sql
+		// steps hold the value the row has at that point.
+		{"insert large then tag then rewrite then tag back then rewrite", [][]lvStep{{
+			{insert: true, id: 78, clob: lvClob("p78a", 20000)},
+			{id: 78, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p78a", 20000)},
+			{insert: false, id: 78, clob: lvClob("p78b", 6000)},
+			{id: 78, sql: `UPDATE $T SET tag = 'b' WHERE id = :1`, clob: lvClob("p78b", 6000)},
+			{insert: false, id: 78, clob: lvClob("p78c", 5000)},
+			{id: 78, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p78c", 5000)},
+			{insert: false, id: 78, clob: lvClob("p78d", 9000)},
+		}}},
 	}
 }
 
@@ -249,6 +274,9 @@ type lvVariant struct {
 	table string
 	// ddl is appended to the CREATE TABLE statement.
 	ddl string
+	// cols is an optional list of extra columns, with a leading comma, added
+	// to the CLOB table after clobcol.
+	cols string
 }
 
 // runLOBValuesScenarios runs the LOB scenarios with lob_enabled: true and the
@@ -266,9 +294,12 @@ type lvVariant struct {
 // DISABLE STORAGE IN ROW emits no SELECT_LOB_LOCATOR, so the locator is inferred.
 func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB) {
 	variants := []lvVariant{
-		{"securefile", "LOBVALUES_SECUREFILE", ""},
-		{"basicfile out of row", "LOBVALUES_BASICFILE", " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)"},
-		{"basicfile in row", "LOBVALUES_BASICFILE_INROW", " LOB(clobcol) STORE AS BASICFILE"},
+		{"securefile", "LOBVALUES_SECUREFILE", "", ""},
+		{"basicfile out of row", "LOBVALUES_BASICFILE", " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)", ""},
+		{"basicfile in row", "LOBVALUES_BASICFILE_INROW", " LOB(clobcol) STORE AS BASICFILE", ""},
+		// DATE, NULL and numeric columns appear in the WHERE clause of the
+		// redo of an UPDATE (TO_DATE(...), IS NULL), and so in a row's key.
+		{"securefile with other columns", "LOBVALUES_SECUREFILE_COLS", "", ", created DATE DEFAULT SYSDATE NOT NULL, note VARCHAR2(20), amount NUMBER DEFAULT 1"},
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
@@ -277,6 +308,9 @@ func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB
 	}
 	// The same storage variants for a BLOB column.
 	for _, v := range variants {
+		if v.cols != "" {
+			continue // the BLOB table has no extra columns
+		}
 		bv := lvVariant{name: "blob " + v.name, table: strings.Replace(v.table, "LOBVALUES_", "LOBVALUES_BLOB_", 1), ddl: strings.Replace(v.ddl, "LOB(clobcol)", "LOB(blobcol)", 1)}
 		if bv.ddl == "" {
 			bv.ddl = " LOB(blobcol) STORE AS SECUREFILE"
@@ -476,7 +510,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 	full := db.Schema + "." + v.table
 	t.Logf("Given: CLOB table %s (%s) and a running LOB-enabled CDC pipeline", full, v.name)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
-		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB)"+v.ddl))
+		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB"+v.cols+")"+v.ddl))
 
 	var (
 		mu     sync.Mutex
@@ -517,9 +551,11 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				}
 			}
 			op, _ := msg.MetaGet("operation")
-			// The tag-only UPDATE (TAG "t2") does not touch the CLOB. Its
-			// CLOBCOL:null is the batcher's padding of absent columns.
-			if op == "update" && tag == "t2" && clob == nil {
+			// An UPDATE that only changes TAG does not touch the CLOB. Its
+			// CLOBCOL:null is the batcher's padding of absent columns. The tags
+			// below are only ever set by such UPDATEs: Oracle logs the TAG part
+			// of "SET clobcol = ..., tag = 'm'" as its own UPDATE.
+			if op == "update" && slices.Contains([]string{"t2", "a", "b", "m"}, tag) && clob == nil {
 				hasClob = false
 			}
 			events[id] = append(events[id], lvEvent{op, clob, hasClob})

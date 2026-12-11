@@ -773,14 +773,22 @@ func TestMergeLOBsInlineLaterWins(t *testing.T) {
 				if test.insert {
 					events = []*DMLEvent{{Operation: OpInsert, Schema: "S", Table: "T", Data: map[string]any{"ID": "10", "TAG": "t"}}, inline}
 				}
-				unmerged := MergeLOBsIntoDMLEvents(stateOf(acc), events, nil)
+				state := stateOf(acc)
+				unmerged := MergeLOBsIntoDMLEvents(state, events, nil)
 				assert.Empty(t, unmerged, "the accumulator counts as merged either way")
 
 				if test.insert {
-					// Pass 1 puts the assembled value into the INSERT. The caller then
-					// applies the inline value over it, unless the write is later.
+					// Pass 1 puts the assembled value into the INSERT. A later write
+					// also replaces the inline value, so that the UPDATE cannot
+					// deliver a stale one. Otherwise the caller applies the inline
+					// value over the INSERT.
 					assert.Equal(t, "large", events[0].Data["DOC"])
-					assert.Equal(t, value, inline.Data["DOC"], "the inline UPDATE is not modified")
+					if test.wantLarge {
+						assert.Equal(t, "large", inline.Data["DOC"])
+					} else {
+						assert.Equal(t, value, inline.Data["DOC"], "the inline UPDATE is not modified")
+					}
+					assert.Equal(t, test.wantLarge, state.CoveredByInsert(inline))
 					return
 				}
 				if test.wantLarge {

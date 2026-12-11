@@ -572,7 +572,11 @@ func lobValuesLocatorTag(id, tag string) string {
 }
 
 // lobClock hands out strictly increasing redo positions.
-type lobClock struct{ n int }
+type lobClock struct {
+	n int
+	// date adds the DATE predicate of a table with a CREATED column to locators.
+	date bool
+}
 
 func (c *lobClock) rs() string {
 	c.n++
@@ -584,7 +588,11 @@ func (c *lobClock) at(ev *sqlredo.RedoEvent) *sqlredo.RedoEvent { return lobAt(e
 
 // locator is a SELECT_LOB_LOCATOR of row 10 with the given TAG.
 func (c *lobClock) locator(tag string) *sqlredo.RedoEvent {
-	return c.at(lobEv(0, "tx", sqlredo.OpSelectLobLocator, lobValuesLocatorTag("10", tag)))
+	loc := lobValuesLocatorTag("10", tag)
+	if c.date {
+		loc = strings.Replace(loc, " for update;", " and "+lobValuesDatePred+" for update;", 1)
+	}
+	return c.at(lobEv(0, "tx", sqlredo.OpSelectLobLocator, loc))
 }
 
 func (c *lobClock) write(data string, offset int) *sqlredo.RedoEvent {
@@ -612,7 +620,11 @@ const (
 func (c *lobClock) oldValue(inserted bool) []any {
 	var evs []any
 	if inserted {
-		evs = append(evs, c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)))
+		ins := lobValuesInsert
+		if c.date {
+			ins = lobValuesInsertDate
+		}
+		evs = append(evs, c.at(lobEv(0, "tx", sqlredo.OpInsert, ins)))
 	}
 	evs = append(evs, c.locator("t"), c.write(lobValuesOldHead, 1), c.write(lobValuesOldTail, 21))
 	if !inserted {
@@ -693,5 +705,173 @@ func TestLOBValuesTagChange(t *testing.T) {
 				assertLOBDoc(t, test.want, docs["10"])
 			})
 		}
+	}
+}
+
+// ---- Review 2 ----
+
+const (
+	lobValuesDatePred   = `"CREATED" = TO_DATE('2026-01-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS')`
+	lobValuesInsertDate = `insert into "TESTDB"."T"("ID","TAG","DOC","CREATED") values ('10','t',EMPTY_CLOB(),TO_DATE('2026-01-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS'));`
+)
+
+// lobValuesKeyed is an UPDATE of row 10 setting set, keyed by the given TAG.
+func lobValuesKeyed(set, tag string) string {
+	return `update "TESTDB"."T" set ` + set + ` where "ID" = '10' and "TAG" = '` + tag + `';`
+}
+
+// lobValuesRowMsgs commits events and returns the messages of row 10 in
+// delivery order, as operation and DOC (hasDoc false when the message carries
+// no DOC key).
+type lobValuesMsg struct {
+	op     string
+	doc    any
+	hasDoc bool
+}
+
+func lobValuesRowMsgs(t *testing.T, events ...*sqlredo.RedoEvent) []lobValuesMsg {
+	t.Helper()
+	var out []lobValuesMsg
+	for _, m := range publishLOBValuesTxn(t, events...) {
+		data, ok := m.Data.(map[string]any)
+		require.True(t, ok)
+		if fmt.Sprint(data["ID"]) != "10" {
+			continue
+		}
+		doc, has := data["DOC"]
+		out = append(out, lobValuesMsg{m.Operation.String(), lobDoc(doc), has})
+	}
+	return out
+}
+
+// assertLOBFinal asserts that the last DOC delivered is want and that no
+// message after the first one carrying want has a different DOC.
+func assertLOBFinal(t *testing.T, want string, msgs []lobValuesMsg) {
+	t.Helper()
+	var last *lobValuesMsg
+	for i := range msgs {
+		if msgs[i].hasDoc {
+			last = &msgs[i]
+		}
+	}
+	require.NotNil(t, last, "no message carried DOC: %v", msgs)
+	assertLOBDoc(t, want, last.doc)
+	seen := false
+	for i, m := range msgs {
+		if !m.hasDoc {
+			continue
+		}
+		if s, ok := m.doc.(string); ok && s == want {
+			seen = true
+			continue
+		}
+		if seen {
+			assert.Failf(t, "stale DOC after the final value", "message %d (%s) carries a different DOC after the final value was delivered", i, m.op)
+		}
+	}
+	assert.True(t, seen, "the final value was never delivered")
+}
+
+// Scenario A: insert large; UPDATE tag; UPDATE doc = NULL; UPDATE doc = 7000
+// chars. The redo after the tag change is keyed by the new TAG. The final
+// value must not be followed by an update delivering an empty CLOB.
+func TestLOBValuesReview2TrailingNullUpdateAfterTagChange(t *testing.T) {
+	final := strings.Repeat("S", 7000)
+	c := &lobClock{}
+	parts := c.oldValue(true)
+	parts = append(parts,
+		c.update(lobValuesTagUpdate),
+		c.update(lobValuesKeyed(`"DOC" = NULL`, "t2")),
+		c.update(lobValuesKeyed(`"DOC" = EMPTY_CLOB()`, "t2")),
+		c.locator("t2"),
+		c.write(final[:3500], 1),
+		c.write(final[3500:], 3501),
+	)
+	assertLOBFinal(t, final, lobValuesRowMsgs(t, lobSeq(parts...)...))
+}
+
+// Scenario B: insert large; ONE UPDATE sets doc to a small value and changes
+// the tag; a later UPDATE rewrites doc to a large value. The last DOC is the
+// large one.
+func TestLOBValuesReview2CombinedUpdateThenRewrite(t *testing.T) {
+	small := strings.Repeat("m", 200)
+	final := strings.Repeat("S", 7000)
+	c := &lobClock{}
+	parts := c.oldValue(true)
+	parts = append(parts,
+		c.update(lobValuesKeyed(`"DOC" = '`+small+`', "TAG" = 'm'`, "t")),
+		c.update(lobValuesKeyed(`"DOC" = EMPTY_CLOB()`, "m")),
+		c.locator("m"),
+		c.write(final[:3500], 1),
+		c.write(final[3500:], 3501),
+	)
+	assertLOBFinal(t, final, lobValuesRowMsgs(t, lobSeq(parts...)...))
+}
+
+// A table with a DATE column: the INSERT lists it and the UPDATE's WHERE
+// includes it as TO_DATE(...). The locators key on ID and TAG only (and carry
+// the same predicate in their WHERE).
+func TestLOBValuesReview2TagChangeWithDateColumn(t *testing.T) {
+	tagUpdate := `update "TESTDB"."T" set "TAG" = 't2' where "ID" = '10' and "TAG" = 't' and ` + lobValuesDatePred + `;`
+	tests := []struct {
+		name string
+		op   func(c *lobClock) []any
+		want string
+	}{
+		{
+			name: "trim",
+			op:   func(c *lobClock) []any { return []any{c.locator("t2"), c.trim(10)} },
+			want: lobValuesOld[:10],
+		},
+		{
+			name: "writeappend",
+			op:   func(c *lobClock) []any { return []any{c.locator("t2"), c.write("ZZZZZ", len(lobValuesOld)+1)} },
+			want: lobValuesOld + "ZZZZZ",
+		},
+	}
+	for _, test := range tests {
+		for _, inserted := range []bool{true, false} {
+			name := test.name + "/committed row"
+			if inserted {
+				name = test.name + "/inserted row"
+			}
+			t.Run(name, func(t *testing.T) {
+				c := &lobClock{date: true}
+				parts := c.oldValue(inserted)
+				parts = append(parts, c.update(tagUpdate))
+				parts = append(parts, test.op(c)...)
+				msgs := lobValuesRowMsgs(t, lobSeq(parts...)...)
+				assertLOBFinal(t, test.want, msgs)
+				if inserted {
+					require.NotEmpty(t, msgs)
+					assert.Equal(t, "insert", msgs[0].op)
+					assertLOBDoc(t, test.want, msgs[0].doc)
+				}
+			})
+		}
+	}
+}
+
+// The TAG goes t -> t2 -> t again between two rewrites. The second rewrite is
+// the last write, and must be delivered.
+func TestLOBValuesReview2TagFlipsBack(t *testing.T) {
+	rewrite1 := strings.Repeat("B", 25)
+	rewrite2 := strings.Repeat("C", 35)
+	for _, inserted := range []bool{true, false} {
+		name := "committed row"
+		if inserted {
+			name = "inserted row"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := &lobClock{}
+			parts := c.oldValue(inserted)
+			parts = append(parts,
+				c.update(lobValuesTagUpdate),
+				c.locator("t2"), c.write(rewrite1, 1), c.trim(len(rewrite1)),
+				c.update(lobValuesKeyed(`"TAG" = 't'`, "t2")),
+				c.locator("t"), c.write(rewrite2, 1), c.trim(len(rewrite2)),
+			)
+			assertLOBFinal(t, rewrite2, lobValuesRowMsgs(t, lobSeq(parts...)...))
+		})
 	}
 }
