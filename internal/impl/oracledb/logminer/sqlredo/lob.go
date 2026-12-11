@@ -79,6 +79,15 @@ type LobAccumulator struct {
 	// trims records every LOB_TRIM received, in order.
 	trims []lobTrim
 
+	// raw holds the fragments as received, uncut, once the first LOB_TRIM
+	// arrives (rawKept). Rows that traded a locator key share this
+	// accumulator, so a trim of one row also cuts the other's fragments as it
+	// is read. splitTakenOver replays each row's operations from raw to undo
+	// that. Accumulators that are never trimmed keep nothing: raw would equal
+	// Fragments. Data is shared with Fragments, not copied.
+	raw     []LobFragment
+	rawKept bool
+
 	// identities are the PKValues the accumulator, and those joined into it,
 	// had before CoalesceRekeyedLOBs refreshed them. The row's inline UPDATEs
 	// and INSERT are keyed by these.
@@ -94,12 +103,20 @@ type LobAccumulator struct {
 
 // AddFragment appends a fragment of unknown redo position.
 func (a *LobAccumulator) AddFragment(offset int64, data []byte) {
-	a.Fragments = append(a.Fragments, LobFragment{Offset: offset, Data: data})
+	f := LobFragment{Offset: offset, Data: data}
+	a.Fragments = append(a.Fragments, f)
+	if a.rawKept {
+		a.raw = append(a.raw, f)
+	}
 }
 
 // AddFragmentAt appends a fragment written at the given redo position.
 func (a *LobAccumulator) AddFragmentAt(offset int64, data []byte, rsid string, ssn int64) {
-	a.Fragments = append(a.Fragments, LobFragment{Offset: offset, Data: data, rsid: strings.TrimSpace(rsid), ssn: ssn})
+	f := LobFragment{Offset: offset, Data: data, rsid: strings.TrimSpace(rsid), ssn: ssn}
+	a.Fragments = append(a.Fragments, f)
+	if a.rawKept {
+		a.raw = append(a.raw, f)
+	}
 }
 
 // TrimTo applies a LOB_TRIM to length n. n is in offset units: bytes for a
@@ -113,6 +130,9 @@ func (a *LobAccumulator) TrimTo(n int64) bool {
 // TrimToAt is TrimTo with the redo position of the trim, so that coalescing
 // applies it only to the writes that precede it.
 func (a *LobAccumulator) TrimToAt(n int64, rsid string, ssn int64) bool {
+	if n >= 0 && !a.rawKept {
+		a.raw, a.rawKept = slices.Clone(a.Fragments), true
+	}
 	applied := a.trimTo(n)
 	if n >= 0 {
 		a.trims = append(a.trims, lobTrim{n: n, applied: applied, rsid: strings.TrimSpace(rsid), ssn: ssn})
@@ -535,6 +555,9 @@ func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	}
 	rows := buildTxnRows(state, events)
 	state.splitTakenOver(rows)
+	for _, acc := range state.Accumulators {
+		acc.releaseRaw()
+	}
 
 	var (
 		groups = make(map[rowColumn][]lobMember)
@@ -591,54 +614,12 @@ func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
 			}
 			return parts[i]
 		}
-		var frags []LobFragment
-		for _, f := range acc.Fragments {
-			if i := segment(f.rsid, f.ssn); i < len(tks) {
-				p := part(i)
-				p.Fragments = append(p.Fragments, f)
-				p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, f.rsid, f.ssn))
+		if acc.replayable() {
+			if !acc.replaySplit(tks, segment, part) {
 				continue
 			}
-			frags = append(frags, f)
-		}
-		var (
-			trims      []lobTrim
-			movedZero  bool
-			remainZero bool
-		)
-		for _, t := range acc.trims {
-			if i := segment(t.rsid, t.ssn); i < len(tks) {
-				p := part(i)
-				p.trims = append(p.trims, t)
-				p.emptied = p.emptied || t.n == 0
-				p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, t.rsid, t.ssn))
-				movedZero = movedZero || t.n == 0
-				continue
-			}
-			trims = append(trims, t)
-			remainZero = remainZero || t.n == 0
-		}
-		moved := false
-		for _, p := range parts {
-			moved = moved || p != nil
-		}
-		if !moved {
+		} else if !acc.moveSplit(tks, segment, part) {
 			continue
-		}
-		acc.Fragments, acc.trims = frags, trims
-		if movedZero && !remainZero {
-			acc.emptied = false
-		}
-		if slices.ContainsFunc(tks, func(tk keyTakeover) bool {
-			return positionBefore(acc.lastWriteRSID, acc.lastWriteSSN, tk.boundary)
-		}) {
-			acc.lastWriteRSID, acc.lastWriteSSN = "", 0
-			for _, f := range acc.Fragments {
-				acc.lastWriteRSID, acc.lastWriteSSN = maxPosition(acc.lastWriteRSID, acc.lastWriteSSN, f.rsid, f.ssn)
-			}
-			for _, t := range acc.trims {
-				acc.lastWriteRSID, acc.lastWriteSSN = maxPosition(acc.lastWriteRSID, acc.lastWriteSSN, t.rsid, t.ssn)
-			}
 		}
 		for i, p := range parts {
 			if p == nil {
@@ -649,6 +630,143 @@ func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
 			rows.accRow[p] = tks[i].from
 		}
 	}
+}
+
+// replayable reports whether every fragment and trim has a known position, so
+// that each row's operations can be replayed from raw.
+func (a *LobAccumulator) replayable() bool {
+	return a.rawKept && len(a.trims) > 0 &&
+		!slices.ContainsFunc(a.raw, func(f LobFragment) bool { return f.rsid == "" }) &&
+		!slices.ContainsFunc(a.trims, func(t lobTrim) bool { return t.rsid == "" })
+}
+
+// segmentOps are the operations of one segment, in redo order, and the latest
+// position among them.
+type segmentOps struct {
+	frags         []LobFragment
+	trims         []lobTrim
+	lastRSID      string
+	lastSSN       int64
+	hasOperations bool
+}
+
+// replay rebuilds a from the operations of its segment. A trim cuts only the
+// segment's fragments written before it, as it did when it was read, and a
+// trim never reaches another segment.
+func (a *LobAccumulator) replay(ops segmentOps) {
+	frags := ops.frags
+	a.trims = make([]lobTrim, 0, len(ops.trims))
+	a.emptied = false
+	for _, t := range ops.trims {
+		var applied bool
+		frags, applied = a.trimFragments(frags, t.n, func(f LobFragment) bool {
+			return !redoBefore(t.rsid, t.ssn, f.rsid, f.ssn)
+		})
+		t.applied = applied
+		a.trims = append(a.trims, t)
+		a.emptied = a.emptied || t.n == 0
+	}
+	a.Fragments = frags
+}
+
+// replaySplit separates the accumulator by row from raw, so that a trim made
+// by one row does not cut another's writes. It reports false when nothing
+// belongs to a taken-over segment.
+func (a *LobAccumulator) replaySplit(tks []keyTakeover, segment func(string, int64) int, part func(int) *LobAccumulator) bool {
+	segs := make([]segmentOps, len(tks)+1)
+	note := func(i int, rsid string, ssn int64) {
+		segs[i].hasOperations = true
+		segs[i].lastRSID, segs[i].lastSSN = maxPosition(segs[i].lastRSID, segs[i].lastSSN, rsid, ssn)
+	}
+	for _, f := range a.raw {
+		i := segment(f.rsid, f.ssn)
+		segs[i].frags = append(segs[i].frags, f)
+		note(i, f.rsid, f.ssn)
+	}
+	for _, t := range a.trims {
+		i := segment(t.rsid, t.ssn)
+		segs[i].trims = append(segs[i].trims, t)
+		note(i, t.rsid, t.ssn)
+	}
+	if !slices.ContainsFunc(segs[:len(tks)], func(o segmentOps) bool { return o.hasOperations }) {
+		return false
+	}
+	for i, ops := range segs[:len(tks)] {
+		if !ops.hasOperations {
+			continue
+		}
+		p := part(i)
+		p.replay(ops)
+		p.SetLastWrite(ops.lastRSID, ops.lastSSN)
+	}
+	rest := segs[len(tks)]
+	a.replay(rest)
+	if slices.ContainsFunc(tks, func(tk keyTakeover) bool {
+		return positionBefore(a.lastWriteRSID, a.lastWriteSSN, tk.boundary)
+	}) {
+		a.lastWriteRSID, a.lastWriteSSN = rest.lastRSID, rest.lastSSN
+	}
+	return true
+}
+
+// moveSplit separates the accumulator by row from the fragments it holds,
+// for when positions are not all known. It reports false when nothing belongs
+// to a taken-over segment.
+func (a *LobAccumulator) moveSplit(tks []keyTakeover, segment func(string, int64) int, part func(int) *LobAccumulator) bool {
+	var (
+		frags      []LobFragment
+		trims      []lobTrim
+		moved      bool
+		movedZero  bool
+		remainZero bool
+	)
+	for _, f := range a.Fragments {
+		if i := segment(f.rsid, f.ssn); i < len(tks) {
+			p := part(i)
+			p.Fragments = append(p.Fragments, f)
+			p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, f.rsid, f.ssn))
+			moved = true
+			continue
+		}
+		frags = append(frags, f)
+	}
+	for _, t := range a.trims {
+		if i := segment(t.rsid, t.ssn); i < len(tks) {
+			p := part(i)
+			p.trims = append(p.trims, t)
+			p.emptied = p.emptied || t.n == 0
+			p.SetLastWrite(maxPosition(p.lastWriteRSID, p.lastWriteSSN, t.rsid, t.ssn))
+			movedZero = movedZero || t.n == 0
+			moved = true
+			continue
+		}
+		trims = append(trims, t)
+		remainZero = remainZero || t.n == 0
+	}
+	if !moved {
+		return false
+	}
+	a.Fragments, a.trims = frags, trims
+	if movedZero && !remainZero {
+		a.emptied = false
+	}
+	if slices.ContainsFunc(tks, func(tk keyTakeover) bool {
+		return positionBefore(a.lastWriteRSID, a.lastWriteSSN, tk.boundary)
+	}) {
+		a.lastWriteRSID, a.lastWriteSSN = "", 0
+		for _, f := range a.Fragments {
+			a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, f.rsid, f.ssn)
+		}
+		for _, t := range a.trims {
+			a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, t.rsid, t.ssn)
+		}
+	}
+	return true
+}
+
+// releaseRaw drops the uncut fragments, which only splitTakenOver reads.
+func (a *LobAccumulator) releaseRaw() {
+	a.raw, a.rawKept = nil, false
 }
 
 // maxPosition returns the later of two redo positions, where an unknown

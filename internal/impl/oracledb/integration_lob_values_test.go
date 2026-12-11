@@ -150,7 +150,7 @@ func lvScenarios() []lvScenario {
 		lvStep{id: 128, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
 		lvStep{id: 129, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
 	)
-	return []lvScenario{
+	return append([]lvScenario{
 		// Same txn: rewrite to a longer LOB.
 		{"control insert large then update longer", [][]lvStep{{{insert: true, id: 2, clob: lvClob("c2a", 9000)}, {insert: false, id: 2, clob: lvClob("c2b", 30000)}}}},
 		// Two txns: a committed row is rewritten, alone in its txn, to a value of the same length.
@@ -446,7 +446,101 @@ func lvScenarios() []lvScenario {
 			{id: 158, moveTo: 160},
 			{insert: true, id: 158, clob: lvClob("p158c", 12000)},
 		}}},
+	}, lvRekeyScenarios()...)
+}
+
+// lvTrim is a step that trims the CLOB of the row now at id to n characters.
+// full is the value the row holds before. The step addresses the row by its
+// current id.
+func lvTrim(id int64, full *string, n int) lvStep {
+	return lvStep{id: id, sql: lvPatch(fmt.Sprintf(`DBMS_LOB.TRIM(l, %d);`, n)), clob: new((*full)[:n])}
+}
+
+// lvRekeyScenarios are scenarios where rows move onto keys other rows left. Rows
+// A and B hold large CLOBs, and the keys move in one transaction. Trims go to
+// different lengths for A and B (300 and 200). The ids of a scenario are x and
+// y (the ids of A and B) and x+2 (a free id: where A moves to, or the temporary
+// id of a swap).
+func lvRekeyScenarios() []lvScenario {
+	var out []lvScenario
+	suffixOf := func(trim bool) string {
+		if trim {
+			return " then both trimmed to different lengths"
+		}
+		return " without trims"
 	}
+	for _, trim := range []bool{true, false} {
+		// trims appends the trims of A and B, which are at idA and idB, if wanted.
+		trims := func(txn []lvStep, idA, idB int64, a, b *string) []lvStep {
+			if !trim {
+				return txn
+			}
+			return append(txn, lvTrim(idA, a, 300), lvTrim(idB, b, 200))
+		}
+		// 1. A moves away and B is updated onto A's old id. A ends at x+2, B at x.
+		x := int64(173)
+		if trim {
+			x = 170
+		}
+		a, b := lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
+		out = append(out, lvScenario{"inserted A moved, B updated onto A's old id" + suffixOf(trim), [][]lvStep{trims([]lvStep{
+			{insert: true, id: x, clob: a},
+			{insert: true, id: x + 1, clob: b},
+			{id: x, moveTo: x + 2},
+			{id: x + 1, moveTo: x},
+		}, x+2, x, a, b)}})
+
+		// 2. A primary-key swap of two inserted rows through a temporary id. A ends
+		// at x+1, B at x.
+		x = 179
+		if trim {
+			x = 176
+		}
+		a, b = lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
+		out = append(out, lvScenario{"primary keys of inserted rows swapped" + suffixOf(trim), [][]lvStep{trims([]lvStep{
+			{insert: true, id: x, clob: a},
+			{insert: true, id: x + 1, clob: b},
+			{id: x, moveTo: x + 2},
+			{id: x + 1, moveTo: x},
+			{id: x + 2, moveTo: x + 1},
+		}, x+1, x, a, b)}})
+	}
+
+	// 3. The original row returns to its key: A moves away, B is inserted under
+	// A's id and deleted, A moves back and is trimmed.
+	a, b := lvClob("rk182a", 20000), lvClob("rk182b", 15000)
+	out = append(out, lvScenario{"inserted A moved, B inserted under its id and deleted, A moved back and trimmed", [][]lvStep{{
+		{insert: true, id: 182, clob: a},
+		{id: 182, moveTo: 183},
+		{insert: true, id: 182, clob: b},
+		{id: 182, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
+		{id: 183, moveTo: 182},
+		lvTrim(182, a, 100),
+	}}})
+
+	// 4. Committed rows, each rewritten with a large value in the transaction that
+	// then moves the keys.
+	for _, swap := range []bool{false, true} {
+		for _, trim := range []bool{true, false} {
+			x := map[[2]bool]int64{{false, true}: 184, {true, true}: 187, {false, false}: 190, {true, false}: 193}[[2]bool{swap, trim}]
+			a0, b0 := lvClob(fmt.Sprintf("rk%da0", x), 9000), lvClob(fmt.Sprintf("rk%db0", x), 9000)
+			a, b := lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
+			txn := []lvStep{{id: x, clob: a}, {id: x + 1, clob: b}, {id: x, moveTo: x + 2}, {id: x + 1, moveTo: x}}
+			name, endA := "committed A and B rewritten, A moved, B updated onto A's old id", x+2
+			if swap {
+				txn = append(txn, lvStep{id: x + 2, moveTo: x + 1})
+				name, endA = "committed A and B rewritten, primary keys swapped", x+1
+			}
+			if trim {
+				txn = append(txn, lvTrim(endA, a, 300), lvTrim(x, b, 200))
+			}
+			out = append(out, lvScenario{name + suffixOf(trim), [][]lvStep{
+				{{insert: true, id: x, clob: a0}, {insert: true, id: x + 1, clob: b0}},
+				txn,
+			}})
+		}
+	}
+	return out
 }
 
 type lvEvent struct {
@@ -831,10 +925,23 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				case st.moveTo != 0:
 					want[st.moveTo] = want[st.id]
 					delete(want, st.id)
-					if insertedHere[st.id] {
-						movedFrom[st.moveTo] = lvMoved{st.id, inserts[st.id]}
+					// The row now at moveTo has its CLOB delivered by the INSERT it
+					// started with, if it was inserted in this transaction (also when
+					// it has moved before). The row may move onto an id that another
+					// row, or the same row earlier, held, and an id that a DELETE
+					// emptied is occupied again.
+					origin, inserted := movedFrom[st.id]
+					if !inserted && insertedHere[st.id] {
+						origin, inserted = lvMoved{st.id, inserts[st.id]}, true
 					}
+					delete(movedFrom, st.id)
 					insertedHere[st.id] = false
+					if inserted {
+						movedFrom[st.moveTo] = origin
+					} else {
+						delete(movedFrom, st.moveTo)
+					}
+					delete(deleted, st.moveTo)
 				case st.deleted:
 					delete(want, st.id)
 					deleted[st.id] = true
@@ -844,6 +951,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 					// is expected in the database, and its last CLOB is checked.
 					if st.insert {
 						delete(deleted, st.id)
+						delete(movedFrom, st.id)
 						inserts[st.id]++
 						insertedHere[st.id] = true
 					}
@@ -945,6 +1053,9 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 							continue
 						}
 						checked[id] = true
+						if _, held := want[id]; !held && !deleted[id] {
+							continue // the row moved away and no row holds the id
+						}
 						evs := events[id]
 						if !assert.NotEmptyf(t, evs, "id %d never delivered", id) {
 							continue
