@@ -74,6 +74,12 @@ type lvStep struct {
 	// SQL NULL instead.
 	tag     string
 	tagNull bool
+	// set lists nullable columns (n1..n4) an INSERT sets to the literal 'x'.
+	// The others stay NULL, so the redo's WHERE clauses read "NK" IS NULL.
+	set []string
+	// deleted marks a sql step that deletes row id. The row is then not expected
+	// in the database, and the last operation delivered for it must be a delete.
+	deleted bool
 }
 
 // lvLocate opens a locator on the CLOB of the row :1 for a PL/SQL block that
@@ -81,6 +87,31 @@ type lvStep struct {
 const lvLocate = `DECLARE l CLOB; BEGIN SELECT clobcol INTO l FROM $T WHERE id = :1 FOR UPDATE; `
 
 func lvPatch(stmt string) string { return lvLocate + stmt + ` END;` }
+
+// lvNullSet returns the columns of n1..n4 that row k (1..15) sets: the binary
+// digits of k, so rows 1..10 each have a different pattern of NULLs.
+func lvNullSet(k int) []string {
+	var set []string
+	for bit := range 4 {
+		if k&(1<<bit) != 0 {
+			set = append(set, fmt.Sprintf("n%d", bit+1))
+		}
+	}
+	return set
+}
+
+// lvNullRows returns the steps of one transaction that insert ten rows,
+// ids first..first+9, each with a 20000 character CLOB and a different set of
+// n1..n4 set. A locator does not capture a column that reads IS NULL, so each
+// pattern gives the locator a different set of key columns.
+func lvNullRows(first int64) []lvStep {
+	steps := make([]lvStep, 10)
+	for k := range steps {
+		id := first + int64(k)
+		steps[k] = lvStep{insert: true, id: id, clob: lvClob(fmt.Sprintf("n%d", id), 20000), set: lvNullSet(k + 1)}
+	}
+	return steps
+}
 
 // lvScenario is a list of transactions. The expected final value of every id
 // is the clob of the last step writing it.
@@ -100,6 +131,20 @@ func lvScenarios() []lvScenario {
 		small31 = *lvClob("p31", 300)
 		patch   = lvPatch(`DBMS_LOB.WRITE(l, 2, 1, 'XX');`)
 		trim100 = lvPatch(`DBMS_LOB.TRIM(l, 100);`)
+	)
+	var (
+		nullTrims = lvNullRows(110)
+		nullDrops = lvNullRows(120)
+	)
+	for _, ins := range slices.Clone(nullTrims) {
+		nullTrims = append(nullTrims,
+			lvStep{id: ins.id, tagOnly: true},
+			lvStep{id: ins.id, sql: trim100, clob: new((*ins.clob)[:100])},
+		)
+	}
+	nullDrops = append(nullDrops,
+		lvStep{id: 128, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
+		lvStep{id: 129, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
 	)
 	return []lvScenario{
 		// Same txn: rewrite to a longer LOB.
@@ -318,6 +363,16 @@ func lvScenarios() []lvScenario {
 			{id: 86, sql: `UPDATE $T SET tag = 'i' WHERE id = :1`, clob: new("")},
 			{insert: false, id: 86, clob: lvClob("p86b", 100)},
 		}}},
+
+		// One transaction inserts ten rows with a 20000 character CLOB and a
+		// different pattern of NULLs over n1..n4. Each pattern gives the locator
+		// a different set of key columns.
+		{"txn inserts ten rows with different null patterns", [][]lvStep{lvNullRows(100)}},
+		// The same, then each row's TAG is updated and its CLOB trimmed through a
+		// locator that carries the new TAG.
+		{"txn inserts ten rows with different null patterns then tags and trims", [][]lvStep{nullTrims}},
+		// The same, then the last two rows are deleted.
+		{"txn inserts ten rows with different null patterns then deletes two", [][]lvStep{nullDrops}},
 	}
 }
 
@@ -570,7 +625,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 	full := db.Schema + "." + v.table
 	t.Logf("Given: CLOB table %s (%s) and a running LOB-enabled CDC pipeline", full, v.name)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(ctx, full,
-		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB"+v.cols+")"+v.ddl))
+		"CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB, n1 VARCHAR2(8), n2 VARCHAR2(8), n3 VARCHAR2(8), n4 VARCHAR2(8)"+v.cols+")"+v.ddl))
 
 	var (
 		mu     sync.Mutex
@@ -657,7 +712,10 @@ oracledb_cdc:
 	defer conn.Close()
 
 	t.Logf("When: the CLOB scenario transactions run against %s", full)
+	// want is the CLOB every surviving row ends with, deleted the ids of rows a
+	// step deleted: those are not in want and must end with a delete event.
 	want := map[int64]*string{}
+	deleted := map[int64]bool{}
 	for _, sc := range lvScenarios() {
 		for _, txn := range sc.txns {
 			tx, err := conn.BeginTx(ctx, nil)
@@ -680,12 +738,21 @@ oracledb_cdc:
 					case st.tag != "":
 						tag = st.tag
 					}
-					_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, :2, :3)", st.id, tag, arg)
+					cols, lits := "id, tag, clobcol", ":1, :2, :3"
+					for _, col := range st.set {
+						cols += ", " + col
+						lits += ", 'x'"
+					}
+					_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" ("+cols+") VALUES ("+lits+")", st.id, tag, arg)
 				default:
 					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET clobcol = :1 WHERE id = :2", arg, st.id)
 				}
 				require.NoError(t, err)
-				if !st.tagOnly {
+				switch {
+				case st.deleted:
+					delete(want, st.id)
+					deleted[st.id] = true
+				case !st.tagOnly:
 					want[st.id] = st.clob
 				}
 			}
@@ -706,6 +773,11 @@ oracledb_cdc:
 		}
 		assert.Emptyf(t, lvDiff(w, held), "id %d: the database holds a different CLOB than the test expects", id)
 	}
+	for id := range deleted {
+		var rows int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+full+" WHERE id = :1", id).Scan(&rows), "id %d", id)
+		assert.Zerof(t, rows, "id %d: the row is deleted but the database still holds it", id)
+	}
 
 	// Wait until the last CLOB event of every id has the expected value. On a
 	// timeout the per-scenario assertions below report what differs.
@@ -717,11 +789,23 @@ oracledb_cdc:
 		}
 		return got, seen
 	}
+	// lastOp is the operation of the last event delivered for id.
+	lastOp := func(id int64) string {
+		if evs := events[id]; len(evs) > 0 {
+			return evs[len(evs)-1].op
+		}
+		return ""
+	}
 	converged := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for id, w := range want {
 			if got, seen := lastClob(id); !seen || lvDiff(w, got) != "" {
+				return false
+			}
+		}
+		for id := range deleted {
+			if lastOp(id) != "delete" {
 				return false
 			}
 		}
@@ -738,10 +822,24 @@ oracledb_cdc:
 	t.Log("Then: each CLOB scenario delivered its expected value")
 	for _, sc := range lvScenarios() {
 		t.Run(sc.name, func(t *testing.T) {
+			// Check each id once, whatever the number of its steps, and report
+			// every failing id: a scenario may hold many rows.
+			checked := map[int64]bool{}
 			for _, txn := range sc.txns {
 				for _, st := range txn {
+					if checked[st.id] {
+						continue
+					}
+					checked[st.id] = true
 					evs := events[st.id]
-					require.NotEmpty(t, evs, "id %d never delivered", st.id)
+					if !assert.NotEmptyf(t, evs, "id %d never delivered", st.id) {
+						continue
+					}
+					if deleted[st.id] {
+						// A deleted row ends with its DELETE, and no CLOB event follows.
+						assert.Equalf(t, "delete", lastOp(st.id), "id %d (%d events): the last event must be the delete", st.id, len(evs))
+						continue
+					}
 					got, _ := lastClob(st.id)
 					if d := lvDiff(want[st.id], got); d != "" {
 						assert.Failf(t, "wrong LOB value", "id %d (%d events): %s", st.id, len(evs), d)
