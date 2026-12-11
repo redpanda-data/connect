@@ -295,6 +295,71 @@ func (a *LobAccumulator) hasValue() bool {
 	return len(a.Fragments) > 0 || a.emptied
 }
 
+// baseOnInline makes the inline value the UPDATE ev set the base of the
+// writes that follow it. Oracle logs a LOB_WRITE only for the part it writes,
+// so appending to a value held in the row (BASICFILE storage in row) arrives
+// as a write at an offset beyond 1 and the earlier part exists only in the
+// UPDATE's SET clause. Without the base Assemble would pad it with spaces. The
+// writes overlay the base, so an inline value longer than the first write
+// offset keeps its tail and loses the overwritten part.
+//
+// The base is cut by the LOB_TRIMs recorded after ev: a trim cuts the whole
+// value held then, and the writes it precedes overwrite what they need. A
+// trim to zero empties the value, so nothing of the inline value remains.
+// It reports whether a base was added.
+func (a *LobAccumulator) baseOnInline(ev *DMLEvent, inline any) bool {
+	if len(a.Fragments) == 0 {
+		return false
+	}
+	first := int64(math.MaxInt64)
+	for _, f := range a.Fragments {
+		if f.usableOffset() {
+			first = min(first, f.Offset)
+		}
+	}
+	if first <= 1 || first == math.MaxInt64 {
+		return false
+	}
+	var base []byte
+	switch v := inline.(type) {
+	case string:
+		base = []byte(v)
+	case []byte:
+		base = v
+	}
+	if len(base) == 0 {
+		return false
+	}
+	var (
+		cut     int64 = -1
+		pending []int
+	)
+	for i, t := range a.trims {
+		if t.n < 0 || positionBefore(t.rsid, t.ssn, ev) {
+			continue
+		}
+		if t.n == 0 {
+			return false
+		}
+		pending = append(pending, i)
+		if cut < 0 || t.n < cut {
+			cut = t.n
+		}
+	}
+	if cut >= 0 {
+		base = a.prefixUnits(base, cut)
+	}
+	if len(base) == 0 {
+		return false
+	}
+	// The base goes first so that every write overlays it.
+	a.Fragments = slices.Insert(a.Fragments, 0, LobFragment{Offset: 1, Data: slices.Clone(base)})
+	for _, i := range pending {
+		a.trims[i].applied = true
+	}
+	return true
+}
+
 // applyTrimsToInline cuts the inline value set by the UPDATE ev to the
 // shortest LOB_TRIM recorded after it. The value lives in the UPDATE, so a
 // later trim arrives as a locator and a LOB_TRIM with no LOB_WRITE to cut. A
@@ -342,7 +407,9 @@ func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
 // without the columns that an out-of-row write to the same row supersedes. The
 // accumulator is found by row id when the state's resolver knows ev, then by
 // the key of the UPDATE's WHERE clause, then by a scan in case the UPDATE and
-// the locator format the PK differently. A differing row id rules nothing out.
+// the locator format the PK differently. The value lookups skip an accumulator
+// whose row the resolver knows to differ from ev's, as under key reuse it
+// belongs to another row; they apply in full only when a side has no row id.
 func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	if state == nil || len(state.Accumulators) == 0 {
 		return ev.Data
@@ -365,9 +432,12 @@ func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 		if acc == nil && pkString != "" {
 			// An empty key matches nothing, as in pkMatches.
 			acc = state.Accumulators[LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString}]
+			if rows.differ(acc, ev) {
+				acc = nil
+			}
 		}
 		if acc == nil {
-			acc = state.scanForInlineLOB(ev, col)
+			acc = state.scanForInlineLOB(rows, ev, col)
 		}
 		if acc == nil || !acc.supersedes(ev) {
 			continue
@@ -392,9 +462,13 @@ func (s *TxnLOBState) currentRows() *TxnRows {
 }
 
 // scanForInlineLOB returns the accumulator for column col of the row ev
-// updates, matched by PK values, or nil.
-func (s *TxnLOBState) scanForInlineLOB(ev *DMLEvent, col string) *LobAccumulator {
+// updates, matched by PK values, or nil. An accumulator the resolver knows to be
+// another row than ev is skipped.
+func (s *TxnLOBState) scanForInlineLOB(rows *TxnRows, ev *DMLEvent, col string) *LobAccumulator {
 	for _, acc := range s.Accumulators {
+		if rows.differ(acc, ev) {
+			continue
+		}
 		if acc.Column == col && acc.Schema == ev.Schema && acc.Table == ev.Table && acc.hasValue() && acc.matchesIdentity(func(pk map[string]any) bool { return pkMatches(ev.OldValues, pk) }) {
 			return acc
 		}
@@ -940,7 +1014,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 	}
 	var (
 		inlineUpdates = make(map[lobColumnRef][]*DMLEvent)
-		origInline    = make(map[eventColumn]struct{})
+		origInline    = make(map[eventColumn]any)
 	)
 	for _, ev := range events {
 		if ev.Operation != OpUpdate {
@@ -952,7 +1026,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 				continue
 			}
 			inlineUpdates[ref] = append(inlineUpdates[ref], ev)
-			origInline[eventColumn{ev, col}] = struct{}{}
+			origInline[eventColumn{ev, col}] = ev.Data[col]
 		}
 	}
 	state.coveredByInsert = nil
@@ -972,7 +1046,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 				break
 			}
 		}
-		if latestInline != nil {
+		if latestInline != nil && !acc.baseOnInline(latestInline, origInline[eventColumn{latestInline, acc.Column}]) {
 			acc.applyTrimsToInline(latestInline)
 		}
 		assembled := acc.Assemble()
@@ -994,7 +1068,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 					continue
 				}
 				if byRow && rows.sameRow(acc, ev) ||
-					!byRow && !rows.apart(acc, ev) && acc.matchesIdentity(func(pk map[string]any) bool { return pkMatches(ev.Data, pk) }) {
+					!byRow && !rows.differ(acc, ev) && acc.matchesIdentity(func(pk map[string]any) bool { return pkMatches(ev.Data, pk) }) {
 					insert = ev
 					break
 				}

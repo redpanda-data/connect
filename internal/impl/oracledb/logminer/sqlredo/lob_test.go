@@ -738,7 +738,7 @@ func TestDropSupersededInlineLOBs(t *testing.T) {
 				ev := lobDMLUpdate(lobRSEarly, 0, test.evPK, map[string]any{"DOC": "small"})
 				assertInlineDropped(t, DropSupersededInlineLOBs(state, ev), test.dropped, map[string]any{"DOC": "small"})
 
-				scanned := state.scanForInlineLOB(ev, "DOC")
+				scanned := state.scanForInlineLOB(nil, ev, "DOC")
 				assert.Equal(t, test.dropped, scanned != nil && scanned.supersedes(ev), "the scan and the direct lookup disagree")
 			})
 		}
