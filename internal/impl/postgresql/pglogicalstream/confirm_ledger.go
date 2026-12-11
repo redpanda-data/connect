@@ -16,17 +16,10 @@ import (
 // Postgres restarts decoding at the confirmed position and skips each
 // transaction whose commit record starts below it. So the stream must never
 // confirm past a commit whose transaction has rows the consumer has not
-// acknowledged. This file holds the rules for that position: the stamp of
-// a frame, the highest acknowledgement, the position to confirm, and how it
-// goes on the wire. The commit stamp on the last row of a batch is set in
-// streamBatch.take.
-
-// frameLSN gives the stamp of the change in an XLogData frame: its WALStart
-// plus the length of its payload. CON-1009 tracks that the payload length is
-// not a WAL distance.
-func frameLSN(xld XLogData) LSN {
-	return xld.WALStart + LSN(len(xld.WALData))
-}
+// acknowledged. This file holds the rules for that position: the highest
+// acknowledgement, the position to confirm, and how it goes on the wire. The
+// stamp of a change is set in Stream.streamMessages, and the commit stamp on
+// the last row of a batch in streamBatch.take.
 
 // ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
 // has acknowledged, and the highest position the stream may confirm.
@@ -97,8 +90,10 @@ func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUp
 	if !force && target <= l.confirmed {
 		return false, nil
 	}
-	// CON-1009 tracks the + 1: Postgres takes the position as it is.
-	if err := send(StandbyStatusUpdate{WALWritePosition: target + 1, ReplyRequested: true}); err != nil {
+	// Postgres takes the position as it is. One past target would skip a
+	// transaction whose commit record starts at target, such as the next one
+	// when target is a commit end.
+	if err := send(StandbyStatusUpdate{WALWritePosition: target, ReplyRequested: true}); err != nil {
 		return false, fmt.Errorf("sending standby status message at LSN %s: %w", target, err)
 	}
 	l.confirmed = target
