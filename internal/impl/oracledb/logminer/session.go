@@ -36,15 +36,11 @@ type SessionManager struct {
 // NewSessionManager creates a new SessionManager with the specified configuration.
 // It initializes LogMiner options based on the mining strategy (e.g., DICT_FROM_ONLINE_CATALOG).
 func NewSessionManager(cfg *Config, logger *service.Logger) *SessionManager {
+	// online_catalog is the only supported mining strategy, so every
+	// strategy value reads the dictionary from the online catalog.
 	options := []string{
 		"DBMS_LOGMNR.NO_ROWID_IN_STMT",
-	}
-
-	switch cfg.MiningStrategy {
-	case OnlineCatalogStrategy:
-		options = append(options, "DBMS_LOGMNR.DICT_FROM_ONLINE_CATALOG")
-	default:
-		options = append(options, "DBMS_LOGMNR.DICT_FROM_ONLINE_CATALOG")
+		"DBMS_LOGMNR.DICT_FROM_ONLINE_CATALOG",
 	}
 
 	return &SessionManager{

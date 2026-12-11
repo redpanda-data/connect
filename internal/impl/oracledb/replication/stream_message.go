@@ -85,10 +85,6 @@ const (
 	MessageOperationInsert OpType = 2
 	// MessageOperationUpdate represents an update operation from Oracle's CDC table
 	MessageOperationUpdate OpType = 3
-	// MessageOperationUpdateBefore represents an update (before) operation from Oracle's CDC table
-	MessageOperationUpdateBefore OpType = 4
-	// MessageOperationUpdateAfter represents an update (after) operation from Oracle's CDC table
-	MessageOperationUpdateAfter OpType = 5
 )
 
 // String converts the operation type to a string equivalent.
@@ -102,10 +98,6 @@ func (op OpType) String() string {
 		return "insert"
 	case MessageOperationUpdate:
 		return "update"
-	case MessageOperationUpdateBefore:
-		return "update_before"
-	case MessageOperationUpdateAfter:
-		return "update_after"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(op))
 	}

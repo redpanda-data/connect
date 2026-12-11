@@ -90,11 +90,6 @@ const (
 // MiningStrategy defines how LogMiner accesses dictionary information
 type MiningStrategy string
 
-const (
-	// OnlineCatalogStrategy uses the online catalog for dictionary lookups (default, recommended)
-	OnlineCatalogStrategy MiningStrategy = "online_catalog"
-)
-
 // TransactionCacheConfig contains config specific to service.Cache implementations (ie cache_resources)
 type TransactionCacheConfig struct {
 	CacheName string

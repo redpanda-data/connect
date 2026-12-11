@@ -36,8 +36,8 @@ func FuzzScanSQLCommand(f *testing.F) {
 	conv := NewOracleValueConverter(time.UTC)
 	f.Fuzz(func(_ *testing.T, sql string) {
 		// Must never panic, regardless of return value.
-		if stmt, err := ParseSQLCommand(sql); err == nil {
-			_, _, _ = ExtractValuesFromAST(stmt, &conv)
+		if _, _, err := ScanSQLCommand(sql, nil); err == nil {
+			_, _, _ = ScanSQLCommand(sql, &conv)
 		}
 		_ = conv.ConvertValue(sql)
 	})

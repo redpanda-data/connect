@@ -210,14 +210,11 @@ func TestParseTest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := sqlredo.ParseSQLCommand(tt.sql)
+			newValues, oldValues, err := sqlredo.ScanSQLCommand(tt.sql, nil)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
 			}
-			require.NoError(t, err)
-
-			newValues, oldValues, err := sqlredo.ExtractValuesFromAST(stmt, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.wantNewValues, newValues)
@@ -297,10 +294,7 @@ func TestExtractValuesWithConverter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := sqlredo.ParseSQLCommand(tt.sql)
-			require.NoError(t, err)
-
-			newValues, oldValues, err := sqlredo.ExtractValuesFromAST(stmt, &converter)
+			newValues, oldValues, err := sqlredo.ScanSQLCommand(tt.sql, &converter)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.wantNewValues, newValues)
