@@ -36,13 +36,13 @@ func init() {
 		Summary("Invokes an AWS lambda for each message. The contents of the message is the payload of the request, and the result of the invocation will become the new contents of the message.").
 		Description(`The `+"`rate_limit`"+` field can be used to specify a rate limit xref:components:rate_limits/about.adoc[resource] to cap the rate of requests across parallel components service wide.
 
-In order to map or encode the payload to a specific request body, and map the response back into the original payload instead of replacing it entirely, you can use the `+"xref:components:processors/branch.adoc[`branch` processor]"+`.
+To map or encode the payload to a specific request body, use the `+"xref:components:processors/branch.adoc[`branch` processor]"+`. It can also map the response back into the original payload instead of replacing it entirely.
 
 == Error handling
 
-When Redpanda Connect is unable to connect to the AWS endpoint or is otherwise unable to invoke the target lambda function it will retry the request according to the configured number of retries. Once these attempts have been exhausted the failed message will continue through the pipeline with it's contents unchanged, but flagged as having failed, allowing you to use xref:configuration:error_handling.adoc[standard processor error handling patterns].
+When Redpanda Connect is unable to connect to the AWS endpoint, or is otherwise unable to invoke the target lambda function, it retries the request. The number of attempts is set by the configured number of retries. Once these attempts have been exhausted, the failed message will continue through the pipeline with its contents unchanged, but flagged as having failed. This allows you to use xref:configuration:error_handling.adoc[standard processor error handling patterns].
 
-However, if the invocation of the function is successful but the function itself throws an error, then the message will have it's contents updated with a JSON payload describing the reason for the failure, and a metadata field `+"`lambda_function_error`"+` will be added to the message allowing you to detect and handle function errors with a `+"xref:components:processors/branch.adoc[`branch`]"+`:
+However, if the invocation of the function is successful but the function itself throws an error, the message will have its contents updated. The new contents are a JSON payload describing the reason for the failure. A metadata field `+"`lambda_function_error`"+` will also be added to the message. This allows you to detect and handle function errors with a `+"xref:components:processors/branch.adoc[`branch`]"+`:
 
 `+"```yaml"+`
 pipeline:
@@ -52,7 +52,7 @@ pipeline:
           - aws_lambda:
               function: foo
         result_map: |
-          root = if meta().exists("lambda_function_error") {
+          root = if metadata().exists("lambda_function_error") {
             throw("Invocation failed due to %v: %v".format(this.errorType, this.errorMessage))
           } else {
             this

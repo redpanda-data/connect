@@ -204,7 +204,7 @@ When `+"`blob_type`"+` is `+"`APPEND`"+` the tags describe the blob rather than 
 			service.NewInterpolatedStringField(bsoFieldPath).
 				Description("The path of each message to upload.").
 				Example(`${!counter()}-${!timestamp_unix_nano()}.json`).
-				Example(`${!meta("kafka_key")}.json`).
+				Example(`${! @kafka_key }.json`).
 				Example(`${!json("doc.namespace")}/${!json("doc.id")}.json`).
 				Default(`${!counter()}-${!timestamp_unix_nano()}.txt`),
 			service.NewInterpolatedStringMapField(bsoFieldTags).

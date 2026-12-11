@@ -121,7 +121,7 @@ Aerospike has no client-side change feed.
 ` + service.OutputPerformanceDocs(true, true))
 
 	spec = spec.Fields(clientFields()...)
-	spec = spec.Fields(outputKeyFields(`${! json("user_id") }`, `${! meta("kafka_key") }`)...)
+	spec = spec.Fields(outputKeyFields(`${! json("user_id") }`, `${! @kafka_key }`)...)
 
 	spec = spec.Fields(
 		service.NewInterpolatedStringField(aoFieldOperation).
@@ -183,7 +183,7 @@ The default is `+"`keep`"+` so a stream of updates does not reset or shorten voi
 		service.NewInterpolatedStringField(aoFieldGeneration).
 			Description("Expected record generation for a compare-and-set write. When set, the write fails if the stored generation does not match. Empty disables the check. The value is the generation the producer read the record at.\n\nA compare-and-set message is never coalesced, even with `coalesce_batch_keys` enabled: the check refers to the specific record that was read, and one command can carry only one expected generation. If several messages in a batch target the same key and any of them carries a generation, each is sent as its own command, one after another in message order. On `GENERATION_ERROR` the correct recovery is to re-read the record and redo the change, not to retry the same write.").
 			Default("").
-			Example(`${! meta("aerospike_generation") }`).
+			Example(`${! @aerospike_generation }`).
 			Advanced(),
 
 		service.NewBoolField(aoFieldSendKey).
@@ -271,7 +271,7 @@ output:
 		).
 		Example(
 			"Write a record by digest",
-			"The producer already has the 20-byte Aerospike digest, carried as a standard Base64 JSON field. The stored user key is null. For a raw 20-byte digest, encode it in the mapping, for example `digest: '${! meta(\"kafka_key\").encode(\"base64\") }'`.",
+			"The producer already has the 20-byte Aerospike digest, carried as a standard Base64 JSON field. The stored user key is null. For a raw 20-byte digest, encode it in the mapping, for example `digest: '${! @kafka_key.encode(\"base64\") }'`.",
 			`
 output:
   aerospike:

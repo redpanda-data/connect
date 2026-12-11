@@ -369,7 +369,7 @@ array:list
 			service.NewInterpolatedStringField(ioFieldTable).
 				Description("The destination Iceberg table name.").
 				Example("user_events").
-				Example(`events_${!meta("topic")}`),
+				Example(`events_${! @topic }`),
 
 			service.NewBoolField(ioFieldCaseSensitiveColumns).
 				Description("Controls how message field names are matched against table column names, and how column references in the partition spec are resolved. When `true` (the default), names must match exactly. When `false`, matching is case-insensitive; set this when your downstream catalog or query engine treats column names as case-insensitive (the iceberg specification's recommended convention) so that, for example, a message keyed `\"COLUMN\"` lands in an existing `column` rather than triggering schema evolution. Ambiguous case-only duplicates in the input are rejected.").Version("4.89.3").
@@ -523,7 +523,7 @@ See the Row-level operations section above for the full constraints, including t
 					Description("A prefix used as the location for new tables, for catalogs that do not assign one. Table locations are `<prefix>/<namespace>/<table>`, and a trailing slash on the prefix is optional. Interpolation functions are resolved one time, against the first message of the batch that creates the table. An existing table keeps its location. Make the prefix depend only on values that also set `namespace` and `table`, so that all messages of a table resolve to the same prefix. A missing metadata key resolves to `null`, so use `.not_null()` or `.or(\"default\")`. An empty prefix leaves the location to the catalog. The output logs a warning when interpolation functions resolve to an empty prefix. The output does not create a table if the writer would change its location when it builds data file paths. A space or a non-ASCII character in the location causes this. Such a table would be split across two paths.").
 					ShortDescription("A location prefix for new tables, for catalogs that do not assign one.").
 					Example("s3://my-iceberg-bucket/").
-					Example(`s3://my-iceberg-bucket/${! meta("tenant").not_null() }/`).
+					Example(`s3://my-iceberg-bucket/${! @tenant.not_null() }/`).
 					Optional(),
 				service.NewStringField(ioFieldSchemaEvolutionSchemaMetadata).
 					Description("The name of a message metadata field containing a schema definition. When set, the schema is used to determine column types during schema evolution and table creation instead of inferring types from values. The schema must be in the standard common schema format (the same format used by the `parquet_encode` processor's `schema_metadata` field). For batches of messages, the first message's schema is used. Record presence drives schema shape: fields declared in the schema metadata that are absent from the record are not added to the table, while the metadata controls column ordering, naming, and types for fields that are present. In case-insensitive mode, top-level column names use the metadata's casing; record keys are matched by case-folding and the metadata's name is what lands in the table.").Version("4.85.0").
