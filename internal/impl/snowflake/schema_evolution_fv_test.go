@@ -84,3 +84,26 @@ func TestMigrateMissingColumnQuotedKey(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Contains(t, got[0], `ADD COLUMN IF NOT EXISTS "Foo" DOUBLE`)
 }
+
+// TestMigrateNotNullColumnQuotesName: the ALTER TABLE of schema evolution
+// that drops a NOT NULL constraint quotes the column name, so a name that is
+// not a plain identifier still names its column.
+func TestMigrateNotNullColumnQuotesName(t *testing.T) {
+	for reported, want := range map[string]string{
+		`FOO`:      `"FOO"`,
+		`"foo"`:    `"foo"`,
+		`MY\ COL`:  `"MY COL"`,
+		`"my col"`: `"my col"`,
+		`ORDER`:    `"ORDER"`,
+	} {
+		t.Run(reported, func(t *testing.T) {
+			evolver, statements := fvSchemaEvolver(t)
+			msg := service.NewMessage(nil)
+			require.NoError(t, evolver.MigrateNotNullColumn(t.Context(), streaming.NewNonNullColumnError(msg, reported)))
+			got := statements()
+			require.Len(t, got, 1)
+			assert.Contains(t, got[0], want+" DROP NOT NULL,")
+			assert.Contains(t, got[0], want+" COMMENT 'column altered")
+		})
+	}
+}
