@@ -873,9 +873,17 @@ func assertOpenTxnDiscarded(t *testing.T, db *oracledbtest.TestDB, txnTable stri
 		require.NoError(t, err)
 	}
 
+	// The tests share one Oracle instance, so the connector may also discard
+	// unrelated transactions. Match only the discard line for this one, using
+	// its USN.SLOT.SQN id, the same decimal form the connector logs.
+	var xid string
+	require.NoError(t, tx.QueryRowContext(ctx, "SELECT DBMS_TRANSACTION.LOCAL_TRANSACTION_ID FROM DUAL").Scan(&xid))
+	require.NotEmpty(t, xid, "expected an open transaction id")
+	t.Logf("open transaction id: %s", xid)
+
 	discardLines := func() (out []string) {
 		for l := range strings.SplitSeq(logs.String(), "\n") {
-			if strings.Contains(l, "It is discarded") {
+			if strings.Contains(l, "Transaction "+xid+" ") && strings.Contains(l, "It is discarded") {
 				out = append(out, l)
 			}
 		}
@@ -1031,9 +1039,15 @@ oracledb_cdc:
 			streamBuilder := service.NewStreamBuilder()
 			streamBuilder.SetLogger(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logBuf), &slog.HandlerOptions{Level: slog.LevelDebug})))
 			require.NoError(t, streamBuilder.AddInputYAML(cfg))
-			require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+			require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(ctx context.Context, mb service.MessageBatch) error {
 				for _, msg := range mb {
-					msgChan <- msg
+					select {
+					case msgChan <- msg:
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-t.Context().Done():
+						return t.Context().Err()
+					}
 				}
 				return nil
 			}))
@@ -1046,10 +1060,6 @@ oracledb_cdc:
 				if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
 					t.Error(err)
 				}
-			}()
-			go func() {
-				<-t.Context().Done()
-				close(msgChan)
 			}()
 		}
 
@@ -1163,9 +1173,15 @@ file:
 			require.NoError(t, streamBuilder.AddCacheYAML(cacheConf))
 			streamBuilder.SetLogger(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &startLogs), &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-			require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+			require.NoError(t, streamBuilder.AddBatchConsumerFunc(func(ctx context.Context, mb service.MessageBatch) error {
 				for _, msg := range mb {
-					msgChan <- msg
+					select {
+					case msgChan <- msg:
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-t.Context().Done():
+						return t.Context().Err()
+					}
 				}
 				return nil
 			}))
@@ -1178,10 +1194,6 @@ file:
 				if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
 					t.Error(err)
 				}
-			}()
-			go func() {
-				<-t.Context().Done()
-				close(msgChan)
 			}()
 		}
 
@@ -1279,16 +1291,18 @@ oracledb_cdc:
     count: 10`
 
 	t.Log("Launching component...")
-	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(_ context.Context, mb service.MessageBatch) error {
+	stream := oracledbtest.StartPipelineAndWaitForStreaming(t, cfg, func(ctx context.Context, mb service.MessageBatch) error {
 		for _, msg := range mb {
-			msgChan <- msg
+			select {
+			case msgChan <- msg:
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
 		}
 		return nil
 	})
-	go func() {
-		<-t.Context().Done()
-		close(msgChan)
-	}()
 
 	assertOperation := func(t *testing.T, operation string, msgs []*service.Message) {
 		t.Helper()
