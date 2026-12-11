@@ -72,10 +72,21 @@ type icebergOutput struct {
 // operations share a single counter labelled by operation (insert/upsert/
 // delete), following the Prometheus convention of one metric with a label
 // rather than one metric per verb, so they aggregate cleanly. The holder is nil
-// in tests that construct writers/committers directly; the incr* methods are
+// in tests that construct writers/committers directly; its methods are
 // nil-safe so callers need not check.
 type opMetrics struct {
-	rowOps         *service.MetricCounter // labelled by "operation"
+	rowOps *service.MetricCounter // labelled by "operation"
+	// commits counts data commit transactions, labelled by outcome (see
+	// commitOutcomeLabel). One transaction is one commitLocked call, which
+	// lands at most one snapshot. It is not one per writer
+	// batch, because the committer can merge many pending appends into one
+	// transaction. It is not one per attempt, because the retries of a
+	// transaction do not each count. Maintenance commits are not counted
+	// here. The failure rate is the share of non-success outcomes.
+	commits *service.MetricCounter
+	// commitFailures counts the data commit transactions that failed. It is
+	// the sum of the non-success outcomes of commits, and it stays so that
+	// dashboards and alerts built on it keep working.
 	commitFailures *service.MetricCounter
 	// maintenanceFailures counts failed maintenance passes (snapshot expiry,
 	// the manifest-merge property), labelled by operation. It is the
@@ -92,24 +103,15 @@ type opMetrics struct {
 func newOpMetrics(m *service.Metrics) *opMetrics {
 	return &opMetrics{
 		rowOps:              m.NewCounter("iceberg_row_operations_total", "operation"),
+		commits:             m.NewCounter("iceberg_commits_total", "outcome"),
 		commitFailures:      m.NewCounter("iceberg_commit_failures_total"),
 		maintenanceFailures: m.NewCounter("iceberg_table_maintenance_failures_total", "operation"),
 		retainedSnapshots:   m.NewGauge("iceberg_retained_snapshots", "table"),
 	}
 }
 
-// NOTE: there is no importable seam here to assert emitted
-// counter *values* in a unit test. service.MockResources() backs its Metrics
-// with metrics.Noop() (which discards writes), and the only readable in-memory
-// implementation (metrics.NewLocal) lives in benthos-internal
-// internal/component/metrics, which a different module cannot import; nor is
-// there a public constructor for *service.Metrics that accepts a recording
-// MetricsExporter. Reading a value would therefore require either putting
-// opMetrics behind an interface (the refactor deliberately avoided) or standing
-// up a full stream + Prometheus scrape (disproportionate). Instead the row-count
-// values that feed rowOps are pinned by TestSplitByOperationCOWCountsFeedMetrics
-// on the writer side; the incr* label wiring is covered by the incr* methods'
-// own trivial mapping. Revisit if benthos exposes a public readable metrics mock.
+// Tests read the emitted values through newRecordingOpMetrics, which backs
+// *service.Metrics with an in-memory exporter.
 
 func (m *opMetrics) incrMaintenanceFailure(operation string) {
 	if m != nil {
@@ -141,8 +143,13 @@ func (m *opMetrics) incrDeleted(n int64) {
 	}
 }
 
-func (m *opMetrics) incrCommitFailure() {
-	if m != nil {
+// recordCommit counts one data commit call that ended with err.
+func (m *opMetrics) recordCommit(err error) {
+	if m == nil {
+		return
+	}
+	m.commits.Incr(1, commitOutcomeLabel(err))
+	if err != nil {
 		m.commitFailures.Incr(1)
 	}
 }
