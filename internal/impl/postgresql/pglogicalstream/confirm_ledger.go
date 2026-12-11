@@ -21,11 +21,11 @@ import (
 // goes on the wire. The commit stamp on the last row of a batch is set in
 // streamBatch.take.
 
-// frameLSN gives the stamp of the change in an XLogData frame: its WALStart
-// plus the length of its payload. CON-1009 tracks that the payload length is
-// not a WAL distance.
+// frameLSN gives the stamp of the change in an XLogData frame: its WALStart,
+// the LSN of the change record (the end LSN of the transaction for a commit).
+// The payload length is not a WAL distance.
 func frameLSN(xld XLogData) LSN {
-	return xld.WALStart + LSN(len(xld.WALData))
+	return xld.WALStart
 }
 
 // ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
@@ -97,8 +97,10 @@ func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUp
 	if !force && target <= l.confirmed {
 		return false, nil
 	}
-	// CON-1009 tracks the + 1: Postgres takes the position as it is.
-	if err := send(StandbyStatusUpdate{WALWritePosition: target + 1, ReplyRequested: true}); err != nil {
+	// Postgres takes the position as it is. One past target would skip a
+	// transaction whose commit record starts at target, such as the next one
+	// when target is a commit end.
+	if err := send(StandbyStatusUpdate{WALWritePosition: target, ReplyRequested: true}); err != nil {
 		return false, fmt.Errorf("sending standby status message at LSN %s: %w", target, err)
 	}
 	l.confirmed = target
