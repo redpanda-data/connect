@@ -27,14 +27,14 @@ func TestConfirmLedgerSendsNothingBeforeAnAck(t *testing.T) {
 func TestConfirmLedgerForcedUpdateRepeatsTheConfirmedPosition(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 
-	assert.Equal(t, []LSN{ledgerStart + 1}, confirmNow(t, l, ledgerStart, true))
+	assert.Equal(t, []LSN{ledgerStart}, confirmNow(t, l, ledgerStart, true))
 }
 
 func TestConfirmLedgerConfirmsTheAckedStamp(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 	l.handedOver(true, 0x150, 0x150)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
 	assert.Empty(t, confirmNow(t, l, 0x150, false), "the position is already confirmed")
 }
 
@@ -47,7 +47,7 @@ func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 	l.handedOver(true, 0x150, 0x150)
 	l.handedOver(false, 0x150, 0x200)
 
-	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, false))
 }
 
 // TestConfirmLedgerConfirmsAnOlderStampAsItIs: the consumer acked a batch
@@ -59,7 +59,7 @@ func TestConfirmLedgerConfirmsAnOlderStampAsItIs(t *testing.T) {
 	l.handedOver(true, 0x250, 0x250)
 	l.handedOver(false, 0x250, 0x300)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
 }
 
 func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
@@ -71,7 +71,15 @@ func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
 	require.ErrorIs(t, err, errSend)
 	assert.False(t, sent)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false), "the failed position is sent again")
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false), "the failed position is sent again")
+}
+
+// TestFrameLSNIsTheWALStart: the payload length of a frame is not a WAL
+// distance, so it must not move the stamp.
+func TestFrameLSNIsTheWALStart(t *testing.T) {
+	xld := XLogData{WALStart: 0x10, WALData: make([]byte, 26)}
+
+	assert.Equal(t, LSN(0x10), frameLSN(xld))
 }
 
 // confirmNow calls confirm with acked and force, and returns the write
