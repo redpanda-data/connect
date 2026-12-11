@@ -9,9 +9,7 @@
 package iceberg
 
 import (
-	"bytes"
 	"context"
-	"log/slog"
 	"strings"
 	"testing"
 
@@ -20,8 +18,6 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/iceberg/icebergx"
 )
@@ -168,53 +164,62 @@ func (c *hadoopTestCatalog) createRejectionCount() int {
 	return c.createRejections
 }
 
-// TestTablePropertiesStampedOnExistingTable: the maintenance pass writes the
+// setByAnotherTool commits props on the table as another writer would, before
+// the output under test starts.
+func setByAnotherTool(t *testing.T, cat *memCatalog, props iceberg.Properties) {
+	t.Helper()
+	tx := cat.snapshot().NewTransaction()
+	require.NoError(t, tx.SetProperties(props))
+	_, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+}
+
+// commitAndMaintain makes passes data commits on c. Each one runs a
+// maintenance pass, because the pass interval is released after each commit.
+func commitAndMaintain(t *testing.T, c *committer, passes int) {
+	t.Helper()
+	for range passes {
+		require.NoError(t, appendOne(t, t.Context(), c))
+		c.maint.releasePass()
+	}
+}
+
+// TestTablePropertiesSetOnExistingTable: the maintenance pass writes the
 // configured keys that an existing table does not have, and logs them once.
-func TestTablePropertiesStampedOnExistingTable(t *testing.T) {
-	ctx := t.Context()
+func TestTablePropertiesSetOnExistingTable(t *testing.T) {
 	_, cat := newTestTable(t)
-	var logs bytes.Buffer
-	logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	var logs lockedBuffer
 	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
 		MaxRetries: 1,
 		TableProperties: iceberg.Properties{
 			"write.metadata.delete-after-commit.enabled": "true",
 			"write.metadata.previous-versions-max":       "2",
 		},
-	}, logger)
+	}, capturedLogger(&logs))
 
-	require.NoError(t, appendOne(t, ctx, c))
-	c.maint.releasePass()
-	require.NoError(t, appendOne(t, ctx, c))
+	commitAndMaintain(t, c, 2)
 
 	props := cat.meta.Properties()
 	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
 	assert.Equal(t, "2", props["write.metadata.previous-versions-max"])
 	assert.Equal(t, 1, strings.Count(logs.String(), "Set the missing table_properties keys"),
-		"one line for the landed stamp, got:\n%s", logs.String())
+		"one line for the commit that sets the keys, got:\n%s", logs.String())
 }
 
 // TestTablePropertiesKeepTableValue: a key that the table already has keeps
 // the table's value, and the mismatch is logged once per table.
 func TestTablePropertiesKeepTableValue(t *testing.T) {
-	ctx := t.Context()
 	_, cat := newTestTable(t)
-	tx := cat.snapshot().NewTransaction()
-	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.previous-versions-max": "50"}))
-	_, err := tx.Commit(ctx)
-	require.NoError(t, err)
-	var logs bytes.Buffer
-	logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	setByAnotherTool(t, cat, iceberg.Properties{"write.metadata.previous-versions-max": "50"})
+	var logs lockedBuffer
 	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
 		MaxRetries: 1,
 		TableProperties: iceberg.Properties{
 			"write.metadata.previous-versions-max": "2",
 		},
-	}, logger)
+	}, capturedLogger(&logs))
 
-	require.NoError(t, appendOne(t, ctx, c))
-	c.maint.releasePass()
-	require.NoError(t, appendOne(t, ctx, c))
+	commitAndMaintain(t, c, 2)
 
 	assert.Equal(t, "50", cat.meta.Properties()["write.metadata.previous-versions-max"])
 	assert.Equal(t, 1, strings.Count(logs.String(), "keeping the table's values"),
@@ -224,12 +229,8 @@ func TestTablePropertiesKeepTableValue(t *testing.T) {
 // TestTablePropertiesNothingToStage: a table that already has every
 // configured key gets no maintenance commit.
 func TestTablePropertiesNothingToStage(t *testing.T) {
-	ctx := t.Context()
 	_, mem := newTestTable(t)
-	tx := mem.snapshot().NewTransaction()
-	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.previous-versions-max": "2"}))
-	_, err := tx.Commit(ctx)
-	require.NoError(t, err)
+	setByAnotherTool(t, mem, iceberg.Properties{"write.metadata.previous-versions-max": "2"})
 	cat := &prohibitingCatalog{memCatalog: mem}
 	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
 		MaxRetries: 1,
@@ -238,7 +239,7 @@ func TestTablePropertiesNothingToStage(t *testing.T) {
 		},
 	})
 
-	require.NoError(t, appendOne(t, ctx, c))
+	commitAndMaintain(t, c, 1)
 
 	assert.Equal(t, 1, cat.commits, "only the data commit reaches the catalog")
 }
@@ -248,7 +249,6 @@ func TestTablePropertiesNothingToStage(t *testing.T) {
 // affected. The key is not learned: the next pass sends it again, until the
 // user removes it from table_properties.
 func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
-	ctx := t.Context()
 	_, mem := newTestTable(t)
 	cat := &prohibitingCatalog{memCatalog: mem, prohibited: []string{"write.metadata.previous-versions-max"}}
 	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
@@ -259,15 +259,14 @@ func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
 		},
 	})
 
-	require.NoError(t, appendOne(t, ctx, c))
-	c.maint.releasePass()
-	require.NoError(t, appendOne(t, ctx, c))
+	const passes = 2
+	commitAndMaintain(t, c, passes)
 
-	assert.Len(t, cat.meta.Snapshots(), 2, "both data commits land")
+	assert.Len(t, cat.meta.Snapshots(), passes, "every data commit lands")
 	props := cat.meta.Properties()
 	assert.NotContains(t, props, "write.metadata.delete-after-commit.enabled")
 	assert.NotContains(t, props, "write.metadata.previous-versions-max")
-	assert.Equal(t, 2, cat.rejections, "each pass sends the refused key again")
+	assert.Equal(t, passes, cat.rejections, "each pass sends the refused key again")
 	assert.False(t, c.stripper.strip.has("write.metadata.previous-versions-max"))
 }
 
@@ -275,12 +274,8 @@ func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
 // such as "TRUE" written by another engine, is not a difference, so nothing
 // is logged.
 func TestTablePropertiesValueCaseIgnored(t *testing.T) {
-	ctx := t.Context()
 	_, cat := newTestTable(t)
-	tx := cat.snapshot().NewTransaction()
-	require.NoError(t, tx.SetProperties(iceberg.Properties{"write.metadata.delete-after-commit.enabled": "TRUE"}))
-	_, err := tx.Commit(ctx)
-	require.NoError(t, err)
+	setByAnotherTool(t, cat, iceberg.Properties{"write.metadata.delete-after-commit.enabled": "TRUE"})
 	var logs lockedBuffer
 	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
 		MaxRetries: 1,
@@ -289,7 +284,7 @@ func TestTablePropertiesValueCaseIgnored(t *testing.T) {
 		},
 	}, capturedLogger(&logs))
 
-	require.NoError(t, appendOne(t, ctx, c))
+	commitAndMaintain(t, c, 1)
 
 	assert.NotContains(t, logs.String(), "keeping the table's values")
 }
