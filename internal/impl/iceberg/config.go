@@ -609,7 +609,7 @@ See the Row-level operations section above for the full constraints, including t
 					"write.metadata.delete-after-commit.enabled": "true",
 					"write.metadata.previous-versions-max":       "10",
 				}).
-				Version("4.123.0").
+				Version("4.124.0").
 				Advanced().
 				Optional(),
 
