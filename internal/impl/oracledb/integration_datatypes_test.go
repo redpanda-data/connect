@@ -484,6 +484,16 @@ oracledb_cdc:
 		golden = loadSchemaGolden(t)
 	}
 
+	// The per-column check below only visits published columns, so a golden
+	// column that drops out of a phase's schema must be caught here.
+	for _, p := range phaseNames {
+		published := childSchemaMap(phases[p].schema)
+		for col := range golden {
+			_, ok := published[col]
+			assert.Truef(t, ok, "golden column %q is missing from the schema published in phase %q", col, p)
+		}
+	}
+
 	for _, col := range sortedCols {
 		t.Run(col, func(t *testing.T) {
 			if golden != nil {
@@ -601,6 +611,15 @@ oracledb_cdc:
 				for _, p := range phaseNames {
 					assert.Equalf(t, "2024-01-15T05:30:00Z", phases[p].body[col],
 						"ts_ltz in phase %q not normalised to UTC", p)
+				}
+			}
+
+			// The schema declares microseconds, but the published value keeps all
+			// nine digits in every phase.
+			if col == "TS_9" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T10:30:00.123456789Z", phases[p].body[col],
+						"ts_9 in phase %q lost fractional seconds", p)
 				}
 			}
 
