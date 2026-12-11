@@ -984,9 +984,17 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			}
 		}
 		if txn != nil && !discarded {
-			// If other transactions are still open, we must not advance the
-			// checkpoint past their start SCN - 1.
-			safeCheckpointSCN := capBelowOpenTxn(redoEvent.SCN, lm.lowWatermarkSCN(redoEvent.TransactionID))
+			// The checkpoint stays below the commit SCN, which other rows can
+			// share, and below the start of every open transaction. Rows before
+			// the last also stay below this transaction's start, so acking part of
+			// it does not checkpoint past the rest.
+			others := lm.lowWatermarkSCN(redoEvent.TransactionID)
+			beforeCommitSCN := redoEvent.SCN
+			if beforeCommitSCN > 0 {
+				beforeCommitSCN--
+			}
+			finalCheckpointSCN := capBelowOpenTxn(beforeCommitSCN, others)
+			midTxnCheckpointSCN := capBelowOpenTxn(beforeCommitSCN, min(others, txn.SCN))
 
 			if lm.cfg.LOBEnabled {
 				// Replay deferred LOB_WRITEs (BASICFILE DISABLE STORAGE IN ROW) before
@@ -1070,12 +1078,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				}
 			}
 
-			txnFields := txnEventFields{
-				scn:             replication.SCN(redoEvent.SCN),
-				checkpointSCN:   replication.SCN(safeCheckpointSCN),
-				commitTimestamp: redoEvent.Timestamp,
-			}
-			var rowSeqs rowSeqCounter
+			publishable := make([]*sqlredo.DMLEvent, 0, len(txn.Events))
 			for _, dmlEvent := range txn.Events {
 				// Suppress Oracle-internal LOB-initialisation UPDATEs. With LOBEnabled,
 				// only once confirmed merged: the table having some other row's INSERT
@@ -1096,6 +1099,19 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				if suppress {
 					lm.log.Debugf("suppressing LOB-only UPDATE for %s.%s", dmlEvent.Schema, dmlEvent.Table)
 					continue
+				}
+				publishable = append(publishable, dmlEvent)
+			}
+
+			txnFields := txnEventFields{
+				scn:             replication.SCN(redoEvent.SCN),
+				commitTimestamp: redoEvent.Timestamp,
+			}
+			var rowSeqs rowSeqCounter
+			for i, dmlEvent := range publishable {
+				txnFields.checkpointSCN = replication.SCN(midTxnCheckpointSCN)
+				if i == len(publishable)-1 {
+					txnFields.checkpointSCN = replication.SCN(finalCheckpointSCN)
 				}
 				msg := toMessageEvent(dmlEvent, txnFields, rowSeqs.next(dmlEvent))
 				if err := lm.publisher.Publish(ctx, msg); err != nil {
@@ -1937,21 +1953,21 @@ func (c *rowSeqCounter) next(ev *sqlredo.DMLEvent) int {
 	return c.seq
 }
 
-// txnEventFields holds the MessageEvent fields that are the same for every
-// event of one committed transaction. processRedoEvent builds it once per
-// COMMIT, and toMessageEvent copies it into each published event.
+// txnEventFields holds the MessageEvent fields of one committed transaction.
+// processRedoEvent builds it once per COMMIT, and toMessageEvent copies it
+// into each published event.
 type txnEventFields struct {
 	// scn is the SCN of the COMMIT redo row. It is the scn metadata of each
 	// event of the transaction.
 	scn replication.SCN
 
-	// checkpointSCN is the SCN to checkpoint after the events of this
-	// transaction are acked. It is the checkpoint_scn metadata.
+	// checkpointSCN is the SCN to checkpoint after the event is acked. It is the
+	// checkpoint_scn metadata, set per event.
 	//
-	// It is scn when no other transaction is open. Otherwise it is one below the
-	// start SCN of the oldest open transaction, so a restart reads that
-	// transaction again. TransactionCache.LowWatermarkSCN tells which open
-	// transactions count.
+	// The last event gets scn - 1, as other rows can share the commit SCN. It is
+	// also capped below the start of the oldest open transaction (see
+	// TransactionCache.LowWatermarkSCN). Earlier events are also capped below
+	// the start of their own transaction.
 	checkpointSCN replication.SCN
 
 	// commitTimestamp is the time of the COMMIT redo row
