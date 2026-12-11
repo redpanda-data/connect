@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -148,4 +149,30 @@ func TestBeanstalkdInputValidReplies(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, exp, string(body))
 	}
+}
+
+func TestBeanstalkdInputAckAfterReconnect(t *testing.T) {
+	// The fake server never answers a delete, so an ack only returns once the
+	// connection it uses is closed.
+	rdr := newTestReader(t, fakeBeanstalkd(t, []string{"RESERVED 1 2\r\nok\r\n"}, nil))
+
+	_, ack, err := rdr.Read(t.Context())
+	require.NoError(t, err)
+
+	ackErr := make(chan error, 1)
+	go func() { ackErr <- ack(context.Background(), nil) }()
+
+	// Replacing the connection while the ack runs must not hand it the new
+	// connection, which never reserved the job: the ack fails with the old one.
+	require.NoError(t, rdr.Connect(t.Context()))
+
+	select {
+	case err := <-ackErr:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ack did not fail with the connection that reserved the job")
+	}
+
+	// A later ack of the same message stays on the closed connection too.
+	require.Error(t, ack(t.Context(), nil))
 }

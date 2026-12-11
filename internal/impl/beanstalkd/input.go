@@ -67,9 +67,6 @@ func newBeanstalkdReaderFromConfig(conf *service.ParsedConfig, log *service.Logg
 }
 
 func (bs *beanstalkdReader) Connect(context.Context) error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
 	dialer := &net.Dialer{
 		Timeout:   beanstalk.DefaultDialTimeout,
 		KeepAlive: beanstalk.DefaultKeepAlivePeriod,
@@ -79,8 +76,13 @@ func (bs *beanstalkdReader) Connect(context.Context) error {
 		return err
 	}
 
+	bs.connMut.Lock()
+	defer bs.connMut.Unlock()
+
 	if bs.connection != nil {
-		// Replaced after an invalid server reply, see Read.
+		// Replaced after an invalid server reply, see Read. Acks still pending
+		// on the old connection fail, and the server makes their jobs ready
+		// again once it sees the connection close.
 		_ = bs.connection.Close()
 	}
 	bs.connection = beanstalk.NewConn(newReplyGuardConn(conn))
@@ -101,11 +103,18 @@ func (bs *beanstalkdReader) disconnect() error {
 }
 
 func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.AckFunc, error) {
-	if bs.connection == nil {
+	// Connect can replace the connection while acks are in flight, so take it
+	// once and keep using it: a job can only be deleted or released on the
+	// connection that reserved it.
+	bs.connMut.Lock()
+	conn := bs.connection
+	bs.connMut.Unlock()
+
+	if conn == nil {
 		return nil, nil, service.ErrNotConnected
 	}
 
-	id, body, err := bs.connection.Reserve(time.Millisecond * 200)
+	id, body, err := conn.Reserve(time.Millisecond * 200)
 	if err != nil {
 		if errors.Is(err, beanstalk.ErrTimeout) {
 			return nil, nil, context.Canceled
@@ -122,9 +131,9 @@ func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.Ack
 	msg := service.NewMessage(body)
 	return msg, func(_ context.Context, res error) error {
 		if res == nil {
-			return bs.connection.Delete(id)
+			return conn.Delete(id)
 		}
-		return bs.connection.Release(id, 2, time.Millisecond*200)
+		return conn.Release(id, 2, time.Millisecond*200)
 	}, nil
 }
 
