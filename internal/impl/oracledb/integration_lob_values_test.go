@@ -70,6 +70,10 @@ type lvStep struct {
 	// UPDATE, with $T replaced by the table name and :1 bound to id. clob is
 	// then the value the row must hold afterwards (pointer to "" = EMPTY_CLOB()).
 	sql string
+	// tag is the TAG an INSERT step sets. Empty means "t". tagNull sets TAG to
+	// SQL NULL instead.
+	tag     string
+	tagNull bool
 }
 
 // lvLocate opens a locator on the CLOB of the row :1 for a PL/SQL block that
@@ -95,6 +99,7 @@ func lvScenarios() []lvScenario {
 		big37   = *lvClob("p37", 20000)
 		small31 = *lvClob("p31", 300)
 		patch   = lvPatch(`DBMS_LOB.WRITE(l, 2, 1, 'XX');`)
+		trim100 = lvPatch(`DBMS_LOB.TRIM(l, 100);`)
 	)
 	return []lvScenario{
 		// Same txn: rewrite to a longer LOB.
@@ -257,6 +262,61 @@ func lvScenarios() []lvScenario {
 			{insert: false, id: 78, clob: lvClob("p78c", 5000)},
 			{id: 78, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p78c", 5000)},
 			{insert: false, id: 78, clob: lvClob("p78d", 9000)},
+		}}},
+
+		// A locator column going to or from NULL. The locator renders a NULL TAG
+		// as "TAG" IS NULL, so the locators before and after the change must
+		// still reach one row.
+		{"insert large null tag then tag then trim", [][]lvStep{{
+			{insert: true, id: 80, tagNull: true, clob: lvClob("p80", 20000)},
+			{id: 80, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p80", 20000)},
+			{id: 80, sql: trim100, clob: new((*lvClob("p80", 20000))[:100])},
+		}}},
+		{"insert large then null tag then writeappend", [][]lvStep{{
+			{insert: true, id: 81, clob: lvClob("p81", 20000)},
+			{id: 81, sql: `UPDATE $T SET tag = NULL WHERE id = :1`, clob: lvClob("p81", 20000)},
+			{id: 81, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p81", 20000) + "ZZZZZ")},
+		}}},
+		{"committed null tag row large then tag then trim", [][]lvStep{
+			{{insert: true, id: 82, tagNull: true, clob: lvClob("p82a", 9000)}},
+			{
+				{insert: false, id: 82, clob: lvClob("p82b", 20000)},
+				{id: 82, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p82b", 20000)},
+				{id: 82, sql: lvPatch(`DBMS_LOB.TRIM(l, 5000);`), clob: new((*lvClob("p82b", 20000))[:5000])},
+			},
+		}},
+
+		// DBMS_LOB.TRIM of a value set inline earlier in the transaction: the redo
+		// is a locator and LOB_TRIM with no LOB_WRITE.
+		{"insert large then small then trim", [][]lvStep{{
+			{insert: true, id: 83, clob: lvClob("p83a", 20000)},
+			{insert: false, id: 83, clob: lvClob("p83b", 300)},
+			{id: 83, sql: trim100, clob: new((*lvClob("p83b", 300))[:100])},
+		}}},
+		{"committed row large then small then trim", [][]lvStep{
+			{{insert: true, id: 84, clob: lvClob("p84a", 9000)}},
+			{
+				{insert: false, id: 84, clob: lvClob("p84b", 20000)},
+				{insert: false, id: 84, clob: lvClob("p84c", 300)},
+				{id: 84, sql: trim100, clob: new((*lvClob("p84c", 300))[:100])},
+			},
+		}},
+
+		// Inline LOB-only UPDATEs under an intermediate TAG, with the TAG changed
+		// away and back. The last inline value is the one the row holds.
+		{"insert small then tag then small then tag back then small", [][]lvStep{{
+			{insert: true, id: 85, tag: "i", clob: lvClob("p85a", 300)},
+			{id: 85, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p85a", 300)},
+			{insert: false, id: 85, clob: lvClob("p85b", 200)},
+			{id: 85, sql: `UPDATE $T SET tag = 'i' WHERE id = :1`, clob: lvClob("p85b", 200)},
+			{insert: false, id: 85, clob: lvClob("p85c", 100)},
+		}}},
+		{"insert small then tag then empty_clob then tag back then small", [][]lvStep{{
+			{insert: true, id: 86, tag: "i", clob: lvClob("p86a", 300)},
+			{id: 86, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p86a", 300)},
+			{id: 86, sql: `UPDATE $T SET clobcol = EMPTY_CLOB() WHERE id = :1`, clob: new("")},
+			{id: 86, sql: `UPDATE $T SET tag = 'i' WHERE id = :1`, clob: new("")},
+			{insert: false, id: 86, clob: lvClob("p86b", 100)},
 		}}},
 	}
 }
@@ -554,8 +614,14 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 			// An UPDATE that only changes TAG does not touch the CLOB. Its
 			// CLOBCOL:null is the batcher's padding of absent columns. The tags
 			// below are only ever set by such UPDATEs: Oracle logs the TAG part
-			// of "SET clobcol = ..., tag = 'm'" as its own UPDATE.
-			if op == "update" && slices.Contains([]string{"t2", "a", "b", "m"}, tag) && clob == nil {
+			// of "SET clobcol = ..., tag = 'm'" as its own UPDATE. "i" is the tag
+			// of an INSERT that tag-only statements change away from and back to.
+			// An empty tag is a NULL or absent TAG, set by "SET tag = NULL". No
+			// scenario relies on observing a real "SET clobcol = NULL" while the
+			// row's TAG is one of these values (the real NULL-CLOB updates run
+			// under tag "t", apart from id 76, whose NULL update runs under "t2"
+			// and was already ignored), so the harness need not tell them apart.
+			if op == "update" && (tag == "" || slices.Contains([]string{"t2", "a", "b", "m", "i"}, tag)) && clob == nil {
 				hasClob = false
 			}
 			events[id] = append(events[id], lvEvent{op, clob, hasClob})
@@ -607,7 +673,14 @@ oracledb_cdc:
 				case st.tagOnly:
 					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET tag = :1 WHERE id = :2", "t2", st.id)
 				case st.insert:
-					_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, :2, :3)", st.id, "t", arg)
+					var tag any = "t"
+					switch {
+					case st.tagNull:
+						tag = nil
+					case st.tag != "":
+						tag = st.tag
+					}
+					_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, :2, :3)", st.id, tag, arg)
 				default:
 					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET clobcol = :1 WHERE id = :2", arg, st.id)
 				}

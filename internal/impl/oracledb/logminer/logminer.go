@@ -997,12 +997,14 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				// Merge any accumulated LOB data into DML events before publishing.
 				if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
 					sqlredo.CoalesceRekeyedLOBs(state, txn.Events)
+					unmerged := sqlredo.MergeLOBsIntoDMLEvents(state, txn.Events, lm.log)
+					// After the merge, which applies a trim to an inline value set
+					// earlier in the transaction and so leaves nothing to warn about.
 					for _, acc := range state.Accumulators {
 						if n, unapplied := acc.FirstUnappliedTrim(); unapplied {
 							lm.log.Warnf("LOB_TRIM to non-zero length %d with no LOB_WRITE held for its first %[1]d bytes/chars of %s.%s.%s (txn=%s): assembled value may be incomplete", n, acc.Schema, acc.Table, acc.Column, redoEvent.TransactionID)
 						}
 					}
-					unmerged := sqlredo.MergeLOBsIntoDMLEvents(state, txn.Events, lm.log)
 					// Synthesize UPDATE events for LOB accumulators that had no matching DML
 					// event. This handles Oracle SecureFile out-of-row LOBs where Oracle does
 					// not emit a DML UPDATE in LogMiner — only SELECT_LOB_LOCATOR + LOB_WRITE
@@ -1062,6 +1064,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				// Oracle omits LOB columns from the INSERT SQL_REDO entirely and instead emits a
 				// separate UPDATE whose SET clause carries the real LOB data. We must propagate
 				// those values into the INSERT event before suppressing the UPDATE.
+				//
+				// The INSERT is found by row, which follows the row through the
+				// transaction's UPDATEs of its other columns. The resolver is built
+				// on the first such UPDATE, so ordinary transactions do not pay for it.
+				state := lm.lobStates[redoEvent.TransactionID]
+				var rows *sqlredo.TxnRows
 				for _, dmlEvent := range txn.Events {
 					if dmlEvent.Operation != sqlredo.OpUpdate || !lm.isLOBOnlyEvent(dmlEvent) {
 						continue
@@ -1069,9 +1077,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 					if _, hasInsert := insertTables[dmlEvent.Schema+"."+dmlEvent.Table]; !hasInsert {
 						continue
 					}
+					if rows == nil {
+						rows = sqlredo.ResolveRows(state, txn.Events)
+					}
 					// Drop inline values that a later out-of-row write replaced.
 					inlineData := dmlEvent.Data
-					if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
+					if state != nil {
 						// The merge already put the final value on the INSERT, so
 						// this UPDATE adds nothing.
 						if state.CoveredByInsert(dmlEvent) {
@@ -1079,6 +1090,10 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 							continue
 						}
 						inlineData = sqlredo.DropSupersededInlineLOBs(state, dmlEvent)
+					}
+					if sqlredo.MergeFinalInlineLOBValuesByRow(rows, dmlEvent, inlineData, lm.log) {
+						mergedIntoInsert[dmlEvent] = true
+						continue
 					}
 					mergedIntoInsert[dmlEvent] = sqlredo.MergeFinalInlineLOBValues(inlineData, dmlEvent.Schema, dmlEvent.Table, dmlEvent.OldValues, txn.Events, lm.log)
 				}

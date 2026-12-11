@@ -77,9 +77,6 @@ type LobAccumulator struct {
 	PKValues  map[string]any
 	Fragments []LobFragment
 
-	// priorPKValues are earlier identities of the row, from before UPDATEs
-	// changed a column of the locator's WHERE clause.
-	priorPKValues []map[string]any
 	// trims records every LOB_TRIM received, in order.
 	trims []lobTrim
 
@@ -204,20 +201,6 @@ func (a *LobAccumulator) SetLastWrite(rsid string, ssn int64) {
 	a.lastWriteRSID, a.lastWriteSSN = rsid, ssn
 }
 
-// matchesRow reports whether values identify the row of this accumulator,
-// under its current or any earlier identity.
-func (a *LobAccumulator) matchesRow(values map[string]any) bool {
-	if pkMatches(values, a.PKValues) {
-		return true
-	}
-	for _, p := range a.priorPKValues {
-		if pkMatches(values, p) {
-			return true
-		}
-	}
-	return false
-}
-
 // positionBefore reports whether the position (rsid, ssn) is known and strictly
 // before ev's known position.
 func positionBefore(rsid string, ssn int64, ev *DMLEvent) bool {
@@ -249,10 +232,21 @@ func (a *LobAccumulator) dropWritesBefore(ev *DMLEvent) {
 		}
 		kept = append(kept, f)
 	}
+	dropped := len(a.Fragments) > len(kept)
 	clear(a.Fragments[len(kept):])
 	a.Fragments = kept
 	if positionBefore(a.lastWriteRSID, a.lastWriteSSN, ev) {
 		a.emptied = false
+	}
+	if !dropped || len(kept) > 0 {
+		return
+	}
+	// A trim after the UPDATE that cut only the dropped writes found nothing
+	// of the new value to cut, which applyTrimsToInline can still resolve.
+	for i, t := range a.trims {
+		if t.rsid != "" && !positionBefore(t.rsid, t.ssn, ev) && t.n > 0 {
+			a.trims[i].applied = false
+		}
 	}
 }
 
@@ -260,6 +254,44 @@ func (a *LobAccumulator) dropWritesBefore(ev *DMLEvent) {
 // one after a trim to zero.
 func (a *LobAccumulator) hasValue() bool {
 	return len(a.Fragments) > 0 || a.emptied
+}
+
+// applyTrimsToInline cuts the inline value that the UPDATE ev set to the
+// shortest LOB_TRIM recorded after it. A LOB created or replaced by an inline
+// UPDATE has its value in the UPDATE, so the redo of a later trim is a locator
+// and a LOB_TRIM with no LOB_WRITE, and there are no fragments to cut. A trim
+// at an unknown position counts as after ev.
+func (a *LobAccumulator) applyTrimsToInline(ev *DMLEvent) {
+	if len(a.Fragments) > 0 {
+		return
+	}
+	var (
+		cut     int64 = -1
+		pending []int
+	)
+	for i, t := range a.trims {
+		if t.n <= 0 || t.applied || positionBefore(t.rsid, t.ssn, ev) {
+			continue
+		}
+		pending = append(pending, i)
+		if cut < 0 || t.n < cut {
+			cut = t.n
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	switch v := ev.Data[a.Column].(type) {
+	case string:
+		ev.Data[a.Column] = string(a.prefixUnits([]byte(v), cut))
+	case []byte:
+		ev.Data[a.Column] = v[:min(int64(len(v)), cut)]
+	default:
+		return
+	}
+	for _, i := range pending {
+		a.trims[i].applied = true
+	}
 }
 
 // supersedes reports whether the accumulator's value replaces the one the
@@ -271,8 +303,9 @@ func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
 
 // DropSupersededInlineLOBs returns the data of the inline LOB-only UPDATE ev
 // without the columns that an out-of-row write to the same row supersedes. The
-// accumulator is looked up by key, then by a scan in case the UPDATE and the
-// locator format the PK differently.
+// row is resolved by its row id when the state holds a resolver that knows ev,
+// and otherwise by the key of the UPDATE's WHERE clause, then by a scan in case
+// the UPDATE and the locator format the PK differently.
 func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	if state == nil || len(state.Accumulators) == 0 {
 		return ev.Data
@@ -280,17 +313,22 @@ func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	var (
 		kept     map[string]any
 		pkString string
+		rows     = state.currentRows()
 	)
+	row, byRow := rows.RowOfEvent(ev)
 	if len(ev.OldValues) > 0 {
 		pkString = FormatPKString(ev.OldValues)
 	}
 	for col := range ev.Data {
 		var acc *LobAccumulator
-		// An empty key matches nothing, as in pkMatches.
-		if pkString != "" {
-			acc = state.lookup(LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString})
+		switch {
+		case byRow:
+			acc = rows.accumulatorFor(row, col)
+		case pkString != "":
+			// An empty key matches nothing, as in pkMatches.
+			acc = state.Accumulators[LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: pkString}]
 		}
-		if acc == nil {
+		if acc == nil && !byRow {
 			acc = state.scanForInlineLOB(ev, col)
 		}
 		if acc == nil || !acc.supersedes(ev) {
@@ -307,11 +345,19 @@ func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	return kept
 }
 
+// currentRows returns the resolver when it still describes the accumulators.
+func (s *TxnLOBState) currentRows() *TxnRows {
+	if s.rows == nil || s.rows.accCount != len(s.Accumulators) {
+		return nil
+	}
+	return s.rows
+}
+
 // scanForInlineLOB returns the accumulator for column col of the row ev
 // updates, matched by PK values, or nil.
 func (s *TxnLOBState) scanForInlineLOB(ev *DMLEvent, col string) *LobAccumulator {
 	for _, acc := range s.Accumulators {
-		if acc.Column == col && acc.Schema == ev.Schema && acc.Table == ev.Table && acc.hasValue() && acc.matchesRow(ev.OldValues) {
+		if acc.Column == col && acc.Schema == ev.Schema && acc.Table == ev.Table && acc.hasValue() && pkMatches(ev.OldValues, acc.PKValues) {
 			return acc
 		}
 	}
@@ -406,9 +452,8 @@ type TxnLOBState struct {
 	ActiveKey    *LobKey
 	Accumulators map[LobKey]*LobAccumulator
 
-	// aliases maps the key an accumulator had before CoalesceRekeyedLOBs
-	// moved it to its current key.
-	aliases map[LobKey]LobKey
+	// rows is the row resolver of the transaction, built at commit.
+	rows *TxnRows
 
 	// coveredByInsert holds the (UPDATE, column) pairs whose value
 	// MergeLOBsIntoDMLEvents already delivered on the row's INSERT.
@@ -441,21 +486,6 @@ func (s *TxnLOBState) CoveredByInsert(ev *DMLEvent) bool {
 	return true
 }
 
-// lookup returns the accumulator at key, following re-key aliases.
-func (s *TxnLOBState) lookup(key LobKey) *LobAccumulator {
-	for range len(s.aliases) + 1 {
-		if acc := s.Accumulators[key]; acc != nil {
-			return acc
-		}
-		next, exists := s.aliases[key]
-		if !exists {
-			return nil
-		}
-		key = next
-	}
-	return nil
-}
-
 // NewTxnLOBState creates a new TxnLOBState.
 func NewTxnLOBState() *TxnLOBState {
 	return &TxnLOBState{Accumulators: make(map[LobKey]*LobAccumulator)}
@@ -471,136 +501,112 @@ type tableRef struct {
 	schema, table string
 }
 
-// CoalesceRekeyedLOBs joins the accumulators that an UPDATE of a column of the
-// locator's WHERE clause split. With ALL COLUMNS supplemental logging that
-// clause holds the row's non-LOB columns, so after "UPDATE tag" the next
-// locator of the same row carries a different key. Walking the UPDATEs in redo
-// order, an accumulator at the old identity either moves to the new one or,
-// when the later operations already created one there, is folded into it (see
-// foldInto).
+// CoalesceRekeyedLOBs joins the accumulators of one row and column that the
+// locators keyed differently. With ALL COLUMNS supplemental logging the
+// locator's WHERE clause holds the row's non-LOB columns, so after an UPDATE of
+// one of them the next locator of the row carries another key, and a locator
+// omits NULL, DATE and RAW columns, so a column going to or from NULL changes
+// the key set too.
 //
-// The locator captures only the columns compared with a plain literal, so
-// DATE, NULL and RAW columns of the UPDATE's WHERE clause are not part of the
-// key. The identity of an UPDATE is therefore taken over the columns the
-// accumulators of its table are keyed by, not over its whole WHERE clause. The
-// work is O(events + accumulators).
+// The rows are resolved over the whole transaction (see TxnRows), then the
+// accumulators of one row and column are folded into one, in the order of their
+// first write (see foldInto). The survivor reports the row as it is after the
+// transaction's updates. The work is O((events + accumulators) x column sets).
 func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	if state == nil || len(state.Accumulators) == 0 {
 		return
 	}
-	var (
-		index   = make(map[rowIndexKey][]string, len(state.Accumulators))
-		colSets = make(map[tableRef][][]string)
-		seen    = make(map[string]struct{})
-	)
-	for key, acc := range state.Accumulators {
-		ik := rowIndexKey{key.Schema, key.Table, key.PKString}
-		index[ik] = append(index[ik], key.Column)
-		if len(acc.PKValues) == 0 {
-			continue
-		}
-		cols := slices.Sorted(maps.Keys(acc.PKValues))
-		setKey := key.Schema + "\x00" + key.Table + "\x00" + strings.Join(cols, "\x00")
-		if _, exists := seen[setKey]; exists {
-			continue
-		}
-		seen[setKey] = struct{}{}
-		ref := tableRef{key.Schema, key.Table}
-		colSets[ref] = append(colSets[ref], cols)
-	}
-	for _, sets := range colSets {
-		slices.SortFunc(sets, slices.Compare[[]string])
-	}
+	rows := buildTxnRows(state, events)
 
-	rekey := func(ev *DMLEvent, newPK map[string]any, oldString, newString string) {
-		oldIK := rowIndexKey{ev.Schema, ev.Table, oldString}
-		cols := index[oldIK]
-		if len(cols) == 0 {
+	var (
+		groups = make(map[rowColumn][]lobMember)
+		order  []rowColumn
+	)
+	for _, key := range sortedLobKeys(state.Accumulators) {
+		acc := state.Accumulators[key]
+		row, exists := rows.accRow[acc]
+		if !exists {
+			continue
+		}
+		rc := rowColumn{row, acc.Column}
+		if _, seen := groups[rc]; !seen {
+			order = append(order, rc)
+		}
+		groups[rc] = append(groups[rc], lobMember{key, acc})
+	}
+	for _, rc := range order {
+		state.joinMembers(rows, rc.row, groups[rc])
+	}
+	rows.accCount = len(state.Accumulators)
+	rows.rebind(state.Accumulators)
+	state.rows = rows
+}
+
+// lobMember is an accumulator with the key it is stored under.
+type lobMember struct {
+	key LobKey
+	acc *LobAccumulator
+}
+
+// joinMembers folds the accumulators of one row and column into one and stores
+// it under the key of its final identity. When another row's accumulator holds
+// that key, the first member's key is kept, so that the two stay apart.
+func (s *TxnLOBState) joinMembers(rows *TxnRows, row int, members []lobMember) {
+	slices.SortStableFunc(members, func(a, b lobMember) int {
+		aRSID, aSSN, aKnown := a.acc.firstWrite()
+		bRSID, bSSN, bKnown := b.acc.firstWrite()
+		switch {
+		case aKnown && !bKnown:
+			return -1
+		case !aKnown && bKnown:
+			return 1
+		}
+		return cmp.Or(strings.Compare(aRSID, bRSID), cmp.Compare(aSSN, bSSN), compareLobKeys(a.key, b.key))
+	})
+	for _, m := range members {
+		delete(s.Accumulators, m.key)
+	}
+	survivor := members[0].acc
+	for _, m := range members[1:] {
+		survivor.foldInto(m.acc)
+		delete(rows.accRow, survivor)
+		survivor = m.acc
+	}
+	survivor.PKValues = rows.currentIdentity(row, survivor.PKValues)
+
+	first := members[0].key
+	key := LobKey{Schema: first.Schema, Table: first.Table, Column: first.Column, PKString: FormatPKString(survivor.PKValues)}
+	if _, taken := s.Accumulators[key]; taken {
+		key = first
+	}
+	s.Accumulators[key] = survivor
+	if s.ActiveKey != nil && slices.ContainsFunc(members, func(m lobMember) bool { return m.key == *s.ActiveKey }) {
+		s.ActiveKey = &key
+	}
+}
+
+// firstWrite returns the earliest known redo position of a write or trim.
+func (a *LobAccumulator) firstWrite() (rsid string, ssn int64, known bool) {
+	consider := func(r string, n int64) {
+		if r == "" || (known && !redoBefore(r, n, rsid, ssn)) {
 			return
 		}
-		delete(index, oldIK)
-		newIK := rowIndexKey{ev.Schema, ev.Table, newString}
-		for _, col := range cols {
-			oldKey := LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: oldString}
-			newKey := LobKey{Schema: ev.Schema, Table: ev.Table, Column: col, PKString: newString}
-			old := state.Accumulators[oldKey]
-			if old == nil {
-				continue
-			}
-			delete(state.Accumulators, oldKey)
-			if state.aliases == nil {
-				state.aliases = make(map[LobKey]LobKey)
-			}
-			state.aliases[oldKey] = newKey
-			if state.ActiveKey != nil && *state.ActiveKey == oldKey {
-				state.ActiveKey = &newKey
-			}
-			cur := state.Accumulators[newKey]
-			if cur == nil {
-				old.priorPKValues = append(old.priorPKValues, old.PKValues)
-				old.PKValues = newPK
-				state.Accumulators[newKey] = old
-				// The key is live again, as when a column flips back to an
-				// earlier value, so an alias away from it is stale.
-				delete(state.aliases, newKey)
-				index[newIK] = append(index[newIK], col)
-				continue
-			}
-			old.foldInto(cur)
-		}
+		rsid, ssn, known = r, n, true
 	}
-
-	for _, ev := range events {
-		if ev.Operation != OpUpdate || len(ev.OldValues) == 0 {
-			continue
-		}
-		for _, cols := range colSets[tableRef{ev.Schema, ev.Table}] {
-			oldPK, newPK, changed := rekeyedIdentity(ev, cols)
-			if !changed {
-				continue
-			}
-			oldString, newString := FormatPKString(oldPK), FormatPKString(newPK)
-			if oldString == newString {
-				continue
-			}
-			rekey(ev, newPK, oldString, newString)
-		}
+	for _, f := range a.Fragments {
+		consider(f.rsid, f.ssn)
 	}
+	for _, t := range a.trims {
+		consider(t.rsid, t.ssn)
+	}
+	return rsid, ssn, known
 }
 
-// rekeyedIdentity returns the values of the key columns cols before and after
-// the UPDATE ev, and whether ev changes one of them. It reports false when
-// the UPDATE's WHERE clause lacks a key column.
-func rekeyedIdentity(ev *DMLEvent, cols []string) (oldPK, newPK map[string]any, changed bool) {
-	for _, col := range cols {
-		oldVal, exists := ev.OldValues[col]
-		if !exists {
-			return nil, nil, false
-		}
-		if val, set := ev.Data[col]; set && !valuesEqual(oldVal, val) {
-			changed = true
-		}
-	}
-	if !changed {
-		return nil, nil, false
-	}
-	oldPK = make(map[string]any, len(cols))
-	newPK = make(map[string]any, len(cols))
-	for _, col := range cols {
-		oldPK[col] = ev.OldValues[col]
-		newPK[col] = ev.OldValues[col]
-		if val, set := ev.Data[col]; set {
-			newPK[col] = val
-		}
-	}
-	return oldPK, newPK, true
-}
-
-// foldInto merges the accumulator a, whose operations were recorded under an
-// earlier key, into cur. The two sets of operations interleave in redo order
-// when a column flips back to an earlier value, so each trim is applied to
-// the other accumulator's fragments that precede it and the fragments are
-// ordered by redo position, letting the last write win. Where a position is
+// foldInto merges the accumulator a, whose operations were recorded under
+// another key of the row, into cur. The two sets of operations interleave in
+// redo order, so each trim is applied to the other accumulator's fragments
+// that precede it and the fragments are ordered by redo position, letting the
+// last write win. Where a position is
 // unknown, a is assumed to precede cur: cur's trims apply to all of a's
 // fragments, a's trims to none of cur's, and the order is a then cur.
 func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
@@ -639,9 +645,6 @@ func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
 	// it leaves fragments, which decide the value, and a later trim that cut
 	// them all keeps the emptiness the trim to zero established.
 	cur.emptied = cur.emptied || a.emptied
-	prior := slices.Clone(a.priorPKValues)
-	prior = append(prior, a.PKValues)
-	cur.priorPKValues = append(prior, cur.priorPKValues...)
 	if a.lastWriteRSID != "" && (cur.lastWriteRSID == "" || redoBefore(cur.lastWriteRSID, cur.lastWriteSSN, a.lastWriteRSID, a.lastWriteSSN)) {
 		cur.lastWriteRSID, cur.lastWriteSSN = a.lastWriteRSID, a.lastWriteSSN
 	}
@@ -677,7 +680,11 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 		}
 	}
 
+	if state == nil || len(state.Accumulators) == 0 {
+		return nil
+	}
 	var unmerged []*LobAccumulator
+	rows := state.rowsFor(events)
 
 	// Snapshot which UPDATEs set a LOB column inline before any merge writes an
 	// assembled value into an event's Data, which would look like an inline one.
@@ -705,25 +712,22 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 	state.coveredByInsert = nil
 
 	// Sort the keys so the result does not depend on map iteration order.
-	keys := slices.SortedFunc(maps.Keys(state.Accumulators), func(a, b LobKey) int {
-		return cmp.Or(
-			strings.Compare(a.Schema, b.Schema),
-			strings.Compare(a.Table, b.Table),
-			strings.Compare(a.Column, b.Column),
-			strings.Compare(a.PKString, b.PKString),
-		)
-	})
-	for _, key := range keys {
+	for _, key := range sortedLobKeys(state.Accumulators) {
 		acc := state.Accumulators[key]
 		ref := lobColumnRef{acc.Schema, acc.Table, acc.Column}
 		// A keyed inline UPDATE of the column replaces the value, so writes
 		// before the last one are stale. Only UPDATEs count: with BASICFILE
 		// storage the LOB_WRITEs can precede their INSERT in redo.
+		var latestInline *DMLEvent
 		for _, ev := range slices.Backward(inlineUpdates[ref]) {
-			if acc.matchesRow(ev.OldValues) {
+			if belongsToRow(rows, acc, ev, func() bool { return pkMatches(ev.OldValues, acc.PKValues) }) {
 				acc.dropWritesBefore(ev)
+				latestInline = ev
 				break
 			}
+		}
+		if latestInline != nil {
+			acc.applyTrimsToInline(latestInline)
 		}
 		assembled := acc.Assemble()
 		if assembled == nil {
@@ -743,7 +747,7 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 			if ev.Schema != acc.Schema || ev.Table != acc.Table {
 				continue
 			}
-			if acc.matchesRow(ev.Data) {
+			if belongsToRow(rows, acc, ev, func() bool { return pkMatches(ev.Data, acc.PKValues) }) {
 				ev.Data[acc.Column] = assembled
 				merged = true
 				logDebugf("LOB merge: set %s.%s.%s into INSERT (pks=%v, fragments=%d)", acc.Schema, acc.Table, acc.Column, acc.PKValues, len(acc.Fragments))
@@ -751,7 +755,9 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 				// row that the last write supersedes must not deliver an older one
 				// after it.
 				for _, upd := range inlineUpdates[ref] {
-					sameRow := acc.matchesRow(upd.OldValues) || acc.matchesRow(upd.Data) || postImageMatches(upd, acc.PKValues)
+					sameRow := belongsToRow(rows, acc, upd, func() bool {
+						return pkMatches(upd.OldValues, acc.PKValues) || pkMatches(upd.Data, acc.PKValues) || postImageMatches(upd, acc.PKValues)
+					})
 					if !sameRow || !acc.supersedes(upd) {
 						continue
 					}
@@ -787,8 +793,10 @@ func MergeLOBsIntoDMLEvents(state *TxnLOBState, events []*DMLEvent, log *service
 			if ev.Schema != acc.Schema || ev.Table != acc.Table {
 				continue
 			}
-			matched := acc.matchesRow(ev.Data) || acc.matchesRow(ev.OldValues) ||
-				(ev.Operation == OpUpdate && postImageMatches(ev, acc.PKValues))
+			matched := belongsToRow(rows, acc, ev, func() bool {
+				return pkMatches(ev.Data, acc.PKValues) || pkMatches(ev.OldValues, acc.PKValues) ||
+					(ev.Operation == OpUpdate && postImageMatches(ev, acc.PKValues))
+			})
 			if !matched {
 				continue
 			}

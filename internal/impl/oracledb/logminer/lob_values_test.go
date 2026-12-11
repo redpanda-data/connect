@@ -875,3 +875,142 @@ func TestLOBValuesReview2TagFlipsBack(t *testing.T) {
 		})
 	}
 }
+
+// ---- Review 3 ----
+
+const (
+	lobValuesInsertNullTag = `insert into "TESTDB"."T"("ID","TAG","DOC") values ('10',NULL,EMPTY_CLOB());`
+	lobValuesNullToTagA    = `update "TESTDB"."T" set "TAG" = 'a' where "ID" = '10' and "TAG" IS NULL;`
+	lobValuesTagToNull     = `update "TESTDB"."T" set "TAG" = NULL where "ID" = '10' and "TAG" = 't';`
+	lobValuesTagTToA       = `update "TESTDB"."T" set "TAG" = 'a' where "ID" = '10' and "TAG" = 't';`
+	lobValuesTagAToT       = `update "TESTDB"."T" set "TAG" = 't' where "ID" = '10' and "TAG" = 'a';`
+)
+
+// locatorNull is a SELECT_LOB_LOCATOR of row 10 whose TAG is NULL. Oracle
+// renders the NULL column as "TAG" IS NULL, which a locator parser that reads
+// only "COL" = 'value' pairs does not capture.
+func (c *lobClock) locatorNull() *sqlredo.RedoEvent {
+	loc := strings.Replace(lobValuesLocatorFor("10"), `"TAG" = 't'`, `"TAG" IS NULL`, 1)
+	return c.at(lobEv(0, "tx", sqlredo.OpSelectLobLocator, loc))
+}
+
+// A locator column goes to or from NULL between two operations on the LOB. The
+// locators before and after name different column sets ({ID} and {ID, TAG}) but
+// belong to one row.
+func TestLOBValuesReview3NullTagChange(t *testing.T) {
+	tests := []struct {
+		name   string
+		events func(c *lobClock) []any
+		want   string
+	}{
+		{
+			name: "inserted row, NULL to a tag, then trim",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsertNullTag)),
+					c.locatorNull(), c.write(lobValuesOldHead, 1), c.write(lobValuesOldTail, 21),
+					c.update(lobValuesNullToTagA),
+					c.locator("a"), c.trim(10),
+				}
+			},
+			want: lobValuesOld[:10],
+		},
+		{
+			name: "inserted row, a tag to NULL, then writeappend",
+			events: func(c *lobClock) []any {
+				return append(c.oldValue(true),
+					c.update(lobValuesTagToNull),
+					c.locatorNull(), c.write("ZZZZZ", len(lobValuesOld)+1),
+				)
+			},
+			want: lobValuesOld + "ZZZZZ",
+		},
+		{
+			name: "committed row with a NULL tag, NULL to a tag, then trim",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.locatorNull(), c.write(lobValuesOldHead, 1), c.write(lobValuesOldTail, 21), c.trim(len(lobValuesOld)),
+					c.update(lobValuesNullToTagA),
+					c.locator("a"), c.trim(10),
+				}
+			},
+			want: lobValuesOld[:10],
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := &lobClock{}
+			assertLOBFinal(t, test.want, lobValuesRowMsgs(t, lobSeq(test.events(c)...)...))
+		})
+	}
+}
+
+// DBMS_LOB.TRIM(l, N) on a value that an earlier inline UPDATE of the
+// transaction set: the redo is a locator and LOB_TRIM(N) with no LOB_WRITE. The
+// value lives in the UPDATE, so the trim must apply to it.
+func TestLOBValuesReview3TrimOfInlineValue(t *testing.T) {
+	inline := "0123456789abcdefghijABCDEFGHIJ" // 30 chars
+	tests := []struct {
+		name   string
+		events func(c *lobClock) []any
+	}{
+		{
+			name: "inserted row, out-of-row value then inline value",
+			events: func(c *lobClock) []any {
+				return append(c.oldValue(true), c.update(lobValuesKeyed(`"DOC" = '`+inline+`'`, "t")), c.locator("t"), c.trim(10))
+			},
+		},
+		{
+			name: "committed row, out-of-row value then inline value",
+			events: func(c *lobClock) []any {
+				return append(c.oldValue(false), c.update(lobValuesKeyed(`"DOC" = '`+inline+`'`, "t")), c.locator("t"), c.trim(10))
+			},
+		},
+		{
+			name: "inserted row, inline value only",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)),
+					c.update(lobValuesKeyed(`"DOC" = '`+inline+`'`, "t")),
+					c.locator("t"), c.trim(10),
+				}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := &lobClock{}
+			assertLOBFinal(t, inline[:10], lobValuesRowMsgs(t, lobSeq(test.events(c)...)...))
+		})
+	}
+}
+
+// INSERT small; UPDATE TAG 'a'; an inline LOB-only UPDATE under TAG 'a' (the
+// intermediate identity); UPDATE TAG back to 't'; a last inline UPDATE under 't'.
+// No LOB_WRITE rows are involved. The last value must be the one delivered
+// last: the intermediate UPDATE must not be published after the INSERT that
+// holds the later value.
+func TestLOBValuesReview3IntermediateIdentityInline(t *testing.T) {
+	final := "ffffffffff" // 10 chars
+	tests := []struct {
+		name         string
+		intermediate string
+	}{
+		{name: "inline value in the middle", intermediate: `'` + strings.Repeat("m", 20) + `'`},
+		{name: "EMPTY_CLOB() in the middle", intermediate: `EMPTY_CLOB()`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := &lobClock{}
+			msgs := lobValuesRowMsgs(t, lobSeq(
+				c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)),
+				c.update(lobValuesKeyed(`"DOC" = '`+strings.Repeat("s", 30)+`'`, "t")),
+				c.update(lobValuesTagTToA),
+				c.update(lobValuesKeyed(`"DOC" = `+test.intermediate, "a")),
+				c.update(lobValuesTagAToT),
+				c.update(lobValuesKeyed(`"DOC" = '`+final+`'`, "t")),
+			)...)
+			assertLOBFinal(t, final, msgs)
+		})
+	}
+}
