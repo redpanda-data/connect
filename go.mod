@@ -42,7 +42,7 @@ require (
 	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/trace v1.31.0
 	github.com/IBM/sarama v1.61.1
-	github.com/Jeffail/checkpoint v1.1.0
+	github.com/Jeffail/checkpoint v1.1.1
 	github.com/Jeffail/gabs/v2 v2.7.0
 	github.com/Jeffail/shutdown v1.1.0
 	github.com/Masterminds/semver v1.5.0
