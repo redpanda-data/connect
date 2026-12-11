@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.6 - 2026-12-11
+
+### Fixed
+
+- oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
+
 ## 4.115.5 - 2026-12-08
 
 ### Added
