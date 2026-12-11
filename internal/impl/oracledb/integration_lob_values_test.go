@@ -373,6 +373,37 @@ func lvScenarios() []lvScenario {
 		{"txn inserts ten rows with different null patterns then tags and trims", [][]lvStep{nullTrims}},
 		// The same, then the last two rows are deleted.
 		{"txn inserts ten rows with different null patterns then deletes two", [][]lvStep{nullDrops}},
+
+		// A committed row is rewritten large, NULL, then shorter large, and its
+		// TAG is updated last. The shorter value is a new LOB, with no LOB_TRIM.
+		{"committed row large then null then shorter large then tag", [][]lvStep{
+			{{insert: true, id: 140, clob: lvClob("p140a", 9000)}},
+			{
+				{insert: false, id: 140, clob: lvClob("p140b", 15000)},
+				{insert: false, id: 140, clob: nil},
+				{insert: false, id: 140, clob: lvClob("p140c", 7000)},
+				{insert: false, id: 140, tagOnly: true},
+			},
+		}},
+		// A committed row is rewritten large, then inline, then trimmed before
+		// and after a TAG change. The trims apply to the inline value.
+		{"committed row large then small then trim then tag then trim", [][]lvStep{
+			{{insert: true, id: 141, clob: lvClob("p141a", 9000)}},
+			{
+				{insert: false, id: 141, clob: lvClob("p141b", 20000)},
+				{insert: false, id: 141, clob: lvClob("p141c", 300)},
+				{id: 141, sql: trim100, clob: new((*lvClob("p141c", 300))[:100])},
+				{insert: false, id: 141, tagOnly: true},
+				{id: 141, sql: lvPatch(`DBMS_LOB.TRIM(l, 50);`), clob: new((*lvClob("p141c", 300))[:50])},
+			},
+		}},
+		// A row is inserted large, deleted and inserted again under the same id
+		// with a shorter value. The deleted row's tail must not reach the new row.
+		{"insert large then delete then insert shorter", [][]lvStep{{
+			{insert: true, id: 142, clob: lvClob("p142a", 20000)},
+			{id: 142, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
+			{insert: true, id: 142, clob: lvClob("p142b", 7000)},
+		}}},
 	}
 }
 
@@ -392,7 +423,14 @@ type lvVariant struct {
 	// cols is an optional list of extra columns, with a leading comma, added
 	// to the CLOB table after clobcol.
 	cols string
+	// prefixInsert makes every transaction start with an INSERT of an unrelated
+	// row into the same table, as a reviewer's script does. The rows use ids
+	// from lvPrefixFirstID, which no scenario uses, and are never checked.
+	prefixInsert bool
 }
+
+// lvPrefixFirstID is the first id of the unrelated rows of a prefixInsert variant.
+const lvPrefixFirstID = 1_000_000
 
 // runLOBValuesScenarios runs the LOB scenarios with lob_enabled: true and the
 // redo_volume window strategy, for every storage variant. The LOB in the last
@@ -409,12 +447,15 @@ type lvVariant struct {
 // DISABLE STORAGE IN ROW emits no SELECT_LOB_LOCATOR, so the locator is inferred.
 func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB) {
 	variants := []lvVariant{
-		{"securefile", "LOBVALUES_SECUREFILE", "", ""},
-		{"basicfile out of row", "LOBVALUES_BASICFILE", " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)", ""},
-		{"basicfile in row", "LOBVALUES_BASICFILE_INROW", " LOB(clobcol) STORE AS BASICFILE", ""},
+		{name: "securefile", table: "LOBVALUES_SECUREFILE"},
+		{name: "basicfile out of row", table: "LOBVALUES_BASICFILE", ddl: " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)"},
+		{name: "basicfile in row", table: "LOBVALUES_BASICFILE_INROW", ddl: " LOB(clobcol) STORE AS BASICFILE"},
 		// DATE, NULL and numeric columns appear in the WHERE clause of the
 		// redo of an UPDATE (TO_DATE(...), IS NULL), and so in a row's key.
-		{"securefile with other columns", "LOBVALUES_SECUREFILE_COLS", "", ", created DATE DEFAULT SYSDATE NOT NULL, note VARCHAR2(20), amount NUMBER DEFAULT 1"},
+		{name: "securefile with other columns", table: "LOBVALUES_SECUREFILE_COLS", cols: ", created DATE DEFAULT SYSDATE NOT NULL, note VARCHAR2(20), amount NUMBER DEFAULT 1"},
+		// Every transaction starts with an INSERT of an unrelated row, so the
+		// transaction also holds an INSERT into the table of the rewritten rows.
+		{name: "securefile with an insert in every transaction", table: "LOBVALUES_SECUREFILE_PFX", prefixInsert: true},
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
@@ -423,8 +464,8 @@ func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB
 	}
 	// The same storage variants for a BLOB column.
 	for _, v := range variants {
-		if v.cols != "" {
-			continue // the BLOB table has no extra columns
+		if v.cols != "" || v.prefixInsert {
+			continue // the BLOB table has no extra columns or prefix inserts
 		}
 		bv := lvVariant{name: "blob " + v.name, table: strings.Replace(v.table, "LOBVALUES_", "LOBVALUES_BLOB_", 1), ddl: strings.Replace(v.ddl, "LOB(clobcol)", "LOB(blobcol)", 1)}
 		if bv.ddl == "" {
@@ -716,10 +757,17 @@ oracledb_cdc:
 	// step deleted: those are not in want and must end with a delete event.
 	want := map[int64]*string{}
 	deleted := map[int64]bool{}
+	prefixID := int64(lvPrefixFirstID)
 	for _, sc := range lvScenarios() {
 		for _, txn := range sc.txns {
 			tx, err := conn.BeginTx(ctx, nil)
 			require.NoError(t, err)
+			if v.prefixInsert {
+				// An unrelated row, not part of want and never asserted.
+				_, err = tx.ExecContext(ctx, "INSERT INTO "+full+" (id, tag, clobcol) VALUES (:1, 'p', :2)", prefixID, *lvClob("pfx", 50))
+				require.NoError(t, err)
+				prefixID++
+			}
 			for _, st := range txn {
 				var arg any
 				if st.clob != nil {
@@ -754,6 +802,11 @@ oracledb_cdc:
 					deleted[st.id] = true
 				case !st.tagOnly:
 					want[st.id] = st.clob
+					// A row inserted again after a delete is a normal row: it
+					// is expected in the database, and its last CLOB is checked.
+					if st.insert {
+						delete(deleted, st.id)
+					}
 				}
 			}
 			require.NoError(t, tx.Commit())
