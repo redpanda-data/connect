@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -211,6 +212,27 @@ func (p *promTiming) Timing(val int64) {
 
 //------------------------------------------------------------------------------
 
+// validLabelValues returns labelValues with every invalid UTF-8 byte sequence
+// replaced by the Unicode replacement character. Label values can come from
+// message data (for example the labels of the metric processor), and the
+// Prometheus client panics when given a value that is not valid UTF-8. The
+// input slice is returned as is when all values are valid, and is never
+// modified.
+func validLabelValues(labelValues []string) []string {
+	for i, v := range labelValues {
+		if utf8.ValidString(v) {
+			continue
+		}
+		sanitized := make([]string, len(labelValues))
+		copy(sanitized, labelValues[:i])
+		for j := i; j < len(labelValues); j++ {
+			sanitized[j] = strings.ToValidUTF8(labelValues[j], string(utf8.RuneError))
+		}
+		return sanitized
+	}
+	return labelValues
+}
+
 type promCounterVec struct {
 	ctr   *prometheus.CounterVec
 	count int
@@ -218,7 +240,7 @@ type promCounterVec struct {
 
 func (p *promCounterVec) With(labelValues ...string) service.MetricsExporterCounter {
 	return &promCounter{
-		ctr: p.ctr.WithLabelValues(labelValues...),
+		ctr: p.ctr.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -229,7 +251,7 @@ type promTimingVec struct {
 
 func (p *promTimingVec) With(labelValues ...string) service.MetricsExporterTimer {
 	return &promTiming{
-		sum: p.sum.WithLabelValues(labelValues...),
+		sum: p.sum.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -241,7 +263,7 @@ type promTimingHistVec struct {
 func (p *promTimingHistVec) With(labelValues ...string) service.MetricsExporterTimer {
 	return &promTiming{
 		asSeconds: true,
-		sum:       p.sum.WithLabelValues(labelValues...),
+		sum:       p.sum.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -252,7 +274,7 @@ type promGaugeVec struct {
 
 func (p *promGaugeVec) With(labelValues ...string) service.MetricsExporterGauge {
 	return &promGauge{
-		ctr: p.ctr.WithLabelValues(labelValues...),
+		ctr: p.ctr.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
