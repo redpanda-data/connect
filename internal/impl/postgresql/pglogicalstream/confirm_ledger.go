@@ -16,9 +16,10 @@ import (
 // Postgres restarts decoding at the confirmed position and skips each
 // transaction whose commit record starts below it. So the stream must never
 // confirm past a commit whose transaction has rows the consumer has not
-// acknowledged. This file holds every rule for that position: the stamp of
+// acknowledged. This file holds the rules for that position: the stamp of
 // a frame, the highest acknowledgement, the position to confirm, and how it
-// goes on the wire.
+// goes on the wire. The commit stamp on the last row of a batch is set in
+// streamBatch.take.
 
 // frameLSN gives the stamp of the change in an XLogData frame: its WALStart
 // plus the length of its payload. CON-1009 tracks that the payload length is
@@ -28,9 +29,9 @@ func frameLSN(xld XLogData) LSN {
 }
 
 // ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
-// has acknowledged. Stream.AckLSN raises it, and the reader loop reads it for
-// each status update. Acknowledgements run on many goroutines and a lower
-// position can arrive last, so it never goes back.
+// has acknowledged, and the highest position the stream may confirm.
+// Acknowledgements run on many goroutines and a lower position can arrive
+// last, so it never goes back.
 type ackedPosition struct {
 	mu  sync.Mutex
 	lsn LSN
@@ -73,12 +74,12 @@ func newConfirmLedger(start LSN) *confirmLedger {
 	return &confirmLedger{lastHandedOverAck: start, lastPassedCommit: start, confirmed: start}
 }
 
-// handedOver records a hand-over to the consumer: the number of rows, the
+// handedOver records a hand-over to the consumer: whether it had rows, the
 // stamp of the last row, and the newest commit processed up to it. A
 // hand-over with no rows is a commit that emitted nothing, so only the commit
 // moves.
-func (l *confirmLedger) handedOver(rows int, ack, commit LSN) {
-	if rows > 0 {
+func (l *confirmLedger) handedOver(hasRows bool, ack, commit LSN) {
+	if hasRows {
 		l.lastHandedOverAck = ack
 	}
 	l.lastPassedCommit = commit
