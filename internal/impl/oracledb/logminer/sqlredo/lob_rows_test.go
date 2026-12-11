@@ -538,6 +538,96 @@ func TestTakeoverByUpdate(t *testing.T) {
 		assert.Equal(t, "BBBBB", insertB.Data["DOC"])
 	})
 
+	t.Run("trims of different lengths on rows sharing a key", func(t *testing.T) {
+		const (
+			trimA = 300
+			trimB = 200
+		)
+		var (
+			longA = strings.Repeat("a", 2000)
+			longB = strings.Repeat("b", 1500)
+		)
+		for name, order := range map[string][2]int64{"A trimmed first": {7, 8}, "B trimmed first": {8, 7}} {
+			t.Run(name, func(t *testing.T) {
+				insertA, insertB := insert("1", 1), insert("2", 2)
+				events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
+				state := stateOf(
+					locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(order[1], trimB),
+					locAcc(rowMap{"ID": "2"}).write(4, 1, longB),
+					locAcc(rowMap{"ID": "3"}).trim(order[0], trimA),
+				)
+
+				CoalesceRekeyedLOBs(state, events)
+				assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
+				assert.Equal(t, longA[:trimA], insertA.Data["DOC"])
+				assert.Equal(t, longB[:trimB], insertB.Data["DOC"])
+			})
+		}
+	})
+
+	t.Run("trims of different lengths after a key swap", func(t *testing.T) {
+		var (
+			longA = strings.Repeat("a", 2000)
+			longB = strings.Repeat("b", 1500)
+		)
+		insertA, insertB := insert("1", 1), insert("2", 2)
+		events := []*DMLEvent{insertA, insertB, rekey("1", "99", 5), rekey("2", "1", 6), rekey("99", "2", 7)}
+		state := stateOf(
+			locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(9, 200),
+			locAcc(rowMap{"ID": "2"}).write(4, 1, longB).trim(8, 300),
+		)
+
+		CoalesceRekeyedLOBs(state, events)
+		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
+		assert.Equal(t, longA[:300], insertA.Data["DOC"])
+		assert.Equal(t, longB[:200], insertB.Data["DOC"])
+	})
+
+	t.Run("write after a trim on a shared key", func(t *testing.T) {
+		var (
+			longA = strings.Repeat("a", 2000)
+			longB = strings.Repeat("b", 1500)
+		)
+		insertA, insertB := insert("1", 1), insert("2", 2)
+		events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
+		state := stateOf(
+			locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(8, 200).write(9, 201, "TAIL"),
+			locAcc(rowMap{"ID": "2"}).write(4, 1, longB),
+			locAcc(rowMap{"ID": "3"}).trim(7, 300),
+		)
+
+		CoalesceRekeyedLOBs(state, events)
+		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
+		assert.Equal(t, longA[:300], insertA.Data["DOC"])
+		assert.Equal(t, longB[:200]+"TAIL", insertB.Data["DOC"])
+	})
+
+	t.Run("positions unknown", func(t *testing.T) {
+		var (
+			longA = strings.Repeat("a", 2000)
+			longB = strings.Repeat("b", 1500)
+		)
+		insertA, insertB := insert("1", 1), insert("2", 2)
+		events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
+		unknown := locAcc(rowMap{"ID": "1"}).write(3, 1, longA)
+		unknown.AddFragment(1, []byte("zz"))
+		unknown.TrimToAt(200, "", 0)
+		state := stateOf(
+			unknown,
+			locAcc(rowMap{"ID": "2"}).write(4, 1, longB),
+		)
+
+		assert.False(t, unknown.replayable())
+		assert.NotPanics(t, func() {
+			CoalesceRekeyedLOBs(state, events)
+			MergeLOBsIntoDMLEvents(state, events, nil)
+		})
+		for _, acc := range state.Accumulators {
+			assert.Empty(t, acc.raw)
+			assert.False(t, acc.rawKept)
+		}
+	})
+
 	t.Run("original row returns to its key", func(t *testing.T) {
 		const trimmed = 100
 		var (
@@ -603,4 +693,24 @@ func TestTakeoverByUpdate(t *testing.T) {
 		CoalesceRekeyedLOBs(state, events)
 		assert.Len(t, state.Accumulators, 1)
 	})
+}
+
+// TestRawFragmentsDoNotChangeAssembly checks that an accumulator which is
+// never split assembles from Fragments alone, whether or not raw is held.
+func TestRawFragmentsDoNotChangeAssembly(t *testing.T) {
+	acc := locAcc(rowMap{"ID": "1"}).
+		write(1, 1, strings.Repeat("a", 50)).trim(2, 20).write(3, 21, "tail").trim(4, 22)
+	require.True(t, acc.rawKept)
+	assert.Len(t, acc.raw, 2)
+	want := strings.Repeat("a", 20) + "ta"
+	assert.Equal(t, want, acc.Assemble())
+
+	state := stateOf(acc)
+	CoalesceRekeyedLOBs(state, nil)
+	assert.Nil(t, acc.raw)
+	assert.False(t, acc.rawKept)
+	assert.Equal(t, want, acc.Assemble())
+
+	untrimmed := locAcc(rowMap{"ID": "1"}).write(1, 1, "abc")
+	assert.False(t, untrimmed.rawKept, "an untrimmed accumulator keeps no raw")
 }

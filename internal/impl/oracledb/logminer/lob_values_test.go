@@ -1147,6 +1147,97 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		})
 	}
 
+	// Rows are redone under ids "10", "11", "12" and "99". Each helper returns the
+	// redo of one statement of row id.
+	keyRedo := func(c *lobClock) (ins func(id, value string) []any, move func(from, to string) *sqlredo.RedoEvent, trimmed func(id string, n int) []any) {
+		ins = func(id, value string) []any {
+			redo := strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)
+			evs := []any{c.insert(redo), c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id)))}
+			return append(evs, c.writeAll(value)...)
+		}
+		move = func(from, to string) *sqlredo.RedoEvent {
+			return c.update(`update "TESTDB"."T" set "ID" = '` + to + `' where "ID" = '` + from + `' and "TAG" = 't';`)
+		}
+		trimmed = func(id string, n int) []any {
+			return []any{c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))), c.trim(n)}
+		}
+		return ins, move, trimmed
+	}
+	valueB := strings.Repeat("b123456789", 1500)
+
+	for _, trim := range []bool{false, true} {
+		suffix := " without trims"
+		if trim {
+			suffix = " then both trimmed"
+		}
+		// A is moved away and B is updated onto A's old key, then both are
+		// trimmed to the same length (Oracle tests different ones).
+		t.Run("another row updated onto the vacated key"+suffix, func(t *testing.T) {
+			c := &lobClock{}
+			ins, move, trimmed := keyRedo(c)
+			var parts []any
+			parts = append(parts, ins("10", valueA)...)
+			parts = append(parts, ins("12", valueB)...)
+			parts = append(parts, move("10", "11"), move("12", "10"))
+			wantA, wantB := valueA, valueB
+			if trim {
+				parts = append(parts, trimmed("11", 300)...)
+				parts = append(parts, trimmed("10", 300)...)
+				wantA, wantB = valueA[:300], valueB[:300]
+			}
+			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 1, "%v", msgs["10"])
+			assertLOBDoc(t, wantA, inserts[0])
+			inserts = lobValuesInserts(msgs["12"])
+			require.Len(t, inserts, 1, "%v", msgs["12"])
+			assertLOBDoc(t, wantB, inserts[0])
+		})
+
+		// The primary keys of two inserted rows are swapped through a temporary id.
+		t.Run("primary keys swapped through a temporary id"+suffix, func(t *testing.T) {
+			c := &lobClock{}
+			ins, move, trimmed := keyRedo(c)
+			var parts []any
+			parts = append(parts, ins("10", valueA)...)
+			parts = append(parts, ins("12", valueB)...)
+			parts = append(parts, move("10", "99"), move("12", "10"), move("99", "12"))
+			wantA, wantB := valueA, valueB
+			if trim {
+				parts = append(parts, trimmed("12", 300)...)
+				parts = append(parts, trimmed("10", 300)...)
+				wantA, wantB = valueA[:300], valueB[:300]
+			}
+			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 1, "%v", msgs["10"])
+			assertLOBDoc(t, wantA, inserts[0])
+			inserts = lobValuesInserts(msgs["12"])
+			require.Len(t, inserts, 1, "%v", msgs["12"])
+			assertLOBDoc(t, wantB, inserts[0])
+		})
+	}
+
+	// The original row returns to its key: A is moved away, B is inserted under
+	// A's key and deleted, A is moved back and trimmed. B's value must not reach A.
+	t.Run("original row returns to its key", func(t *testing.T) {
+		c := &lobClock{}
+		ins, move, trimmed := keyRedo(c)
+		var parts []any
+		parts = append(parts, ins("10", valueA)...)
+		parts = append(parts, move("10", "11"))
+		parts = append(parts, ins("10", valueB)...)
+		parts = append(parts, c.delete(lobValuesDelete10), move("11", "10"))
+		parts = append(parts, trimmed("10", 100)...)
+		msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
+
+		inserts := lobValuesInserts(msgs["10"])
+		require.Len(t, inserts, 2, "%v", msgs["10"])
+		assertLOBDoc(t, valueA[:100], inserts[0])
+	})
+
 	t.Run("key reused twice", func(t *testing.T) {
 		valueB, valueC := strings.Repeat("b123456789", 1500), strings.Repeat("c123456789", 1200)
 		c := &lobClock{}
