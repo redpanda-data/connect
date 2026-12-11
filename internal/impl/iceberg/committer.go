@@ -106,9 +106,10 @@ type CommitConfig struct {
 	// reclaims), never corrupt a table, so it is always safe to flip.
 	DisableCleanupOnFailure bool
 	// TableProperties is the table_properties field: the table properties
-	// that a table gets when the output creates it. Nil when the field is
-	// unset. No key has the redpanda-connect. prefix or is a key that
-	// iceberg-go reserves, because startup rejects them.
+	// that the output sets: a table it creates gets every key, and an
+	// existing table gets the keys it does not have (stageTableProperties).
+	// Nil when the field is unset. No key has the redpanda-connect. prefix or
+	// is a key that iceberg-go reserves, because startup rejects them.
 	TableProperties iceberg.Properties
 	// ProhibitedKeys, when non-nil, is the shared set of catalog-prohibited
 	// property keys the committer's stripper reads and learns into. The
