@@ -3,6 +3,23 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.123.0 - 2026-12-11
+
+### Added
+
+- otlp: Added root_cas and root_cas_file options to OTLP output TLS configuration to support collectors with certificates signed by private authorities. ([@Jeffail](https://github.com/Jeffail), [#5374](https://github.com/redpanda-data/connect/pull/5374))
+- sftp: Added atomic_writes option to SFTP output to safely write messages by using temporary files and atomic rename operations, preventing readers from accessing incomplete files. ([@Leward](https://github.com/Leward), [#5175](https://github.com/redpanda-data/connect/pull/5175))
+
+### Fixed
+
+- iceberg: Fixed batch writes to multiple Iceberg tables so that only messages from failed tables are retried, preventing duplicate writes to successful tables. ([@Leward](https://github.com/Leward), [#5358](https://github.com/redpanda-data/connect/pull/5358))
+- mongodb_cdc: Fixed MongoDB CDC snapshot reads on sharded clusters to report non-zero operation times by using the resume token's cluster time when mongos lacks majority optime. ([@Leward](https://github.com/Leward), [#5377](https://github.com/redpanda-data/connect/pull/5377))
+
+### Changed
+
+- oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
+- sftp: Changed SFTP output with all-bytes codec to close and replace the target file after each message instead of appending, matching documented behavior. ([@Leward](https://github.com/Leward), [#5383](https://github.com/redpanda-data/connect/pull/5383))
+
 ## 4.122.0 - 2026-12-08
 
 ### Added
