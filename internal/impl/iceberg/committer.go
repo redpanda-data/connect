@@ -105,6 +105,11 @@ type CommitConfig struct {
 	// ever leak storage (orphaned files that Iceberg orphan-file maintenance
 	// reclaims), never corrupt a table, so it is always safe to flip.
 	DisableCleanupOnFailure bool
+	// TableProperties is the table_properties field: the table properties
+	// that a table gets when the output creates it. Nil when the field is
+	// unset. No key has the redpanda-connect. prefix or is a key that
+	// iceberg-go reserves, because startup rejects them.
+	TableProperties iceberg.Properties
 	// ProhibitedKeys, when non-nil, is the shared set of catalog-prohibited
 	// property keys the committer's stripper reads and learns into. The
 	// router owns one per tableEntry so keys learned from one committer's

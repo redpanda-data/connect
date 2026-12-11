@@ -103,6 +103,9 @@ const (
 	ioFieldParquet               = "parquet"
 	ioFieldParquetStringEncoding = "string_encoding"
 	ioFieldParquetCompression    = "compression"
+
+	// Table properties field
+	ioFieldTableProperties = "table_properties"
 )
 
 // compressionDocs is the long-form documentation for data-file compression. It
@@ -121,7 +124,7 @@ const compressionDocs = "\n" +
 	"\n" +
 	"`parquet.compression` is optional rather than defaulted precisely so that step 2 is reachable: an unset field means \"whatever the table says\", which is not the same as explicitly choosing `uncompressed`.\n" +
 	"\n" +
-	"*Prefer the table property for compression settings whenever possible.* `parquet.compression` only applies to files this connector writes directly. The Iceberg library can perform additional writes, such as copy-on-write rewrites and equality-delete files, and these do not honour this field. They follow the table's `write.parquet.compression-codec` property instead, which defaults to `zstd`. Setting the table property is the only way to get one codec for every file in the table. Use this field when you cannot set table properties, for example on Databricks Unity Catalog.\n" +
+	"*Prefer the table property for compression settings whenever possible.* `parquet.compression` only applies to files this connector writes directly. The Iceberg library can perform additional writes, such as copy-on-write rewrites and equality-delete files, and these do not honour this field. They follow the table's `write.parquet.compression-codec` property instead, which defaults to `zstd`. Setting the table property is the only way to get one codec for every file in the table. To set it on the tables this output creates, use `table_properties`. Use this field when you cannot set table properties, for example on Databricks Unity Catalog.\n" +
 	"\n" +
 	"NOTE: The uncompressed default applies only to a table whose property is genuinely absent. A table created through the Iceberg library (which includes tables this output creates itself) comes back carrying `write.parquet.compression-codec: zstd`, set at creation, so an otherwise unconfigured pipeline writing to such a table produces `zstd` throughout rather than anything uncompressed. Either way a table may end up holding a mixture of codecs, which is legal and transparent: parquet records its codec per column chunk, readers handle mixed files, and changing compression never requires rewriting existing data.\n" +
 	"\n" +
@@ -591,10 +594,22 @@ See the Row-level operations section above for the full constraints, including t
 					Default("delta_length_byte_array"),
 				service.NewStringEnumField(ioFieldParquetCompression,
 					"uncompressed", "snappy", "gzip", "zstd").
-					Description("The compression codec for data files this output writes. **Optional on purpose**: when it is not set, the codec is taken from the table's own `write.parquet.compression-codec` property, and when that is absent too, data files are written uncompressed.\n\nSetting the table property rather than this field is usually the better choice, because the property is also honoured by the copy-on-write rewrite path (which writes its files inside the Iceberg library, out of reach of this field). The property is what gets every file in the table onto one codec, whereas this field governs only the data files this output writes itself: appends and merge-on-read data files, not copy-on-write rewrites or equality-delete files. Use this field when the property cannot be set, for example on catalogs that reject client-set table properties.\n\nIf you rely on the table property instead, use a lower-case codec name: this field accepts any casing, but the Iceberg library's own property lookup is lower-case only and silently falls back to uncompressed for anything else. A property of `ZSTD` would give you compressed appends and uncompressed copy-on-write rewrites.\n\nOnly codecs that every engine this output targets can read are offered. If the table property names something else (`lz4`, `lz4_raw`, `brotli`, `lzo`), it is reported in the log and the data files this output writes are uncompressed instead.\n\nMeasurement found no throughput penalty worth planning around, at one core or four; the size benefit though is entirely data-dependent, ranging from ~15x smaller on a repetitive record shape to ~2% on random content. Note also that the uncompressed fallback applies only when the table property is absent, and tables created through the Iceberg library carry a `zstd` property by default. See <<data-file-compression,Data file compression>> for the resolution order and the copy-on-write caveat.").Version("4.109.0").
+					Description("The compression codec for data files this output writes. **Optional on purpose**: when it is not set, the codec is taken from the table's own `write.parquet.compression-codec` property, and when that is absent too, data files are written uncompressed.\n\nSetting the table property rather than this field is usually the better choice, because the property is also honoured by the copy-on-write rewrite path (which writes its files inside the Iceberg library, out of reach of this field). The property is what gets every file in the table onto one codec, whereas this field governs only the data files this output writes itself: appends and merge-on-read data files, not copy-on-write rewrites or equality-delete files. `table_properties` sets the property on the tables this output creates. Use this field when the property cannot be set, for example on catalogs that reject client-set table properties.\n\nIf you rely on the table property instead, use a lower-case codec name: this field accepts any casing, but the Iceberg library's own property lookup is lower-case only and silently falls back to uncompressed for anything else. A property of `ZSTD` would give you compressed appends and uncompressed copy-on-write rewrites.\n\nOnly codecs that every engine this output targets can read are offered. If the table property names something else (`lz4`, `lz4_raw`, `brotli`, `lzo`), it is reported in the log and the data files this output writes are uncompressed instead.\n\nMeasurement found no throughput penalty worth planning around, at one core or four; the size benefit though is entirely data-dependent, ranging from ~15x smaller on a repetitive record shape to ~2% on random content. Note also that the uncompressed fallback applies only when the table property is absent, and tables created through the Iceberg library carry a `zstd` property by default. See <<data-file-compression,Data file compression>> for the resolution order and the copy-on-write caveat.").Version("4.109.0").
 					ShortDescription("Compression codec for written data files. Defaults to the table's write.parquet.compression-codec property, else uncompressed.").
 					Optional(),
 			).Description("Parquet writer configuration.").Version("4.90.3").
+				Advanced().
+				Optional(),
+
+			// Table properties
+			service.NewStringMapField(ioFieldTableProperties).
+				Description("Iceberg table properties to set on the tables this output creates, when `schema_evolution.enabled` is `true`. The keys and values are strings and are not interpolated. Use them for table behavior that only a table property controls, for example `write.parquet.compression-codec`, `write.metadata.delete-after-commit.enabled` or `write.metadata.previous-versions-max`.\n\nAny key is allowed, because engines read their own keys. A misspelled key has no effect. These keys fail at startup: keys that start with `redpanda-connect.`, which the output uses itself, and the keys that Iceberg reserves, such as `format-version`.\n\nSome catalogs, such as Databricks Unity Catalog, refuse some table properties. A catalog that refuses one fails the table creation, and its error names the key. Remove the key from `table_properties`.").
+				ShortDescription("Iceberg table properties to set on the tables this output creates.").
+				Example(map[string]any{
+					"write.metadata.delete-after-commit.enabled": "true",
+					"write.metadata.previous-versions-max":       "10",
+				}).
+				Version("4.124.0").
 				Advanced().
 				Optional(),
 

@@ -57,10 +57,13 @@ type hadoopTestCatalog struct {
 	// reports catalog.ErrNoSuchTable, which takes the Router through
 	// createTable first.
 	restLoadErrors bool
-	// prohibited are table property keys that CommitTable rejects with the
-	// Unity Catalog error, like prohibitingCatalog.
+	// prohibited are table property keys that CommitTable and CreateTable
+	// reject with the Unity Catalog error, like prohibitingCatalog.
 	prohibited []string
 	rejections int
+	// createRejections counts the CreateTable calls rejected for a
+	// prohibited key.
+	createRejections int
 }
 
 func newHadoopTestCatalog(t *testing.T) *hadoopTestCatalog {
