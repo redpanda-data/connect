@@ -27,5 +27,5 @@ func TestFV_Finding_C107(t *testing.T) {
 	s := &Stream{shutSig: shutdown.NewSignaller()}
 	require.NoError(t, s.AckLSN(t.Context(), LSN(0x20).String()))
 	require.NoError(t, s.AckLSN(t.Context(), LSN(0x10).String()))
-	assert.Equal(t, LSN(0x20), s.getAckedLSN())
+	assert.Equal(t, LSN(0x20), s.acked.load())
 }
