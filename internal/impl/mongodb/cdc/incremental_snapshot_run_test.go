@@ -294,10 +294,9 @@ func TestLoadIncSnapshotState(t *testing.T) {
 	t.Run("no stream position ignores stored progress", func(t *testing.T) {
 		f := newLoadFixture(t)
 		f.storeProgress(t, []byte(`{`))
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), nil)
+		state, err := f.m.loadIncSnapshotState(t.Context(), nil)
 		require.NoError(t, err)
 		assert.Nil(t, state)
-		assert.Nil(t, token)
 		stale, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stale, "progress without a position is removed, or it could pair with the position this start stores")
@@ -310,9 +309,8 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f.m.incremental = false
 		f.m.signalCollection = "signals"
 		f.storeProgress(t, []byte(`{`))
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), nil)
+		state, err := f.m.loadIncSnapshotState(t.Context(), nil)
 		require.NoError(t, err)
-		assert.Nil(t, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -331,9 +329,8 @@ func TestLoadIncSnapshotState(t *testing.T) {
 
 	t.Run("position without progress marks every collection read", func(t *testing.T) {
 		f := newLoadFixture(t)
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -359,9 +356,8 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f.m.signalCollection = "signals"
 		storeProgressWithoutBar(t, f)
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -389,7 +385,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, err)
 		f.storeProgress(t, b)
 
-		state, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		assert.Equal(t, want, state, "a collection queued or being read is a requested read, not an unknown one")
 	})
@@ -398,7 +394,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f := newLoadFixture(t)
 		storeProgressWithoutBar(t, f)
 
-		state, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo"), state.Tables, "the progress is returned as stored")
@@ -415,9 +411,9 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token, "the stream must resume from its position")
+		assert.Equal(t, f.token, f.storedToken(t), "the stored position must survive")
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -435,10 +431,9 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		assert.Nil(t, state, "no progress, so every collection is read again")
-		assert.Equal(t, f.token, token, "the stream must resume from its position, or deletes since it are lost")
 		assert.Equal(t, f.token, f.storedToken(t), "the stored position must survive")
 		stored, err := f.m.position.progress.Load(t.Context())
 		require.NoError(t, err)
@@ -463,16 +458,15 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, err)
 		f.storeProgress(t, b)
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		assert.Equal(t, want, state)
 	})
 
 	t.Run("unreadable cache fails", func(t *testing.T) {
 		f := newLoadFixture(t)
 		f.m.position.progress.cacheName = "missing"
-		_, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		_, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.ErrorContains(t, err, "unable to load incremental snapshot progress")
 	})
 }
