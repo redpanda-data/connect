@@ -246,7 +246,7 @@ and it must be set to the `+"`<cloud>`"+` part of the Account Identifier
   this.exists("password") && this.password != "" && (this.exists("private_key") && this.private_key != "" || this.exists("private_key_file") && this.private_key_file != "") => [ "only one of `+"`password`"+`, `+"`private_key`"+` and `+"`private_key_file`"+` can be set" ],
   this.exists("snowpipe") && this.snowpipe != "" && !((this.exists("private_key") && this.private_key != "") || (this.exists("private_key_file") && this.private_key_file != "")) => [ "either `+"`private_key`"+` or `+"`private_key_file`"+` must be set when using `+"`snowpipe`"+`" ],
 }`).
-		Example("Kafka / realtime brokers", "Upload message batches from realtime brokers such as Kafka persisting the batch partition and offsets in the stage path and filename similarly to the https://docs.snowflake.com/en/user-guide/kafka-connector-ts.html#step-1-view-the-copy-history-for-the-table[Kafka Connector scheme^] and call Snowpipe to load them into a table. When batching is configured at the input level, it is done per-partition.", `
+		Example("Kafka / realtime brokers", "Upload message batches from realtime brokers such as Kafka, persisting the batch partition and offsets in the stage path and filename. This is similar to the https://docs.snowflake.com/en/user-guide/kafka-connector-ts.html#step-1-view-the-copy-history-for-the-table[Kafka Connector scheme^]. Call Snowpipe to load the batches into a table. When batching is configured at the input level, it is done per-partition.", `
 input:
   redpanda:
     seed_brokers:
@@ -257,11 +257,11 @@ input:
     max_yield_batch_bytes: 8MB
   processors:
     - mapping: |
-        meta kafka_start_offset = meta("kafka_offset").from(0)
-        meta kafka_end_offset = meta("kafka_offset").from(-1)
+        meta kafka_start_offset = metadata("kafka_offset").from(0)
+        meta kafka_end_offset = metadata("kafka_offset").from(-1)
         meta batch_timestamp = if batch_index() == 0 { now() }
     - mapping: |
-        meta batch_timestamp = if batch_index() != 0 { meta("batch_timestamp").from(0) }
+        meta batch_timestamp = if batch_index() != 0 { metadata("batch_timestamp").from(0) }
 
 output:
   snowflake_put:
@@ -274,7 +274,7 @@ output:
     schema: PUBLIC
     stage: "@%BENTHOS_TBL"
     path: benthos/BENTHOS_TBL/${! @kafka_partition }
-    file_name: ${! @kafka_start_offset }_${! @kafka_end_offset }_${! meta("batch_timestamp") }
+    file_name: ${! @kafka_start_offset }_${! @kafka_end_offset }_${! @batch_timestamp }
     upload_parallel_threads: 4
     compression: NONE
     snowpipe: BENTHOS_PIPE
