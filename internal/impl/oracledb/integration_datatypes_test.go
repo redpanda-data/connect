@@ -498,8 +498,8 @@ oracledb_cdc:
 					}
 					assert.Equalf(t, want, schemaGoldenJSON(t, got),
 						"emitted schema for column %q changed in phase %q. This alters the schema that "+
-							"schema_registry_encode registers. If intended, rerun with -update and add an "+
-							"upgrade note to CHANGELOG.md", col, p)
+							"schema_registry_encode registers. If intended, rerun with -update and describe "+
+							"the change as an upgrade note in the commit message and PR description", col, p)
 				}
 			}
 
