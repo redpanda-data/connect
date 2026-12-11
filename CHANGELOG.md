@@ -17,7 +17,6 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- exports: Improved integration test performance by running exports package tests in parallel, reducing test time from ~200s to ~135s. ([@Leward](https://github.com/Leward), [#5370](https://github.com/redpanda-data/connect/pull/5370))
 - oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
 - sftp: Changed SFTP output with all-bytes codec to close and replace the target file after each message instead of appending, matching documented behavior. ([@Leward](https://github.com/Leward), [#5383](https://github.com/redpanda-data/connect/pull/5383))
 
