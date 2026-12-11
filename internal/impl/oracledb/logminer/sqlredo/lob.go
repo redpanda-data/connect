@@ -79,12 +79,11 @@ type LobAccumulator struct {
 	// trims records every LOB_TRIM received, in order.
 	trims []lobTrim
 
-	// raw holds the fragments as received, uncut, once the first LOB_TRIM
-	// arrives (rawKept). Rows that traded a locator key share this
-	// accumulator, so a trim of one row also cuts the other's fragments as it
-	// is read. splitTakenOver replays each row's operations from raw to undo
-	// that. Accumulators that are never trimmed keep nothing: raw would equal
-	// Fragments. Data is shared with Fragments, not copied.
+	// raw holds the fragments as received, uncut, from the first LOB_TRIM on
+	// (rawKept). A trim is applied as it is read, and rows that traded a
+	// locator key share one accumulator, so a trim of one row also cuts the
+	// other's fragments. splitTakenOver replays each row's operations from
+	// raw to undo that. Data is shared with Fragments.
 	raw     []LobFragment
 	rawKept bool
 
@@ -295,18 +294,12 @@ func (a *LobAccumulator) hasValue() bool {
 	return len(a.Fragments) > 0 || a.emptied
 }
 
-// baseOnInline makes the inline value the UPDATE ev set the base of the
-// writes that follow it. Oracle logs a LOB_WRITE only for the part it writes,
-// so appending to a value held in the row (BASICFILE storage in row) arrives
-// as a write at an offset beyond 1 and the earlier part exists only in the
-// UPDATE's SET clause. Without the base Assemble would pad it with spaces. The
-// writes overlay the base, so an inline value longer than the first write
-// offset keeps its tail and loses the overwritten part.
-//
-// The base is cut by the LOB_TRIMs recorded after ev: a trim cuts the whole
-// value held then, and the writes it precedes overwrite what they need. A
-// trim to zero empties the value, so nothing of the inline value remains.
-// It reports whether a base was added.
+// baseOnInline makes the inline value set by the UPDATE ev the base of the
+// writes that follow it. A small value is logged inline in the UPDATE's SET and
+// a later write holds only the new part, at an offset beyond 1, so without the
+// base Assemble would pad the gap with spaces. Writes overlay the base. The
+// base is cut by the LOB_TRIMs recorded after ev, and a trim to zero leaves
+// none. It reports whether a base was added.
 func (a *LobAccumulator) baseOnInline(ev *DMLEvent, inline any) bool {
 	if len(a.Fragments) == 0 {
 		return false
@@ -352,7 +345,6 @@ func (a *LobAccumulator) baseOnInline(ev *DMLEvent, inline any) bool {
 	if len(base) == 0 {
 		return false
 	}
-	// The base goes first so that every write overlays it.
 	a.Fragments = slices.Insert(a.Fragments, 0, LobFragment{Offset: 1, Data: slices.Clone(base)})
 	for _, i := range pending {
 		a.trims[i].applied = true
@@ -407,9 +399,8 @@ func (a *LobAccumulator) supersedes(ev *DMLEvent) bool {
 // without the columns that an out-of-row write to the same row supersedes. The
 // accumulator is found by row id when the state's resolver knows ev, then by
 // the key of the UPDATE's WHERE clause, then by a scan in case the UPDATE and
-// the locator format the PK differently. The value lookups skip an accumulator
-// whose row the resolver knows to differ from ev's, as under key reuse it
-// belongs to another row; they apply in full only when a side has no row id.
+// the locator format the PK differently. The two value lookups skip an
+// accumulator the resolver knows to be another row than ev.
 func DropSupersededInlineLOBs(state *TxnLOBState, ev *DMLEvent) map[string]any {
 	if state == nil || len(state.Accumulators) == 0 {
 		return ev.Data
@@ -462,8 +453,8 @@ func (s *TxnLOBState) currentRows() *TxnRows {
 }
 
 // scanForInlineLOB returns the accumulator for column col of the row ev
-// updates, matched by PK values, or nil. An accumulator the resolver knows to be
-// another row than ev is skipped.
+// updates, matched by PK values, or nil. An accumulator of another row, as the
+// resolver knows it, is skipped.
 func (s *TxnLOBState) scanForInlineLOB(rows *TxnRows, ev *DMLEvent, col string) *LobAccumulator {
 	for _, acc := range s.Accumulators {
 		if rows.differ(acc, ev) {
@@ -657,8 +648,8 @@ func CoalesceRekeyedLOBs(state *TxnLOBState, events []*DMLEvent) {
 	state.rows = rows
 }
 
-// splitTakenOver moves the writes made before a row gave up its locator key
-// into an accumulator of that row. Both rows' locators carry the same key, so
+// splitTakenOver gives each row that held a locator key its own accumulator of
+// the writes made while it held it. Both rows' locators carry the same key, so
 // they would otherwise share one accumulator. Writes with an unknown position
 // stay with the latest holder of the key.
 func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
@@ -706,8 +697,8 @@ func (s *TxnLOBState) splitTakenOver(rows *TxnRows) {
 	}
 }
 
-// replayable reports whether every fragment and trim has a known position, so
-// that each row's operations can be replayed from raw.
+// replayable reports whether raw is kept and every fragment and trim has a
+// known position, so each row's operations can be replayed from raw.
 func (a *LobAccumulator) replayable() bool {
 	return a.rawKept && len(a.trims) > 0 &&
 		!slices.ContainsFunc(a.raw, func(f LobFragment) bool { return f.rsid == "" }) &&
@@ -725,8 +716,7 @@ type segmentOps struct {
 }
 
 // replay rebuilds a from the operations of its segment. A trim cuts only the
-// segment's fragments written before it, as it did when it was read, and a
-// trim never reaches another segment.
+// segment's fragments written before it, never another segment's.
 func (a *LobAccumulator) replay(ops segmentOps) {
 	frags := ops.frags
 	a.trims = make([]lobTrim, 0, len(ops.trims))
@@ -743,9 +733,9 @@ func (a *LobAccumulator) replay(ops segmentOps) {
 	a.Fragments = frags
 }
 
-// replaySplit separates the accumulator by row from raw, so that a trim made
-// by one row does not cut another's writes. It reports false when nothing
-// belongs to a taken-over segment.
+// replaySplit separates the accumulator by row from raw, so a trim by one row
+// does not cut another's writes. It reports false when no operation belongs to
+// a taken-over segment.
 func (a *LobAccumulator) replaySplit(tks []keyTakeover, segment func(string, int64) int, part func(int) *LobAccumulator) bool {
 	segs := make([]segmentOps, len(tks)+1)
 	note := func(i int, rsid string, ssn int64) {
@@ -783,9 +773,8 @@ func (a *LobAccumulator) replaySplit(tks []keyTakeover, segment func(string, int
 	return true
 }
 
-// moveSplit separates the accumulator by row from the fragments it holds,
-// for when positions are not all known. It reports false when nothing belongs
-// to a taken-over segment.
+// moveSplit separates the accumulator by row from the fragments it holds, for
+// when raw cannot be replayed. It reports false when nothing is moved.
 func (a *LobAccumulator) moveSplit(tks []keyTakeover, segment func(string, int64) int, part func(int) *LobAccumulator) bool {
 	var (
 		frags      []LobFragment
@@ -969,9 +958,10 @@ func (a *LobAccumulator) foldInto(cur *LobAccumulator) {
 //
 // For small LOBs stored inline, Oracle emits both the original INSERT (with empty
 // LOB placeholders) and a subsequent LOB-initialisation UPDATE (with only LOB columns).
-// To ensure the LOB values land on the INSERT rather than the UPDATE, this function
-// first searches forward for an INSERT event with a matching PK, then falls back to
-// the most-recent matching DML event of any type.
+// To land the LOB values on the INSERT rather than the UPDATE, this function
+// first looks for the INSERT of the accumulator's row, then for an INSERT with
+// matching PK values, then for the latest matching DML event of any type. A
+// row the resolver knows to be another row never matches by value.
 //
 // Oracle SecureFile out-of-row LOBs may emit only SELECT_LOB_LOCATOR + LOB_WRITE +
 // LOB_TRIM with no DML UPDATE. In that case all three passes find nothing and the

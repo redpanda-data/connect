@@ -18,23 +18,25 @@ import (
 	"strings"
 )
 
-// This file builds randomly generated LOB scenarios for the runner in
-// integration_lob_values_test.go. Each scenario owns a block of lvBlockSlots
-// ids and holds an optional first transaction that inserts and commits a few
-// rows, then one transaction of random operations over those rows: primary keys
-// are moved and reused, and CLOBs are written, rewritten and trimmed. The
-// operations are valid in a small model of the block, so every scenario can be
-// run and judged by the runner: the CLOB the connector delivers for every row
-// must be the CLOB the database holds.
+// This file generates the random LOB scenarios, and the scripted ones, that
+// the runner in integration_lob_values_test.go runs. Each scenario owns a block
+// of lvBlockSlots ids: an optional first transaction commits a few rows, then
+// one transaction of random operations moves and reuses primary keys and writes,
+// rewrites, trims and appends to CLOBs. Every operation is valid in a small
+// model of the block. The CLOB the connector delivers for every row must be
+// the CLOB the database holds; the runner's verdict says how a moved row is judged.
 //
-// A scenario prints as a compact list of operations, one transaction after the
-// other separated by "|":
+// The generator never sets a CLOB to NULL or empty, and never trims or appends
+// to a committed row's value that this transaction did not write whole: the
+// redo of those does not hold the base value, so the result is not defined.
+//
+// A scenario prints, and a script is written, as operations separated by ";"
+// and transactions separated by "|". Numbers are slots of the block:
 //
 //	ins 3 L20000; mv 3->5; ins 3 L15000; rw 3 L7000; trim 5 300
 //
-// where the numbers are slots of the block. The same notation is accepted
-// as a script (LV_SCRIPT_FILE) so a failing scenario can be reduced by hand or
-// by a program.
+// The other operations are "del 3", "tag 3" (a TAG-only UPDATE) and
+// "app 3 L500" (WRITEAPPEND).
 //
 // Environment:
 //
@@ -49,17 +51,18 @@ import (
 //	LV_SCRIPT_FILE      a file with one "name<TAB>script" scenario per line
 //	LV_DUMP             a substring: scenarios whose name contains it log
 //	                    their events even when they pass
+//	LV_CONVERGE_SECONDS seconds to wait for the deliveries (default 90)
 const (
 	lvDefaultSeed  = 1
 	lvDefaultCount = 300
 
-	// lvModelFirstID is the first id of the deterministic scenarios built from
-	// a script (lvScripted). They use blocks of ten ids below lvModelLastID.
+	// lvModelFirstID is the first id of the deterministic scenarios built by
+	// lvScripted, in blocks of ten ids below lvModelLastID.
 	lvModelFirstID = 300
 	lvModelLastID  = 1000
 
-	// lvRandomFirstID is the first id of the random scenarios. A scenario uses
-	// ids from lvRandomFirstID+10*k, lvBlockSlots of them.
+	// lvRandomFirstID is the first id of the random scenarios: scenario k owns
+	// lvBlockSlots ids from lvRandomFirstID+10*k.
 	lvRandomFirstID = 100_000
 	// lvScriptFirstID is the first id of the scripted scenarios.
 	lvScriptFirstID = 500_000
@@ -72,8 +75,7 @@ type lvOp struct {
 	kind string // ins, del, mv, tag, rw, trim, app
 	slot int
 	to   int
-	// n is the length of the value an ins or rw writes, of the chunk an app
-	// appends, and the length a trim cuts the value to.
+	// n is the length written by ins or rw, appended by app, or cut to by trim.
 	n int
 }
 
@@ -139,10 +141,8 @@ func lvParseOps(s string) ([]lvOp, error) {
 // lvRow is a row of the model of a block.
 type lvRow struct {
 	val string
-	// whole is true when the whole value was written in the current
-	// transaction, by an insert or a full rewrite. Only then can the value be
-	// trimmed or appended to: the redo of a trim or an append of a committed
-	// value does not hold the base value.
+	// whole is true when this transaction wrote the whole value (an insert or
+	// a full rewrite). Only then may it be trimmed or appended to.
 	whole bool
 }
 
@@ -157,7 +157,7 @@ type lvModel struct {
 
 func (m *lvModel) id(slot int) int64 { return m.base + int64(slot) }
 
-// endTxn commits: every value now belongs to a committed row.
+// endTxn commits the transaction.
 func (m *lvModel) endTxn() {
 	for _, r := range m.rows {
 		if r != nil {
@@ -262,7 +262,7 @@ func lvBuild(name, prefix string, base int64, txns ...[]lvOp) (lvScenario, error
 	return sc, nil
 }
 
-// lvRandomScenario generates scenario k of seed. It is a function of both only.
+// lvRandomScenario generates scenario k of seed, as a function of both only.
 func lvRandomScenario(seed int64, k int) lvScenario {
 	rnd := rand.New(rand.NewPCG(uint64(seed), uint64(k)))
 	prefix := fmt.Sprintf("r%dk%d", seed, k)
@@ -318,7 +318,7 @@ func lvRandomScenario(seed int64, k int) lvScenario {
 	m.endTxn()
 
 	budget := 3 + rnd.IntN(10)
-	// follow is the list of slots, of rows a macro moved, to rewrite or trim.
+	// follow lists the slots of rows a macro moved, to rewrite or trim next.
 	var follow []int
 	trimTo := func(s int) int {
 		l := len(m.rows[s].val)
@@ -329,7 +329,6 @@ func lvRandomScenario(seed int64, k int) lvScenario {
 	}
 	for len(ops) < budget {
 		left := budget - len(ops)
-		// A row a macro moved is rewritten or trimmed next.
 		if len(follow) > 0 {
 			s := follow[0]
 			follow = follow[1:]
@@ -478,7 +477,7 @@ func lvRandomRuns(name string) bool {
 }
 
 // lvScriptScenarios reads the scenarios of LV_SCRIPT_FILE: lines of
-// "name<TAB>script", where script is "ops" or "first transaction | ops".
+// "name<TAB>script", the transactions of a script separated by "|".
 func lvScriptScenarios() []lvScenario {
 	path := os.Getenv("LV_SCRIPT_FILE")
 	if path == "" {
@@ -546,8 +545,7 @@ var (
 	lvAppendRe = regexp.MustCompile(`DBMS_LOB\.WRITEAPPEND\(l, (\d+),`)
 )
 
-// lvGenerated reports whether id belongs to a scenario built from the model: a
-// random or scripted one, or a deterministic one written as a script.
+// lvGenerated reports whether id belongs to a scenario built from the model.
 func lvGenerated(id int64) bool {
 	return id >= lvModelFirstID && id < lvModelLastID || id >= lvRandomFirstID && id < lvPrefixFirstID
 }
@@ -560,9 +558,8 @@ func lvShortID(id int64) string {
 	return strconv.FormatInt(id, 10)
 }
 
-// lvScripted builds a deterministic scenario from a script in the notation of
-// lvParseOps, over the ids base..base+lvBlockSlots-1. The transactions are
-// separated by "|".
+// lvScripted builds a deterministic scenario from a script over the ids
+// base..base+lvBlockSlots-1.
 func lvScripted(name string, base int64, script string) lvScenario {
 	var txns [][]lvOp
 	for part := range strings.SplitSeq(script, "|") {
@@ -630,30 +627,24 @@ func lvDescribe(sc lvScenario) string {
 	return strings.Join(txns, " | ")
 }
 
-// lvRandomFindings are failures the random scenarios found, reduced by hand and
-// by program to the smallest list of operations that still fails. Each is a
-// wrong result of the connector, checked against the database. Slots are ids
-// base..base+7.
+// lvRandomFindings are the shapes that the random scenarios once got wrong,
+// reduced to the shortest script that fails. Slots are ids base..base+7.
 func lvRandomFindings() []lvScenario {
 	return []lvScenario{
-		// gA: a committed row A moves away, B is inserted under A's key and moves
-		// on, A returns and is rewritten with a small (inline) value. B's INSERT
-		// carries A's value and B's own CLOB is delivered nowhere.
+		// gA: a committed row moves away, another is inserted under its key and
+		// moves on, the first returns and is rewritten small (inline).
 		lvScripted("finding gA: returning row rewritten small, inserted row's CLOB lost", 300,
 			"ins 3 L17207 | mv 3->6; ins 3 L11984; mv 3->0; mv 6->3; rw 3 L50"),
-		// gB: two rows are inserted under the key of a committed row and move on,
-		// then the committed row moves onto the key and is rewritten small. Both
-		// INSERTs carry the committed row's value.
+		// gB: two rows are inserted under a committed row's key and move on, then
+		// the committed row moves onto the key and is rewritten small.
 		lvScripted("finding gB: rows inserted under a key all get the value of the row that moves onto it", 310,
 			"ins 6 L50 | ins 5 L11524; mv 5->7; ins 5 L9291; mv 5->0; mv 6->5; rw 5 L50"),
-		// gC: a committed row is rewritten with a small value, moves away, and a
-		// row is inserted under its old key. The moved row's value is delivered
-		// by no message.
+		// gC: a committed row is rewritten small and moves away, and a row is
+		// inserted under its old key.
 		lvScripted("finding gC: committed row rewritten small then moved, insert under its key", 320,
 			"ins 5 L9301 | rw 5 L50; mv 5->4; ins 5 L19572"),
 		// gD: a large row moves away, a small (inline) row is inserted under its
-		// key and moves on, the large row returns and is trimmed. The small row's
-		// INSERT is delivered with an empty CLOB.
+		// key and moves on, the large row returns and is trimmed.
 		lvScripted("finding gD: small inserted row delivered empty after a trim of the row that returns", 330,
 			"ins 5 L14874; mv 5->6; ins 5 L50; mv 5->2; mv 6->5; trim 5 87"),
 	}

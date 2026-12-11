@@ -87,15 +87,12 @@ type tableColumns struct {
 // locator or an UPDATE lists. This relies on ALL COLUMNS supplemental logging,
 // which the connector requires, so that every non-NULL column is in the WHERE.
 //
-// Where the resolver has a row id for both an event and an accumulator (or two
-// events), it decides: equal ids are the same row and different ids are not,
-// whatever their key values say. Under key reuse two rows carry the same key at
-// different times, so a value match would write one row's data into the other.
-// Callers match by value only when one side has no row id, and a resolver miss
-// then degrades to the value landing on a later event of the row the resolver
-// did assign, or on a synthesized UPDATE. Where one row left a locator key and
-// another took it over, apartRows records the pairs, which deleteOf needs to
-// tell a DELETE of the key's other holder from one of an earlier row of acc's.
+// Where the resolver has a row id for both an event and an accumulator, it
+// decides: equal ids are one row and different ids are two, whatever their key
+// values say. Under key reuse two rows carry the same key at different times, so
+// a value match would write one row's data into the other. Callers match by
+// value only when one side has no row id. Where one row left a locator key and
+// another took it over, apartRows records the pair for deleteOf.
 //
 // It is built at commit from the events in redo order, so it does not depend on
 // what was buffered while the transaction ran.
@@ -218,8 +215,7 @@ func apartKey(a, b int) [2]int {
 }
 
 // takeOver records that row to took fp over from the row that left it at the
-// vacated event. A row that leaves a key and returns to it with nobody in
-// between records nothing.
+// vacated event. A row returning to its own key records nothing.
 func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	boundary, vacated := r.vacated[fp]
 	prev, held := r.history[fp]
@@ -241,12 +237,11 @@ func (r *TxnRows) takeOver(fp fingerprint, to int) {
 	}
 }
 
-// takeOverByUpdate records that the UPDATE of row to moved it onto fp, from
-// the locator fingerprint before. The resolver can split one real row in two,
-// and recording a takeover between them would cut its writes apart, so it is
-// recorded only when the previous holder of fp is provably another row. One row
-// is at one locator at a time, so a live holder at the locator to is leaving is
-// to itself; a deleted holder cannot be the row being updated.
+// takeOverByUpdate records that the UPDATE of row to moved it onto fp, from the
+// fingerprint before. The resolver can split one real row in two, and a takeover
+// between the halves would cut its writes apart, so it is recorded only when the
+// previous holder of fp is provably another row. A live holder still at before
+// is row to itself, as one row is at one locator at a time.
 func (r *TxnRows) takeOverByUpdate(fp fingerprint, to int, before fingerprint) {
 	prev, held := r.history[fp]
 	if !held || prev == to {
@@ -288,10 +283,9 @@ func (r *TxnRows) accumulatorFor(row int, column string) *LobAccumulator {
 	return r.accByRowCol[rowColumn{row, column}]
 }
 
-// belongsToRow reports whether ev changes the row acc belongs to. When the
-// resolver has a row id for both, it decides. Otherwise byValue is tried against
-// the identities the accumulator had, as an UPDATE with no key in its WHERE
-// clause or an accumulator with no PK values has no row id to compare.
+// belongsToRow reports whether ev changes the row acc belongs to. The resolver
+// decides when it has a row id for both, otherwise byValue is tried against the
+// identities the accumulator had.
 func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func(pk map[string]any) bool) bool {
 	if rows.sameRow(acc, ev) {
 		return true
@@ -567,13 +561,11 @@ func compareLobKeys(a, b LobKey) int {
 }
 
 // MergeFinalInlineLOBValuesByRow merges the inline LOB values of the LOB-only
-// UPDATE ev into the INSERT of the same row. rowKnown reports whether the
-// resolver knows the row of ev, in which case the outcome is final: merged is
-// false when the row has no INSERT in the transaction (a committed row), and
-// the caller must not look for another row's INSERT by key value, which under
-// key reuse is a different row. Only when rowKnown is false does the caller
-// fall back to MergeFinalInlineLOBValues. As there, an empty []byte
-// placeholder is applied only when the UPDATE has key values.
+// UPDATE ev into the INSERT of the same row. When rowKnown is true the outcome
+// is final: merged is false for a row with no INSERT in the transaction, and the
+// caller must not look for another row's INSERT by key value. Only when rowKnown
+// is false does the caller fall back to MergeFinalInlineLOBValues. As there, an
+// empty []byte placeholder is applied only when the UPDATE has key values.
 func MergeFinalInlineLOBValuesByRow(rows *TxnRows, ev *DMLEvent, lobData map[string]any, log *service.Logger) (merged, rowKnown bool) {
 	row, exists := rows.RowOfEvent(ev)
 	if !exists {
