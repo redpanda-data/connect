@@ -65,11 +65,11 @@ func TestTablePropertiesIntegration(t *testing.T) {
 // TestTablePropertiesExistingTableIntegration: table_properties stops the
 // growth of metadata.json objects on a table that the output did not create.
 //
-// Without cleanup properties, each commit adds a metadata.json object and
-// none is removed. With write.metadata.delete-after-commit.enabled and
-// write.metadata.previous-versions-max set, storage keeps
-// previous-versions-max old objects plus the current one, and the rows stay
-// readable.
+// Without the write.metadata.delete-after-commit.enabled and
+// write.metadata.previous-versions-max table properties, each commit adds a
+// metadata.json object to storage, and iceberg-go removes none. With them,
+// storage keeps previous-versions-max old objects plus the current one, and
+// the rows stay readable.
 func TestTablePropertiesExistingTableIntegration(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -85,7 +85,8 @@ func TestTablePropertiesExistingTableIntegration(t *testing.T) {
 		commits = previousVersionsMax + 4
 	)
 
-	// A table that the output did not create, so it has none of the keys.
+	// Arrange: a table that the output did not create, so it has none of the
+	// keys, and an output configured with them.
 	infra.EnsureNamespaceAbsent(t, namespace)
 	infra.CreateNamespace(t, namespace)
 	client := infra.NewCatalogClient(t, namespace)
@@ -105,10 +106,13 @@ func TestTablePropertiesExistingTableIntegration(t *testing.T) {
 			},
 		}),
 	)
+
+	// Act: the output writes the commits.
 	for i := range commits {
 		produce(t, ctx, router, fmt.Sprintf(`{"id": %d}`, i+1))
 	}
 
+	// Assert, read back through the catalog and storage.
 	tbl, err := client.LoadTable(ctx, tableName)
 	require.NoError(t, err)
 	countOf := func(sql string) int {
