@@ -424,6 +424,8 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 				return
 			}
 		}
+		// No AckLSN call comes before this line, because snapshot rows have no
+		// stamp. So raise sets the position to startLSN, the same as a plain set.
 		stream.acked.raise(startLSN)
 		if stream.incSnapshot.coordinator != nil {
 			if err := stream.incSnapshot.coordinator.Start(ctx); err != nil {
@@ -537,7 +539,7 @@ func (s *Stream) streamMessages(startLSN LSN) error {
 				return ctx.Err()
 			}
 		}
-		ledger.handedOver(len(msgs), promotedAck, promotedCommit)
+		ledger.handedOver(len(msgs) > 0, promotedAck, promotedCommit)
 		return nil
 	}
 
