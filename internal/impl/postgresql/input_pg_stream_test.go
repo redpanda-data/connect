@@ -528,7 +528,17 @@ func TestFlushBatchAcksCanReachTheStreamOutOfOrder(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "the first acknowledgement did not reach AckLSN")
 	}
-	require.NoError(t, second.ackFn(t.Context(), nil))
+	// If AckLSN calls were ordered, the second call would wait for the held
+	// first one, so it runs on its own goroutine with a timeout.
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second.ackFn(t.Context(), nil) }()
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		close(acker.release)
+		require.FailNow(t, "the second acknowledgement waited for the held first one")
+	}
 	close(acker.release)
 	select {
 	case err := <-firstDone:
