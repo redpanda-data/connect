@@ -393,15 +393,12 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// through this committer, so nothing else records concurrently).
 	c.writes.reset()
 
-	// The snapshot current at entry bounds the post-commit orphan scan: only
-	// snapshots landed after this marker can reference the files this call
-	// writes (paths are uuid-stamped), and among them may be our OWN
+	// The metadata at entry bounds the post-commit orphan scan: only
+	// snapshots landed after its current snapshot can reference the files
+	// this call writes (paths are uuid-stamped), and among them may be our OWN
 	// landed-but-superseded attempt, whose files must survive cleanup even
 	// when an external rewriter has already replaced the current snapshot.
-	startSnapshotID := int64(-1)
-	if snap := c.table.CurrentSnapshot(); snap != nil {
-		startSnapshotID = snap.SnapshotID
-	}
+	startMeta := c.table.Metadata()
 
 	// A stable commit-id, generated once before the retry loop, makes this
 	// copy-on-write commit idempotent across a reload: commitLocked stamps it into
@@ -499,7 +496,7 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 		if c.cfg.DisableCleanupOnFailure {
 			c.logger.Debugf("Skipping copy-on-write orphan cleanup of %d recorded files: %s is disabled; leaving them for Iceberg orphan-file maintenance", len(written), ioFieldCleanupOnFailure)
 		} else {
-			c.cleanupOrphanedOverwriteFiles(ctx, written, startSnapshotID)
+			c.cleanupOrphanedOverwriteFiles(ctx, written, startMeta)
 		}
 	}
 	// After the orphan sweep, so the sweep's reference scan runs against
@@ -534,13 +531,13 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 // and treating a still-referenced file as an orphan would delete data the
 // committed snapshot depends on. Deleting nothing is always safe; deleting on
 // an incomplete scan is not.
-func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written map[string]struct{}, sinceSnapshotID int64) {
+func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written map[string]struct{}, start table.Metadata) {
 	fsys, err := c.table.FS(ctx)
 	if err != nil {
 		c.logger.Warnf("Skipping copy-on-write orphan cleanup: could not resolve the table filesystem; leaving %d recorded files for Iceberg orphan-file maintenance: %v", len(written), err)
 		return
 	}
-	referenced, err := c.referencedCandidatePaths(ctx, written, sinceSnapshotID)
+	referenced, err := c.referencedCandidatePaths(ctx, written, start)
 	if err != nil {
 		c.logger.Warnf("Skipping copy-on-write orphan cleanup: could not verify which files committed snapshots reference; leaving %d recorded files for Iceberg orphan-file maintenance: %v", len(written), err)
 		return
@@ -571,9 +568,9 @@ func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written m
 }
 
 // referencedCandidatePaths returns the subset of candidates referenced by any
-// snapshot committed SINCE the given start marker (the snapshot that was
-// current when the commit call began; -1 when the table had none), the current
-// snapshot included. Used to guard orphan cleanup:
+// snapshot committed SINCE start (the table metadata when the commit call
+// began; nil to scan every snapshot), the current snapshot included. Used to
+// guard orphan cleanup:
 //
 //   - Scanning snapshots-since-start rather than only the current snapshot
 //     protects a file our own landed-but-superseded attempt committed: an
@@ -581,9 +578,12 @@ func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written m
 //     the current snapshot within the retry window, removing our landed files
 //     from it while its historical snapshot still references them.
 //   - Candidate paths are uuid-stamped at write time, so snapshots from BEFORE
-//     the start marker cannot reference them — scanning those would be pure
-//     waste. When nothing landed since the start marker, no manifest is read
-//     at all.
+//     start cannot reference them, so scanning those is waste. When nothing
+//     landed since start, no manifest is read at all.
+//   - For the same reason it skips a manifest added before start (see
+//     newManifestPredicate), and it reads each manifest at most once. A walked
+//     snapshot inherits most of its manifests, so without this the scan reads
+//     about (snapshots since start) x (table manifests) manifests.
 //   - Only candidate membership is recorded (never the full path set of the
 //     table), so memory is O(candidates) regardless of table size, and the
 //     scan stops early once every candidate is accounted for.
@@ -592,10 +592,18 @@ func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written m
 // rather than accumulated past — a partial result would make cleanup mistake a
 // still-referenced file for an orphan and delete data a committed snapshot
 // depends on.
-func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map[string]struct{}, sinceSnapshotID int64) (map[string]struct{}, error) {
+func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map[string]struct{}, start table.Metadata) (map[string]struct{}, error) {
 	refs := make(map[string]struct{}, len(candidates))
 	if len(candidates) == 0 {
 		return refs, nil
+	}
+	sinceSnapshotID := int64(-1)
+	isNew := func(iceberg.ManifestFile) bool { return true }
+	if start != nil {
+		if snap := start.CurrentSnapshot(); snap != nil {
+			sinceSnapshotID = snap.SnapshotID
+		}
+		isNew = newManifestPredicate(start)
 	}
 	// Snapshots() is oldest-first; walk backward and stop at the start marker,
 	// mirroring committedSnapshotHasID.
@@ -609,6 +617,7 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 	if len(scan) == 0 {
 		return refs, nil
 	}
+	seen := make(map[string]struct{})
 	fsys, err := c.table.FS(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolving table filesystem: %w", err)
@@ -619,6 +628,13 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 			return nil, fmt.Errorf("loading snapshot %d manifests: %w", snap.SnapshotID, err)
 		}
 		for _, m := range manifests {
+			if !isNew(m) {
+				continue
+			}
+			if _, ok := seen[m.FilePath()]; ok {
+				continue
+			}
+			seen[m.FilePath()] = struct{}{}
 			for entry, err := range m.Entries(fsys, true) {
 				if err != nil {
 					return nil, fmt.Errorf("reading manifest entries: %w", err)
