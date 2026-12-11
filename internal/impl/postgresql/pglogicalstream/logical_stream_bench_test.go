@@ -125,35 +125,9 @@ func (f *fakeWalSender) serveOnce() error {
 		return err
 	}
 	defer conn.Close()
-	be := pgproto3.NewBackend(conn, conn)
-
-	if _, err := be.ReceiveStartupMessage(); err != nil {
-		return fmt.Errorf("startup: %w", err)
-	}
-	be.Send(&pgproto3.AuthenticationOk{})
-	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
-	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-	if err := be.Flush(); err != nil {
-		return fmt.Errorf("handshake flush: %w", err)
-	}
-
-	for {
-		msg, err := be.Receive()
-		if err != nil {
-			return fmt.Errorf("waiting for START_REPLICATION: %w", err)
-		}
-		q, ok := msg.(*pgproto3.Query)
-		if !ok {
-			continue
-		}
-		if !strings.HasPrefix(q.String, "START_REPLICATION") {
-			return fmt.Errorf("unexpected query %q", q.String)
-		}
-		break
-	}
-	be.Send(&pgproto3.CopyBothResponse{OverallFormat: 0})
-	if err := be.Flush(); err != nil {
-		return fmt.Errorf("copy-both flush: %w", err)
+	be, err := acceptReplication(conn)
+	if err != nil {
+		return err
 	}
 
 	// The client sends StandbyStatusUpdate CopyData frames; drain them so its
@@ -176,6 +150,42 @@ func (f *fakeWalSender) serveOnce() error {
 		}
 	}
 	return be.Flush()
+}
+
+// acceptReplication plays the server side of the startup handshake and of
+// START_REPLICATION on conn, and returns the backend in COPY BOTH mode.
+func acceptReplication(conn net.Conn) (*pgproto3.Backend, error) {
+	be := pgproto3.NewBackend(conn, conn)
+
+	if _, err := be.ReceiveStartupMessage(); err != nil {
+		return nil, fmt.Errorf("startup: %w", err)
+	}
+	be.Send(&pgproto3.AuthenticationOk{})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
+	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	if err := be.Flush(); err != nil {
+		return nil, fmt.Errorf("handshake flush: %w", err)
+	}
+
+	for {
+		msg, err := be.Receive()
+		if err != nil {
+			return nil, fmt.Errorf("waiting for START_REPLICATION: %w", err)
+		}
+		q, ok := msg.(*pgproto3.Query)
+		if !ok {
+			continue
+		}
+		if !strings.HasPrefix(q.String, "START_REPLICATION") {
+			return nil, fmt.Errorf("unexpected query %q", q.String)
+		}
+		break
+	}
+	be.Send(&pgproto3.CopyBothResponse{OverallFormat: 0})
+	if err := be.Flush(); err != nil {
+		return nil, fmt.Errorf("copy-both flush: %w", err)
+	}
+	return be, nil
 }
 
 // ---------------------------------------------------------------------------
