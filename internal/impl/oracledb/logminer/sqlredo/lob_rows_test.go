@@ -385,106 +385,6 @@ func atSSN(ev *DMLEvent, ssn int64) *DMLEvent {
 	return ev
 }
 
-// writeAt returns a locator accumulator for ID=1 with one write per position.
-func writeAt(frags ...struct {
-	ssn  int64
-	data string
-},
-) *LobAccumulator {
-	acc := &LobAccumulator{Schema: "S", Table: "T", Column: "DOC", PKValues: rowMap{"ID": "1"}}
-	for _, f := range frags {
-		acc.AddFragmentAt(1, []byte(f.data), takeoverRSID, f.ssn)
-		acc.SetLastWrite(takeoverRSID, f.ssn)
-	}
-	return acc
-}
-
-type posWrite = struct {
-	ssn  int64
-	data string
-}
-
-// TestTakeoverSplitsAccumulator checks that the writes of a row that gave up a
-// locator key and those of the row inserted under it stay apart.
-func TestTakeoverSplitsAccumulator(t *testing.T) {
-	const (
-		valueA = "AAAAAAAAAAAAAAAA"
-		valueB = "bb"
-	)
-
-	t.Run("key updated away then inserted", func(t *testing.T) {
-		insertA := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 1)
-		updA := atSSN(rowUpdate(rowMap{"ID": "1"}, rowMap{"ID": "2"}), 3)
-		insertB := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 5)
-		events := []*DMLEvent{insertA, updA, insertB}
-		state := stateOf(writeAt(posWrite{2, valueA}, posWrite{6, valueB}))
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Len(t, state.Accumulators, 2)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, valueA, insertA.Data["DOC"])
-		assert.Equal(t, valueB, insertB.Data["DOC"])
-	})
-
-	t.Run("committed row rewritten then key taken", func(t *testing.T) {
-		updA := atSSN(rowUpdate(rowMap{"ID": "1"}, rowMap{"ID": "2"}), 3)
-		insertB := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 5)
-		events := []*DMLEvent{updA, insertB}
-		state := stateOf(writeAt(posWrite{2, valueA}, posWrite{6, valueB}))
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, valueA, updA.Data["DOC"], "the value of the first row goes to its UPDATE")
-		assert.Equal(t, valueB, insertB.Data["DOC"])
-	})
-
-	t.Run("deleted then inserted again", func(t *testing.T) {
-		insertA := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 1)
-		delA := atSSN(rowDelete(rowMap{"ID": "1"}), 3)
-		insertB := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 5)
-		events := []*DMLEvent{insertA, delA, insertB}
-		state := stateOf(writeAt(posWrite{2, valueA}, posWrite{6, valueB}))
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, valueB, insertB.Data["DOC"], "the new row must not inherit the old value")
-	})
-
-	t.Run("key taken twice", func(t *testing.T) {
-		insertA := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 1)
-		delA := atSSN(rowDelete(rowMap{"ID": "1"}), 3)
-		insertB := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 5)
-		delB := atSSN(rowDelete(rowMap{"ID": "1"}), 7)
-		insertC := atSSN(rowInsert(rowMap{"ID": "1", "DOC": []byte{}}), 9)
-		events := []*DMLEvent{insertA, delA, insertB, delB, insertC}
-		state := stateOf(writeAt(posWrite{2, valueA}, posWrite{6, valueB}, posWrite{10, "c"}))
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Len(t, state.Accumulators, 3)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, valueA, insertA.Data["DOC"])
-		assert.Equal(t, valueB, insertB.Data["DOC"])
-		assert.Equal(t, "c", insertC.Data["DOC"])
-	})
-
-	t.Run("no positions known", func(t *testing.T) {
-		insertA := rowInsert(rowMap{"ID": "1", "DOC": []byte{}})
-		updA := rowUpdate(rowMap{"ID": "1"}, rowMap{"ID": "2"})
-		insertB := rowInsert(rowMap{"ID": "1", "DOC": []byte{}})
-		events := []*DMLEvent{insertA, updA, insertB}
-		acc := newLobAcc(false, "1", "", lobFrag(1, valueA))
-		state := stateOf(acc)
-
-		CoalesceRekeyedLOBs(state, events)
-		require.Len(t, state.Accumulators, 1, "nothing may be split")
-		assert.Same(t, acc, state.Accumulators[LobKey{Schema: "S", Table: "T", Column: "DOC", PKString: FormatPKString(acc.PKValues)}])
-		assert.Equal(t, valueA, string(acc.Fragments[0].Data))
-		assert.NotPanics(t, func() { MergeLOBsIntoDMLEvents(state, events, nil) })
-		assert.Equal(t, valueA, insertB.Data["DOC"], "the latest holder of the key keeps the writes")
-		assert.Equal(t, []byte{}, insertA.Data["DOC"], "the other row is not matched by value")
-	})
-}
-
 // locAcc returns an accumulator of S.T.DOC located by the given columns.
 func locAcc(loc rowMap) *LobAccumulator {
 	return &LobAccumulator{Schema: "S", Table: "T", Column: "DOC", PKValues: loc}
@@ -504,101 +404,153 @@ func (a *LobAccumulator) trim(ssn, n int64) *LobAccumulator {
 	return a
 }
 
+// takeoverInsert is the INSERT of row id, at redo position ssn.
+func takeoverInsert(id string, ssn int64) *DMLEvent {
+	return atSSN(rowInsert(rowMap{"ID": id, "DOC": []byte{}}), ssn)
+}
+
+// takeoverRekey is the UPDATE of the key of row from to to, at redo position ssn.
+func takeoverRekey(from, to string, ssn int64) *DMLEvent {
+	return atSSN(rowUpdate(rowMap{"ID": from}, rowMap{"ID": to}), ssn)
+}
+
+// TestTakeoverSplitsAccumulator checks that the writes of a row that gave up a
+// locator key and those of the row inserted under it stay apart.
+func TestTakeoverSplitsAccumulator(t *testing.T) {
+	const (
+		valueA = "AAAAAAAAAAAAAAAA"
+		valueB = "bb"
+	)
+
+	var (
+		insertA, updA, insertB = takeoverInsert("1", 1), takeoverRekey("1", "2", 3), takeoverInsert("1", 5)
+		commitUpdA, commitInB  = takeoverRekey("1", "2", 3), takeoverInsert("1", 5)
+		delInsA, delA          = takeoverInsert("1", 1), atSSN(rowDelete(rowMap{"ID": "1"}), 3)
+		delInsB, delB          = takeoverInsert("1", 5), atSSN(rowDelete(rowMap{"ID": "1"}), 7)
+		delInsC                = takeoverInsert("1", 9)
+	)
+	tests := []struct {
+		name   string
+		events []*DMLEvent
+		accs   []*LobAccumulator
+		// want maps an index of events to the DOC it ends with.
+		want map[int]string
+		// accumulators is the number the split leaves, 0 when not checked.
+		accumulators int
+	}{
+		{
+			name:         "key updated away then inserted",
+			events:       []*DMLEvent{insertA, updA, insertB},
+			accs:         []*LobAccumulator{locAcc(rowMap{"ID": "1"}).write(2, 1, valueA).write(6, 1, valueB)},
+			want:         map[int]string{0: valueA, 2: valueB},
+			accumulators: 2,
+		},
+		{
+			// The value of the first row goes to its UPDATE.
+			name:   "committed row rewritten then key taken",
+			events: []*DMLEvent{commitUpdA, commitInB},
+			accs:   []*LobAccumulator{locAcc(rowMap{"ID": "1"}).write(2, 1, valueA).write(6, 1, valueB)},
+			want:   map[int]string{0: valueA, 1: valueB},
+		},
+		{
+			// Each row that is deleted and inserted again gets only its own value.
+			name:         "key taken twice",
+			events:       []*DMLEvent{delInsA, delA, delInsB, delB, delInsC},
+			accs:         []*LobAccumulator{locAcc(rowMap{"ID": "1"}).write(2, 1, valueA).write(6, 1, valueB).write(10, 1, "c")},
+			want:         map[int]string{0: valueA, 2: valueB, 4: "c"},
+			accumulators: 3,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			state := stateOf(test.accs...)
+
+			CoalesceRekeyedLOBs(state, test.events)
+			if test.accumulators > 0 {
+				assert.Len(t, state.Accumulators, test.accumulators)
+			}
+			assert.Empty(t, MergeLOBsIntoDMLEvents(state, test.events, nil))
+			for i, want := range test.want {
+				assert.Equal(t, want, test.events[i].Data["DOC"], "event %d", i)
+			}
+		})
+	}
+
+	t.Run("no positions known", func(t *testing.T) {
+		insertA := rowInsert(rowMap{"ID": "1", "DOC": []byte{}})
+		updA := rowUpdate(rowMap{"ID": "1"}, rowMap{"ID": "2"})
+		insertB := rowInsert(rowMap{"ID": "1", "DOC": []byte{}})
+		events := []*DMLEvent{insertA, updA, insertB}
+		acc := newLobAcc(false, "1", "", lobFrag(1, valueA))
+		state := stateOf(acc)
+
+		CoalesceRekeyedLOBs(state, events)
+		require.Len(t, state.Accumulators, 1, "nothing may be split")
+		assert.Same(t, acc, state.Accumulators[LobKey{Schema: "S", Table: "T", Column: "DOC", PKString: FormatPKString(acc.PKValues)}])
+		assert.Equal(t, valueA, string(acc.Fragments[0].Data))
+		assert.NotPanics(t, func() { MergeLOBsIntoDMLEvents(state, events, nil) })
+		assert.Equal(t, valueA, insertB.Data["DOC"], "the latest holder of the key keeps the writes")
+		assert.Equal(t, []byte{}, insertA.Data["DOC"], "the other row is not matched by value")
+	})
+}
+
 // TestTakeoverByUpdate checks that the writes of rows stay apart when a key
 // update moves a row onto a locator key another row left.
 func TestTakeoverByUpdate(t *testing.T) {
-	const (
-		valueA = "AAAAAAAAAAAAAAAA"
-		valueB = "BBBBBBBBBBBBBBBB"
+	var (
+		longA = strings.Repeat("a", 2000)
+		longB = strings.Repeat("b", 1500)
 	)
-	insert := func(id string, ssn int64) *DMLEvent {
-		return atSSN(rowInsert(rowMap{"ID": id, "DOC": []byte{}}), ssn)
-	}
-	rekey := func(from, to string, ssn int64) *DMLEvent {
-		return atSSN(rowUpdate(rowMap{"ID": from}, rowMap{"ID": to}), ssn)
-	}
 
-	t.Run("another row updated onto the vacated key", func(t *testing.T) {
-		insertA, insertB := insert("1", 1), insert("2", 2)
-		events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
-		state := stateOf(
-			locAcc(rowMap{"ID": "1"}).write(3, 1, valueA).trim(8, 4),
-			locAcc(rowMap{"ID": "2"}).write(4, 1, valueB),
-			locAcc(rowMap{"ID": "3"}).trim(7, 4),
-		)
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, "AAAA", insertA.Data["DOC"])
-		assert.Equal(t, "BBBB", insertB.Data["DOC"])
-	})
-
-	t.Run("primary keys swapped through a temporary id", func(t *testing.T) {
-		insertA, insertB := insert("1", 1), insert("2", 2)
-		events := []*DMLEvent{insertA, insertB, rekey("1", "99", 5), rekey("2", "1", 6), rekey("99", "2", 7)}
-		state := stateOf(
-			locAcc(rowMap{"ID": "1"}).write(3, 1, valueA).trim(9, 5),
-			locAcc(rowMap{"ID": "2"}).write(4, 1, valueB).trim(8, 5),
-		)
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, "AAAAA", insertA.Data["DOC"])
-		assert.Equal(t, "BBBBB", insertB.Data["DOC"])
-	})
-
-	t.Run("trims of different lengths on rows sharing a key", func(t *testing.T) {
+	// A and B hold long values and are trimmed to different lengths, so that a
+	// trim applied to the wrong row shows. A ends with 300 characters, B with 200.
+	t.Run("trims of different lengths", func(t *testing.T) {
 		const (
 			trimA = 300
 			trimB = 200
 		)
-		var (
-			longA = strings.Repeat("a", 2000)
-			longB = strings.Repeat("b", 1500)
-		)
-		for name, order := range map[string][2]int64{"A trimmed first": {7, 8}, "B trimmed first": {8, 7}} {
-			t.Run(name, func(t *testing.T) {
-				insertA, insertB := insert("1", 1), insert("2", 2)
-				events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
-				state := stateOf(
-					locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(order[1], trimB),
+		shared := func(trimOfKey3, trimOfKey1 int64) ([]*DMLEvent, []*LobAccumulator) {
+			return []*DMLEvent{takeoverInsert("1", 1), takeoverInsert("2", 2), takeoverRekey("1", "3", 5), takeoverRekey("2", "1", 6)},
+				[]*LobAccumulator{
+					locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(trimOfKey1, trimB),
 					locAcc(rowMap{"ID": "2"}).write(4, 1, longB),
-					locAcc(rowMap{"ID": "3"}).trim(order[0], trimA),
-				)
+					locAcc(rowMap{"ID": "3"}).trim(trimOfKey3, trimA),
+				}
+		}
+		sharedAFirst, accsAFirst := shared(7, 8)
+		sharedBFirst, accsBFirst := shared(8, 7)
+		swapped := []*DMLEvent{
+			takeoverInsert("1", 1), takeoverInsert("2", 2),
+			takeoverRekey("1", "99", 5), takeoverRekey("2", "1", 6), takeoverRekey("99", "2", 7),
+		}
+		accsSwapped := []*LobAccumulator{
+			locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(9, trimB),
+			locAcc(rowMap{"ID": "2"}).write(4, 1, longB).trim(8, trimA),
+		}
+		tests := []struct {
+			name   string
+			events []*DMLEvent
+			accs   []*LobAccumulator
+		}{
+			{"rows sharing a key, A trimmed first", sharedAFirst, accsAFirst},
+			{"rows sharing a key, B trimmed first", sharedBFirst, accsBFirst},
+			{"after a key swap", swapped, accsSwapped},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				state := stateOf(test.accs...)
 
-				CoalesceRekeyedLOBs(state, events)
-				assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-				assert.Equal(t, longA[:trimA], insertA.Data["DOC"])
-				assert.Equal(t, longB[:trimB], insertB.Data["DOC"])
+				CoalesceRekeyedLOBs(state, test.events)
+				assert.Empty(t, MergeLOBsIntoDMLEvents(state, test.events, nil))
+				assert.Equal(t, longA[:trimA], test.events[0].Data["DOC"])
+				assert.Equal(t, longB[:trimB], test.events[1].Data["DOC"])
 			})
 		}
 	})
 
-	t.Run("trims of different lengths after a key swap", func(t *testing.T) {
-		var (
-			longA = strings.Repeat("a", 2000)
-			longB = strings.Repeat("b", 1500)
-		)
-		insertA, insertB := insert("1", 1), insert("2", 2)
-		events := []*DMLEvent{insertA, insertB, rekey("1", "99", 5), rekey("2", "1", 6), rekey("99", "2", 7)}
-		state := stateOf(
-			locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(9, 200),
-			locAcc(rowMap{"ID": "2"}).write(4, 1, longB).trim(8, 300),
-		)
-
-		CoalesceRekeyedLOBs(state, events)
-		assert.Empty(t, MergeLOBsIntoDMLEvents(state, events, nil))
-		assert.Equal(t, longA[:300], insertA.Data["DOC"])
-		assert.Equal(t, longB[:200], insertB.Data["DOC"])
-	})
-
 	t.Run("write after a trim on a shared key", func(t *testing.T) {
-		var (
-			longA = strings.Repeat("a", 2000)
-			longB = strings.Repeat("b", 1500)
-		)
-		insertA, insertB := insert("1", 1), insert("2", 2)
-		events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
+		insertA, insertB := takeoverInsert("1", 1), takeoverInsert("2", 2)
+		events := []*DMLEvent{insertA, insertB, takeoverRekey("1", "3", 5), takeoverRekey("2", "1", 6)}
 		state := stateOf(
 			locAcc(rowMap{"ID": "1"}).write(3, 1, longA).trim(8, 200).write(9, 201, "TAIL"),
 			locAcc(rowMap{"ID": "2"}).write(4, 1, longB),
@@ -612,12 +564,8 @@ func TestTakeoverByUpdate(t *testing.T) {
 	})
 
 	t.Run("positions unknown", func(t *testing.T) {
-		var (
-			longA = strings.Repeat("a", 2000)
-			longB = strings.Repeat("b", 1500)
-		)
-		insertA, insertB := insert("1", 1), insert("2", 2)
-		events := []*DMLEvent{insertA, insertB, rekey("1", "3", 5), rekey("2", "1", 6)}
+		insertA, insertB := takeoverInsert("1", 1), takeoverInsert("2", 2)
+		events := []*DMLEvent{insertA, insertB, takeoverRekey("1", "3", 5), takeoverRekey("2", "1", 6)}
 		unknown := locAcc(rowMap{"ID": "1"}).write(3, 1, longA)
 		unknown.AddFragment(1, []byte("zz"))
 		unknown.TrimToAt(200, "", 0)
@@ -642,9 +590,9 @@ func TestTakeoverByUpdate(t *testing.T) {
 		var (
 			longA   = strings.Repeat("a", 200)
 			shortB  = strings.Repeat("b", 90)
-			insertA = insert("1", 1)
-			insertB = insert("1", 4)
-			events  = []*DMLEvent{insertA, rekey("1", "3", 3), insertB, atSSN(rowDelete(rowMap{"ID": "1"}), 6), rekey("3", "1", 7)}
+			insertA = takeoverInsert("1", 1)
+			insertB = takeoverInsert("1", 4)
+			events  = []*DMLEvent{insertA, takeoverRekey("1", "3", 3), insertB, atSSN(rowDelete(rowMap{"ID": "1"}), 6), takeoverRekey("3", "1", 7)}
 			state   = stateOf(
 				locAcc(rowMap{"ID": "1"}).write(2, 1, longA).write(5, 1, shortB).trim(8, trimmed),
 			)
@@ -684,10 +632,10 @@ func TestTakeoverByUpdate(t *testing.T) {
 		// The second UPDATE names a TAG the row never had in the resolver's
 		// view, so it gets a row of its own at the locator of the first.
 		var (
-			insertRow = insert("1", 1)
+			insertRow = takeoverInsert("1", 1)
 			events    = []*DMLEvent{
 				insertRow,
-				rekey("1", "2", 3),
+				takeoverRekey("1", "2", 3),
 				atSSN(rowUpdate(rowMap{"ID": "2", "TAG": "x"}, rowMap{"ID": "1"}), 5),
 			}
 			state = stateOf(

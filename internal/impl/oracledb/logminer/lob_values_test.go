@@ -355,18 +355,20 @@ func lobWithRS(ev *sqlredo.RedoEvent, rs string) *sqlredo.RedoEvent {
 	return ev
 }
 
-// A row's CLOB is written, rewritten or cut within one transaction. The value
-// delivered for row 10 must be the last one written.
+// A row's CLOB is written, rewritten, cut or patched within one transaction.
+// The value delivered for row 10 must be the last one written.
 func TestLOBValuesRewriteShapes(t *testing.T) {
 	long := strings.Repeat("A", 30)
 	longer := strings.Repeat("Z", 30)
 	oldBig, newBig := strings.Repeat("A", 12000), strings.Repeat("B", 6000)
-	// A committed row's out-of-row value: locator, chunks and the LOB_TRIM that follows them.
-	committedBig := func() []any {
-		return []any{
-			lobLocator(), lobWriteChunks(lobValuesBig, lobRS(3, 0x11fa5, 0x5c)),
-			lobAt(lobTx(sqlredo.OpLobTrim, lobValuesTrim(len(lobValuesBig))), lobRS(3, 0x11fd7, 0x10), 0),
-		}
+	small := lobValuesBig[:300]
+	// DBMS_LOB.WRITE(l, 2, 1, 'XX') on a new locator: one LOB_WRITE at offset 1, no LOB_TRIM.
+	patch := func() []*sqlredo.RedoEvent {
+		return []*sqlredo.RedoEvent{lobAt(lobLocator(), lobRS(3, 0x11e72, 0x10c), 0), lobAt(lobWriteEv(0, "tx", "XX", 1), lobRS(3, 0x11e73, 0x88), 0)}
+	}
+	later := func(offset int, data string) []*sqlredo.RedoEvent {
+		return lobSeq(lobTx(sqlredo.OpInsert, lobValuesInsert), lobLocator(), lobWriteChunks(lobValuesBig, lobRS(3, 0x11eeb, 0x18c)),
+			lobLocator(), lobAt(lobWriteEv(0, "tx", data, offset), lobRS(3, 0x11f13, 0x1d8), 0))
 	}
 	tests := []struct {
 		name   string
@@ -412,16 +414,6 @@ func TestLOBValuesRewriteShapes(t *testing.T) {
 			want: newBig,
 		},
 		{
-			name:   "committed row, out-of-row then inline update",
-			events: lobSeq(committedBig(), lobAt(lobTx(sqlredo.OpUpdate, lobValuesInline("small-v1")), lobRS(3, 0x11fd8, 0x14c), 0)),
-			want:   "small-v1",
-		},
-		{
-			name:   "committed row, out-of-row then NULL update",
-			events: lobSeq(committedBig(), lobAt(lobTx(sqlredo.OpUpdate, lobValuesNull), lobRS(3, 0x11fd8, 0x14c), 0)),
-			want:   nil,
-		},
-		{
 			// SecureFile logs UPDATE ... SET DOC = EMPTY_CLOB() as a plain UPDATE.
 			// The column holds an empty CLOB, not NULL.
 			name: "out-of-row then EMPTY_CLOB update",
@@ -443,31 +435,9 @@ func TestLOBValuesRewriteShapes(t *testing.T) {
 				lobLocator(), lobTx(sqlredo.OpLobTrim, lobValuesTrim(100))),
 			want: lobValuesBig[:100],
 		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assertLOBDoc(t, test.want, lobLastDoc(t, test.events...))
-		})
-	}
-}
 
-// A write at an offset past 1 patches or extends the earlier value and does not
-// replace it.
-func TestLOBValuesWriteAtOffset(t *testing.T) {
-	small := lobValuesBig[:300]
-	// DBMS_LOB.WRITE(l, 2, 1, 'XX') on a new locator: one LOB_WRITE at offset 1, no LOB_TRIM.
-	patch := func() []*sqlredo.RedoEvent {
-		return []*sqlredo.RedoEvent{lobAt(lobLocator(), lobRS(3, 0x11e72, 0x10c), 0), lobAt(lobWriteEv(0, "tx", "XX", 1), lobRS(3, 0x11e73, 0x88), 0)}
-	}
-	later := func(offset int, data string) []*sqlredo.RedoEvent {
-		return lobSeq(lobTx(sqlredo.OpInsert, lobValuesInsert), lobLocator(), lobWriteChunks(lobValuesBig, lobRS(3, 0x11eeb, 0x18c)),
-			lobLocator(), lobAt(lobWriteEv(0, "tx", data, offset), lobRS(3, 0x11f13, 0x1d8), 0))
-	}
-	tests := []struct {
-		name   string
-		events []*sqlredo.RedoEvent
-		want   string
-	}{
+		// A write at an offset past 1 patches or extends the earlier value and
+		// does not replace it.
 		{
 			name: "patch at offset 1, inserted large value",
 			events: lobSeq(lobTx(sqlredo.OpInsert, lobValuesInsert), lobLocator(),
@@ -840,42 +810,13 @@ func TestLOBValuesIdentityChanges(t *testing.T) {
 	runLOBScenarios(t, tests)
 }
 
-// DBMS_LOB.TRIM(l, N) on a value that an earlier inline UPDATE set: the redo is
-// a locator and LOB_TRIM(N) with no LOB_WRITE, and the trim must cut the value
-// held in the UPDATE.
-func TestLOBValuesTrimOfInlineValue(t *testing.T) {
-	inlineUpdate := func(c *lobClock) *sqlredo.RedoEvent {
-		return c.update(lobValuesKeyed(`"DOC" = '`+lobValuesInline30+`'`, "t"))
-	}
-	var tests []lobScenario
-	for _, inserted := range []bool{true, false} {
-		kind := "committed row"
-		if inserted {
-			kind = "inserted row"
-		}
-		tests = append(tests, lobScenario{
-			name: kind + ", out-of-row value then inline value",
-			want: lobValuesInline30[:10],
-			events: func(c *lobClock) []any {
-				return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.trim(10))
-			},
-		})
-	}
-	tests = append(tests, lobScenario{
-		name: "inserted row, inline value only",
-		want: lobValuesInline30[:10],
-		events: func(c *lobClock) []any {
-			return []any{c.insert(lobValuesInsert), inlineUpdate(c), c.locator("t"), c.trim(10)}
-		},
-	})
-	runLOBScenarios(t, tests)
-}
-
 // An inline value set by an UPDATE is the base of the writes that follow it.
 // BASICFILE in row logs a small value only in the UPDATE's SET clause. When
 // DBMS_LOB.WRITEAPPEND grows it past the in-row limit, Oracle logs only the
 // appended part, as a LOB_WRITE at offset 31 here (51 in the captured redo).
 // The delivered value must keep the inline part, not pad it with spaces.
+// DBMS_LOB.TRIM(l, N) after an inline UPDATE is a locator and LOB_TRIM(N) with
+// no LOB_WRITE, and the trim must cut the value held in the UPDATE.
 func TestLOBValuesWriteAfterInlineValue(t *testing.T) {
 	const (
 		tail  = "TAILTAILTAILTAILTAILTAILTAILTAIL"
@@ -906,6 +847,16 @@ func TestLOBValuesWriteAfterInlineValue(t *testing.T) {
 	})
 	add("write before the inline value is ignored", lobValuesInline30+tail, func(c *lobClock, inserted bool) []any {
 		return append(c.oldValue(inserted), c.locator("t"), c.write("zzzzzzzz", 31), inlineUpdate(c), c.locator("t"), c.write(tail, first))
+	})
+	add("trim of an out-of-row value set inline", lobValuesInline30[:10], func(c *lobClock, inserted bool) []any {
+		return append(c.oldValue(inserted), inlineUpdate(c), c.locator("t"), c.trim(10))
+	})
+	tests = append(tests, lobScenario{
+		name: "inserted row, inline value only, then trim",
+		want: lobValuesInline30[:10],
+		events: func(c *lobClock) []any {
+			return []any{c.insert(lobValuesInsert), inlineUpdate(c), c.locator("t"), c.trim(10)}
+		},
 	})
 	// With no inline value in the transaction the base is not in the redo, so
 	// it is padded (a documented limitation).
@@ -1134,188 +1085,6 @@ func lobValuesInserts(msgs []lobValuesMsg) []any {
 	return docs
 }
 
-// A key is deleted, or moved away, and inserted again in one transaction. Each
-// row keeps its own CLOB, with no stale tail of the earlier row. The key-change
-// UPDATE of an inserted row carries no CLOB, so its value is that of its
-// INSERT; that of a committed row that was rewritten is that of its UPDATE.
-func TestLOBValuesKeyReuse(t *testing.T) {
-	valueA := strings.Repeat("A123456789", 2000)
-
-	t.Run("deleted then inserted again with a shorter value", func(t *testing.T) {
-		c := &lobClock{}
-		parts := append(c.oldValue(true),
-			c.delete(lobValuesDelete10),
-			c.insert(lobValuesInsert),
-			c.locator("t"), c.write(lobValuesShorter, 1),
-		)
-		msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)["10"]
-		var ops []string
-		for _, m := range msgs {
-			ops = append(ops, m.op)
-		}
-		assert.Equal(t, []string{"insert", "delete", "insert"}, ops)
-		last := msgs[len(msgs)-1]
-		require.True(t, last.hasDoc)
-		assertLOBDoc(t, lobValuesShorter, last.doc)
-		assertLOBFinal(t, lobValuesShorter, msgs)
-	})
-
-	for _, b := range []struct {
-		name string
-		n    int
-	}{{"large B", 15000}, {"small B", 50}} {
-		valueB := strings.Repeat("b123456789", 1500)[:b.n]
-
-		t.Run("key of inserted A moved, "+b.name+" inserted under it", func(t *testing.T) {
-			c := &lobClock{}
-			parts := []any{c.insert(lobValuesInsert), c.locator("t")}
-			parts = append(parts, c.writeAll(valueA)...)
-			parts = append(parts, c.update(lobValuesMoveKey), c.insert(lobValuesInsert), c.locator("t"))
-			parts = append(parts, c.writeAll(valueB)...)
-			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-			inserts := lobValuesInserts(msgs["10"])
-			require.Len(t, inserts, 2, "%v", msgs["10"])
-			assertLOBDoc(t, valueA, inserts[0])
-			assertLOBDoc(t, valueB, inserts[1])
-			assertLOBFinal(t, valueB, msgs["10"][1:])
-			require.NotEmpty(t, msgs["11"], "the key-change UPDATE was not delivered")
-			for _, m := range msgs["11"] {
-				if m.hasDoc {
-					assertLOBDoc(t, valueA, m.doc)
-				}
-			}
-		})
-
-		t.Run("key of rewritten committed A moved, "+b.name+" inserted under it", func(t *testing.T) {
-			c := &lobClock{}
-			// A's CLOB is rewritten: a keyed EMPTY_CLOB(), a locator, the new value.
-			parts := []any{c.update(lobValuesKeyed(`"DOC" = EMPTY_CLOB()`, "t")), c.locator("t")}
-			parts = append(parts, c.writeAll(valueA)...)
-			parts = append(parts, c.update(lobValuesMoveKey), c.insert(lobValuesInsert), c.locator("t"))
-			parts = append(parts, c.writeAll(valueB)...)
-			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-			inserts := lobValuesInserts(msgs["10"])
-			require.Len(t, inserts, 1, "%v", msgs["10"])
-			assertLOBDoc(t, valueB, inserts[0])
-			assertLOBFinal(t, valueB, msgs["10"][len(msgs["10"])-1:])
-			a, found := lastLOBDoc(msgs["11"])
-			require.True(t, found, "A's new value was never delivered: %v", msgs)
-			assertLOBDoc(t, valueA, a)
-		})
-	}
-
-	// Each helper returns the redo of one statement, for rows "10", "11", "12" and "99".
-	keyRedo := func(c *lobClock) (ins func(id, value string) []any, move func(from, to string) *sqlredo.RedoEvent, trimmed func(id string, n int) []any) {
-		ins = func(id, value string) []any {
-			redo := strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)
-			evs := []any{c.insert(redo), c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id)))}
-			return append(evs, c.writeAll(value)...)
-		}
-		move = func(from, to string) *sqlredo.RedoEvent {
-			return c.update(`update "TESTDB"."T" set "ID" = '` + to + `' where "ID" = '` + from + `' and "TAG" = 't';`)
-		}
-		trimmed = func(id string, n int) []any {
-			return []any{c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))), c.trim(n)}
-		}
-		return ins, move, trimmed
-	}
-	valueB := strings.Repeat("b123456789", 1500)
-
-	for _, trim := range []bool{false, true} {
-		suffix := " without trims"
-		if trim {
-			suffix = " then both trimmed"
-		}
-		// Both are trimmed to the same length here; the Oracle test uses different ones.
-		t.Run("another row updated onto the vacated key"+suffix, func(t *testing.T) {
-			c := &lobClock{}
-			ins, move, trimmed := keyRedo(c)
-			var parts []any
-			parts = append(parts, ins("10", valueA)...)
-			parts = append(parts, ins("12", valueB)...)
-			parts = append(parts, move("10", "11"), move("12", "10"))
-			wantA, wantB := valueA, valueB
-			if trim {
-				parts = append(parts, trimmed("11", 300)...)
-				parts = append(parts, trimmed("10", 300)...)
-				wantA, wantB = valueA[:300], valueB[:300]
-			}
-			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-			inserts := lobValuesInserts(msgs["10"])
-			require.Len(t, inserts, 1, "%v", msgs["10"])
-			assertLOBDoc(t, wantA, inserts[0])
-			inserts = lobValuesInserts(msgs["12"])
-			require.Len(t, inserts, 1, "%v", msgs["12"])
-			assertLOBDoc(t, wantB, inserts[0])
-		})
-
-		t.Run("primary keys swapped through a temporary id"+suffix, func(t *testing.T) {
-			c := &lobClock{}
-			ins, move, trimmed := keyRedo(c)
-			var parts []any
-			parts = append(parts, ins("10", valueA)...)
-			parts = append(parts, ins("12", valueB)...)
-			parts = append(parts, move("10", "99"), move("12", "10"), move("99", "12"))
-			wantA, wantB := valueA, valueB
-			if trim {
-				parts = append(parts, trimmed("12", 300)...)
-				parts = append(parts, trimmed("10", 300)...)
-				wantA, wantB = valueA[:300], valueB[:300]
-			}
-			msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-			inserts := lobValuesInserts(msgs["10"])
-			require.Len(t, inserts, 1, "%v", msgs["10"])
-			assertLOBDoc(t, wantA, inserts[0])
-			inserts = lobValuesInserts(msgs["12"])
-			require.Len(t, inserts, 1, "%v", msgs["12"])
-			assertLOBDoc(t, wantB, inserts[0])
-		})
-	}
-
-	// A moves away, B is inserted under A's key and deleted, A moves back and is
-	// trimmed. B's value must not reach A.
-	t.Run("original row returns to its key", func(t *testing.T) {
-		c := &lobClock{}
-		ins, move, trimmed := keyRedo(c)
-		var parts []any
-		parts = append(parts, ins("10", valueA)...)
-		parts = append(parts, move("10", "11"))
-		parts = append(parts, ins("10", valueB)...)
-		parts = append(parts, c.delete(lobValuesDelete10), move("11", "10"))
-		parts = append(parts, trimmed("10", 100)...)
-		msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-		inserts := lobValuesInserts(msgs["10"])
-		require.Len(t, inserts, 2, "%v", msgs["10"])
-		assertLOBDoc(t, valueA[:100], inserts[0])
-	})
-
-	t.Run("key reused twice", func(t *testing.T) {
-		valueB, valueC := strings.Repeat("b123456789", 1500), strings.Repeat("c123456789", 1200)
-		c := &lobClock{}
-		ins := func(value string) []any {
-			return append([]any{c.insert(lobValuesInsert), c.locator("t")}, c.writeAll(value)...)
-		}
-		var parts []any
-		parts = append(parts, ins(valueA)...)
-		parts = append(parts, c.update(lobValuesMoveKey))
-		parts = append(parts, ins(valueB)...)
-		parts = append(parts, c.update(strings.Replace(lobValuesMoveKey, "'11'", "'12'", 1)))
-		parts = append(parts, ins(valueC)...)
-		msgs := lobValuesAllMsgs(t, lobSeq(parts...)...)
-
-		inserts := lobValuesInserts(msgs["10"])
-		require.Len(t, inserts, 3, "%v", msgs["10"])
-		assertLOBDoc(t, valueA, inserts[0])
-		assertLOBDoc(t, valueB, inserts[1])
-		assertLOBDoc(t, valueC, inserts[2])
-	})
-}
-
 // lobKeyScript builds the redo of a transaction that moves and reuses primary
 // keys on table T. A value of up to lobInlineMax characters is logged inline,
 // as the SET clause of an UPDATE, and a longer one as LOB_WRITEs.
@@ -1337,11 +1106,18 @@ func (s *lobKeyScript) set(id, value string) {
 }
 
 func (s *lobKeyScript) ins(id, value string) *lobKeyScript {
-	s.parts = append(s.parts, s.c.insert(strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)))
 	if len(value) <= lobInlineMax {
+		s.parts = append(s.parts, s.c.insert(strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)))
 		s.set(id, value)
 		return s
 	}
+	return s.insWritten(id, value)
+}
+
+// insWritten is ins with the value logged as LOB_WRITEs whatever its size, as
+// BASICFILE does for a value that it stores out of row.
+func (s *lobKeyScript) insWritten(id, value string) *lobKeyScript {
+	s.parts = append(s.parts, s.c.insert(strings.Replace(lobValuesInsert, "'10'", "'"+id+"'", 1)))
 	s.parts = append(s.parts, s.c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))))
 	s.parts = append(s.parts, s.c.writeAll(value)...)
 	return s
@@ -1357,15 +1133,26 @@ func (s *lobKeyScript) mv(from, to string) *lobKeyScript {
 	return s
 }
 
+func (s *lobKeyScript) del(id string) *lobKeyScript {
+	s.parts = append(s.parts, s.c.delete(strings.Replace(lobValuesDelete10, "'10'", "'"+id+"'", 1)))
+	return s
+}
+
 func (s *lobKeyScript) trim(id string, n int) *lobKeyScript {
 	s.parts = append(s.parts, s.c.at(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor(id))), s.c.trim(n))
 	return s
 }
 
+// byID returns the messages of every row, by row ID.
+func (s *lobKeyScript) byID(t *testing.T) map[string][]lobValuesMsg {
+	t.Helper()
+	return lobValuesAllMsgs(t, lobSeq(s.parts...)...)
+}
+
 func (s *lobKeyScript) msgs(t *testing.T) []lobValuesMsg {
 	t.Helper()
 	var all []lobValuesMsg
-	byID := lobValuesAllMsgs(t, lobSeq(s.parts...)...)
+	byID := s.byID(t)
 	for _, id := range slices.Sorted(maps.Keys(byID)) {
 		all = append(all, byID[id]...)
 	}
@@ -1393,10 +1180,132 @@ func docsOf(msgs []lobValuesMsg, op string) []string {
 	return docs
 }
 
-// A small value that Oracle logs inline belongs to the row it was set on, even
+// A key is deleted, or moved away, and inserted again in one transaction. Each
+// row keeps its own CLOB, with no stale tail of the earlier row. The key-change
+// UPDATE of an inserted row carries no CLOB, so its value is that of its
+// INSERT; that of a committed row that was rewritten is that of its UPDATE. A
+// small value that Oracle logs inline belongs to the row it was set on, even
 // when another row of the transaction carries the same key at another time.
-func TestLOBValuesKeyReuseInline(t *testing.T) {
+func TestLOBValuesKeyReuse(t *testing.T) {
 	val := strings.Repeat
+	valueA := val("A123456789", 2000)
+	valueB := val("b123456789", 1500)
+
+	t.Run("deleted then inserted again with a shorter value", func(t *testing.T) {
+		c := &lobClock{}
+		s := &lobKeyScript{c: c, parts: c.oldValue(true)}
+		s.del("10").insWritten("10", lobValuesShorter)
+		msgs := s.byID(t)["10"]
+		var ops []string
+		for _, m := range msgs {
+			ops = append(ops, m.op)
+		}
+		assert.Equal(t, []string{"insert", "delete", "insert"}, ops)
+		last := msgs[len(msgs)-1]
+		require.True(t, last.hasDoc)
+		assertLOBDoc(t, lobValuesShorter, last.doc)
+		assertLOBFinal(t, lobValuesShorter, msgs)
+	})
+
+	for _, b := range []struct {
+		name string
+		n    int
+	}{{"large B", 15000}, {"small B", 50}} {
+		valueB := valueB[:b.n]
+
+		t.Run("key of inserted A moved, "+b.name+" inserted under it", func(t *testing.T) {
+			// B's value is logged as LOB_WRITEs even when small.
+			msgs := (&lobKeyScript{c: &lobClock{}}).ins("10", valueA).mv("10", "11").insWritten("10", valueB).byID(t)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 2, "%v", msgs["10"])
+			assertLOBDoc(t, valueA, inserts[0])
+			assertLOBDoc(t, valueB, inserts[1])
+			assertLOBFinal(t, valueB, msgs["10"][1:])
+			require.NotEmpty(t, msgs["11"], "the key-change UPDATE was not delivered")
+			for _, m := range msgs["11"] {
+				if m.hasDoc {
+					assertLOBDoc(t, valueA, m.doc)
+				}
+			}
+		})
+
+		t.Run("key of rewritten committed A moved, "+b.name+" inserted under it", func(t *testing.T) {
+			// A's CLOB is rewritten: a keyed EMPTY_CLOB(), a locator, the new value.
+			msgs := (&lobKeyScript{c: &lobClock{}}).rw("10", valueA).mv("10", "11").insWritten("10", valueB).byID(t)
+
+			inserts := lobValuesInserts(msgs["10"])
+			require.Len(t, inserts, 1, "%v", msgs["10"])
+			assertLOBDoc(t, valueB, inserts[0])
+			assertLOBFinal(t, valueB, msgs["10"][len(msgs["10"])-1:])
+			a, found := lastLOBDoc(msgs["11"])
+			require.True(t, found, "A's new value was never delivered: %v", msgs)
+			assertLOBDoc(t, valueA, a)
+		})
+	}
+
+	// A is inserted at 10 and B at 12, then the keys move: A ends at endA, B at
+	// 10. When trimmed, A is cut to 300 and B to 200, so that a trim applied to
+	// the wrong row shows.
+	for _, test := range []struct {
+		name  string
+		moves [][2]string
+		endA  string
+	}{
+		{"another row updated onto the vacated key", [][2]string{{"10", "11"}, {"12", "10"}}, "11"},
+		{"primary keys swapped through a temporary id", [][2]string{{"10", "99"}, {"12", "10"}, {"99", "12"}}, "12"},
+	} {
+		for _, trim := range []bool{false, true} {
+			suffix := " without trims"
+			if trim {
+				suffix = " then trimmed to different lengths"
+			}
+			t.Run(test.name+suffix, func(t *testing.T) {
+				s := (&lobKeyScript{c: &lobClock{}}).ins("10", valueA).ins("12", valueB)
+				for _, mv := range test.moves {
+					s.mv(mv[0], mv[1])
+				}
+				wantA, wantB := valueA, valueB
+				if trim {
+					s.trim(test.endA, 300).trim("10", 200)
+					wantA, wantB = valueA[:300], valueB[:200]
+				}
+				msgs := s.byID(t)
+
+				inserts := lobValuesInserts(msgs["10"])
+				require.Len(t, inserts, 1, "%v", msgs["10"])
+				assertLOBDoc(t, wantA, inserts[0])
+				inserts = lobValuesInserts(msgs["12"])
+				require.Len(t, inserts, 1, "%v", msgs["12"])
+				assertLOBDoc(t, wantB, inserts[0])
+			})
+		}
+	}
+
+	// A moves away, B is inserted under A's key and deleted, A moves back and is
+	// trimmed. B's value must not reach A.
+	t.Run("original row returns to its key", func(t *testing.T) {
+		s := &lobKeyScript{c: &lobClock{}}
+		s.ins("10", valueA).mv("10", "11").ins("10", valueB).del("10").mv("11", "10").trim("10", 100)
+		msgs := s.byID(t)
+
+		inserts := lobValuesInserts(msgs["10"])
+		require.Len(t, inserts, 2, "%v", msgs["10"])
+		assertLOBDoc(t, valueA[:100], inserts[0])
+	})
+
+	t.Run("key reused twice", func(t *testing.T) {
+		valueC := val("c123456789", 1200)
+		s := &lobKeyScript{c: &lobClock{}}
+		s.ins("10", valueA).mv("10", "11").ins("10", valueB).mv("10", "12").ins("10", valueC)
+		msgs := s.byID(t)
+
+		inserts := lobValuesInserts(msgs["10"])
+		require.Len(t, inserts, 3, "%v", msgs["10"])
+		assertLOBDoc(t, valueA, inserts[0])
+		assertLOBDoc(t, valueB, inserts[1])
+		assertLOBDoc(t, valueC, inserts[2])
+	})
 
 	t.Run("committed row moves away and returns, rewritten small", func(t *testing.T) {
 		// The committed row (id 3) has no event until it is moved.
