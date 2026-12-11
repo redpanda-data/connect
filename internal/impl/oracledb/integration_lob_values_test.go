@@ -231,7 +231,7 @@ func lvScenarios() []lvScenario {
 		// and not NULL.
 		{"control insert empty_clob", [][]lvStep{{{id: 38, sql: `INSERT INTO $T (id, tag, clobcol) VALUES (:1, 't', EMPTY_CLOB())`, clob: new("")}}}},
 		{"insert large then update empty_clob", [][]lvStep{{{insert: true, id: 39, clob: lvClob("p39", 20000)}, {id: 39, sql: `UPDATE $T SET clobcol = EMPTY_CLOB() WHERE id = :1`, clob: new("")}}}},
-		{"insert large then trim", [][]lvStep{{{insert: true, id: 40, clob: lvClob("p40", 20000)}, {id: 40, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p40", 20000))[:100])}}}},
+		{"insert large then trim", [][]lvStep{{{insert: true, id: 40, clob: lvClob("p40", 20000)}, lvTrim(40, lvClob("p40", 20000), 100)}}},
 		// Large to NULL, and large to small to large.
 		{"insert large then update null", [][]lvStep{{{insert: true, id: 41, clob: lvClob("p41", 20000)}, {insert: false, id: 41, clob: nil}}}},
 		{"insert large then small then large", [][]lvStep{{
@@ -274,14 +274,14 @@ func lvScenarios() []lvScenario {
 		{"insert large then tag then trim", [][]lvStep{{
 			{insert: true, id: 72, clob: lvClob("p72", 20000)},
 			{insert: false, id: 72, tagOnly: true},
-			{id: 72, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p72", 20000))[:100])},
+			lvTrim(72, lvClob("p72", 20000), 100),
 		}}},
 		{"committed row large then tag then trim", [][]lvStep{
 			{{insert: true, id: 73, clob: lvClob("p73a", 9000)}},
 			{
 				{insert: false, id: 73, clob: lvClob("p73b", 20000)},
 				{insert: false, id: 73, tagOnly: true},
-				{id: 73, sql: lvPatch(`DBMS_LOB.TRIM(l, 100);`), clob: new((*lvClob("p73b", 20000))[:100])},
+				lvTrim(73, lvClob("p73b", 20000), 100),
 			},
 		}},
 		{"insert large then tag then writeappend", [][]lvStep{{
@@ -335,7 +335,7 @@ func lvScenarios() []lvScenario {
 			{
 				{insert: false, id: 82, clob: lvClob("p82b", 20000)},
 				{id: 82, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p82b", 20000)},
-				{id: 82, sql: lvPatch(`DBMS_LOB.TRIM(l, 5000);`), clob: new((*lvClob("p82b", 20000))[:5000])},
+				lvTrim(82, lvClob("p82b", 20000), 5000),
 			},
 		}},
 
@@ -402,7 +402,7 @@ func lvScenarios() []lvScenario {
 				{insert: false, id: 141, clob: lvClob("p141c", 300)},
 				{id: 141, sql: trim100, clob: new((*lvClob("p141c", 300))[:100])},
 				{insert: false, id: 141, tagOnly: true},
-				{id: 141, sql: lvPatch(`DBMS_LOB.TRIM(l, 50);`), clob: new((*lvClob("p141c", 300))[:50])},
+				lvTrim(141, lvClob("p141c", 300), 50),
 			},
 		}},
 		// A row is inserted large, deleted and inserted again under the same id
@@ -450,59 +450,7 @@ func lvScenarios() []lvScenario {
 			{id: 158, moveTo: 160},
 			{insert: true, id: 158, clob: lvClob("p158c", 12000)},
 		}}},
-	}, append(append(lvRekeyScenarios(), lvReviewerScenarios()...), lvRandomFindings()...)...)
-}
-
-// lvReviewerScenarios move and reuse keys in one transaction, then rewrite or
-// trim the rows to different lengths.
-func lvReviewerScenarios() []lvScenario {
-	var (
-		a200, b200 = lvClob("rv200a", 20000), lvClob("rv200b", 15000)
-		b200n      = lvClob("rv200c", 7000)
-		a210, b210 = lvClob("rv210a", 20000), lvClob("rv210b", 15000)
-		a220, b220 = lvClob("rv220a", 20000), lvClob("rv220b", 15000)
-		c220       = lvClob("rv220c", 12000)
-		a230, b230 = lvClob("rv230a", 20000), lvClob("rv230b", 15000)
-	)
-	return []lvScenario{
-		{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
-			{insert: true, id: 200, clob: a200},
-			{insert: true, id: 201, clob: b200},
-			{id: 200, moveTo: 202},
-			{id: 201, moveTo: 200},
-			{insert: false, id: 200, clob: b200n},
-		}}},
-		{"primary keys of inserted rows swapped then trimmed to 100 and 200", [][]lvStep{{
-			{insert: true, id: 210, clob: a210},
-			{insert: true, id: 211, clob: b210},
-			{id: 210, moveTo: 212},
-			{id: 211, moveTo: 210},
-			{id: 212, moveTo: 211},
-			lvTrim(211, a210, 100),
-			lvTrim(210, b210, 200),
-		}}},
-		{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
-			{insert: true, id: 220, clob: a220},
-			{insert: true, id: 221, clob: b220},
-			{insert: true, id: 222, clob: c220},
-			{id: 222, moveTo: 223},
-			{id: 221, moveTo: 222},
-			{id: 220, moveTo: 221},
-			{id: 223, moveTo: 220},
-			lvTrim(221, a220, 100),
-			lvTrim(222, b220, 200),
-			lvTrim(220, c220, 300),
-		}}},
-		{"inserted A moved away, B inserted under its id and moved on, A moved back then trimmed", [][]lvStep{{
-			{insert: true, id: 230, clob: a230},
-			{id: 230, moveTo: 231},
-			{insert: true, id: 230, clob: b230},
-			{id: 230, moveTo: 232},
-			{id: 231, moveTo: 230},
-			lvTrim(230, a230, 100),
-			lvTrim(232, b230, 200),
-		}}},
-	}
+	}, append(lvRekeyScenarios(), lvRandomFindings()...)...)
 }
 
 // lvTrim is a step that trims the CLOB of the row now at id to n characters.
@@ -511,10 +459,11 @@ func lvTrim(id int64, full *string, n int) lvStep {
 	return lvStep{id: id, sql: lvPatch(fmt.Sprintf(`DBMS_LOB.TRIM(l, %d);`, n)), clob: new((*full)[:n])}
 }
 
-// lvRekeyScenarios move rows onto keys other rows left, in one transaction. A
-// and B hold large CLOBs and, when trimmed, are cut to 300 and 200. A scenario
-// uses the ids x and x+1 (of A and B) and x+2 (where A moves to, or the
-// temporary id of a swap).
+// lvRekeyScenarios move rows onto keys other rows left, or reuse a key, in one
+// transaction, then rewrite or trim the rows to different lengths. A and B hold
+// large CLOBs and, when trimmed, are cut to 300 and 200. A scenario uses the ids
+// x and x+1 (of A and B) and x+2 (where A moves to, or the temporary id of a
+// swap).
 func lvRekeyScenarios() []lvScenario {
 	var out []lvScenario
 	suffixOf := func(trim bool) string {
@@ -591,6 +540,45 @@ func lvRekeyScenarios() []lvScenario {
 			}})
 		}
 	}
+
+	// Inserted rows moved and reused, then rewritten shorter or trimmed.
+	var (
+		a200, b200 = lvClob("rv200a", 20000), lvClob("rv200b", 15000)
+		b200n      = lvClob("rv200c", 7000)
+		a220, b220 = lvClob("rv220a", 20000), lvClob("rv220b", 15000)
+		c220       = lvClob("rv220c", 12000)
+		a230, b230 = lvClob("rv230a", 20000), lvClob("rv230b", 15000)
+	)
+	out = append(out,
+		lvScenario{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
+			{insert: true, id: 200, clob: a200},
+			{insert: true, id: 201, clob: b200},
+			{id: 200, moveTo: 202},
+			{id: 201, moveTo: 200},
+			{insert: false, id: 200, clob: b200n},
+		}}},
+		lvScenario{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
+			{insert: true, id: 220, clob: a220},
+			{insert: true, id: 221, clob: b220},
+			{insert: true, id: 222, clob: c220},
+			{id: 222, moveTo: 223},
+			{id: 221, moveTo: 222},
+			{id: 220, moveTo: 221},
+			{id: 223, moveTo: 220},
+			lvTrim(221, a220, 100),
+			lvTrim(222, b220, 200),
+			lvTrim(220, c220, 300),
+		}}},
+		lvScenario{"inserted A moved away, B inserted under its id and moved on, A moved back then trimmed", [][]lvStep{{
+			{insert: true, id: 230, clob: a230},
+			{id: 230, moveTo: 231},
+			{insert: true, id: 230, clob: b230},
+			{id: 230, moveTo: 232},
+			{id: 231, moveTo: 230},
+			lvTrim(230, a230, 100),
+			lvTrim(232, b230, 200),
+		}}},
+	)
 	return out
 }
 
@@ -1231,12 +1219,8 @@ func lvDiff(want, got *string) string {
 	}
 	tail := func(s string) string { return s[max(0, len(s)-20):] }
 	head := func(s string, from int) string { return s[min(from, len(s)):min(from+20, len(s))] }
-	owner := func(s string) string {
-		o, _, _ := strings.Cut(s[:min(len(s), 24)], "|")
-		return o
-	}
 	return fmt.Sprintf("want len=%d (data of %q), got len=%d (data of %q), first difference at index %d: want [%q] got [%q]; want head=%.20q tail=%q; got head=%.20q tail=%q",
-		len(w), owner(w), len(g), owner(g), i, head(w, i), head(g, i), w, tail(w), g, tail(g))
+		len(w), lvOwner(w), len(g), lvOwner(g), i, head(w, i), head(g, i), w, tail(w), g, tail(g))
 }
 
 // lvLogScenario logs the operations of sc and, for each id it touches, the
