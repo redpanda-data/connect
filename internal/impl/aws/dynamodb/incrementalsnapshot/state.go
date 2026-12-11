@@ -157,13 +157,9 @@ func (s *State) RefreshDone(described []string) {
 	s.Poke()
 }
 
-// CanRelease reports whether a page read up to high may be released.
-func (s *State) CanRelease(high time.Time) bool {
-	return s.ReleasePredicate()(high)
-}
-
-// ReleasePredicate returns CanRelease evaluated against the shard progress
-// as it is now, read once, for one release pass over many pages.
+// ReleasePredicate reports whether a page read up to high may be released,
+// evaluated against the shard progress as it is now, read once, for one
+// release pass over many pages.
 func (s *State) ReleasePredicate() func(high time.Time) bool {
 	caughtUp := s.progress.CaughtUpPredicate()
 	return func(high time.Time) bool { return caughtUp(s.watermark(high)) }

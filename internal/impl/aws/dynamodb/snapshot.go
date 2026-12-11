@@ -34,12 +34,11 @@ type DynamoItems = []map[string]dynamodbtypes.AttributeValue
 
 // SnapshotScannerConfig holds configuration for snapshot scanning.
 type SnapshotScannerConfig struct {
-	Client     *dynamodb.Client
-	Table      string
-	Segments   int
-	BatchSize  int
-	Throttle   time.Duration
-	MaxBackoff time.Duration // Maximum backoff on throttling errors (0 = no limit).
+	Client    *dynamodb.Client
+	Table     string
+	Segments  int
+	BatchSize int
+	Throttle  time.Duration
 	// ConsistentRead requests strongly consistent Scan reads (2x RCU). The
 	// incremental snapshot mode needs it: a write whose stream record was
 	// processed before a page opened must be visible to that page's read.
@@ -57,7 +56,6 @@ type SnapshotScanner struct {
 	segments       int
 	batchSize      int
 	throttle       time.Duration
-	maxBackoff     time.Duration
 	consistentRead bool
 	log            *service.Logger
 
@@ -82,7 +80,6 @@ func NewSnapshotScanner(conf SnapshotScannerConfig) *SnapshotScanner {
 		segments:       conf.Segments,
 		batchSize:      conf.BatchSize,
 		throttle:       conf.Throttle,
-		maxBackoff:     conf.MaxBackoff,
 		consistentRead: conf.ConsistentRead,
 		log:            conf.Logger,
 	}
@@ -179,7 +176,9 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 	boff := backoff.NewExponentialBackOff()
 	boff.InitialInterval = 200 * time.Millisecond
 	boff.MaxInterval = 5 * time.Second
-	boff.MaxElapsedTime = s.maxBackoff
+	// Never give up on throttling: the scan waits for capacity rather than
+	// failing the snapshot.
+	boff.MaxElapsedTime = 0
 
 	for {
 		select {
@@ -213,9 +212,6 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 		if err != nil {
 			if isThrottlingError(err) {
 				wait := boff.NextBackOff()
-				if wait == backoff.Stop {
-					return fmt.Errorf("scan throttle backoff exceeded max time for segment %d: %w", segment, err)
-				}
 				s.log.Warnf("Segment %d throttled, backing off for %v", segment, wait)
 				if err := smithytime.SleepWithContext(ctx, wait); err != nil {
 					return ctx.Err()
@@ -443,17 +439,6 @@ func (c *SnapshotCheckpoint) HasSegmentProgress() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.SegmentProgress) > 0
-}
-
-// MarkSegmentComplete marks a segment as complete.
-func (c *SnapshotCheckpoint) MarkSegmentComplete(segment int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.SegmentProgress[segment] == nil {
-		c.SegmentProgress[segment] = &SegmentState{}
-	}
-	c.SegmentProgress[segment].Complete = true
 }
 
 // MarkComplete marks the entire snapshot as complete.
