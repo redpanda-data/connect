@@ -564,3 +564,134 @@ func TestLOBValuesRolledBackWriteDoesNotBlankInsertedRows(t *testing.T) {
 	assert.Equal(t, "row-21-value", docs["21"])
 	assert.Equal(t, "row-22-value", docs["22"])
 }
+
+// lobValuesLocatorTag is the SELECT_LOB_LOCATOR of row id with the given TAG in
+// its WHERE clause.
+func lobValuesLocatorTag(id, tag string) string {
+	return strings.Replace(lobValuesLocatorFor(id), `"TAG" = 't'`, `"TAG" = '`+tag+`'`, 1)
+}
+
+// lobClock hands out strictly increasing redo positions.
+type lobClock struct{ n int }
+
+func (c *lobClock) rs() string {
+	c.n++
+	return lobRS(3, 0x12000+c.n, 0x10)
+}
+
+// at sets the next redo position on ev.
+func (c *lobClock) at(ev *sqlredo.RedoEvent) *sqlredo.RedoEvent { return lobAt(ev, c.rs(), 0) }
+
+// locator is a SELECT_LOB_LOCATOR of row 10 with the given TAG.
+func (c *lobClock) locator(tag string) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpSelectLobLocator, lobValuesLocatorTag("10", tag)))
+}
+
+func (c *lobClock) write(data string, offset int) *sqlredo.RedoEvent {
+	return c.at(lobWriteEv(0, "tx", data, offset))
+}
+
+func (c *lobClock) trim(n int) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpLobTrim, lobValuesTrim(n)))
+}
+
+func (c *lobClock) update(redo string) *sqlredo.RedoEvent {
+	return c.at(lobEv(0, "tx", sqlredo.OpUpdate, redo))
+}
+
+const (
+	lobValuesOldHead = "AAAAAAAAAAAAAAAAAAAA" // old value, first fragment (offset 1)
+	lobValuesOldTail = "aaaaaaaaaaaaaaaaaaaa" // old value, second fragment (offset 21)
+	lobValuesOld     = lobValuesOldHead + lobValuesOldTail
+	lobValuesShorter = "BBBBBBBBBBBBBBBBBBBBBBBBB" // 25 chars, shorter than the old value
+)
+
+// oldValue is the first value of row 10 as two fragments, with a
+// LOB_TRIM for a committed row (it was locked as an existing LOB) and none for
+// an inserted one.
+func (c *lobClock) oldValue(inserted bool) []any {
+	var evs []any
+	if inserted {
+		evs = append(evs, c.at(lobEv(0, "tx", sqlredo.OpInsert, lobValuesInsert)))
+	}
+	evs = append(evs, c.locator("t"), c.write(lobValuesOldHead, 1), c.write(lobValuesOldTail, 21))
+	if !inserted {
+		evs = append(evs, c.trim(len(lobValuesOld)))
+	}
+	return evs
+}
+
+// A large value, then UPDATE ... SET DOC = NULL, then a shorter large value,
+// all in one transaction. The shorter value is a new LOB: a keyed
+// EMPTY_CLOB() UPDATE, a locator and LOB_WRITEs from offset 1, and no LOB_TRIM.
+// The tail of the first value (written at offset 21) must not survive.
+func TestLOBValuesLargeNullShorter(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		inserted bool
+	}{
+		{name: "committed row", inserted: false},
+		{name: "inserted row", inserted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := &lobClock{}
+			parts := c.oldValue(test.inserted)
+			parts = append(parts,
+				c.update(lobValuesNull),
+				c.update(lobValuesEmpty),
+				c.locator("t"),
+				c.write(lobValuesShorter, 1),
+			)
+			docs, _ := runLOBValuesTxnRows(t, lobSeq(parts...)...)
+			assertLOBDoc(t, lobValuesShorter, docs["10"])
+		})
+	}
+}
+
+// A large value, UPDATE of TAG, then a second operation on the LOB whose
+// SELECT_LOB_LOCATOR carries the new TAG ("t2"). The two locators are one row,
+// so the second operation must apply to the value written under the old TAG.
+func TestLOBValuesTagChange(t *testing.T) {
+	tests := []struct {
+		name string
+		// op returns the events of the second operation.
+		op   func(c *lobClock) []any
+		want string
+	}{
+		{
+			name: "trim",
+			op:   func(c *lobClock) []any { return []any{c.locator("t2"), c.trim(10)} },
+			want: lobValuesOld[:10],
+		},
+		{
+			// WRITEAPPEND: one LOB_WRITE past the end, no LOB_TRIM.
+			name: "writeappend",
+			op:   func(c *lobClock) []any { return []any{c.locator("t2"), c.write("ZZZZZ", len(lobValuesOld)+1)} },
+			want: lobValuesOld + "ZZZZZ",
+		},
+		{
+			// A rewrite from offset 1 and LOB_TRIM(new length).
+			name: "shorter rewrite",
+			op: func(c *lobClock) []any {
+				return []any{c.locator("t2"), c.write(lobValuesShorter, 1), c.trim(len(lobValuesShorter))}
+			},
+			want: lobValuesShorter,
+		},
+	}
+	for _, test := range tests {
+		for _, inserted := range []bool{true, false} {
+			name := test.name + "/committed row"
+			if inserted {
+				name = test.name + "/inserted row"
+			}
+			t.Run(name, func(t *testing.T) {
+				c := &lobClock{}
+				parts := c.oldValue(inserted)
+				parts = append(parts, c.update(lobValuesTagUpdate))
+				parts = append(parts, test.op(c)...)
+				docs, _ := runLOBValuesTxnRows(t, lobSeq(parts...)...)
+				assertLOBDoc(t, test.want, docs["10"])
+			})
+		}
+	}
+}
