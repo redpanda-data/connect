@@ -243,6 +243,34 @@ func TestTablePropertiesNothingToStage(t *testing.T) {
 	assert.Equal(t, 1, cat.commits, "only the data commit reaches the catalog")
 }
 
+// TestTablePropertiesRefusedKeyRetried: a catalog that refuses one configured
+// key fails the property commit, so no key lands, and the data commits are not
+// affected. The key is not learned: the next pass sends it again, until the
+// user removes it from table_properties.
+func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
+	ctx := t.Context()
+	_, mem := newTestTable(t)
+	cat := &prohibitingCatalog{memCatalog: mem, prohibited: []string{"write.metadata.previous-versions-max"}}
+	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+			"write.metadata.previous-versions-max":       "2",
+		},
+	})
+
+	require.NoError(t, appendOne(t, ctx, c))
+	c.maint.releasePass()
+	require.NoError(t, appendOne(t, ctx, c))
+
+	assert.Len(t, cat.meta.Snapshots(), 2, "both data commits land")
+	props := cat.meta.Properties()
+	assert.NotContains(t, props, "write.metadata.delete-after-commit.enabled")
+	assert.NotContains(t, props, "write.metadata.previous-versions-max")
+	assert.Equal(t, 2, cat.rejections, "each pass sends the refused key again")
+	assert.False(t, c.stripper.strip.has("write.metadata.previous-versions-max"))
+}
+
 // TestTablePropertiesValueCaseIgnored: a value that differs only in case,
 // such as "TRUE" written by another engine, is not a difference, so nothing
 // is logged.
