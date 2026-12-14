@@ -260,6 +260,25 @@ add_go_metrics: true
 	}
 }
 
+func TestPrometheusSecondsSuffixNameCollision(t *testing.T) {
+	nm := promFromYAML(t, `
+use_histogram_timing: true
+histogram_timing_seconds_suffix: true
+`)
+
+	// The timer `latency_ns` is renamed to `latency_seconds`, which a counter
+	// already owns.
+	nm.NewCounterCtor("latency_seconds")().Incr(1)
+	require.NotPanics(t, func() {
+		nm.NewTimerCtor("latency_ns")().Timing(1)
+	})
+
+	body := getPage(t, nm.HandlerFunc())
+	assert.Contains(t, body, "# TYPE latency_seconds counter\n")
+	assert.Contains(t, body, "\nlatency_seconds 1\n")
+	assert.NotContains(t, body, "# TYPE latency_seconds histogram")
+}
+
 func TestValidLabelValues(t *testing.T) {
 	valid := []string{"a", "h\u00e9llo", ""}
 	out := validLabelValues(valid)
