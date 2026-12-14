@@ -5,6 +5,7 @@ summary: Read throughput of the DynamoDB CDC input over the streams of three tab
 results: docs/benchmark-results/dynamodb-cdc.md
 requires:
   tools: [docker, go]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
   ports: [8000]
   notes: DynamoDB Local keeps the tables in memory.
 scenarios:

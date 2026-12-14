@@ -32,6 +32,8 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
+
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 // incSnapBenchCase is one backfill run: a table of items rows, read with the
@@ -140,6 +142,7 @@ func newBenchResources(tb testing.TB) (*service.Resources, *countingMetricsExpor
 	res, closeFn, err := builder.Build()
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = closeFn(context.Background()) })
+	license.InjectTestService(res)
 	return res, exporter
 }
 
