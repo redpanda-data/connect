@@ -581,9 +581,13 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	// Pin the timestamp encoding at birth: tables created by this connector
 	// are spec-encoded from their first file, so the footer-probe bootstrap
 	// (resolveTimestampEncoding) never has to run for them.
-	createOpts = append(createOpts, catalog.WithProperties(iceberg.Properties{
+	// The table_properties keys go in the same call. A catalog that refuses
+	// one fails the create, and its error names the key.
+	props := iceberg.Properties{
 		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
-	}))
+	}
+	maps.Copy(props, r.commitCfg.TableProperties)
+	createOpts = append(createOpts, catalog.WithProperties(props))
 
 	// Create the table
 	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
