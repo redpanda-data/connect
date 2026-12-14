@@ -698,7 +698,11 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 // once a later attempt lands, an earlier straggler can no longer apply.)
 //
 // Callers must hold c.commitMu.
-func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (bool, error) {
+func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (retried bool, err error) {
+	// Every exit counts once, so the outcome counter and the failure counter
+	// cannot miss a return path.
+	defer func() { c.metrics.recordCommit(err) }()
+
 	// props are the SNAPSHOT summary properties every stage callback passes
 	// to iceberg-go. commit.manifest-merge.enabled and the snapshot-retention
 	// keys do not belong here: iceberg-go resolves both from TABLE metadata
@@ -749,16 +753,17 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				c.logger.Warnf("Upgrading iceberg table to format version %d to support row-level deletes; this change is irreversible", CurrentIcebergVersion)
 			})
 			if err := txn.UpgradeFormatVersion(CurrentIcebergVersion); err != nil {
-				return attempt > 1, fmt.Errorf("upgrading version: %w", joinUnresolvedUnknown(err, unresolvedUnknown))
+				return attempt > 1, fmt.Errorf("upgrading version: %w", joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown))
 			}
 		}
 		if err := stage(txn, props, reloaded); err != nil {
-			// Stage failures ARE commit failures for observability: a
-			// deterministic stage error (e.g. a config-vs-table conflict)
-			// stalls the pipeline exactly like a rejected commit, and a
-			// dashboard watching the commit-failure metric must see it.
-			c.incrCommitFailure()
-			return attempt > 1, joinUnresolvedUnknown(err, unresolvedUnknown)
+			// Stage failures ARE commit failures for observability: they
+			// stall the pipeline like a rejected commit, and a dashboard
+			// watching the commit metrics must see them. stageError keeps
+			// them apart from catalog rejections, because staging also reads
+			// and writes manifests in object storage, and that can fail for
+			// a short time.
+			return attempt > 1, joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown)
 		}
 		tbl, err := txn.Commit(ctx)
 		// ambiguous is THE classification for this attempt's outcome; the
@@ -804,7 +809,6 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				if reloaded, reloadErr := c.reloadTable(ctx); reloadErr == nil {
 					c.table = reloaded
 				}
-				c.incrCommitFailure()
 				return attempt > 1, joinUnresolvedUnknown(fatalErr, unresolvedUnknown)
 			} else if retry {
 				// This learn-and-strip retry exists for one catalog behaviour:
@@ -872,13 +876,11 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 			if reloaded, reloadErr := c.reloadTable(ctx); reloadErr == nil {
 				c.table = reloaded
 			}
-			c.incrCommitFailure()
 			return attempt > 1, fmt.Errorf("committing transaction: %w", joinUnresolvedUnknown(err, unresolvedUnknown))
 		}
 		c.table = tbl
 		return attempt > 1, nil
 	}
-	c.incrCommitFailure()
 	return attempt > 1, fmt.Errorf("committing transaction after %d attempts: %w", attempt, joinUnresolvedUnknown(commitErr, unresolvedUnknown))
 }
 
@@ -969,6 +971,76 @@ func isDefinitiveCommitRejection(err error) bool {
 		return true
 	}
 	return len(parseProhibitedPropertyKeys(err)) > 0
+}
+
+// stageError marks an error that commitLocked got before it sent the
+// commit: from the stage callback or from the format version upgrade. The
+// catalog never saw the commit. It keeps the text and the error chain of the
+// error it wraps, so error messages and callers' errors.Is checks do not
+// change.
+type stageError struct{ err error }
+
+func (e *stageError) Error() string { return e.err.Error() }
+
+func (e *stageError) Unwrap() error { return e.err }
+
+// commitOutcomeLabel maps the error that commitLocked returned to the outcome
+// label of iceberg_commits_total. The labels are error classes, not HTTP
+// status codes: the catalog client maps each status to a sentinel error and
+// drops the code. For the REST catalog the classes follow the response codes
+// that the Iceberg REST spec defines for a table commit (updateTable):
+// https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/open-api/rest-catalog-open-api.yaml#L1122
+// TestCommitOutcomeLabelFollowsRESTSpec checks the mapping per status code.
+func commitOutcomeLabel(err error) string {
+	switch {
+	case err == nil:
+		return "success"
+	case errors.Is(err, rest.ErrCommitStateUnknown):
+		// The commit may have landed, or may still land. The spec says "the
+		// commit state is unknown" for 500, 502 and 504, and that a 503
+		// "could have been partially processed". iceberg-go maps these four
+		// codes to this sentinel, as the Java reference client does:
+		// https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java#L119-L135
+		// commitLocked also adds this sentinel to other 5xx codes and to
+		// transport failures (see isDefinitiveCommitRejection), because
+		// nothing proves that those did not land.
+		//
+		// This case comes first. Once one attempt was ambiguous, commitLocked
+		// joins this sentinel into the error it returns, even when a later
+		// attempt failed with a 409 or a 400. The possible landing wins.
+		return "unknown_state"
+	case errors.As(err, new(*stageError)):
+		// Staging failed, so the catalog never saw the commit and the spec
+		// does not apply. The cause can be transient (a manifest read or
+		// write in object storage) or lasting (a config that does not fit
+		// the table). This case comes before conflict and rejected, because
+		// a stage error can wrap their sentinels without a catalog response.
+		return "stage_failed"
+	case errors.Is(err, table.ErrCommitFailed):
+		// The last attempt lost to a concurrent writer, and nothing landed.
+		// The spec defines 409 as CommitFailedException: "one or more
+		// requirements failed. The client may retry." iceberg-go wraps this
+		// sentinel in its 409 error and in its client-side conflict checks
+		// (ErrConflictingDataFiles and the others). commitLocked always
+		// retries this class, so a call ends here only when its retry budget
+		// is used up.
+		return "conflict"
+	case isDefinitiveCommitRejection(err):
+		// The catalog refused the commit. Nothing landed, and the same error
+		// usually comes back until an operator acts. This covers the 4xx
+		// codes of the spec (400, 401, 403, 404, 419) and
+		// table.ErrCommitDiverged, which does not wrap table.ErrCommitFailed
+		// and is not retried. It is the same allowlist that commitLocked uses
+		// to tell a definitive error from an ambiguous one, so every error
+		// that txn.Commit returns ends in this case or in an earlier one.
+		return "rejected"
+	default:
+		// No catalog verdict: the error did not come from txn.Commit, so the
+		// commit was never sent. stageError marks the known steps; this case
+		// also covers a step that forgets the marker, for example a context
+		// check added before the commit.
+		return "stage_failed"
+	}
 }
 
 // noteProhibitedKeys inspects a failed commit's error for a catalog
@@ -1181,10 +1253,6 @@ func (c *committer) committedSnapshotHasID(commitID string, stopAtSnapshotID int
 		}
 	}
 	return false
-}
-
-func (c *committer) incrCommitFailure() {
-	c.metrics.incrCommitFailure()
 }
 
 // currentSchemaID returns the table's current schema ID.
