@@ -80,8 +80,9 @@ func (l *confirmLedger) handedOver(hasRows bool, ack, commit LSN) {
 
 // confirm sends a status update for the position that acked allows (see
 // confirmLedger), when it is later than the last one or when force is set.
-// It reports whether it sent one. After a failed send the position stays
-// unconfirmed, so the next call sends it again.
+// It never sends a position below the last one. It reports whether it sent
+// one. After a failed send the position stays unconfirmed, so the next call
+// sends it again.
 func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUpdate) error) (bool, error) {
 	target := acked
 	// Two hand-overs can end on the same stamp, so acked can equal
@@ -93,6 +94,10 @@ func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUp
 	if acked == l.lastHandedOverAck {
 		target = l.lastPassedCommit
 	}
+	// A position that was safe to confirm stays safe: the rows after it
+	// belong to transactions that commit after it. So the ledger never sends
+	// a lower position, also on a forced update after a new hand-over.
+	target = max(target, l.confirmed)
 	if !force && target <= l.confirmed {
 		return false, nil
 	}

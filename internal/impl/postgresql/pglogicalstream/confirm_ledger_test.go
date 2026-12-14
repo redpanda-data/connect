@@ -50,11 +50,11 @@ func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, false))
 }
 
-// TestConfirmLedgerForcedUpdateCanGoBack records today's behavior: the ledger
-// confirmed a commit with no rows, and a new batch was then handed over. The
-// acknowledged stamp is no longer the last hand-over, so a forced update
-// sends the stamp, which is below the confirmed commit.
-func TestConfirmLedgerForcedUpdateCanGoBack(t *testing.T) {
+// TestConfirmLedgerForcedUpdateDoesNotGoBack: the ledger confirmed a commit
+// with no rows, and a new batch was then handed over. The acknowledged stamp
+// is no longer the last hand-over, but it is below the confirmed commit, so a
+// forced update repeats the confirmed commit.
+func TestConfirmLedgerForcedUpdateDoesNotGoBack(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 	l.handedOver(true, 0x150, 0x150)
 	l.handedOver(false, 0x150, 0x200)
@@ -62,7 +62,7 @@ func TestConfirmLedgerForcedUpdateCanGoBack(t *testing.T) {
 
 	l.handedOver(true, 0x250, 0x250)
 
-	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, true))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, true))
 }
 
 // TestConfirmLedgerKeepsAnEqualStampOfABatchInsideATransaction: a stamp is
