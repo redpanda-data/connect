@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -20,7 +21,7 @@ import (
 )
 
 // parseTableProperties reads the table_properties field: the Iceberg table
-// properties that the output sets on the tables it creates. It returns nil
+// properties that the output sets on the tables it writes. It returns nil
 // when the field is absent.
 //
 // Any key is allowed except these, which fail at startup:
@@ -50,4 +51,35 @@ func parseTableProperties(conf *service.ParsedConfig) (iceberg.Properties, error
 		}
 	}
 	return props, nil
+}
+
+// diffTableProperties compares the table_properties config (want) with the
+// properties of an existing table (have). missing holds the keys the table
+// does not have, which the maintenance pass stages. mismatched holds the
+// sorted keys whose table value differs from the configured value; the table
+// keeps those values, because another tool or engine may have set them on
+// purpose.
+//
+// A key for which skip is true is in neither result. The committer passes the
+// keys its prohibited-key stripper learned: the stripper would remove such a
+// key below iceberg-go's empty-commit check and send a commit with no updates.
+func diffTableProperties(want, have iceberg.Properties, skip func(string) bool) (missing iceberg.Properties, mismatched []string) {
+	missing = iceberg.Properties{}
+	for k, v := range want {
+		if skip(k) {
+			continue
+		}
+		cur, exists := have[k]
+		switch {
+		case !exists:
+			missing[k] = v
+		// Case is ignored, so "TRUE" written by another engine matches a
+		// configured "true".
+		case !strings.EqualFold(cur, v):
+			mismatched = append(mismatched, k)
+		}
+	}
+	// Sorted, so the warning lists the keys in a stable order.
+	slices.Sort(mismatched)
+	return missing, mismatched
 }

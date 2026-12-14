@@ -10,6 +10,8 @@ package iceberg
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -119,6 +121,115 @@ table_properties:
 	require.ErrorContains(t, err, `table_properties: key "format-version" is reserved by Iceberg`)
 }
 
+// TestDiffTableProperties pins which configured keys the maintenance pass
+// stages on an existing table and which it reports as kept table values.
+func TestDiffTableProperties(t *testing.T) {
+	cases := []struct {
+		name           string
+		want           iceberg.Properties
+		have           iceberg.Properties
+		stripped       []string
+		wantMissing    iceberg.Properties
+		wantMismatched []string
+	}{
+		{
+			name: "key absent from the table",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{},
+			wantMissing: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+		},
+		{
+			name: "same value",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "value differs only in case",
+			want: iceberg.Properties{
+				"write.metadata.delete-after-commit.enabled": "true",
+			},
+			have: iceberg.Properties{
+				"write.metadata.delete-after-commit.enabled": "TRUE",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "value differs",
+			want: iceberg.Properties{
+				"write.metadata.previous-versions-max": "2",
+			},
+			have: iceberg.Properties{
+				"write.metadata.previous-versions-max": "50",
+			},
+			wantMissing: iceberg.Properties{},
+			wantMismatched: []string{
+				"write.metadata.previous-versions-max",
+			},
+		},
+		{
+			name: "stripped key absent from the table",
+			want: iceberg.Properties{
+				"commit.manifest-merge.enabled": "true",
+			},
+			have: iceberg.Properties{},
+			stripped: []string{
+				"commit.manifest-merge.enabled",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "stripped key with another table value",
+			want: iceberg.Properties{
+				"commit.manifest-merge.enabled": "true",
+			},
+			have: iceberg.Properties{
+				"commit.manifest-merge.enabled": "false",
+			},
+			stripped: []string{
+				"commit.manifest-merge.enabled",
+			},
+			wantMissing: iceberg.Properties{},
+		},
+		{
+			name: "several mismatched keys are sorted",
+			want: iceberg.Properties{
+				"write.parquet.compression-codec":      "snappy",
+				"write.metadata.previous-versions-max": "2",
+				"history.expire.max-snapshot-age-ms":   "3600000",
+			},
+			have: iceberg.Properties{
+				"write.parquet.compression-codec":      "zstd",
+				"write.metadata.previous-versions-max": "50",
+				"history.expire.max-snapshot-age-ms":   "60000",
+			},
+			wantMissing: iceberg.Properties{},
+			wantMismatched: []string{
+				"history.expire.max-snapshot-age-ms",
+				"write.metadata.previous-versions-max",
+				"write.parquet.compression-codec",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			skip := func(k string) bool { return slices.Contains(tc.stripped, k) }
+			missing, mismatched := diffTableProperties(tc.want, tc.have, skip)
+			assert.Equal(t, tc.wantMissing, missing)
+			assert.Equal(t, tc.wantMismatched, mismatched)
+		})
+	}
+}
+
 // TestRouterCreatesTableWithTableProperties: a table that the output creates
 // has the configured table properties and the timestamp-encoding pin.
 func TestRouterCreatesTableWithTableProperties(t *testing.T) {
@@ -184,4 +295,110 @@ func (c *hadoopTestCatalog) createRejectionCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.createRejections
+}
+
+// setByAnotherTool commits props on the table as another writer would, before
+// the output under test starts.
+func setByAnotherTool(t *testing.T, cat *memCatalog, props iceberg.Properties) {
+	t.Helper()
+	tx := cat.snapshot().NewTransaction()
+	require.NoError(t, tx.SetProperties(props))
+	_, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+}
+
+// commitAndMaintain makes passes data commits on c. Each one runs a
+// maintenance pass, because the pass interval is released after each commit.
+func commitAndMaintain(t *testing.T, c *committer, passes int) {
+	t.Helper()
+	for range passes {
+		require.NoError(t, appendOne(t, t.Context(), c))
+		c.maint.releasePass()
+	}
+}
+
+// TestTablePropertiesSetOnExistingTable: the maintenance pass writes the
+// configured keys that an existing table does not have, and logs them once.
+func TestTablePropertiesSetOnExistingTable(t *testing.T) {
+	_, cat := newTestTable(t)
+	var logs lockedBuffer
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+			"write.metadata.previous-versions-max":       "2",
+		},
+	}, capturedLogger(&logs))
+
+	commitAndMaintain(t, c, 2)
+
+	props := cat.meta.Properties()
+	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
+	assert.Equal(t, "2", props["write.metadata.previous-versions-max"])
+	assert.Equal(t, 1, strings.Count(logs.String(), "Setting table properties [write.metadata.delete-after-commit.enabled write.metadata.previous-versions-max] on"),
+		"one line for the commit that sets the keys, got:\n%s", logs.String())
+}
+
+// TestTablePropertiesKeepTableValue: a key that the table already has keeps
+// the table's value, and the mismatch is logged once per table.
+func TestTablePropertiesKeepTableValue(t *testing.T) {
+	_, cat := newTestTable(t)
+	setByAnotherTool(t, cat, iceberg.Properties{"write.metadata.previous-versions-max": "50"})
+	var logs lockedBuffer
+	c := newLoggedOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.previous-versions-max": "2",
+		},
+	}, capturedLogger(&logs))
+
+	commitAndMaintain(t, c, 2)
+
+	assert.Equal(t, "50", cat.meta.Properties()["write.metadata.previous-versions-max"])
+	assert.Equal(t, 1, strings.Count(logs.String(), "keeping the table's values"),
+		"one warning per table, got:\n%s", logs.String())
+}
+
+// TestTablePropertiesNothingToStage: a table that already has every
+// configured key gets no maintenance commit.
+func TestTablePropertiesNothingToStage(t *testing.T) {
+	_, mem := newTestTable(t)
+	setByAnotherTool(t, mem, iceberg.Properties{"write.metadata.previous-versions-max": "2"})
+	cat := &prohibitingCatalog{memCatalog: mem}
+	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.previous-versions-max": "2",
+		},
+	})
+
+	commitAndMaintain(t, c, 1)
+
+	assert.Equal(t, 1, cat.commits, "only the data commit reaches the catalog")
+}
+
+// TestTablePropertiesRefusedKeyRetried: a catalog that refuses one configured
+// key fails the property commit, so no key lands, and the data commits are not
+// affected. The key is not learned: the next pass sends it again, until the
+// user removes it from table_properties.
+func TestTablePropertiesRefusedKeyRetried(t *testing.T) {
+	_, mem := newTestTable(t)
+	cat := &prohibitingCatalog{memCatalog: mem, prohibited: []string{"write.metadata.previous-versions-max"}}
+	c := newOutcomeCommitter(t, cat, cat.snapshot, CommitConfig{
+		MaxRetries: 1,
+		TableProperties: iceberg.Properties{
+			"write.metadata.delete-after-commit.enabled": "true",
+			"write.metadata.previous-versions-max":       "2",
+		},
+	})
+
+	const passes = 2
+	commitAndMaintain(t, c, passes)
+
+	assert.Len(t, cat.meta.Snapshots(), passes, "every data commit lands")
+	props := cat.meta.Properties()
+	assert.NotContains(t, props, "write.metadata.delete-after-commit.enabled")
+	assert.NotContains(t, props, "write.metadata.previous-versions-max")
+	assert.Equal(t, passes, cat.rejections, "each pass sends the refused key again")
+	assert.False(t, c.stripper.strip.has("write.metadata.previous-versions-max"))
 }
