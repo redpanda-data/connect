@@ -842,11 +842,12 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			lm.log.Warnf("Skipping SELECT_LOB_LOCATOR with no SQL_REDO (scn=%d, txn=%s)", redoEvent.SCN, redoEvent.TransactionID)
 			return nil
 		}
-		info, err := sqlredo.ParseSelectLobLocator(redoEvent.SQLRedo.String)
+		info, err := lm.dmlParser.ParseSelectLobLocator(redoEvent.SQLRedo.String)
 		if err != nil {
 			lm.log.Warnf("Failed to parse SELECT_LOB_LOCATOR SQL (scn=%d, txn=%s): %v\nSQL: %.500s", redoEvent.SCN, redoEvent.TransactionID, err, redoEvent.SQLRedo.String)
 			return nil
 		}
+		lm.warnLobWhere(info, redoEvent)
 		// Resolve LOB type from the schema cache populated at startup.
 		colKey := fmt.Sprintf("%s.%s.%s", info.Schema, info.Table, info.Column)
 		lobType := lm.lobColTypes[strings.ToUpper(colKey)] // "CLOB", "BLOB", "NCLOB", or "" if unknown
@@ -888,7 +889,8 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		//   N>0 with no fragment held at or before N cannot be applied, because the
 		//   value Oracle trims is not held. A warning is logged at commit.
 		if redoEvent.SQLRedo.Valid && redoEvent.SQLRedo.String != "" {
-			if info, err := sqlredo.ParseSelectLobLocator(redoEvent.SQLRedo.String); err == nil {
+			if info, err := lm.dmlParser.ParseSelectLobLocator(redoEvent.SQLRedo.String); err == nil {
+				lm.warnLobWhere(info, redoEvent)
 				// Form A: establish (or reset) the accumulator for this LOB column.
 				colKey := fmt.Sprintf("%s.%s.%s", info.Schema, info.Table, info.Column)
 				lobType := lm.lobColTypes[strings.ToUpper(colKey)]
@@ -1311,6 +1313,17 @@ func (lm *LogMiner) isLOBOnlyEvent(ev *sqlredo.DMLEvent) bool {
 		}
 	}
 	return true
+}
+
+// warnLobWhere logs a partially parsed WHERE clause of a LOB locator. Its row
+// is then identified by fewer columns than Oracle used, which can stop it
+// matching its DML event.
+func (lm *LogMiner) warnLobWhere(info *sqlredo.LobLocatorInfo, ev *sqlredo.RedoEvent) {
+	if info.WhereErr == nil {
+		return
+	}
+	lm.log.Warnf("Partially parsed WHERE clause of LOB locator for %s.%s.%s (scn=%d, txn=%s, keys=%d): %v\nSQL: %.500s",
+		info.Schema, info.Table, info.Column, ev.SCN, ev.TransactionID, len(info.PKValues), info.WhereErr, ev.SQLRedo.String)
 }
 
 // inferLOBLocator attempts to create a LOB locator for a LOB_WRITE event that

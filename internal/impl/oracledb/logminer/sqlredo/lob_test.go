@@ -871,3 +871,55 @@ func BenchmarkDropSupersededInlineLOBs(b *testing.B) {
 		}
 	}
 }
+
+// TestMergeLOBsTimestampPK checks that a locator carrying a TIMESTAMP and a
+// DATE merges into the INSERT of its own row and not into a row that differs
+// only in the timestamp. Locator and INSERT values come from the real parsers.
+func TestMergeLOBsTimestampPK(t *testing.T) {
+	conv := NewOracleValueConverter(time.UTC)
+
+	insert := func(id, ts string) *DMLEvent {
+		sql := `insert into "S"."T"("ID","EV_TIME","D","NAME") values ('` + id + `',TO_TIMESTAMP('` + ts + `'),TO_DATE('2026-12-14 00:00:00', 'YYYY-MM-DD HH24:MI:SS'),'n');`
+		newVals, _, err := ScanSQLCommand(sql, &conv)
+		require.NoError(t, err)
+		return &DMLEvent{Schema: "S", Table: "T", Operation: OpInsert, Data: newVals}
+	}
+	locator := func(ts string) *LobAccumulator {
+		sql := `DECLARE loc_c CLOB; BEGIN select "BODY" into loc_c from "S"."T" where "ID" = '1' and "EV_TIME" = TO_TIMESTAMP('` + ts + `') and "D" = TO_DATE('2026-12-14 00:00:00', 'YYYY-MM-DD HH24:MI:SS') and "NAME" = 'n' and ROWID = 'AAAXxx' for update;`
+		info, err := ParseSelectLobLocator(sql, &conv)
+		require.NoError(t, err)
+		require.NoError(t, info.WhereErr)
+		acc := &LobAccumulator{Schema: info.Schema, Table: info.Table, Column: info.Column, PKValues: info.PKValues}
+		acc.AddFragment(1, []byte("payload"))
+		return acc
+	}
+	run := func(acc *LobAccumulator, events []*DMLEvent) []*LobAccumulator {
+		state := NewTxnLOBState()
+		state.Accumulators[LobKey{Schema: "S", Table: "T", Column: "BODY"}] = acc
+		return MergeLOBsIntoDMLEvents(state, events, nil)
+	}
+
+	const tsA, tsB, tsC = "2026-12-14 17:03:29.734480000", "2026-12-14 17:03:29.734481000", "2026-12-14 17:03:30.000000000"
+
+	t.Run("merges into the row with the same timestamp only", func(t *testing.T) {
+		evA, evB := insert("1", tsA), insert("1", tsB)
+		assert.Empty(t, run(locator(tsB), []*DMLEvent{evA, evB}))
+		assert.NotContains(t, evA.Data, "BODY")
+		assert.Equal(t, "payload", evB.Data["BODY"])
+
+		evA, evB = insert("1", tsA), insert("1", tsB)
+		assert.Empty(t, run(locator(tsA), []*DMLEvent{evA, evB}))
+		assert.Equal(t, "payload", evA.Data["BODY"])
+		assert.NotContains(t, evB.Data, "BODY")
+	})
+
+	t.Run("no row with that timestamp stays unmerged", func(t *testing.T) {
+		evA, evB := insert("1", tsA), insert("1", tsB)
+		unmerged := run(locator(tsC), []*DMLEvent{evA, evB})
+		require.Len(t, unmerged, 1)
+		assert.NotContains(t, evA.Data, "BODY")
+		assert.NotContains(t, evB.Data, "BODY")
+		assert.Equal(t, time.Date(2026, 12, 14, 17, 3, 30, 0, time.UTC), unmerged[0].PKValues["EV_TIME"])
+		assert.Equal(t, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC), unmerged[0].PKValues["D"])
+	})
+}
