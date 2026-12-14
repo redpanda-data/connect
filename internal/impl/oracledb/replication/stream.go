@@ -105,9 +105,15 @@ func VerifyUserTables(
 // WarnWithoutAllColumnLogging logs a warning for each table that lacks ALL
 // COLUMNS supplemental logging. LOB values are rebuilt from redo whose WHERE
 // clauses list different columns under key-only logging, which is best effort,
-// so ALL COLUMNS logging is the most reliable setup. A failed query is logged
-// and does not stop the connector.
+// so ALL COLUMNS logging is the most reliable setup. No warning is emitted when
+// ALL COLUMNS logging is enabled database-wide or for the PDB, as no per-table
+// log group exists then. A failed query is logged and does not stop the
+// connector.
 func WarnWithoutAllColumnLogging(ctx context.Context, db DBQuerier, tables []UserTable, log *service.Logger) {
+	if allColumnLoggingEnabled(ctx, db, log) {
+		log.Debugf("ALL COLUMNS supplemental logging is enabled at the database level")
+		return
+	}
 	for _, tbl := range tables {
 		var allColumnGroups int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_LOG_GROUPS WHERE OWNER = :1 AND TABLE_NAME = :2 AND LOG_GROUP_TYPE = 'ALL COLUMN LOGGING'`, tbl.Schema, tbl.Name).Scan(&allColumnGroups); err != nil {
@@ -118,6 +124,25 @@ func WarnWithoutAllColumnLogging(ctx context.Context, db DBQuerier, tables []Use
 			log.Warnf("Table '%s' does not have ALL COLUMNS supplemental logging. LOB values are reconstructed most reliably with it: ALTER TABLE %s ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS", tbl.FullName(), tbl.FullName())
 		}
 	}
+}
+
+// allColumnLoggingEnabled reports whether ALL COLUMNS supplemental logging is
+// enabled for the whole database or PDB. DBA_SUPPLEMENTAL_LOGGING reflects
+// PDB-level settings, which V$DATABASE does not, so it is checked first and
+// V$DATABASE is only a fallback for when the view is missing or not granted.
+func allColumnLoggingEnabled(ctx context.Context, db DBQuerier, log *service.Logger) bool {
+	for _, query := range []string{
+		`SELECT ALL_COLUMN FROM DBA_SUPPLEMENTAL_LOGGING`,
+		`SELECT SUPPLEMENTAL_LOG_DATA_ALL FROM V$DATABASE`,
+	} {
+		var enabled string
+		if err := db.QueryRowContext(ctx, query).Scan(&enabled); err != nil {
+			log.Debugf("Checking for database level ALL COLUMNS supplemental logging with '%s': %v", query, err)
+			continue
+		}
+		return enabled == "YES"
+	}
+	return false
 }
 
 // Satisfy both *sql.DB and *sql.Conn, allowing NLS settings to be applied to both *sql.Db (snapshots) and *sql.Conn (streaming)
