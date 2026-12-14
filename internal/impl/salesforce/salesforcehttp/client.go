@@ -254,6 +254,10 @@ func (s *Client) doSalesforceQueryRequest(ctx context.Context, u *url.URL) ([]by
 type SObjectInfo struct {
 	Name   string
 	Fields []string // Cached field names
+	// DescribeFailed marks an sObject whose describe call failed on this
+	// start. It stays in the list so that a resumed cursor still finds it by
+	// name, but it has no fields and is never queried.
+	DescribeFailed bool
 }
 
 // Cursor represents the current position in the batch processing.
@@ -262,7 +266,7 @@ type SObjectInfo struct {
 // NextAssign and ParallelSlot.SObjectIndex are positions in the sObject list
 // of the process that wrote the cursor. The list is rebuilt on every start and
 // can differ from one start to the next (an sObject added to or removed from
-// the org, a describe call that failed), so a resumed cursor is located by
+// the org or from rest_objects), so a resumed cursor is located by
 // name: LastAssigned for the assignment position, SObjectName for each slot.
 // The positions are still written so that an older version can read the
 // checkpoint.
@@ -702,14 +706,24 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 				return
 			}
 
+			// A slot restored from a checkpoint can name an sObject this start
+			// no longer lists. Skip it even mid-pagination: it was removed from
+			// the org or from rest_objects.
+			idx, listed := sobjectIndex[slot.SObjectName]
+			if !listed {
+				s.log.Warnf("SObject %s is no longer in the SObject list (%d items), skipping it", slot.SObjectName, len(sobjectList))
+				results[i] = slotResult{slotIdx: i, done: true, skipped: true}
+				return
+			}
+			info := sobjectList[idx]
+
 			// Use GraphQL for SObjects whose REST URL is too large (read from snapshot — safe)
 			if _, useGraphQL := graphqlFallbackSnap[slot.SObjectName]; useGraphQL {
-				idx, ok := sobjectIndex[slot.SObjectName]
-				if !ok {
+				if info.DescribeFailed {
 					results[i] = slotResult{slotIdx: i, done: true, skipped: true}
 					return
 				}
-				gqlQuery := buildSObjectGraphQLQuery(slot.SObjectName, sobjectList[idx].Fields, slot.GraphQLCursor, s.queryBatchSize)
+				gqlQuery := buildSObjectGraphQLQuery(slot.SObjectName, info.Fields, slot.GraphQLCursor, s.queryBatchSize)
 				raw, err := s.GraphQL(ctx, gqlQuery)
 				if err != nil {
 					s.log.Warnf("Skipping SObject %s permanently: GraphQL fallback failed: %v", slot.SObjectName, err)
@@ -760,13 +774,14 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 					return
 				}
 			} else {
-				idx, ok := sobjectIndex[slot.SObjectName]
-				if !ok {
-					s.log.Warnf("SObject %s is no longer in the SObject list (%d items), skipping it", slot.SObjectName, len(sobjectList))
+				// Its describe failed on this start, so there are no fields to
+				// query. A page already in progress continues above: the next
+				// records URL carries the query.
+				if info.DescribeFailed {
 					results[i] = slotResult{slotIdx: i, done: true, skipped: true}
 					return
 				}
-				soql := buildSOQL(slot.SObjectName, sobjectList[idx].Fields)
+				soql := buildSOQL(slot.SObjectName, info.Fields)
 				raw, err = s.GetSObjectData(ctx, soql)
 				if err != nil {
 					var httpErr *HTTPError
@@ -1014,13 +1029,13 @@ func (s *Client) loadSObjectList(ctx context.Context) error {
 			cancel()
 			if err != nil {
 				s.log.Warnf("Skipping SObject %s: describe: %v", name, err)
-				results[pos] = describeResult{pos: pos, failed: true}
+				results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, DescribeFailed: true}, failed: true}
 				return
 			}
 			fields, err := extractFieldNames(describeJSON)
 			if err != nil {
 				s.log.Warnf("Skipping SObject %s: extract fields: %v", name, err)
-				results[pos] = describeResult{pos: pos, failed: true}
+				results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, DescribeFailed: true}, failed: true}
 				return
 			}
 			results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, Fields: fields}}
@@ -1028,10 +1043,15 @@ func (s *Client) loadSObjectList(ctx context.Context) error {
 	}
 	wg.Wait()
 
+	// SObjects whose describe failed stay in the list, flagged, so that a
+	// resumed snapshot cursor can still find them by name: dropping one would
+	// look like a removal and restart the snapshot.
 	sobjectList := make([]SObjectInfo, 0, len(candidates))
+	described := 0
 	for _, res := range results {
+		sobjectList = append(sobjectList, res.info)
 		if !res.failed {
-			sobjectList = append(sobjectList, res.info)
+			described++
 		}
 	}
 	s.sobjectList = sobjectList
@@ -1040,9 +1060,9 @@ func (s *Client) loadSObjectList(ctx context.Context) error {
 		s.sobjectIndex[info.Name] = i
 	}
 
-	s.log.Infof("Loaded %d queryable SObjects for batching", len(s.sobjectList))
+	s.log.Infof("Loaded %d queryable SObjects for batching", described)
 
-	if len(s.sobjectList) == 0 {
+	if described == 0 {
 		if len(s.restObjects) > 0 {
 			// Report the status of each requested object specifically.
 			apiObjects := make(map[string]bool, len(list.Sobjects)) // name → queryable

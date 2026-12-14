@@ -21,7 +21,8 @@ import (
 )
 
 // fakeSnapshotOrg serves the endpoints the REST snapshot uses: the sObject
-// catalogue, describe, and single-page queries. It records every SOQL query.
+// catalogue, describe, and single-page queries. It records every SOQL query,
+// and every fetch of a next records URL as "next:<path suffix>".
 type fakeSnapshotOrg struct {
 	sobjects     []string
 	failDescribe map[string]bool
@@ -49,6 +50,14 @@ func (o *fakeSnapshotOrg) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"fields": []map[string]string{{"name": "Id"}, {"name": name + "Field"}},
+		})
+	case strings.HasPrefix(r.URL.Path, "/services/data/v65.0/query/"):
+		o.mu.Lock()
+		o.queries = append(o.queries, "next:"+strings.TrimPrefix(r.URL.Path, "/services/data/v65.0/query/"))
+		o.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(QueryResult{
+			Done:    true,
+			Records: []json.RawMessage{json.RawMessage(`{"Id":"2"}`)},
 		})
 	case r.URL.Path == "/services/data/v65.0/query":
 		q := r.URL.Query().Get("q")
@@ -121,6 +130,13 @@ func TestSnapshotCursorResumesByName(t *testing.T) {
 			after:        []string{"Account", "Contact", "Lead", "Opportunity"},
 			failDescribe: []string{"Account"},
 			wantQueries:  soql("Contact", "Lead", "Opportunity"),
+		},
+		{
+			name:         "describe of the last assigned sObject fails after restart",
+			before:       []string{"Account", "Contact", "Lead", "Opportunity"},
+			after:        []string{"Account", "Contact", "Lead", "Opportunity"},
+			failDescribe: []string{"Contact"},
+			wantQueries:  soql("Lead", "Opportunity"),
 		},
 		{
 			name:         "checkpoint without last_assigned",
@@ -210,7 +226,8 @@ func TestSnapshotCursorResumesByName(t *testing.T) {
 func TestSnapshotCursorRealignKeepsCallerSlots(t *testing.T) {
 	t.Parallel()
 
-	org := &fakeSnapshotOrg{sobjects: []string{"Account", "Contact", "Lead"}, failDescribe: map[string]bool{"Account": true}}
+	// AIApplication moves Contact from position 1 to 2.
+	org := &fakeSnapshotOrg{sobjects: []string{"AIApplication", "Account", "Contact", "Lead"}}
 	in := Cursor{
 		Slots:        []ParallelSlot{{SObjectIndex: 1, SObjectName: "Contact"}},
 		NextAssign:   2,
@@ -221,8 +238,87 @@ func TestSnapshotCursorRealignKeepsCallerSlots(t *testing.T) {
 
 	assert.Equal(t, []ParallelSlot{{SObjectIndex: 1, SObjectName: "Contact"}}, in.Slots)
 	assert.Equal(t, Cursor{
-		Slots:        []ParallelSlot{{SObjectIndex: 1, SObjectName: "Lead"}},
-		NextAssign:   2,
+		Slots:        []ParallelSlot{{SObjectIndex: 3, SObjectName: "Lead"}},
+		NextAssign:   4,
 		LastAssigned: "Lead",
 	}, out)
+}
+
+// TestSnapshotCursorResumesParallelSlots checks the realignment of a cursor
+// with more than one slot, so that slots other than the last assigned one are
+// relocated too.
+func TestSnapshotCursorResumesParallelSlots(t *testing.T) {
+	t.Parallel()
+
+	// Written against Account, Contact, Lead, Opportunity: Account is read,
+	// Contact is halfway through its pages and Lead is assigned.
+	checkpoint := Cursor{
+		Slots: []ParallelSlot{
+			{SObjectIndex: 1, SObjectName: "Contact", NextURL: "/services/data/v65.0/query/Contact-2"},
+			{SObjectIndex: 2, SObjectName: "Lead"},
+		},
+		NextAssign:   3,
+		LastAssigned: "Lead",
+	}
+
+	for _, tc := range []struct {
+		name         string
+		after        []string
+		failDescribe []string
+		wantQueries  []string
+		wantSObjects []string
+	}{
+		{
+			name:         "sObject added ahead of both slots",
+			after:        []string{"AIApplication", "Account", "Contact", "Lead", "Opportunity"},
+			wantQueries:  []string{"next:Contact-2", "SELECT Id, LeadField FROM Lead", "SELECT Id, OpportunityField FROM Opportunity"},
+			wantSObjects: []string{"Contact", "Lead", "Opportunity"},
+		},
+		{
+			name:         "sObject of the older slot is gone",
+			after:        []string{"Account", "Lead", "Opportunity"},
+			wantQueries:  []string{"SELECT Id, LeadField FROM Lead", "SELECT Id, OpportunityField FROM Opportunity"},
+			wantSObjects: []string{"Lead", "Opportunity"},
+		},
+		{
+			name:         "describe of the older slot fails mid-pagination",
+			after:        []string{"Account", "Contact", "Lead", "Opportunity"},
+			failDescribe: []string{"Contact"},
+			wantQueries:  []string{"next:Contact-2", "SELECT Id, LeadField FROM Lead", "SELECT Id, OpportunityField FROM Opportunity"},
+			wantSObjects: []string{"Contact", "Lead", "Opportunity"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw, err := json.Marshal(checkpoint)
+			require.NoError(t, err)
+			var cursor Cursor
+			require.NoError(t, json.Unmarshal(raw, &cursor))
+
+			org := &fakeSnapshotOrg{sobjects: tc.after, failDescribe: map[string]bool{}}
+			for _, name := range tc.failDescribe {
+				org.failDescribe[name] = true
+			}
+			client := org.client(t)
+			var gotSObjects []string
+			for range len(tc.after) + 1 {
+				batch, next, done, err := client.GetNextBatchParallel(t.Context(), cursor, 2)
+				require.NoError(t, err)
+				for _, msg := range batch {
+					name, _ := msg.MetaGet("sobject")
+					gotSObjects = append(gotSObjects, name)
+				}
+				cursor = next
+				if done {
+					break
+				}
+			}
+			require.Empty(t, cursor.Slots, "snapshot did not finish")
+
+			// Slots are fetched concurrently, so only the set is fixed.
+			assert.ElementsMatch(t, tc.wantQueries, org.queries)
+			assert.ElementsMatch(t, tc.wantSObjects, gotSObjects)
+		})
+	}
 }
