@@ -424,8 +424,9 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 				return
 			}
 		}
-		// No AckLSN call comes before this line, because snapshot rows have no
-		// stamp. So raise sets the position to startLSN, the same as a plain set.
+		// No AckLSN call comes before this line, because snapshot rows have
+		// no stamp. So raise sets the position to startLSN, as a plain set
+		// does.
 		stream.acked.raise(startLSN)
 		if stream.incSnapshot.coordinator != nil {
 			if err := stream.incSnapshot.coordinator.Start(ctx); err != nil {
