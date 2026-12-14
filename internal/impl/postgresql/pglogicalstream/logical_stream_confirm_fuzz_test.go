@@ -45,7 +45,9 @@ import (
 //     write rows and commit, in any interleave. A row can hold a TOAST value,
 //     which the WAL stores out of line, so its pgoutput payload is much longer
 //     than its WAL record. A transaction can also write to a table that the
-//     publication does not hold.
+//     publication does not hold. Two flags pick how the stream sees it: as
+//     Postgres 13 and 14 do, pgoutput can send a transaction with no rows as
+//     an empty begin and commit, and the stream can emit transaction markers.
 //  2. The WAL becomes the frames that pgoutput sends: one transaction at a
 //     time, in commit order, each frame with the WALStart that Postgres gives
 //     it.
@@ -62,11 +64,8 @@ import (
 // exact sizes: they need the LSNs that Postgres puts on the frames, and
 // records that follow each other with no gap.
 //
-// The model has no transaction without rows and no heartbeat, so the stream
-// never confirms a commit that emitted nothing. Postgres before 15 sends such
-// a transaction for a write to an unpublished table, so the model covers
-// Postgres 15 and later. The check of the status
-// updates depends on that, see recordingWalSender.
+// The model has no heartbeat. A commit that emitted nothing comes from an
+// empty transaction, see walScenario.emptyTxns.
 //
 // CI runs only the seeds. To fuzz:
 //
@@ -137,12 +136,20 @@ type walScenario struct {
 	// startLSN is the LSN of the first record of the WAL. The stream starts
 	// from it.
 	startLSN LSN
-	// txns holds the committed transactions with at least one row, in commit
-	// order. A transaction that writes only to an unpublished table is not in
-	// it, because pgoutput from Postgres 15 sends nothing for it.
+	// txns holds the committed transactions that pgoutput sends, in commit
+	// order. A transaction that writes only to an unpublished table is in it
+	// only when emptyTxns is set.
 	txns []walTxn
 	// rowCap is the row cap of the stream batch.
 	rowCap int
+	// emptyTxns makes pgoutput send a transaction with no rows as a begin and
+	// a commit, as Postgres 13 and 14 do. Postgres 15 and later send nothing
+	// for it. Without markers, its commit emits nothing, so it is the commit
+	// that the stream confirms with no row acknowledged for it.
+	emptyTxns bool
+	// txnMarkers makes the stream emit the begin and commit of each
+	// transaction as messages, so a batch can end on a marker.
+	txnMarkers bool
 }
 
 // walTxn is one committed transaction of the model WAL.
@@ -184,10 +191,35 @@ func (r walRow) insertPayload() []byte {
 	return encodeInsert(walRelationID, []string{strconv.FormatInt(r.id, 10), r.value})
 }
 
-func (sc walScenario) rowCount() int {
+// messageCount is the number of messages that the stream emits: the rows,
+// and with markers a begin and a commit per transaction.
+func (sc walScenario) messageCount() int {
 	n := 0
 	for _, txn := range sc.txns {
 		n += len(txn.rows)
+		if sc.txnMarkers {
+			n += 2
+		}
+	}
+	return n
+}
+
+// unrequestedUpdates is the number of status updates that the stream sends
+// while it reads the frames, before the test asks for one. An empty commit
+// before the first batch with rows raises the position that the stream can
+// confirm with nothing acknowledged (see confirmLedger), and the stream sends
+// it at the top of its loop. With markers, an empty transaction emits
+// messages, so it is a batch with rows.
+func (sc walScenario) unrequestedUpdates() int {
+	if sc.txnMarkers {
+		return 0
+	}
+	n := 0
+	for _, txn := range sc.txns {
+		if len(txn.rows) > 0 {
+			break
+		}
+		n++
 	}
 	return n
 }
@@ -195,7 +227,7 @@ func (sc walScenario) rowCount() int {
 // String prints the scenario in a failure message.
 func (sc walScenario) String() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "row cap %d\n", sc.rowCap)
+	fmt.Fprintf(&b, "row cap %d, empty transactions %t, markers %t\n", sc.rowCap, sc.emptyTxns, sc.txnMarkers)
 	for _, txn := range sc.txns {
 		fmt.Fprintf(&b, "  xid %d: first %s, commit %s, end %s, rows",
 			txn.xid, txn.firstLSN, txn.commitLSN, txn.endLSN)
@@ -251,7 +283,8 @@ const (
 // choice, taken modulo the number of options, so every input is a valid
 // scenario. Once the input is used up, every choice is 0.
 //
-// The layout is: the row cap, then the steps. A step byte b picks the
+// The layout is: the row cap, the flags (bit 0 emptyTxns, bit 1 txnMarkers),
+// then the steps. A step byte b picks the
 // transaction b%walScenarioTxns and the kind (b/walScenarioTxns)%stepKinds.
 // A row step reads one more byte, the length of its value. At the end, every
 // open transaction commits. walSeed writes this layout, so the seeds and
@@ -259,6 +292,8 @@ const (
 func decodeWALScenario(input []byte) walScenario {
 	in := fuzzBytes(input)
 	rowCap := 1 + in.next(rowCapChoices)
+	flags := in.next(4)
+	emptyTxns, txnMarkers := flags&1 != 0, flags&2 != 0
 
 	w := newWALWriter(LSN(0x1000000))
 	for step := 0; step < walScenarioMaxSteps && !in.done(); step++ {
@@ -276,14 +311,26 @@ func decodeWALScenario(input []byte) walScenario {
 		}
 	}
 	w.commitAll()
-	return walScenario{startLSN: w.startLSN, txns: w.committed, rowCap: rowCap}
+	txns := w.committed
+	if !emptyTxns {
+		txns = slices.DeleteFunc(txns, func(txn walTxn) bool { return len(txn.rows) == 0 })
+	}
+	return walScenario{
+		startLSN:   w.startLSN,
+		txns:       txns,
+		rowCap:     rowCap,
+		emptyTxns:  emptyTxns,
+		txnMarkers: txnMarkers,
+	}
 }
 
 // walSeed is a WAL input written as the scenario it decodes to, so that a
 // seed reads as its history.
 type walSeed struct {
-	rowCap int
-	steps  []seedStep
+	rowCap     int
+	emptyTxns  bool
+	txnMarkers bool
+	steps      []seedStep
 }
 
 // seedStep is the bytes of one step, in the layout of decodeWALScenario.
@@ -294,7 +341,14 @@ type seedStep []byte
 const seedValueLen = 5
 
 func (s walSeed) bytes() []byte {
-	out := []byte{byte(s.rowCap - 1)}
+	var flags byte
+	if s.emptyTxns {
+		flags |= 1
+	}
+	if s.txnMarkers {
+		flags |= 2
+	}
+	out := []byte{byte(s.rowCap - 1), flags}
 	for _, st := range s.steps {
 		out = append(out, st...)
 	}
@@ -355,7 +409,7 @@ type walWriter struct {
 	nextLSN LSN
 	// open holds the open transaction of each index, nil if none.
 	open [walScenarioTxns]*walTxn
-	// committed holds the committed transactions with rows, in commit order.
+	// committed holds the committed transactions, in commit order.
 	committed []walTxn
 	nextXid   uint32
 	nextRowID int64
@@ -390,9 +444,7 @@ func (w *walWriter) commit(txn int) {
 	t.commitLSN = w.nextLSN
 	w.nextLSN += align8(walCommitSize)
 	t.endLSN = w.nextLSN
-	if len(t.rows) > 0 {
-		w.committed = append(w.committed, *t)
-	}
+	w.committed = append(w.committed, *t)
 	w.open[txn] = nil
 }
 
@@ -517,8 +569,8 @@ func callAckLSN(i int) ackOp {
 }
 
 // resolvedPosition is a position that the checkpoint tracker resolves: the
-// AckLSN stamp of the last row of a batch, and the number of rows up to and
-// including that row.
+// AckLSN stamp of the last message of a batch, and the number of rows (not
+// markers) up to and including that message.
 type resolvedPosition struct {
 	lsn  string
 	rows int
@@ -542,7 +594,11 @@ func newPipeline(ctx context.Context, t *testing.T, batches [][]StreamMessage) *
 	p := &pipeline{}
 	rows := 0
 	for _, batch := range batches {
-		rows += len(batch)
+		for _, m := range batch {
+			if !isTxnMarker(m) {
+				rows++
+			}
+		}
 		last := batch[len(batch)-1]
 		require.NotNil(t, last.AckLSN)
 		resolve, err := tracker.Track(ctx, resolvedPosition{lsn: *last.AckLSN, rows: rows}, int64(len(batch)))
@@ -582,8 +638,9 @@ func takeAt[T any](s *[]T, choice int) (T, bool) {
 type streamRun struct {
 	// delivered holds the row ids in the order that the stream emitted them.
 	delivered []int64
-	// polls holds the status update that the stream sent before the first
-	// AckLSN call, then one per AckLSN call, in order.
+	// polls holds the status updates that the stream sent while it read the
+	// frames, then the one before the first AckLSN call, then one per AckLSN
+	// call, in order.
 	polls []statusPoll
 }
 
@@ -606,13 +663,16 @@ func playScenario(t *testing.T, sc walScenario, schedule ackSchedule) streamRun 
 	defer cancel()
 
 	fs := startFuzzStream(ctx, t, sc)
-	batches := fs.receiveBatches(ctx, sc.rowCount())
+	batches := fs.receiveBatches(ctx, sc.messageCount())
 
 	var (
 		run       = streamRun{delivered: rowIDs(t, batches)}
 		pipe      = newPipeline(ctx, t, batches)
 		ackedRows int
 	)
+	for range sc.unrequestedUpdates() {
+		run.polls = append(run.polls, statusPoll{confirmed: fs.nextStatusUpdate(ctx)})
+	}
 	// The stream can hand over the last batch before it checks its position
 	// at the top of its loop. The first poll waits for that check, so that an
 	// AckLSN call cannot reach it. It also confirms the start position, the
@@ -667,6 +727,7 @@ func startFuzzStream(ctx context.Context, t *testing.T, sc walScenario) *fuzzStr
 	// only when the walsender asks for it.
 	s.standbyMessageTimeout = time.Hour
 	s.streamMaxRows = sc.rowCap
+	s.includeTxnMarkers = sc.txnMarkers
 
 	fs := &fuzzStream{t: t, s: s, srv: srv, done: make(chan error, 1)}
 	go func() { fs.done <- s.streamMessages(sc.startLSN) }()
@@ -706,6 +767,13 @@ func (fs *fuzzStream) requestStatusUpdate(ctx context.Context) LSN {
 	}
 	fs.srv.backend.Send(&pgproto3.CopyData{Data: replyRequestedKeepalive()})
 	require.NoError(fs.t, fs.srv.backend.Flush())
+	return fs.nextStatusUpdate(ctx)
+}
+
+// nextStatusUpdate returns the flush position of the next status update that
+// the walsender receives.
+func (fs *fuzzStream) nextStatusUpdate(ctx context.Context) LSN {
+	fs.t.Helper()
 	select {
 	case flush := <-fs.srv.updates:
 		return flush
@@ -749,11 +817,16 @@ func (fs *fuzzStream) requireNoUnrequestedUpdate(ctx context.Context) {
 	}
 }
 
+// rowIDs gives the ids of the rows in the batches, in order. It skips the
+// transaction markers.
 func rowIDs(t *testing.T, batches [][]StreamMessage) []int64 {
 	t.Helper()
 	var ids []int64
 	for _, batch := range batches {
 		for _, m := range batch {
+			if isTxnMarker(m) {
+				continue
+			}
 			data, ok := m.Data.(map[string]any)
 			require.True(t, ok, "row data is %T", m.Data)
 			id, ok := data["id"].(int64)
@@ -762,6 +835,10 @@ func rowIDs(t *testing.T, batches [][]StreamMessage) []int64 {
 		}
 	}
 	return ids
+}
+
+func isTxnMarker(m StreamMessage) bool {
+	return m.Operation == BeginOpType || m.Operation == CommitOpType
 }
 
 // ---------------------------------------------------------------------------
@@ -819,9 +896,11 @@ func requireNoGoingBack(t *testing.T, sc walScenario, before, after statusPoll) 
 // uses up the local ports.
 //
 // The test pairs each status update with the keepalive before it. That is
-// right only if the stream sends a status update for nothing else: in this
-// model a position changes only on AckLSN, and the test asks for a status
-// update after each AckLSN call. requireNoUnrequestedUpdate checks it.
+// right only if the stream sends a status update for nothing else. After the
+// frames are read, a position changes only on AckLSN, and the test asks for a
+// status update after each AckLSN call. While the stream reads, it sends the
+// number of updates that walScenario.unrequestedUpdates gives, and the test
+// reads them first. requireNoUnrequestedUpdate checks that no other comes.
 type recordingWalSender struct {
 	// client is the end of the pipe that pgconn dials first.
 	client net.Conn
