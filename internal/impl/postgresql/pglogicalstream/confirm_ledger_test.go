@@ -58,11 +58,30 @@ func TestConfirmLedgerForcedUpdateCanGoBack(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 	l.handedOver(true, 0x150, 0x150)
 	l.handedOver(false, 0x150, 0x200)
-	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, false))
 
 	l.handedOver(true, 0x250, 0x250)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, true))
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, true))
+}
+
+// TestConfirmLedgerKeepsAnEqualStampOfABatchInsideATransaction: a stamp is
+// the WALStart of a change, so two batches can end on the same stamp. Here the
+// first batch ends on a commit at 0x150, and the second batch ends on the
+// first row of the next transaction, which starts at 0x150 too. The rest of
+// that transaction is not acknowledged, so the ledger must not confirm past
+// 0x150 until its commit is acknowledged.
+func TestConfirmLedgerKeepsAnEqualStampOfABatchInsideATransaction(t *testing.T) {
+	l := newConfirmLedger(ledgerStart)
+	l.handedOver(true, 0x150, 0x150)
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
+
+	l.handedOver(true, 0x150, 0x150)
+	assert.Empty(t, confirmNow(t, l, 0x150, false), "the second batch is not acknowledged")
+
+	l.handedOver(true, 0x200, 0x200)
+	assert.Empty(t, confirmNow(t, l, 0x150, false), "the rest of the transaction is not acknowledged")
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x200, false))
 }
 
 // TestConfirmLedgerConfirmsAnOlderStampAsItIs: the consumer acked a batch

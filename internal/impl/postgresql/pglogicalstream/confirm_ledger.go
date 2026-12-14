@@ -84,6 +84,12 @@ func (l *confirmLedger) handedOver(hasRows bool, ack, commit LSN) {
 // unconfirmed, so the next call sends it again.
 func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUpdate) error) (bool, error) {
 	target := acked
+	// Two hand-overs can end on the same stamp, so acked can equal
+	// lastHandedOverAck while the last batch is not acknowledged. That is
+	// safe: such a batch ends inside a transaction (the reader checks the cap
+	// before it appends the next row), so the next hand-over has rows of that
+	// transaction, and no commit with no rows can move lastPassedCommit before
+	// it. Until then lastPassedCommit is the stamp itself.
 	if acked == l.lastHandedOverAck {
 		target = l.lastPassedCommit
 	}
