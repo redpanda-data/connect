@@ -1377,7 +1377,7 @@ func (c *lobClock) koLocator(id, tag string) *sqlredo.RedoEvent {
 // name it by different column sets is one row: its INSERT carries the last LOB
 // value written and no extra LOB-only UPDATE is delivered.
 func TestLOBValuesKeyOnlySupplementalLogging(t *testing.T) {
-	big := func(ch string, n int) string { return strings.Repeat(ch, n) }
+	big := strings.Repeat
 	tests := []struct {
 		name   string
 		events func(c *lobClock) []any

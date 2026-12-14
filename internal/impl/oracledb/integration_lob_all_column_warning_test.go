@@ -91,4 +91,52 @@ oracledb_cdc:
 		logs := startAndCollectLogs(t, "LOBWARNON")
 		assert.NotContains(t, logs, warning("LOBWARNON"))
 	})
+
+	// Not parallel: PDB-level ALL COLUMNS supplemental logging is global to
+	// FREEPDB1 of the shared container while it is on, and the cleanup drops it
+	// before the parallel tests start. The CDB mode tests that share C##RPCN
+	// with this subtest are either parallel or run after it.
+	t.Run("with pdb level all columns logging", func(t *testing.T) {
+		t.Log("Given: a PDB table with key-only logging, and ALL COLUMNS logging set in the PDB but not in CDB$ROOT")
+		cdbConnStr, pdbDB, pdbName := oracledbtest.SetupCDBTestWithPDB(t)
+		table := "LOBWARNPDB"
+		full := pdbDB.Schema + "." + table
+		pdbDB.MustExecContext(ctx, "CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, clobcol CLOB)")
+		pdbDB.MustExecContext(ctx, "ALTER TABLE "+full+" ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS")
+
+		// pdbDB is a privileged connection whose session container is FREEPDB1.
+		pdbDB.MustExecContext(ctx, "ALTER PLUGGABLE DATABASE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS")
+		t.Cleanup(func() {
+			_, err := pdbDB.ExecContext(context.Background(), "ALTER PLUGGABLE DATABASE DROP SUPPLEMENTAL LOG DATA (ALL) COLUMNS")
+			require.NoError(t, err)
+		})
+
+		t.Log("When: a LOB enabled input starts with pdb_name set")
+		cfg := `
+oracledb_cdc:
+  connection_string: ` + cdbConnStr + `
+  pdb_name: ` + pdbName + `
+  snapshot_mode: none
+  logminer:
+    lob_enabled: true
+    backoff_interval: 200ms
+    mining_interval: 200ms
+  include: ["` + full + `"]
+  batching:
+    count: 10
+    period: 200ms`
+
+		var logs oracledbtest.SyncBuffer
+		logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logs), &slog.HandlerOptions{Level: slog.LevelInfo}))
+		stream := oracledbtest.StartPipelineWithLogger(t, cfg, logger, func(context.Context, service.MessageBatch) error { return nil })
+		t.Cleanup(func() {
+			if err := stream.StopWithin(10 * time.Second); err != nil {
+				t.Log(err)
+			}
+		})
+		oracledbtest.WaitForStreaming(t, &logs)
+
+		t.Log("Then: the input does not warn about the table")
+		assert.NotContains(t, logs.String(), "Table '"+strings.ToUpper(full)+"' does not have ALL COLUMNS supplemental logging")
+	})
 }
