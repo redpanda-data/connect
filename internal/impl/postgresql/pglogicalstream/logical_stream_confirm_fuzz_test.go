@@ -113,6 +113,25 @@ func FuzzConfirmedLSN(f *testing.F) {
 		}}.bytes(),
 		ackSchedule{ackBatch(1), ackBatch(0), callAckLSN(1), ackBatch(0), callAckLSN(0), callAckLSN(0)}.bytes(),
 	)
+	// Empty transactions before and after a transaction with a row. The
+	// stream confirms the first empty commit before the row is handed over,
+	// so the next status update must not go back to the start. Once the row
+	// is acknowledged, the stream confirms the last empty commit, for which no
+	// row was acknowledged.
+	f.Add(
+		walSeed{rowCap: 1, emptyTxns: true, steps: []seedStep{
+			unpublishedWrite(0), commit(0), smallRow(1), commit(1), unpublishedWrite(2), commit(2),
+		}}.bytes(),
+		ackSchedule{ackBatch(0), callAckLSN(0)}.bytes(),
+	)
+	// Transaction markers with a row cap of 1: batches end on a begin, whose
+	// stamp is that of the first row after it.
+	f.Add(
+		walSeed{rowCap: 1, txnMarkers: true, emptyTxns: true, steps: []seedStep{
+			smallRow(0), smallRow(0), commit(0), unpublishedWrite(1), commit(1), smallRow(2), commit(2),
+		}}.bytes(),
+		ackSchedule{ackBatch(0), ackBatch(0), callAckLSN(1), ackBatch(0), callAckLSN(0), ackBatch(0), callAckLSN(0)}.bytes(),
+	)
 
 	f.Fuzz(func(t *testing.T, wal, schedule []byte) {
 		sc := decodeWALScenario(wal)
