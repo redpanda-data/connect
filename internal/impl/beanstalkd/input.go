@@ -89,12 +89,29 @@ func (bs *beanstalkdReader) Connect(ctx context.Context) error {
 	return nil
 }
 
+// dropConnection closes conn and, when it is still the current connection,
+// clears it so that the next Read asks for a new one. The server makes the
+// jobs conn had reserved ready again once it sees the connection close.
+func (bs *beanstalkdReader) dropConnection(conn *beanstalk.Conn, err error) {
+	bs.connMut.Lock()
+	defer bs.connMut.Unlock()
+
+	if bs.connection != conn {
+		return
+	}
+	bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
+	_ = conn.Close()
+	bs.connection = nil
+}
+
 func (bs *beanstalkdReader) disconnect() error {
 	bs.connMut.Lock()
 	defer bs.connMut.Unlock()
 
 	if bs.connection != nil {
-		if err := bs.connection.Close(); err != nil {
+		conn := bs.connection
+		bs.connection = nil
+		if err := conn.Close(); err != nil {
 			return err
 		}
 	}
@@ -125,15 +142,25 @@ func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.Ack
 			bs.log.Errorf("Dropping the connection to %v: %v", bs.address, err)
 			return nil, nil, service.ErrNotConnected
 		}
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+			return nil, nil, service.ErrNotConnected
+		}
 		return nil, nil, err
 	}
 
 	msg := service.NewMessage(body)
 	return msg, func(_ context.Context, res error) error {
+		var err error
 		if res == nil {
-			return conn.Delete(id)
+			err = conn.Delete(id)
+		} else {
+			err = conn.Release(id, 2, time.Millisecond*200)
 		}
-		return conn.Release(id, 2, time.Millisecond*200)
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+		}
+		return err
 	}, nil
 }
 

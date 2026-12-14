@@ -79,8 +79,25 @@ func (bs *beanstalkdWriter) Connect(context.Context) error {
 		return err
 	}
 
+	if bs.connection != nil {
+		_ = bs.connection.Close()
+	}
 	bs.connection = conn
 	return nil
+}
+
+// dropConnection closes conn and, when it is still the current connection,
+// clears it so that the next Write asks for a new one.
+func (bs *beanstalkdWriter) dropConnection(conn *beanstalk.Conn, err error) {
+	bs.connMut.Lock()
+	defer bs.connMut.Unlock()
+
+	if bs.connection != conn {
+		return
+	}
+	bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
+	_ = conn.Close()
+	bs.connection = nil
 }
 
 func (bs *beanstalkdWriter) Write(_ context.Context, msg *service.Message) error {
@@ -96,8 +113,14 @@ func (bs *beanstalkdWriter) Write(_ context.Context, msg *service.Message) error
 	if err != nil {
 		return err
 	}
-	_, err = conn.Put(msgBytes, 2, 0, time.Second*2)
-	return err
+	if _, err = conn.Put(msgBytes, 2, 0, time.Second*2); err != nil {
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+			return service.ErrNotConnected
+		}
+		return err
+	}
+	return nil
 }
 
 func (bs *beanstalkdWriter) Close(context.Context) error {
@@ -105,7 +128,9 @@ func (bs *beanstalkdWriter) Close(context.Context) error {
 	defer bs.connMut.Unlock()
 
 	if bs.connection != nil {
-		if err := bs.connection.Close(); err != nil {
+		conn := bs.connection
+		bs.connection = nil
+		if err := conn.Close(); err != nil {
 			return err
 		}
 	}
