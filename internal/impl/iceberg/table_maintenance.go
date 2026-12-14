@@ -54,6 +54,7 @@ import (
 const defaultMaintenanceInterval = 10 * time.Minute
 
 // Labels for the maintenance-failure counter, one per maintenance operation.
+// Dashboards use them, so do not change them.
 const (
 	maintenanceOpExpireSnapshots = "expire_snapshots"
 	maintenanceOpMergeProperty   = "set_manifest_merge_property"
@@ -151,16 +152,91 @@ func (c *committer) maintainLocked(ctx context.Context) {
 			c.logger.Errorf("Table maintenance for %s panicked and is skipped until the next pass in %s: %v\n%s", c.tableName(), c.cfg.MaintenanceInterval, r, debug.Stack())
 		}
 	}()
-	c.commitMaintenance(ctx, maintenanceOpMergeProperty, c.stageManifestMergeProperty)
+	c.commitMaintenance(ctx, c.manifestMergePropertyOp())
 	if c.cfg.MaxSnapshotAge > 0 && ctx.Err() == nil {
 		c.warnTableAgeMismatch()
-		c.commitMaintenance(ctx, maintenanceOpExpireSnapshots, c.stageSnapshotExpiry)
+		c.commitMaintenance(ctx, c.snapshotExpiryOp())
 	}
 	c.observeRetainedSnapshots()
 }
 
+// maintenanceOp is one table-level update that a maintenance pass commits on
+// its own transaction. commitMaintenance runs the stage, pin, commit and retry
+// steps that every op shares.
+type maintenanceOp struct {
+	// name labels the failure counter and the logs.
+	name string
+	// stage puts the update on txn and reports whether it staged anything.
+	stage func(txn *table.Transaction) (bool, error)
+	// committed logs what landed. before is the table that the attempt staged
+	// against.
+	committed func(before, after *table.Table)
+	// failed warns about what the table is missing until the next pass. It
+	// runs after the counter and the reload, and only when the context is
+	// still live.
+	failed func(err error)
+}
+
+// manifestMergePropertyOp sets the commit.manifest-merge.enabled table
+// property (stageManifestMergeProperty).
+func (c *committer) manifestMergePropertyOp() maintenanceOp {
+	return maintenanceOp{
+		name:  maintenanceOpMergeProperty,
+		stage: c.stageManifestMergeProperty,
+		committed: func(_, _ *table.Table) {
+			// The property outlives this output on shared table metadata,
+			// so the one commit per table that sets it is logged.
+			c.logger.Infof("Set table property %s=%s on %s", table.ManifestMergeEnabledKey, strconv.FormatBool(c.cfg.ManifestMergeEnabled), c.tableName())
+		},
+		failed: func(err error) {
+			// A catalog that names the key as prohibited (Databricks Unity
+			// Catalog) is answered the same way the data path answers it: the
+			// stripper learns the key and stageManifestMergeProperty stops
+			// staging it, so this is the last attempt. A catalog that rejects it
+			// without naming the key gets one attempt per pass.
+			learned, fatalErr := c.learnProhibitedKeys(err)
+			if len(learned) > 0 {
+				c.logger.Warnf("Catalog prohibits table property %s, so %s.%s cannot take effect on %s and the table keeps one manifest per commit. Set the field to false to stop these attempts: %v", table.ManifestMergeEnabledKey, ioFieldCommit, ioFieldManifestMergeEnabled, c.tableName(), err)
+				return
+			}
+			if fatalErr != nil {
+				err = fatalErr
+			}
+			c.logger.Warnf("Could not set table property %s on %s; retrying in %s, and the table keeps one manifest per commit meanwhile. If this catalog does not allow the property, set %s.%s to false or set the property with another tool: %v", table.ManifestMergeEnabledKey, c.tableName(), c.cfg.MaintenanceInterval, ioFieldCommit, ioFieldManifestMergeEnabled, err)
+		},
+	}
+}
+
+// snapshotExpiryOp expires the snapshots older than the snapshot age in force
+// (stageSnapshotExpiry).
+func (c *committer) snapshotExpiryOp() maintenanceOp {
+	return maintenanceOp{
+		name:  maintenanceOpExpireSnapshots,
+		stage: c.stageSnapshotExpiry,
+		committed: func(before, after *table.Table) {
+			// Expiry removes history other engines may be reading, so a landed
+			// expiry is logged with its count: an operator whose time travel
+			// stopped working can find when and where. Counting clones the
+			// snapshot list, so only expiry pays for it.
+			//
+			// Expiry can get here without a catalog call:
+			// stageSnapshotExpiry requests expiry without knowing whether
+			// anything is eligible, and iceberg-go then commits a
+			// transaction with no updates locally and hands back the same
+			// table. The count does not drop then, so nothing is logged.
+			if b, a := len(before.Metadata().Snapshots()), len(after.Metadata().Snapshots()); a < b {
+				c.logger.Infof("Expired %d snapshots from %s, %d retained", b-a, c.tableName(), a)
+			}
+		},
+		failed: func(err error) {
+			ageMs, _ := c.effectiveSnapshotAgeMs()
+			c.logger.Warnf("Snapshot expiry failed for %s; retrying in %s, and snapshots older than %s accumulate in the table metadata meanwhile. If this catalog does not allow clients to expire snapshots, set %s.%s to 0s and expire them with another tool: %v", c.tableName(), c.cfg.MaintenanceInterval, time.Duration(ageMs)*time.Millisecond, ioFieldCommit, ioFieldMaxSnapshotAge, err)
+		},
+	}
+}
+
 // commitMaintenance stages one maintenance update on a fresh transaction over
-// c.table and commits it. stage reports whether it put anything on the
+// c.table and commits it. op.stage reports whether it put anything on the
 // transaction; when it did not, there is nothing to commit and the pass costs
 // nothing.
 //
@@ -178,21 +254,14 @@ func (c *committer) maintainLocked(ctx context.Context) {
 // 1). The loop reloads after every conflict, so only an ambiguous outcome
 // still needs one; a definitive rejection landed nothing and a staging error
 // sent nothing. The failure is logged once and counted.
-func (c *committer) commitMaintenance(ctx context.Context, op string, stage func(txn *table.Transaction) (bool, error)) {
+func (c *committer) commitMaintenance(ctx context.Context, op maintenanceOp) {
 	for attempt := 1; attempt <= c.cfg.MaxRetries; attempt++ {
-		// Expiry removes history other engines may be reading, so a landed
-		// expiry is logged with its count: an operator whose time travel
-		// stopped working can find when and where. Counting clones the
-		// snapshot list, so only expiry pays for it.
-		before := -1
-		if op == maintenanceOpExpireSnapshots {
-			before = len(c.table.Metadata().Snapshots())
-		}
-		txn := c.table.NewTransaction()
+		prev := c.table
+		txn := prev.NewTransaction()
 		start := time.Now()
-		staged, err := stage(txn)
+		staged, err := op.stage(txn)
 		if took := time.Since(start); took > slowMaintenanceStage && attempt == 1 {
-			c.logger.Warnf("Staging %s for %s took %s with %d snapshots in the table metadata; data commits wait for it once per %s. A shorter %s keeps the walk short.", op, c.tableName(), took.Round(time.Millisecond), len(c.table.Metadata().Snapshots()), c.cfg.MaintenanceInterval, ioFieldMaxSnapshotAge)
+			c.logger.Warnf("Staging %s for %s took %s with %d snapshots in the table metadata; data commits wait for it once per %s. A shorter %s keeps the walk short.", op.name, c.tableName(), took.Round(time.Millisecond), len(c.table.Metadata().Snapshots()), c.cfg.MaintenanceInterval, ioFieldMaxSnapshotAge)
 		}
 		if err != nil {
 			// A local staging error (metadata iceberg-go cannot walk, say a
@@ -216,29 +285,15 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 		}
 		tbl, err := txn.Commit(ctx)
 		if err == nil {
-			// Only expiry can get here without a catalog call:
-			// stageSnapshotExpiry requests expiry without knowing whether
-			// anything is eligible, and iceberg-go then commits a
-			// transaction with no updates locally and hands back the same
-			// table.
 			c.table = tbl
-			if op == maintenanceOpMergeProperty {
-				// The property outlives this output on shared table metadata,
-				// so the one commit per table that sets it is logged.
-				c.logger.Infof("Set table property %s=%s on %s", table.ManifestMergeEnabledKey, strconv.FormatBool(c.cfg.ManifestMergeEnabled), c.tableName())
-			}
-			if before >= 0 {
-				if after := len(tbl.Metadata().Snapshots()); after < before {
-					c.logger.Infof("Expired %d snapshots from %s, %d retained", before-after, c.tableName(), after)
-				}
-			}
+			op.committed(prev, tbl)
 			return
 		}
 		if !errors.Is(err, table.ErrCommitFailed) {
 			c.noteMaintenanceFailure(ctx, op, err, !isDefinitiveCommitRejection(err))
 			return
 		}
-		c.logger.Debugf("Maintenance commit (%s) attempt %d conflicted with another writer; reloading and retrying: %v", op, attempt, err)
+		c.logger.Debugf("Maintenance commit (%s) attempt %d conflicted with another writer; reloading and retrying: %v", op.name, attempt, err)
 		reloaded, reloadErr := c.reloadTable(ctx)
 		if reloadErr != nil {
 			c.noteMaintenanceFailure(ctx, op, fmt.Errorf("%w (reloading the table after the conflict also failed: %w)", err, reloadErr), true)
@@ -252,10 +307,10 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 }
 
 // noteMaintenanceFailure records a failed maintenance pass: the counter, the
-// reload when the commit may have landed (see commitMaintenance), the
-// learning of a prohibited property key when the catalog named one, and one
-// warning that says what the table is missing until the next pass. Warnings
-// are bounded by the pass interval, since a pass logs at most one.
+// reload when the commit may have landed (see commitMaintenance), and then
+// op.failed, which logs one warning that says what the table is missing until
+// the next pass. Warnings are bounded by the pass interval, since a pass logs
+// at most one.
 //
 // A context that ended mid-pass (shutdown, or a deadline on the caller's
 // context on the row-delta and overwrite paths) says nothing about the
@@ -265,48 +320,29 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 // would let a commit on a short-deadline context repeat a slow walk on every
 // commit. The reload still matters when the commit may have landed (a nacked
 // batch at max_retries: 1 otherwise), so it runs on a short detached context.
-func (c *committer) noteMaintenanceFailure(ctx context.Context, op string, err error, reload bool) {
+func (c *committer) noteMaintenanceFailure(ctx context.Context, op maintenanceOp, err error, reload bool) {
 	if ctx.Err() != nil {
-		c.logger.Debugf("Table maintenance (%s) for %s stopped with the context: %v", op, c.tableName(), err)
+		c.logger.Debugf("Table maintenance (%s) for %s stopped with the context: %v", op.name, c.tableName(), err)
 		if reload {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maintenanceReloadTimeout)
 			defer cancel()
 			if fresh, reloadErr := c.reloadTable(rctx); reloadErr == nil {
 				c.table = fresh
 			} else {
-				c.logger.Debugf("Failed to reload %s after a maintenance commit (%s) was interrupted; the next data commit may conflict once and retry: %v", c.tableName(), op, reloadErr)
+				c.logger.Debugf("Failed to reload %s after a maintenance commit (%s) was interrupted; the next data commit may conflict once and retry: %v", c.tableName(), op.name, reloadErr)
 			}
 		}
 		return
 	}
-	c.metrics.incrMaintenanceFailure(op)
+	c.metrics.incrMaintenanceFailure(op.name)
 	if reload {
 		if fresh, reloadErr := c.reloadTable(ctx); reloadErr == nil {
 			c.table = fresh
 		} else {
-			c.logger.Warnf("Failed to reload %s after a failed maintenance commit (%s); the next data commit may conflict once and retry: %v", c.tableName(), op, reloadErr)
+			c.logger.Warnf("Failed to reload %s after a failed maintenance commit (%s); the next data commit may conflict once and retry: %v", c.tableName(), op.name, reloadErr)
 		}
 	}
-	switch op {
-	case maintenanceOpMergeProperty:
-		// A catalog that names the key as prohibited (Databricks Unity
-		// Catalog) is answered the same way the data path answers it: the
-		// stripper learns the key and stageManifestMergeProperty stops
-		// staging it, so this is the last attempt. A catalog that rejects it
-		// without naming the key gets one attempt per pass.
-		learned, fatalErr := c.learnProhibitedKeys(err)
-		if len(learned) > 0 {
-			c.logger.Warnf("Catalog prohibits table property %s, so %s.%s cannot take effect on %s and the table keeps one manifest per commit. Set the field to false to stop these attempts: %v", table.ManifestMergeEnabledKey, ioFieldCommit, ioFieldManifestMergeEnabled, c.tableName(), err)
-			return
-		}
-		if fatalErr != nil {
-			err = fatalErr
-		}
-		c.logger.Warnf("Could not set table property %s on %s; retrying in %s, and the table keeps one manifest per commit meanwhile. If this catalog does not allow the property, set %s.%s to false or set the property with another tool: %v", table.ManifestMergeEnabledKey, c.tableName(), c.cfg.MaintenanceInterval, ioFieldCommit, ioFieldManifestMergeEnabled, err)
-	case maintenanceOpExpireSnapshots:
-		ageMs, _ := c.effectiveSnapshotAgeMs()
-		c.logger.Warnf("Snapshot expiry failed for %s; retrying in %s, and snapshots older than %s accumulate in the table metadata meanwhile. If this catalog does not allow clients to expire snapshots, set %s.%s to 0s and expire them with another tool: %v", c.tableName(), c.cfg.MaintenanceInterval, time.Duration(ageMs)*time.Millisecond, ioFieldCommit, ioFieldMaxSnapshotAge, err)
-	}
+	op.failed(err)
 }
 
 // observeRetainedSnapshots publishes the table's current snapshot count. It is
