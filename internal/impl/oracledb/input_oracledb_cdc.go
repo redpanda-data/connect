@@ -604,9 +604,10 @@ func (o *oracleDBCDCInput) rebuildPublisherIfPoisoned() (*batchPublisher, error)
 
 func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	var (
-		userTables []replication.UserTable
-		cachedSCN  replication.SCN
-		isCDB      bool
+		userTables    []replication.UserTable
+		columnLogging replication.ColumnLogging
+		cachedSCN     replication.SCN
+		isCDB         bool
 	)
 	defer func() {
 		if hint := socketTimeoutHint(resErr); hint != "" {
@@ -701,7 +702,8 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 				return fmt.Errorf("verifying user defined tables: %w", err)
 			}
 			if o.lmCfg.LOBEnabled {
-				replication.WarnWithoutAllColumnLogging(ctx, conn, userTables, o.log)
+				columnLogging = replication.DetectColumnLogging(ctx, conn, userTables, o.log)
+				columnLogging.Warn(o.log)
 			}
 
 			return nil
@@ -713,7 +715,8 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			return fmt.Errorf("verifying user defined tables: %w", err)
 		}
 		if o.lmCfg.LOBEnabled {
-			replication.WarnWithoutAllColumnLogging(ctx, o.db, userTables, o.log)
+			columnLogging = replication.DetectColumnLogging(ctx, o.db, userTables, o.log)
+			columnLogging.Warn(o.log)
 		}
 	}
 
@@ -785,7 +788,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		if o.lmCfg.TransactionCacheConfig.CacheName != "" {
 			txnCache = logminer.NewConnectCacheResource(o.res, o.lmCfg.TransactionCacheConfig, o.metrics, o.log)
 		}
-		streaming = logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner := logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner.SetColumnLogging(columnLogging)
+		streaming = miner
 	} else {
 		return errors.New("logminer configuration required for streaming")
 	}

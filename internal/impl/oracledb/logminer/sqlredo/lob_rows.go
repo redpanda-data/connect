@@ -97,6 +97,13 @@ type tableColumns struct {
 // for a locator. No match, or more than one, as under key reuse, leaves the
 // event or locator with a row of its own.
 //
+// The lookups by subset run only for tables without ALL COLUMNS logging (see
+// RowOptions). With it a column missing from a WHERE clause is NULL, not
+// unlogged, so a subset match could bind an UPDATE to another row that happens
+// to share the columns listed. Each lookup examines only the rows sharing a
+// value with the WHERE clause, through a per-table index of column values, so
+// the cost does not grow with the square of the transaction's rows.
+//
 // Where the resolver has a row id for both an event and an accumulator, it
 // decides: equal ids are one row and different ids are two, whatever their key
 // values say. Under key reuse two rows carry the same key at different times, so
@@ -110,8 +117,16 @@ type TxnRows struct {
 	columns map[tableRef]*tableColumns
 	rows    []*txnRow
 
-	// byTable lists the rows of each table, for the lookups by subset.
+	// byTable lists the rows of each table.
 	byTable map[tableRef][]int
+
+	// opts says which tables get the lookups by subset.
+	opts RowOptions
+
+	// values indexes, per table that gets the lookups by subset, the rows by
+	// column value, so a lookup only examines rows sharing a value with the
+	// WHERE clause.
+	values map[tableRef]*valueIndex
 
 	// current maps the DML fingerprints rows have now, history every locator
 	// fingerprint a row ever had, the latest row winning.
@@ -144,9 +159,20 @@ type TxnRows struct {
 
 // ResolveRows returns the row resolver for the transaction's events, reusing
 // the one held by state when it still describes them. A nil state is allowed.
+// The state's row options apply, see TxnLOBState.SetRowOptions.
 func ResolveRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	if state == nil {
 		return buildTxnRows(nil, events)
+	}
+	return state.rowsFor(events)
+}
+
+// ResolveRowsWith is ResolveRows for a caller that may have no state, such as
+// for a transaction without LOB accumulators. The options apply only then; a
+// state carries its own.
+func ResolveRowsWith(state *TxnLOBState, events []*DMLEvent, opts RowOptions) *TxnRows {
+	if state == nil {
+		return buildTxnRowsWith(nil, events, opts)
 	}
 	return state.rowsFor(events)
 }
@@ -307,7 +333,17 @@ func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func
 }
 
 func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
+	var opts RowOptions
+	if state != nil {
+		opts = state.rowOpts
+	}
+	return buildTxnRowsWith(state, events, opts)
+}
+
+func buildTxnRowsWith(state *TxnLOBState, events []*DMLEvent, opts RowOptions) *TxnRows {
 	r := &TxnRows{
+		opts:        opts,
+		values:      make(map[tableRef]*valueIndex),
 		columns:     make(map[tableRef]*tableColumns),
 		byTable:     make(map[tableRef][]int),
 		current:     make(map[fingerprint]int),
@@ -349,11 +385,11 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 				continue
 			}
 			row, found := r.resolveDML(ref, ev.OldValues)
-			if !found {
+			if !found && r.subsetLookups(ref) {
 				row, found = r.liveRowBySubset(ref, ev.OldValues)
 			}
 			if found {
-				maps.Copy(r.rows[row].image, ev.OldValues)
+				r.setImage(row, ev.OldValues)
 			} else {
 				row = r.newRow(ref, ev.OldValues)
 			}
@@ -362,7 +398,7 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			// identity finds it.
 			r.index(row)
 			if ev.Operation == OpUpdate {
-				maps.Copy(r.rows[row].image, ev.Data)
+				r.setImage(row, ev.Data)
 				prev, wasKeyed := r.rows[row].locFp, r.rows[row].locKeyed
 				if fp, ok := r.locatorOf(row); ok && wasKeyed && fp != prev {
 					r.takeOverByUpdate(fp, row, prev)
@@ -400,9 +436,11 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			r.accRow[acc] = row
 			continue
 		}
-		if row, found := r.rowByIdentitySubset(ref, acc.PKValues); found {
-			r.accRow[acc] = row
-			continue
+		if r.subsetLookups(ref) {
+			if row, found := r.rowByIdentitySubset(ref, acc.PKValues); found {
+				r.accRow[acc] = row
+				continue
+			}
 		}
 		ik := rowIndexKey{acc.Schema, acc.Table, pkString}
 		row, found := own[ik]
@@ -446,12 +484,27 @@ func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator,
 }
 
 func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
-	r.byTable[ref] = append(r.byTable[ref], len(r.rows))
-	r.rows = append(r.rows, &txnRow{table: ref, image: maps.Clone(image)})
-	if r.rows[len(r.rows)-1].image == nil {
-		r.rows[len(r.rows)-1].image = make(map[string]any)
+	id := len(r.rows)
+	r.byTable[ref] = append(r.byTable[ref], id)
+	r.rows = append(r.rows, &txnRow{table: ref, image: make(map[string]any, len(image))})
+	r.setImage(id, image)
+	return id
+}
+
+// setImage merges values into the row's image, keeping the value index of its
+// table in step.
+func (r *TxnRows) setImage(id int, values map[string]any) {
+	row := r.rows[id]
+	vi := r.valueIndexOf(row.table)
+	for col, val := range values {
+		if vi != nil && val != nil {
+			formatted := formatValue(val)
+			if old, exists := row.image[col]; !exists || old == nil || formatValue(old) != formatted {
+				vi.image[colValue{col, formatted}] = append(vi.image[colValue{col, formatted}], id)
+			}
+		}
+		row.image[col] = val
 	}
-	return len(r.rows) - 1
 }
 
 // fingerprintOf formats the non-NULL columns of image that are in cols.
@@ -473,22 +526,88 @@ func restrictTo(cols map[string]struct{}, image map[string]any) map[string]any {
 	return restricted
 }
 
-// containsValues reports whether image has every non-NULL column of want with
-// the value fingerprints format it to. Columns of want that are NULL are not
-// compared, as a fingerprint leaves them out. It is false when want has none.
-func containsValues(image, want map[string]any) bool {
-	compared := 0
+// colValue is a column and the value fingerprints format it to.
+type colValue struct {
+	col, val string
+}
+
+// valueIndex lists the rows of one table by column value. image holds the
+// values rows have had in their images, ident those in their locator
+// identities. Entries are only added: a row that changed a value stays listed
+// under the old one, so candidates are checked against the row itself.
+type valueIndex struct {
+	image, ident map[colValue][]int
+}
+
+func formatValue(val any) string {
+	return fmt.Sprintf("%v", val)
+}
+
+// subsetLookups reports whether the lookups by subset run for ref. They are
+// the resolver's answer to key-only supplemental logging, where a WHERE clause
+// lists fewer columns than the row has. Under ALL COLUMNS logging a column
+// missing from the WHERE is NULL rather than unlogged, so the lookups could
+// only bind the event to the wrong row.
+func (r *TxnRows) subsetLookups(ref tableRef) bool {
+	return r.opts.AllColumns == nil || !r.opts.AllColumns(ref.schema, ref.table)
+}
+
+func (r *TxnRows) valueIndexOf(ref tableRef) *valueIndex {
+	if !r.subsetLookups(ref) {
+		return nil
+	}
+	vi := r.values[ref]
+	if vi == nil {
+		vi = &valueIndex{image: make(map[colValue][]int), ident: make(map[colValue][]int)}
+		r.values[ref] = vi
+	}
+	return vi
+}
+
+// formatWanted formats the non-NULL columns of want once, for comparing with
+// many images. It is nil when want has none.
+func formatWanted(want map[string]any) map[string]string {
+	var out map[string]string
 	for col, val := range want {
 		if val == nil {
 			continue
 		}
+		if out == nil {
+			out = make(map[string]string, len(want))
+		}
+		out[col] = formatValue(val)
+	}
+	return out
+}
+
+// containsValues reports whether image has every column of want with the
+// value fingerprints format it to.
+func containsValues(image map[string]any, want map[string]string) bool {
+	for col, val := range want {
 		have, exists := image[col]
-		if !exists || have == nil || fmt.Sprintf("%v", have) != fmt.Sprintf("%v", val) {
+		if !exists || have == nil || formatValue(have) != val {
 			return false
 		}
-		compared++
 	}
-	return compared > 0
+	return true
+}
+
+// candidates returns the shortest list of rows in lists that share a column
+// value with want, and false when some column of want has none, so no row has
+// all of them.
+func candidates(lists map[colValue][]int, want map[string]string) ([]int, bool) {
+	var best []int
+	first := true
+	for col, val := range want {
+		ids := lists[colValue{col, val}]
+		if len(ids) == 0 {
+			return nil, false
+		}
+		if first || len(ids) < len(best) {
+			best, first = ids, false
+		}
+	}
+	return best, !first
 }
 
 // liveRowBySubset finds the row an UPDATE or DELETE names when its OldValues
@@ -497,15 +616,25 @@ func containsValues(image, want map[string]any) bool {
 // of them, and none when there are zero or several, so rows of a reused key
 // stay apart. An UPDATE that lists every DML column is an exact lookup that
 // already missed, so it is not searched.
+//
+// Only rows that share a value with the WHERE clause are examined, the ones of
+// its rarest value, so a transaction of many rows is not searched in full for
+// each of them.
 func (r *TxnRows) liveRowBySubset(ref tableRef, oldValues map[string]any) (int, bool) {
 	tc := r.columns[ref]
-	if tc == nil || len(restrictTo(tc.dml, oldValues)) == len(tc.dml) {
+	vi := r.values[ref]
+	if tc == nil || vi == nil || len(restrictTo(tc.dml, oldValues)) == len(tc.dml) {
+		return 0, false
+	}
+	want := formatWanted(oldValues)
+	ids, ok := candidates(vi.image, want)
+	if !ok {
 		return 0, false
 	}
 	found := -1
-	for _, id := range r.byTable[ref] {
+	for _, id := range ids {
 		row := r.rows[id]
-		if row.deleted || !containsValues(row.image, oldValues) {
+		if id == found || row.deleted || !containsValues(row.image, want) {
 			continue
 		}
 		if found >= 0 {
@@ -521,15 +650,22 @@ func (r *TxnRows) liveRowBySubset(ref tableRef, oldValues map[string]any) (int, 
 // had all of them in one of its identities, so a locator of the key still finds
 // the row after an UPDATE of another column. A deleted row is included, as the
 // locator may precede the DELETE; a reused key makes two rows match, and then
-// the locator keeps a row of its own.
+// the locator keeps a row of its own. Rows are found through the value index,
+// as in liveRowBySubset.
 func (r *TxnRows) rowByIdentitySubset(ref tableRef, pk map[string]any) (int, bool) {
 	tc := r.columns[ref]
-	if tc == nil || len(restrictTo(tc.loc, pk)) == len(tc.loc) {
+	vi := r.values[ref]
+	if tc == nil || vi == nil || len(restrictTo(tc.loc, pk)) == len(tc.loc) {
+		return 0, false
+	}
+	want := formatWanted(pk)
+	ids, ok := candidates(vi.ident, want)
+	if !ok {
 		return 0, false
 	}
 	found := -1
-	for _, id := range r.byTable[ref] {
-		if !slices.ContainsFunc(r.rows[id].idents, func(ident map[string]any) bool { return containsValues(ident, pk) }) {
+	for _, id := range ids {
+		if id == found || !slices.ContainsFunc(r.rows[id].idents, func(ident map[string]any) bool { return containsValues(ident, want) }) {
 			continue
 		}
 		if found >= 0 {
@@ -582,7 +718,14 @@ func (r *TxnRows) index(id int) {
 		row.locFp, row.locKeyed = fp, true
 		if !slices.Contains(row.locs, fp) {
 			row.locs = append(row.locs, fp)
-			row.idents = append(row.idents, restrictTo(tc.loc, row.image))
+			ident := restrictTo(tc.loc, row.image)
+			row.idents = append(row.idents, ident)
+			if vi := r.valueIndexOf(row.table); vi != nil {
+				for col, val := range ident {
+					key := colValue{col, formatValue(val)}
+					vi.ident[key] = append(vi.ident[key], id)
+				}
+			}
 		}
 	}
 	if fp, ok := fingerprintOf(row.table, tc.dml, row.image); ok {

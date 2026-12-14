@@ -558,6 +558,9 @@ type TxnLOBState struct {
 	// rows is the row resolver of the transaction, built at commit.
 	rows *TxnRows
 
+	// rowOpts configures the row resolver.
+	rowOpts RowOptions
+
 	// coveredByInsert holds the (UPDATE, column) pairs whose value
 	// MergeLOBsIntoDMLEvents already delivered on the row's INSERT.
 	coveredByInsert map[eventColumn]struct{}
@@ -592,6 +595,26 @@ func (s *TxnLOBState) CoveredByInsert(ev *DMLEvent) bool {
 // NewTxnLOBState creates a new TxnLOBState.
 func NewTxnLOBState() *TxnLOBState {
 	return &TxnLOBState{Accumulators: make(map[LobKey]*LobAccumulator)}
+}
+
+// RowOptions configures how the row resolver (see TxnRows) treats a table. The
+// zero value suits key-only supplemental logging.
+type RowOptions struct {
+	// AllColumns reports whether a table has ALL COLUMNS supplemental logging,
+	// with the schema and table as Oracle names them. The resolver then trusts
+	// a WHERE clause to list every non-NULL column and skips the lookups by
+	// subset for the table. A nil AllColumns means no table has it, so the
+	// lookups run for every table: that is the safe default, as without them
+	// key-only redo splits one row in two, whereas with them ALL COLUMNS redo
+	// may only bind an event to the wrong row of a table without a key.
+	AllColumns func(schema, table string) bool
+}
+
+// SetRowOptions sets how the transaction's rows are resolved. It must be called
+// before the resolver is first built.
+func (s *TxnLOBState) SetRowOptions(opts RowOptions) {
+	s.rowOpts = opts
+	s.rows = nil
 }
 
 // rowIndexKey identifies the accumulators of one row identity.

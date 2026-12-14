@@ -122,6 +122,9 @@ type LogMiner struct {
 	// lob types are split between redo log lines, we use lobStates to track them
 	// until we have all data to merge into published INSERT or UPDATE event.
 	lobStates map[sqlredo.TransactionID]*sqlredo.TxnLOBState
+	// columnLogging is the supplemental logging found at startup, which tells
+	// the row resolver for which tables ALL COLUMNS redo can be trusted.
+	columnLogging replication.ColumnLogging
 	// pendingLOBWrites holds LOB_WRITE events that arrived before their INSERT
 	// (BASICFILE DISABLE STORAGE IN ROW ordering from Oracle LogMiner). They are
 	// replayed after the INSERT is buffered so inferLOBLocator can find it.
@@ -1073,7 +1076,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 						continue
 					}
 					if rows == nil {
-						rows = sqlredo.ResolveRows(state, txn.Events)
+						rows = sqlredo.ResolveRowsWith(state, txn.Events, lm.rowOptions())
 					}
 					// Drop inline values a later out-of-row write replaced.
 					inlineData := dmlEvent.Data
@@ -1265,12 +1268,30 @@ func (lm *LogMiner) replayDeferredLOBWrites(ctx context.Context, txnID sqlredo.T
 	return nil
 }
 
+// SetColumnLogging tells the reader which tables have ALL COLUMNS supplemental
+// logging, which lets the row resolver skip its lookups by subset for them. The
+// logging was read once at startup and is not refreshed, so a table altered
+// while the connector runs keeps the mode it was found in until a restart. It
+// must be called before streaming starts. Without it every table is treated as
+// key-only.
+func (lm *LogMiner) SetColumnLogging(logging replication.ColumnLogging) {
+	lm.columnLogging = logging
+}
+
+func (lm *LogMiner) rowOptions() sqlredo.RowOptions {
+	if lm.columnLogging.IsZero() {
+		return sqlredo.RowOptions{}
+	}
+	return sqlredo.RowOptions{AllColumns: lm.columnLogging.AllColumns}
+}
+
 func (lm *LogMiner) getOrCreateLOBState(txnID sqlredo.TransactionID) *sqlredo.TxnLOBState {
 	if state, ok := lm.lobStates[txnID]; ok {
 		return state
 	}
 
 	s := sqlredo.NewTxnLOBState()
+	s.SetRowOptions(lm.rowOptions())
 	lm.lobStates[txnID] = s
 	return s
 }
