@@ -431,7 +431,13 @@ func (p *metrics) NewCounterCtor(path string, labelNames ...string) service.Metr
 			Name: path,
 			Help: "Benthos Counter metric",
 		}, labelNames)
-		p.reg.MustRegister(ctr)
+		if err := p.reg.Register(ctr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("counter", path, err)
+			return func(...string) service.MetricsExporterCounter {
+				return noopStat{}
+			}
+		}
 
 		pv = &promCounterVec{
 			ctr:   ctr,
@@ -474,7 +480,13 @@ func (p *metrics) NewTimerCtor(path string, labelNames ...string) service.Metric
 			Help:       "Benthos Timing metric",
 			Objectives: p.summaryQuantiles,
 		}, labelNames)
-		p.reg.MustRegister(tmr)
+		if err := p.reg.Register(tmr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("timer", path, err)
+			return func(...string) service.MetricsExporterTimer {
+				return noopStat{}
+			}
+		}
 
 		pv = &promTimingVec{
 			sum:   tmr,
@@ -493,6 +505,15 @@ func (p *metrics) NewTimerCtor(path string, labelNames ...string) service.Metric
 	return func(labelValues ...string) service.MetricsExporterTimer {
 		return pv.With(labelValues...)
 	}
+}
+
+// logRegisterError reports a metric that the registry refused, which happens
+// when its name is already taken by a metric of a different type or with
+// different label names (for example a counter and a gauge of the metric
+// processor sharing a name, or a name used by the Go or process collectors).
+// The metric is skipped rather than taking the process down.
+func (p *metrics) logRegisterError(kind, path string, err error) {
+	p.log.Errorf("Ignoring %v metric '%v' as its name is already registered with a different type or labels: %v", kind, path, err)
 }
 
 // histogramTimerName adjusts a timing metric name for histogram mode. Histogram
@@ -525,7 +546,13 @@ func (p *metrics) getTimerHistVec(path string, labelNames ...string) service.Met
 			Help:    "Benthos Timing metric",
 			Buckets: p.histogramBuckets,
 		}, labelNames)
-		p.reg.MustRegister(tmr)
+		if err := p.reg.Register(tmr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("timer", path, err)
+			return func(...string) service.MetricsExporterTimer {
+				return noopStat{}
+			}
+		}
 
 		pv = &promTimingHistVec{
 			sum:   tmr,
@@ -563,7 +590,13 @@ func (p *metrics) NewGaugeCtor(path string, labelNames ...string) service.Metric
 			Name: path,
 			Help: "Benthos Gauge metric",
 		}, labelNames)
-		p.reg.MustRegister(ctr)
+		if err := p.reg.Register(ctr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("gauge", path, err)
+			return func(...string) service.MetricsExporterGauge {
+				return noopStat{}
+			}
+		}
 
 		pv = &promGaugeVec{
 			ctr:   ctr,
