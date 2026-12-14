@@ -50,6 +50,21 @@ func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
 }
 
+// TestConfirmLedgerForcedUpdateCanGoBack records today's behavior: the ledger
+// confirmed a commit with no rows, and a new batch was then handed over. The
+// acknowledged stamp is no longer the last hand-over, so a forced update
+// sends the stamp, which is below the confirmed commit.
+func TestConfirmLedgerForcedUpdateCanGoBack(t *testing.T) {
+	l := newConfirmLedger(ledgerStart)
+	l.handedOver(true, 0x150, 0x150)
+	l.handedOver(false, 0x150, 0x200)
+	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
+
+	l.handedOver(true, 0x250, 0x250)
+
+	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, true))
+}
+
 // TestConfirmLedgerConfirmsAnOlderStampAsItIs: the consumer acked a batch
 // that is not the last one it got. The commits after that batch hold rows
 // that are not acknowledged, so the ledger confirms only the stamp.
