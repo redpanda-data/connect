@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/service/integration"
 
 	oracledbtest "github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
@@ -1270,4 +1271,103 @@ func lvLogScenario(t *testing.T, sc lvScenario, events map[int64][]lvEvent, want
 func lvOwner(s string) string {
 	o, _, _ := strings.Cut(s[:min(len(s), 24)], "|")
 	return o
+}
+
+// TestIntegrationOracleDBCDCLOBKeyOnlySupplementalLogging checks that a row
+// that a transaction changes more than once, under key-only supplemental
+// logging, is delivered by one INSERT that carries the last LOB value. With
+// key-only logging, the WHERE clauses of one row name different columns in one
+// transaction: the key alone, or the key and the columns the UPDATE changes.
+func TestIntegrationOracleDBCDCLOBKeyOnlySupplementalLogging(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+	ctx := t.Context()
+	full := db.Schema + ".LOBKEYONLY"
+	t.Logf("Given: CLOB table %s with key-only supplemental logging and a running LOB-enabled pipeline", full)
+	db.MustExecContext(ctx, "CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB)")
+	db.MustExecContext(ctx, "ALTER TABLE "+full+" ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS")
+
+	type event struct {
+		op   string
+		clob *string
+	}
+	var (
+		mu     sync.Mutex
+		events = map[int64][]event{}
+	)
+	lvStartPipeline(t, connStr, db, lvVariant{table: "LOBKEYONLY"}, full, func(_ context.Context, mb service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range mb {
+			b, err := msg.AsBytes()
+			if !assert.NoError(t, err) {
+				continue
+			}
+			var row map[string]any
+			if !assert.NoError(t, json.Unmarshal(b, &row)) {
+				continue
+			}
+			var id int64
+			var clob *string
+			for k, val := range row {
+				switch strings.ToUpper(k) {
+				case "ID":
+					id = lvID(val)
+				case "CLOBCOL":
+					if s, ok := val.(string); ok {
+						clob = &s
+					}
+				}
+			}
+			op, _ := msg.MetaGet("operation")
+			events[id] = append(events[id], event{op, clob})
+		}
+		return nil
+	})
+
+	t.Log("When: a row's CLOB is rewritten and its TAG updated, inline (id 1) and out of row (id 2)")
+	for _, stmts := range [][]string{
+		{
+			"INSERT INTO " + full + " VALUES (1, 'a', 'ins1')",
+			"UPDATE " + full + " SET clobcol = 'upd1' WHERE id = 1",
+			"UPDATE " + full + " SET tag = 'b' WHERE id = 1",
+		},
+		{
+			"INSERT INTO " + full + " VALUES (2, 'a', rpad(to_clob('q'), 10000, 'q'))",
+			"UPDATE " + full + " SET clobcol = rpad(to_clob('r'), 12000, 'r') WHERE id = 2",
+			"UPDATE " + full + " SET tag = 'b' WHERE id = 2",
+		},
+	} {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		for _, stmt := range stmts {
+			_, err = tx.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		require.NoError(t, tx.Commit())
+	}
+
+	t.Log("Then: each INSERT carries the last value, followed by the TAG UPDATE only")
+	want := map[int64]string{1: "upd1", 2: strings.Repeat("r", 12000)}
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events[1]) >= 2 && len(events[2]) >= 2
+	}, 2*time.Minute, 200*time.Millisecond)
+	time.Sleep(2 * time.Second) // let any extra event of the rows arrive
+
+	mu.Lock()
+	defer mu.Unlock()
+	for id, value := range want {
+		var ops []string
+		for _, e := range events[id] {
+			ops = append(ops, e.op)
+		}
+		assert.Equal(t, []string{"insert", "update"}, ops, "id %d", id)
+		if len(events[id]) > 0 && assert.NotNil(t, events[id][0].clob, "id %d: INSERT without a CLOB", id) {
+			assert.Empty(t, lvDiff(&value, events[id][0].clob), "id %d: CLOB of the INSERT", id)
+		}
+	}
 }

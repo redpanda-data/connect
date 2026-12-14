@@ -1343,3 +1343,121 @@ func TestLOBValuesKeyReuse(t *testing.T) {
 		assert.ElementsMatch(t, []string{lobBrief(a[:87]), lobBrief(small)}, docsOf(msgs, "insert"))
 	})
 }
+
+// Under key-only supplemental logging (ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY)
+// COLUMNS) the WHERE clauses of one row list different columns within one
+// transaction: the key only, or the key and the columns the statement changed
+// the row from. These helpers build the redo captured from Oracle 23 Free for
+// a table T(ID PRIMARY KEY, TAG, DOC).
+
+// lobKeyOnlyWhere is a WHERE clause on ID, and on TAG when tag is not empty.
+func lobKeyOnlyWhere(id, tag string) string {
+	where := `"ID" = '` + id + `'`
+	if tag != "" {
+		where += ` and "TAG" = '` + tag + `'`
+	}
+	return where
+}
+
+func (c *lobClock) koInsert(id, tag string) *sqlredo.RedoEvent {
+	return c.insert(`insert into "TESTDB"."T"("ID","TAG","DOC") values ('` + id + `','` + tag + `',EMPTY_CLOB());`)
+}
+
+// koUpdate is an UPDATE of set (the session sets NO_ROWID_IN_STMT, so no ROWID predicate).
+func (c *lobClock) koUpdate(set, id, tag string) *sqlredo.RedoEvent {
+	return c.update(`update "TESTDB"."T" set ` + set + ` where ` + lobKeyOnlyWhere(id, tag) + `;`)
+}
+
+func (c *lobClock) koLocator(id, tag string) *sqlredo.RedoEvent {
+	loc := strings.Replace(lobValuesLocator, `"ID" = '10' and "TAG" = 't' for update;`, lobKeyOnlyWhere(id, tag)+` for update;`, 1)
+	return c.at(lobTx(sqlredo.OpSelectLobLocator, loc))
+}
+
+// TestLOBValuesKeyOnlySupplementalLogging checks that a row whose statements
+// name it by different column sets is one row: its INSERT carries the last LOB
+// value written and no extra LOB-only UPDATE is delivered.
+func TestLOBValuesKeyOnlySupplementalLogging(t *testing.T) {
+	big := func(ch string, n int) string { return strings.Repeat(ch, n) }
+	tests := []struct {
+		name   string
+		events func(c *lobClock) []any
+		// want is the DOC of the INSERT of each row, and ops the operations of
+		// each row's messages.
+		want map[string]string
+		ops  map[string][]string
+	}{
+		{
+			name: "inline LOB rewritten, then another column updated",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.koInsert("1", "a"),
+					c.koUpdate(`"DOC" = 'ins1'`, "1", "a"),
+					c.koUpdate(`"DOC" = 'upd1'`, "1", ""),
+					c.koUpdate(`"TAG" = 'b'`, "1", "a"),
+				}
+			},
+			want: map[string]string{"1": "upd1"},
+			ops:  map[string][]string{"1": {"insert", "update"}},
+		},
+		{
+			name: "locator LOB rewritten, then another column updated",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.koInsert("2", "a"),
+					c.koLocator("2", "a"), c.writeAll(big("q", 10000)),
+					c.koLocator("2", ""), c.koLocator("2", ""), c.writeAll(big("r", 12000)),
+					c.trim(12000),
+					c.koUpdate(`"TAG" = 'b'`, "2", "a"),
+				}
+			},
+			want: map[string]string{"2": big("r", 12000)},
+			ops:  map[string][]string{"2": {"insert", "update"}},
+		},
+		{
+			// Rows 1 and 3 have the same TAG, so a WHERE on ID alone must bind
+			// to the row with that ID and the rows must not merge.
+			name: "inline LOB of two rows with the same other columns",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.koInsert("1", "a"), c.koInsert("3", "a"),
+					c.koUpdate(`"DOC" = 'one'`, "1", ""),
+					c.koUpdate(`"DOC" = 'three'`, "3", "a"),
+					c.koUpdate(`"TAG" = 'b'`, "1", "a"),
+					c.koUpdate(`"TAG" = 'b'`, "3", "a"),
+				}
+			},
+			want: map[string]string{"1": "one", "3": "three"},
+			ops:  map[string][]string{"1": {"insert", "update"}, "3": {"insert", "update"}},
+		},
+		{
+			name: "locator LOB of two rows with the same other columns",
+			events: func(c *lobClock) []any {
+				return []any{
+					c.koInsert("1", "a"), c.koInsert("3", "a"),
+					c.koUpdate(`"TAG" = 'b'`, "1", "a"),
+					c.koLocator("1", ""), c.writeAll(big("x", 5000)), c.trim(5000),
+					c.koLocator("3", "a"), c.writeAll(big("y", 6000)), c.trim(6000),
+				}
+			},
+			want: map[string]string{"1": big("x", 5000), "3": big("y", 6000)},
+			ops:  map[string][]string{"1": {"insert", "update"}, "3": {"insert"}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := &lobClock{}
+			byID := lobValuesAllMsgs(t, lobSeq(test.events(c)...)...)
+			require.Len(t, byID, len(test.want), "a row must not split or merge: %v", byID)
+			for id, want := range test.want {
+				inserts := lobValuesInserts(byID[id])
+				require.Len(t, inserts, 1, "row %s", id)
+				assertLOBDoc(t, want, inserts[0])
+				var ops []string
+				for _, m := range byID[id] {
+					ops = append(ops, m.op)
+				}
+				assert.Equal(t, test.ops[id], ops, "row %s", id)
+			}
+		})
+	}
+}

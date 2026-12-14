@@ -671,3 +671,63 @@ func TestRawFragmentsDoNotChangeAssembly(t *testing.T) {
 	untrimmed := locAcc(rowMap{"ID": "1"}).write(1, 1, "abc")
 	assert.False(t, untrimmed.rawKept, "an untrimmed accumulator keeps no raw")
 }
+
+// TestTxnRowsKeyOnlySupplementalLogging checks the rows of a transaction under
+// key-only supplemental logging, where one row's WHERE clauses name different
+// columns: a LOB-only UPDATE and a locator that name the key alone belong to
+// the row of the INSERT, and only to the row with that key.
+func TestTxnRowsKeyOnlySupplementalLogging(t *testing.T) {
+	clob := func() any { return []byte{} }
+
+	t.Run("LOB-only UPDATE of the key joins the INSERT", func(t *testing.T) {
+		insert := rowInsert(rowMap{"ID": "1", "TAG": "a", "DOC": clob()})
+		inline := rowUpdate(rowMap{"ID": "1", "TAG": "a"}, rowMap{"DOC": "ins1"})
+		keyOnly := rowUpdate(rowMap{"ID": "1"}, rowMap{"DOC": "upd1"})
+		tag := rowUpdate(rowMap{"ID": "1", "TAG": "a"}, rowMap{"TAG": "b"})
+		rows := ResolveRows(nil, []*DMLEvent{insert, inline, keyOnly, tag})
+
+		want := rowOf(t, rows, insert)
+		for name, ev := range map[string]*DMLEvent{"inline": inline, "key only": keyOnly, "tag": tag} {
+			assert.Equal(t, want, rowOf(t, rows, ev), "the %s UPDATE is another row than the INSERT", name)
+		}
+		merged, known := MergeFinalInlineLOBValuesByRow(rows, keyOnly, rowMap{"DOC": "upd1"}, nil)
+		assert.True(t, known)
+		assert.True(t, merged, "the INSERT must take the final value")
+		assert.Equal(t, "upd1", insert.Data["DOC"])
+	})
+
+	t.Run("locators of the key alone join the INSERT", func(t *testing.T) {
+		insert := rowInsert(rowMap{"ID": "2", "TAG": "a", "DOC": clob()})
+		tag := rowUpdate(rowMap{"ID": "2", "TAG": "a"}, rowMap{"TAG": "b"})
+		full := locAcc(rowMap{"ID": "2", "TAG": "a"}).write(1, 1, "first")
+		keyOnly := locAcc(rowMap{"ID": "2"}).write(2, 1, "second")
+		rows := ResolveRows(stateOf(full, keyOnly), []*DMLEvent{insert, tag})
+
+		assert.True(t, rows.sameRow(full, insert), "locator of ID and TAG")
+		assert.True(t, rows.sameRow(keyOnly, insert), "locator of ID only")
+		assert.True(t, rows.sameRow(keyOnly, tag))
+	})
+
+	t.Run("a key only WHERE binds to the row with that key", func(t *testing.T) {
+		// Rows 1 and 3 have the same TAG: matching on the other columns would
+		// bind the UPDATE to either.
+		one := rowInsert(rowMap{"ID": "1", "TAG": "a", "DOC": clob()})
+		three := rowInsert(rowMap{"ID": "3", "TAG": "a", "DOC": clob()})
+		updOne := rowUpdate(rowMap{"ID": "1"}, rowMap{"DOC": "one"})
+		updThree := rowUpdate(rowMap{"ID": "3"}, rowMap{"DOC": "three"})
+		tagOne := rowUpdate(rowMap{"ID": "1", "TAG": "a"}, rowMap{"TAG": "b"})
+		locOne := locAcc(rowMap{"ID": "1"}).write(1, 1, "loc-one")
+		locThree := locAcc(rowMap{"ID": "3"}).write(2, 1, "loc-three")
+		rows := ResolveRows(stateOf(locOne, locThree), []*DMLEvent{one, three, updOne, updThree, tagOne})
+
+		r1, r3 := rowOf(t, rows, one), rowOf(t, rows, three)
+		assert.NotEqual(t, r1, r3, "rows must not merge")
+		assert.Equal(t, r1, rowOf(t, rows, updOne))
+		assert.Equal(t, r1, rowOf(t, rows, tagOne))
+		assert.Equal(t, r3, rowOf(t, rows, updThree))
+		assert.True(t, rows.sameRow(locOne, one) && !rows.sameRow(locOne, three), "locator of row 1")
+		assert.True(t, rows.sameRow(locThree, three) && !rows.sameRow(locThree, one), "locator of row 3")
+		assert.Same(t, one, rows.InsertOf(r1))
+		assert.Same(t, three, rows.InsertOf(r3))
+	})
+}

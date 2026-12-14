@@ -102,6 +102,24 @@ func VerifyUserTables(
 	return userTables, nil
 }
 
+// WarnWithoutAllColumnLogging logs a warning for each table that lacks ALL
+// COLUMNS supplemental logging. LOB values are rebuilt from redo whose WHERE
+// clauses list different columns under key-only logging, which is best effort,
+// so ALL COLUMNS logging is the most reliable setup. A failed query is logged
+// and does not stop the connector.
+func WarnWithoutAllColumnLogging(ctx context.Context, db DBQuerier, tables []UserTable, log *service.Logger) {
+	for _, tbl := range tables {
+		var allColumnGroups int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_LOG_GROUPS WHERE OWNER = :1 AND TABLE_NAME = :2 AND LOG_GROUP_TYPE = 'ALL COLUMN LOGGING'`, tbl.Schema, tbl.Name).Scan(&allColumnGroups); err != nil {
+			log.Debugf("Checking for ALL COLUMNS supplemental logging on table '%s': %v", tbl.FullName(), err)
+			continue
+		}
+		if allColumnGroups == 0 {
+			log.Warnf("Table '%s' does not have ALL COLUMNS supplemental logging. LOB values are reconstructed most reliably with it: ALTER TABLE %s ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS", tbl.FullName(), tbl.FullName())
+		}
+	}
+}
+
 // Satisfy both *sql.DB and *sql.Conn, allowing NLS settings to be applied to both *sql.Db (snapshots) and *sql.Conn (streaming)
 type dbExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)

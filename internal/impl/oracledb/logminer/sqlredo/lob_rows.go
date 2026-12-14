@@ -41,8 +41,11 @@ type txnRow struct {
 	dmlKeyed bool
 
 	// locs are the locator fingerprints the row has had, which is what a
-	// DELETE of the row is remembered under.
-	locs []fingerprint
+	// DELETE of the row is remembered under. idents are the non-NULL locator
+	// column values behind each of them, for a locator that names fewer
+	// columns.
+	locs   []fingerprint
+	idents []map[string]any
 
 	// locFp is the locator fingerprint of the row's current image, if any.
 	locFp    fingerprint
@@ -84,8 +87,15 @@ type tableColumns struct {
 //
 // A row has two fingerprints, its image restricted to the table's locator or
 // DML columns with NULL columns left out, which is what the WHERE clause of a
-// locator or an UPDATE lists. This relies on ALL COLUMNS supplemental logging,
-// which the connector requires, so that every non-NULL column is in the WHERE.
+// locator or an UPDATE lists. With ALL COLUMNS supplemental logging every
+// non-NULL column is in the WHERE, so the fingerprints of one row agree. With
+// key-only logging (PRIMARY KEY) the WHERE clauses of one row list different
+// columns, such as the key alone for a user's UPDATE and the key and a tag for
+// Oracle's own. When the exact lookup misses, the row is then the single one
+// of the table that has every non-NULL column of the WHERE with an equal value:
+// in its current image for an UPDATE or DELETE, in the image it had at any time
+// for a locator. No match, or more than one, as under key reuse, leaves the
+// event or locator with a row of its own.
 //
 // Where the resolver has a row id for both an event and an accumulator, it
 // decides: equal ids are one row and different ids are two, whatever their key
@@ -99,6 +109,9 @@ type tableColumns struct {
 type TxnRows struct {
 	columns map[tableRef]*tableColumns
 	rows    []*txnRow
+
+	// byTable lists the rows of each table, for the lookups by subset.
+	byTable map[tableRef][]int
 
 	// current maps the DML fingerprints rows have now, history every locator
 	// fingerprint a row ever had, the latest row winning.
@@ -296,6 +309,7 @@ func belongsToRow(rows *TxnRows, acc *LobAccumulator, ev *DMLEvent, byValue func
 func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 	r := &TxnRows{
 		columns:     make(map[tableRef]*tableColumns),
+		byTable:     make(map[tableRef][]int),
 		current:     make(map[fingerprint]int),
 		history:     make(map[fingerprint]int),
 		eventRow:    make(map[*DMLEvent]int),
@@ -335,6 +349,9 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 				continue
 			}
 			row, found := r.resolveDML(ref, ev.OldValues)
+			if !found {
+				row, found = r.liveRowBySubset(ref, ev.OldValues)
+			}
 			if found {
 				maps.Copy(r.rows[row].image, ev.OldValues)
 			} else {
@@ -383,6 +400,10 @@ func buildTxnRows(state *TxnLOBState, events []*DMLEvent) *TxnRows {
 			r.accRow[acc] = row
 			continue
 		}
+		if row, found := r.rowByIdentitySubset(ref, acc.PKValues); found {
+			r.accRow[acc] = row
+			continue
+		}
 		ik := rowIndexKey{acc.Schema, acc.Table, pkString}
 		row, found := own[ik]
 		if !found {
@@ -425,6 +446,7 @@ func (r *TxnRows) collectColumns(keys []LobKey, accs map[LobKey]*LobAccumulator,
 }
 
 func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
+	r.byTable[ref] = append(r.byTable[ref], len(r.rows))
 	r.rows = append(r.rows, &txnRow{table: ref, image: maps.Clone(image)})
 	if r.rows[len(r.rows)-1].image == nil {
 		r.rows[len(r.rows)-1].image = make(map[string]any)
@@ -434,16 +456,88 @@ func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
 
 // fingerprintOf formats the non-NULL columns of image that are in cols.
 func fingerprintOf(ref tableRef, cols map[string]struct{}, image map[string]any) (fingerprint, bool) {
+	restricted := restrictTo(cols, image)
+	if len(restricted) == 0 {
+		return fingerprint{}, false
+	}
+	return fingerprint{table: ref, value: FormatPKString(restricted)}, true
+}
+
+func restrictTo(cols map[string]struct{}, image map[string]any) map[string]any {
 	restricted := make(map[string]any, len(cols))
 	for col := range cols {
 		if val := image[col]; val != nil {
 			restricted[col] = val
 		}
 	}
-	if len(restricted) == 0 {
-		return fingerprint{}, false
+	return restricted
+}
+
+// containsValues reports whether image has every non-NULL column of want with
+// the value fingerprints format it to. Columns of want that are NULL are not
+// compared, as a fingerprint leaves them out. It is false when want has none.
+func containsValues(image, want map[string]any) bool {
+	compared := 0
+	for col, val := range want {
+		if val == nil {
+			continue
+		}
+		have, exists := image[col]
+		if !exists || have == nil || fmt.Sprintf("%v", have) != fmt.Sprintf("%v", val) {
+			return false
+		}
+		compared++
 	}
-	return fingerprint{table: ref, value: FormatPKString(restricted)}, true
+	return compared > 0
+}
+
+// liveRowBySubset finds the row an UPDATE or DELETE names when its OldValues
+// list fewer columns than the table's DML fingerprints, as under key-only
+// supplemental logging. It returns the one live row whose current image has all
+// of them, and none when there are zero or several, so rows of a reused key
+// stay apart. An UPDATE that lists every DML column is an exact lookup that
+// already missed, so it is not searched.
+func (r *TxnRows) liveRowBySubset(ref tableRef, oldValues map[string]any) (int, bool) {
+	tc := r.columns[ref]
+	if tc == nil || len(restrictTo(tc.dml, oldValues)) == len(tc.dml) {
+		return 0, false
+	}
+	found := -1
+	for _, id := range r.byTable[ref] {
+		row := r.rows[id]
+		if row.deleted || !containsValues(row.image, oldValues) {
+			continue
+		}
+		if found >= 0 {
+			return 0, false
+		}
+		found = id
+	}
+	return found, found >= 0
+}
+
+// rowByIdentitySubset finds the row a locator names when its WHERE lists fewer
+// columns than the table's locator fingerprints. It returns the one row that
+// had all of them in one of its identities, so a locator of the key still finds
+// the row after an UPDATE of another column. A deleted row is included, as the
+// locator may precede the DELETE; a reused key makes two rows match, and then
+// the locator keeps a row of its own.
+func (r *TxnRows) rowByIdentitySubset(ref tableRef, pk map[string]any) (int, bool) {
+	tc := r.columns[ref]
+	if tc == nil || len(restrictTo(tc.loc, pk)) == len(tc.loc) {
+		return 0, false
+	}
+	found := -1
+	for _, id := range r.byTable[ref] {
+		if !slices.ContainsFunc(r.rows[id].idents, func(ident map[string]any) bool { return containsValues(ident, pk) }) {
+			continue
+		}
+		if found >= 0 {
+			return 0, false
+		}
+		found = id
+	}
+	return found, found >= 0
 }
 
 // resolveDML returns the row that an UPDATE or DELETE names by its OldValues,
@@ -488,6 +582,7 @@ func (r *TxnRows) index(id int) {
 		row.locFp, row.locKeyed = fp, true
 		if !slices.Contains(row.locs, fp) {
 			row.locs = append(row.locs, fp)
+			row.idents = append(row.idents, restrictTo(tc.loc, row.image))
 		}
 	}
 	if fp, ok := fingerprintOf(row.table, tc.dml, row.image); ok {

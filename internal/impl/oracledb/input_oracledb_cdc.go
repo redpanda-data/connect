@@ -700,6 +700,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			if userTables, err = replication.VerifyUserTables(ctx, conn, o.cfg.TablesFilter, o.log); err != nil {
 				return fmt.Errorf("verifying user defined tables: %w", err)
 			}
+			if o.lmCfg.LOBEnabled {
+				replication.WarnWithoutAllColumnLogging(ctx, conn, userTables, o.log)
+			}
 
 			return nil
 		}(); err != nil {
@@ -708,6 +711,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	} else {
 		if userTables, err = replication.VerifyUserTables(ctx, o.db, o.cfg.TablesFilter, o.log); err != nil {
 			return fmt.Errorf("verifying user defined tables: %w", err)
+		}
+		if o.lmCfg.LOBEnabled {
+			replication.WarnWithoutAllColumnLogging(ctx, o.db, userTables, o.log)
 		}
 	}
 
