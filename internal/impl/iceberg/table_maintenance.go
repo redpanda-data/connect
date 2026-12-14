@@ -12,7 +12,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -232,12 +234,9 @@ func (c *committer) commitMaintenance(ctx context.Context, op string, stage func
 			// transaction with no updates locally and hands back the same
 			// table.
 			c.table = tbl
-			// Table properties outlive this output on shared table metadata,
-			// so the commit that sets them is logged.
-			switch op {
-			case maintenanceOpSetTableProperties:
-				c.logger.Infof("Set the missing %s keys on %s", ioFieldTableProperties, c.tableName())
-			case maintenanceOpMergeProperty:
+			if op == maintenanceOpMergeProperty {
+				// The property outlives this output on shared table metadata,
+				// so the one commit per table that sets it is logged.
 				c.logger.Infof("Set table property %s=%s on %s", table.ManifestMergeEnabledKey, strconv.FormatBool(c.cfg.ManifestMergeEnabled), c.tableName())
 			}
 			if before >= 0 {
@@ -355,6 +354,9 @@ func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
 	if len(missing) == 0 {
 		return false, nil
 	}
+	// The keys outlive this output on shared table metadata, so each attempt
+	// names them. A failure warning follows when the commit does not land.
+	c.logger.Infof("Setting table properties %v on %s", slices.Sorted(maps.Keys(missing)), c.tableName())
 	if err := txn.SetProperties(missing); err != nil {
 		return false, err
 	}

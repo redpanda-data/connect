@@ -335,7 +335,7 @@ func TestTablePropertiesSetOnExistingTable(t *testing.T) {
 	props := cat.meta.Properties()
 	assert.Equal(t, "true", props["write.metadata.delete-after-commit.enabled"])
 	assert.Equal(t, "2", props["write.metadata.previous-versions-max"])
-	assert.Equal(t, 1, strings.Count(logs.String(), "Set the missing table_properties keys"),
+	assert.Equal(t, 1, strings.Count(logs.String(), "Setting table properties [write.metadata.delete-after-commit.enabled write.metadata.previous-versions-max] on"),
 		"one line for the commit that sets the keys, got:\n%s", logs.String())
 }
 
