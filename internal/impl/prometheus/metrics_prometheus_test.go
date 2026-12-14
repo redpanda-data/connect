@@ -203,6 +203,63 @@ func TestPrometheusInvalidUTF8LabelValues(t *testing.T) {
 	}
 }
 
+func TestPrometheusSameNameDifferentTypes(t *testing.T) {
+	for _, histogram := range []bool{false, true} {
+		t.Run(fmt.Sprintf("histogram_%v", histogram), func(t *testing.T) {
+			nm := promFromYAML(t, `
+use_histogram_timing: %v
+add_go_metrics: true
+`, histogram)
+
+			// The first registration of a name wins.
+			nm.NewCounterCtor("shared", "label")("a").Incr(3)
+
+			// Every later use of the name with another type, or with other
+			// label names, is skipped instead of panicking.
+			require.NotPanics(t, func() {
+				nm.NewGaugeCtor("shared", "label")("a").Set(7)
+				nm.NewTimerCtor("shared", "label")("a").Timing(11)
+				nm.NewGaugeCtor("shared", "other")("a").Set(7)
+				// Requested again, as each component using the name does.
+				nm.NewGaugeCtor("shared", "label")("a").Set(7)
+			})
+
+			// A name owned by the Go collector is skipped as well.
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("go_goroutines")().Incr(1)
+			})
+
+			nm.NewGaugeCtor("gauge_first")().Set(5)
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("gauge_first")().Incr(1)
+				nm.NewTimerCtor("gauge_first")().Timing(1)
+			})
+
+			nm.NewTimerCtor("timer_first")().Timing(1)
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("timer_first")().Incr(1)
+				nm.NewGaugeCtor("timer_first")().Set(1)
+			})
+
+			// The skipped metrics leave the registered ones usable.
+			nm.NewCounterCtor("shared", "label")("a").Incr(1)
+
+			body := getPage(t, nm.HandlerFunc())
+			assert.Contains(t, body, "# TYPE shared counter\n")
+			assert.Contains(t, body, `shared{label="a"} 4`)
+			assert.NotContains(t, body, "# TYPE shared gauge")
+			assert.Contains(t, body, "# TYPE gauge_first gauge\n")
+			assert.Contains(t, body, "gauge_first 5")
+			assert.Contains(t, body, "# TYPE go_goroutines gauge\n")
+			if histogram {
+				assert.Contains(t, body, "# TYPE timer_first histogram\n")
+			} else {
+				assert.Contains(t, body, "# TYPE timer_first summary\n")
+			}
+		})
+	}
+}
+
 func TestValidLabelValues(t *testing.T) {
 	valid := []string{"a", "h\u00e9llo", ""}
 	out := validLabelValues(valid)
