@@ -422,10 +422,14 @@ type checkpointTracker struct {
 	topics map[string]map[int32]*partitionTracker
 
 	// assigned holds the partitions the consumer group currently assigns to
-	// this member. It is nil when partitions are not handed out by a consumer
-	// group, in which case every partition is tracked. Records of a partition
-	// that is not assigned are discarded by addRecord, see there for why.
-	assigned map[string]map[int32]struct{}
+	// this member, each with the epoch of its assignment. It is nil when
+	// partitions are not handed out by a consumer group, in which case every
+	// partition is tracked. Records of a partition that is not assigned, or
+	// that was assigned again after they were polled, are discarded by
+	// addRecord, see there for why.
+	assigned map[string]map[int32]uint64
+	// epoch counts the calls to assignTopicPartitions.
+	epoch uint64
 
 	res       *service.Resources
 	batchChan chan<- batchWithAckFn
@@ -468,49 +472,75 @@ func (c *checkpointTracker) trackAssignments() {
 	defer c.mut.Unlock()
 
 	if c.assigned == nil {
-		c.assigned = map[string]map[int32]struct{}{}
+		c.assigned = map[string]map[int32]uint64{}
 	}
 }
 
 // assignTopicPartitions records partitions the consumer group assigned to this
-// member. It must be called from the OnPartitionsAssigned callback, which
-// franz-go runs before it fetches from the new partitions.
+// member under a new epoch. It must be called from the OnPartitionsAssigned
+// callback, which franz-go runs before it fetches from the new partitions.
+// A partition that is still assigned keeps its epoch, as its records in flight
+// remain valid.
 func (c *checkpointTracker) assignTopicPartitions(m map[string][]int32) {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
 	if c.assigned == nil {
-		c.assigned = map[string]map[int32]struct{}{}
+		c.assigned = map[string]map[int32]uint64{}
 	}
+	c.epoch++
 	for topic, parts := range m {
 		if len(parts) == 0 {
 			continue
 		}
 		assignedTopic := c.assigned[topic]
 		if assignedTopic == nil {
-			assignedTopic = map[int32]struct{}{}
+			assignedTopic = map[int32]uint64{}
 			c.assigned[topic] = assignedTopic
 		}
 		for _, part := range parts {
-			assignedTopic[part] = struct{}{}
+			if _, exists := assignedTopic[part]; !exists {
+				assignedTopic[part] = c.epoch
+			}
 		}
 	}
 }
 
-func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
+// assignmentEpoch is taken right after a poll returns and passed to addRecord
+// for its records. Taking it before the poll would be wrong: PollFetches can
+// block across an assignment and return records of the new partitions, which
+// addRecord would then drop.
+func (c *checkpointTracker) assignmentEpoch() uint64 {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+	return c.epoch
+}
+
+// addRecord tracks a record polled when the assignment epoch was epoch.
+func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, epoch uint64, limit int) (pauseFetch bool) {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
 	if c.assigned != nil {
-		if _, exists := c.assigned[m.r.Topic][m.r.Partition]; !exists {
-			// The partition is not assigned to this member. The record was
-			// polled just before the partition was revoked or lost, and the
-			// rebalance callback ran before it got here. Tracking it would
-			// create a tracker that is not flagged as revoked, so
-			// acknowledging it would commit an offset for a partition that
-			// another member may already own, moving its committed offset
-			// under it. The record was never committed, so the new owner
-			// reads it.
+		if assignedAt, exists := c.assigned[m.r.Topic][m.r.Partition]; !exists || assignedAt > epoch {
+			// The record was polled before its partition was revoked or lost,
+			// and the rebalance callback ran before it got here. Tracking it
+			// would put it in a tracker that is not flagged as revoked: either
+			// a new one for a partition that another member may already own,
+			// or the one of a later assignment of the partition to this
+			// member, where its ack could commit past a record still in
+			// flight in the revoked tracker. The record was never committed,
+			// so whoever owns the partition now reads it again.
+			//
+			// franz-go drops buffered fetches of revoked partitions, so a
+			// poll that returns after an assignment holds only records of
+			// it. What remains is a rebalance that completes between a poll
+			// returning and assignmentEpoch, which this does not cover.
+			if exists {
+				c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition was assigned again after the record was polled", m.r.Topic, m.r.Partition, m.r.Offset)
+			} else {
+				c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition is not assigned to this member", m.r.Topic, m.r.Partition, m.r.Offset)
+			}
 			return false
 		}
 	}
@@ -708,6 +738,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			startsGen := starts.generation()
 			fetches := cl.PollFetches(stallCtx)
 			pollDone()
+			assignEpoch := checkpoints.assignmentEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client
@@ -757,7 +788,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				record := iter.Next()
-				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), f.checkpointLimit) {
+				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), assignEpoch, f.checkpointLimit) {
 					pauseTopicPartitions[record.Topic] = append(pauseTopicPartitions[record.Topic], record.Partition)
 				}
 			}
