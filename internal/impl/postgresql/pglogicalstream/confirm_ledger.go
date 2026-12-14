@@ -16,17 +16,10 @@ import (
 // Postgres restarts decoding at the confirmed position and skips each
 // transaction whose commit record starts below it. So the stream must never
 // confirm past a commit whose transaction has rows the consumer has not
-// acknowledged. This file holds the rules for that position: the stamp of
-// a frame, the highest acknowledgement, the position to confirm, and how it
-// goes on the wire. The commit stamp on the last row of a batch is set in
-// streamBatch.take.
-
-// frameLSN gives the stamp of the change in an XLogData frame: its WALStart
-// plus the length of its payload. CON-1009 tracks that the payload length is
-// not a WAL distance.
-func frameLSN(xld XLogData) LSN {
-	return xld.WALStart + LSN(len(xld.WALData))
-}
+// acknowledged. This file holds the rules for that position: the highest
+// acknowledgement, the position to confirm, and how it goes on the wire. The
+// stamp of a change is set in Stream.streamMessages, and the commit stamp on
+// the last row of a batch in streamBatch.take.
 
 // ackedPosition is the highest stamp (StreamMessage.AckLSN) that the consumer
 // has acknowledged, and the highest position the stream may confirm.
@@ -87,18 +80,31 @@ func (l *confirmLedger) handedOver(hasRows bool, ack, commit LSN) {
 
 // confirm sends a status update for the position that acked allows (see
 // confirmLedger), when it is later than the last one or when force is set.
-// It reports whether it sent one. After a failed send the position stays
-// unconfirmed, so the next call sends it again.
+// It never sends a position below the last one. It reports whether it sent
+// one. After a failed send the position stays unconfirmed, so the next call
+// sends it again.
 func (l *confirmLedger) confirm(acked LSN, force bool, send func(StandbyStatusUpdate) error) (bool, error) {
 	target := acked
+	// Two hand-overs can end on the same stamp, so acked can equal
+	// lastHandedOverAck while the last batch is not acknowledged. That is
+	// safe: such a batch ends inside a transaction (the reader checks the cap
+	// before it appends the next row), so the next hand-over has rows of that
+	// transaction, and no commit with no rows can move lastPassedCommit before
+	// it. Until then lastPassedCommit is the stamp itself.
 	if acked == l.lastHandedOverAck {
 		target = l.lastPassedCommit
 	}
+	// A position that was safe to confirm stays safe: the rows after it
+	// belong to transactions that commit after it. So the ledger never sends
+	// a lower position, also on a forced update after a new hand-over.
+	target = max(target, l.confirmed)
 	if !force && target <= l.confirmed {
 		return false, nil
 	}
-	// CON-1009 tracks the + 1: Postgres takes the position as it is.
-	if err := send(StandbyStatusUpdate{WALWritePosition: target + 1, ReplyRequested: true}); err != nil {
+	// Postgres takes the position as it is. One past target would skip a
+	// transaction whose commit record starts at target, such as the next one
+	// when target is a commit end.
+	if err := send(StandbyStatusUpdate{WALWritePosition: target, ReplyRequested: true}); err != nil {
 		return false, fmt.Errorf("sending standby status message at LSN %s: %w", target, err)
 	}
 	l.confirmed = target

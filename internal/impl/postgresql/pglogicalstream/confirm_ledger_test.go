@@ -27,14 +27,14 @@ func TestConfirmLedgerSendsNothingBeforeAnAck(t *testing.T) {
 func TestConfirmLedgerForcedUpdateRepeatsTheConfirmedPosition(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 
-	assert.Equal(t, []LSN{ledgerStart + 1}, confirmNow(t, l, ledgerStart, true))
+	assert.Equal(t, []LSN{ledgerStart}, confirmNow(t, l, ledgerStart, true))
 }
 
 func TestConfirmLedgerConfirmsTheAckedStamp(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 	l.handedOver(true, 0x150, 0x150)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
 	assert.Empty(t, confirmNow(t, l, 0x150, false), "the position is already confirmed")
 }
 
@@ -47,22 +47,41 @@ func TestConfirmLedgerAdvancesOverCommitsThatEmittedNothing(t *testing.T) {
 	l.handedOver(true, 0x150, 0x150)
 	l.handedOver(false, 0x150, 0x200)
 
-	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, false))
 }
 
-// TestConfirmLedgerForcedUpdateCanGoBack records today's behavior: the ledger
-// confirmed a commit with no rows, and a new batch was then handed over. The
-// acknowledged stamp is no longer the last hand-over, so a forced update
-// sends the stamp, which is below the confirmed commit.
-func TestConfirmLedgerForcedUpdateCanGoBack(t *testing.T) {
+// TestConfirmLedgerForcedUpdateDoesNotGoBack: the ledger confirmed a commit
+// with no rows, and a new batch was then handed over. The acknowledged stamp
+// is no longer the last hand-over, but it is below the confirmed commit, so a
+// forced update repeats the confirmed commit.
+func TestConfirmLedgerForcedUpdateDoesNotGoBack(t *testing.T) {
 	l := newConfirmLedger(ledgerStart)
 	l.handedOver(true, 0x150, 0x150)
 	l.handedOver(false, 0x150, 0x200)
-	assert.Equal(t, []LSN{0x200 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, false))
 
 	l.handedOver(true, 0x250, 0x250)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, true))
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x150, true))
+}
+
+// TestConfirmLedgerKeepsAnEqualStampOfABatchInsideATransaction: a stamp is
+// the WALStart of a change, so two batches can end on the same stamp. Here the
+// first batch ends on a commit at 0x150, and the second batch ends on the
+// first row of the next transaction, which starts at 0x150 too. The rest of
+// that transaction is not acknowledged, so the ledger must not confirm past
+// 0x150 until its commit is acknowledged.
+func TestConfirmLedgerKeepsAnEqualStampOfABatchInsideATransaction(t *testing.T) {
+	l := newConfirmLedger(ledgerStart)
+	l.handedOver(true, 0x150, 0x150)
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
+
+	l.handedOver(true, 0x150, 0x150)
+	assert.Empty(t, confirmNow(t, l, 0x150, false), "the second batch is not acknowledged")
+
+	l.handedOver(true, 0x200, 0x200)
+	assert.Empty(t, confirmNow(t, l, 0x150, false), "the rest of the transaction is not acknowledged")
+	assert.Equal(t, []LSN{0x200}, confirmNow(t, l, 0x200, false))
 }
 
 // TestConfirmLedgerConfirmsAnOlderStampAsItIs: the consumer acked a batch
@@ -74,7 +93,7 @@ func TestConfirmLedgerConfirmsAnOlderStampAsItIs(t *testing.T) {
 	l.handedOver(true, 0x250, 0x250)
 	l.handedOver(false, 0x250, 0x300)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false))
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false))
 }
 
 func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
@@ -86,7 +105,7 @@ func TestConfirmLedgerRetriesAFailedSend(t *testing.T) {
 	require.ErrorIs(t, err, errSend)
 	assert.False(t, sent)
 
-	assert.Equal(t, []LSN{0x150 + 1}, confirmNow(t, l, 0x150, false), "the failed position is sent again")
+	assert.Equal(t, []LSN{0x150}, confirmNow(t, l, 0x150, false), "the failed position is sent again")
 }
 
 // confirmNow calls confirm with acked and force, and returns the write
