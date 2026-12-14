@@ -492,12 +492,19 @@ func (r *TxnRows) newRow(ref tableRef, image map[string]any) int {
 }
 
 // setImage merges values into the row's image, keeping the value index of its
-// table in step.
+// table in step. Only the table's DML columns are indexed: liveRowBySubset
+// looks up the columns of an UPDATE or DELETE WHERE clause, and collectColumns
+// has gathered those before any row is built. Formatting and indexing the rest
+// would copy every inline LOB value for no lookup.
 func (r *TxnRows) setImage(id int, values map[string]any) {
 	row := r.rows[id]
 	vi := r.valueIndexOf(row.table)
+	var dml map[string]struct{}
+	if tc := r.columns[row.table]; tc != nil {
+		dml = tc.dml
+	}
 	for col, val := range values {
-		if vi != nil && val != nil {
+		if _, wanted := dml[col]; vi != nil && wanted && val != nil {
 			formatted := formatValue(val)
 			if old, exists := row.image[col]; !exists || old == nil || formatValue(old) != formatted {
 				vi.image[colValue{col, formatted}] = append(vi.image[colValue{col, formatted}], id)

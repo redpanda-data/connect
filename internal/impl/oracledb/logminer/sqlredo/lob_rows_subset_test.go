@@ -10,6 +10,7 @@ package sqlredo
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,5 +130,69 @@ func BenchmarkTxnRowsSubsetLookups(b *testing.B) {
 				ResolveRowsWith(nil, events, opts)
 			}
 		})
+	}
+}
+
+// inlineLOBShape is n INSERTs of ten columns, one of them an inline LOB value
+// of lobSize bytes, followed by one UPDATE by key. The UPDATE makes ID the only
+// DML column of the table, as under key-only logging.
+func inlineLOBShape(n, lobSize int, asBytes bool) []*DMLEvent {
+	text := strings.Repeat("x", lobSize)
+	events := make([]*DMLEvent, 0, n+1)
+	for i := range n {
+		data := rowMap{"ID": fmt.Sprint(i)}
+		for c := range 8 {
+			data[fmt.Sprintf("C%d", c)] = fmt.Sprintf("v%d", c)
+		}
+		if asBytes {
+			data["DOC"] = []byte(text)
+		} else {
+			data["DOC"] = text
+		}
+		events = append(events, rowInsert(data))
+	}
+	return append(events, rowUpdate(rowMap{"ID": "0"}, rowMap{"C0": "y"}))
+}
+
+// TestTxnRowsIndexesOnlyDMLColumns checks that the value index holds no entry
+// for a column outside the table's DML columns, such as an inline LOB, as no
+// lookup asks for it.
+func TestTxnRowsIndexesOnlyDMLColumns(t *testing.T) {
+	events := inlineLOBShape(10, 100, false)
+	rows := ResolveRowsWith(nil, events, RowOptions{})
+	vi := rows.values[tableRef{events[0].Schema, events[0].Table}]
+	require.NotNil(t, vi)
+	var cols []string
+	for key := range vi.image {
+		cols = append(cols, key.col)
+	}
+	assert.NotEmpty(t, cols)
+	for _, col := range cols {
+		assert.Equal(t, "ID", col, "only the DML columns are indexed")
+	}
+}
+
+// BenchmarkTxnRowsInlineLOBs measures resolving INSERTs that carry an inline
+// LOB value, which no lookup by subset asks for.
+func BenchmarkTxnRowsInlineLOBs(b *testing.B) {
+	const (
+		rowCount = 5000
+		lobSize  = 3900
+	)
+	for _, asBytes := range []bool{false, true} {
+		for name, opts := range map[string]RowOptions{"key-only": {}, "all columns": allColumnsOpts} {
+			kind := "string"
+			if asBytes {
+				kind = "bytes"
+			}
+			b.Run(kind+"/"+name, func(b *testing.B) {
+				events := inlineLOBShape(rowCount, lobSize, asBytes)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					ResolveRowsWith(nil, events, opts)
+				}
+			})
+		}
 	}
 }
