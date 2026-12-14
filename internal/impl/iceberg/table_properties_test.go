@@ -18,6 +18,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/redpanda-data/benthos/v4/public/service"
+
 	"github.com/redpanda-data/connect/v4/internal/impl/iceberg/icebergx"
 )
 
@@ -94,6 +96,27 @@ storage:
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestOutputRejectsReservedTableProperty: the output reads table_properties
+// at construction, so a reserved key stops the pipeline from starting.
+func TestOutputRejectsReservedTableProperty(t *testing.T) {
+	conf, err := icebergOutputConfig().ParseYAML(`
+catalog:
+  url: http://localhost:8181/api/catalog
+namespace: ns
+table: t
+storage:
+  aws_s3:
+    region: us-east-1
+table_properties:
+  format-version: "1"
+`, nil)
+	require.NoError(t, err)
+
+	_, err = newIcebergOutputFromConfig(conf, service.MockResources())
+
+	require.ErrorContains(t, err, `table_properties: key "format-version" is reserved by Iceberg`)
 }
 
 // TestRouterCreatesTableWithTableProperties: a table that the output creates
