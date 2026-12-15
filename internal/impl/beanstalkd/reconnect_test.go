@@ -30,7 +30,8 @@ import (
 
 // restartingBeanstalkd is a server whose n-th connection answers one command
 // per entry of conns[n], in order, and then goes away the way a restarting
-// server does: it closes the connection once the next command arrives.
+// server does: it closes the connection once the next command arrives. Dials
+// beyond len(conns) are refused.
 func restartingBeanstalkd(t *testing.T, conns ...[]string) string {
 	t.Helper()
 
@@ -39,6 +40,7 @@ func restartingBeanstalkd(t *testing.T, conns ...[]string) string {
 	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
+		defer ln.Close()
 		for _, replies := range conns {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -192,4 +194,22 @@ func TestBeanstalkdOutputReconnectsAfterServerRestart(t *testing.T) {
 
 	require.NoError(t, w.Connect(t.Context()))
 	require.NoError(t, w.Write(t.Context(), msg))
+}
+
+func TestBeanstalkdOutputConnectKeepsLiveConnection(t *testing.T) {
+	// Only one connection is served: a second dial is refused.
+	conf, err := beanstalkdOutputConfig().ParseYAML("address: "+restartingBeanstalkd(t,
+		[]string{"INSERTED 1\r\n", "INSERTED 2\r\n"},
+	), nil)
+	require.NoError(t, err)
+
+	w, err := newBeanstalkdWriterFromConfig(conf, service.MockResources().Logger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close(context.Background()) })
+	require.NoError(t, w.Connect(t.Context()))
+	require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("first"))))
+
+	// Another writer asking for a connection must not replace the live one.
+	require.NoError(t, w.Connect(t.Context()))
+	require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("second"))))
 }

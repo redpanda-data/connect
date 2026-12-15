@@ -74,13 +74,17 @@ func (bs *beanstalkdWriter) Connect(context.Context) error {
 	bs.connMut.Lock()
 	defer bs.connMut.Unlock()
 
+	// With several writers in flight, the engine can call Connect again after
+	// another writer has already dialled a new connection. Keep that one: a
+	// connection that turns out to be dead is dropped by the Write that fails
+	// on it, and the following Connect dials.
+	if bs.connection != nil {
+		return nil
+	}
+
 	conn, err := beanstalk.Dial("tcp", bs.address)
 	if err != nil {
 		return err
-	}
-
-	if bs.connection != nil {
-		_ = bs.connection.Close()
 	}
 	bs.connection = conn
 	return nil
