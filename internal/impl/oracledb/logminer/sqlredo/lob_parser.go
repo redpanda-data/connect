@@ -290,7 +290,7 @@ func trimSpaceBack(s string, end int) int {
 // findLobAssignment locates the first ":=" assignment whose right-hand side is
 // either HEXTORAW('<hex>') or a quoted string literal. For HEXTORAW it returns
 // the hex digits with isHex set; for a literal it returns the raw content
-// between the quotes (with ” escapes still in place).
+// between the quotes (with doubled single-quote escapes still in place).
 func findLobAssignment(sql string) (literal, hexData string, isHex, ok bool) {
 	const (
 		assign   = ":="
