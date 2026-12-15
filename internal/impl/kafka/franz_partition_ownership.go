@@ -39,8 +39,13 @@ const (
 // lives exactly as long as the partition is held, so nothing in it can
 // outlive a revoke.
 type ownedPartition[T any] struct {
-	// tracker holds the records of the partition that are in flight.
+	// tracker holds the records of the partition that are in flight. It is
+	// built only once use accepts records of the partition, so a partition
+	// that gets none costs nothing beyond this struct.
 	tracker T
+	// created is set once tracker is built. T is generic, so a nil check
+	// cannot tell.
+	created bool
 	// epoch is the partitionOwnership epoch at which the partition was
 	// assigned to this member.
 	epoch uint64
@@ -57,7 +62,9 @@ type ownedPartition[T any] struct {
 // When a consumer group hands out the partitions, a partition is created by
 // assign, called from the OnPartitionsAssigned callback, and destroyed by
 // revoke, called from the OnPartitionsRevoked and OnPartitionsLost callbacks.
-// The poll loop never creates one. Each assignment of a partition carries an
+// The poll loop never creates one. Its tracker is built by use, on the first
+// records it accepts, not by assign: building one for every assigned partition
+// would slow the rebalance and keep trackers of idle partitions. Each assignment of a partition carries an
 // epoch: the poll loop reads pollEpoch right after a poll returns and hands
 // it to use, which rejects records of a partition that is not held or that
 // was assigned again after the poll.
@@ -85,8 +92,9 @@ type partitionOwnership[T any] struct {
 	fetchStartsMut sync.Mutex
 	fetchStarts    map[partitionKey]int64
 
-	// create builds the tracker of a partition that was just gained, and
-	// release disposes of the tracker of one that was just revoked or lost.
+	// create builds the tracker of a partition the first time use accepts
+	// records of it, and release disposes of the tracker of one that was just
+	// revoked or lost.
 	// release must leave the tracker unable to commit offsets, as the
 	// partition may already be owned by another member. Both are called with
 	// mut held.
@@ -117,22 +125,23 @@ func newPartitionOwnership[T any](
 	}
 }
 
-// add must be called with mut held.
+// add holds a partition, without a tracker yet. It must be called with mut
+// held.
 func (o *partitionOwnership[T]) add(topic string, partition int32) *ownedPartition[T] {
 	parts := o.topics[topic]
 	if parts == nil {
 		parts = map[int32]*ownedPartition[T]{}
 		o.topics[topic] = parts
 	}
-	owned := &ownedPartition[T]{tracker: o.create(), epoch: o.epoch}
+	owned := &ownedPartition[T]{epoch: o.epoch}
 	parts[partition] = owned
 	return owned
 }
 
 // assign starts holding the partitions the consumer group assigned to this
 // member, under a new epoch. It must be called from the OnPartitionsAssigned
-// callback, which franz-go runs before it fetches from the new partitions. A
-// partition that is already held keeps its tracker and epoch, as its records
+// callback, which franz-go runs before it fetches from the new partitions. It
+// builds no tracker, use does. A partition that is already held keeps its tracker and epoch, as its records
 // in flight remain valid.
 func (o *partitionOwnership[T]) assign(m map[string][]int32) {
 	o.mut.Lock()
@@ -164,7 +173,9 @@ func (o *partitionOwnership[T]) revoke(ctx context.Context, m map[string][]int32
 		}
 		for _, partition := range parts {
 			if owned, exists := held[partition]; exists {
-				o.release(ctx, owned.tracker)
+				if owned.created {
+					o.release(ctx, owned.tracker)
+				}
 				delete(held, partition)
 				if owned.hasFetchStart {
 					o.fetchStartsMut.Lock()
@@ -196,8 +207,9 @@ func (o *partitionOwnership[T]) pollEpoch() uint64 {
 
 // use calls fn with the tracker of a partition, for records that a poll with
 // the given epoch returned and of which the first has the given offset (pass
-// a negative offset when there are none). It holds mut meanwhile, so the
-// partition cannot be revoked until fn returns.
+// a negative offset when there are none). It builds the tracker when the
+// partition has none yet, and holds mut meanwhile, so the partition cannot be
+// revoked between the ownership check and fn returning.
 //
 // With a consumer group, fn is not called and the records must be discarded
 // when the state is not partitionOwned. They were polled before their
@@ -224,6 +236,10 @@ func (o *partitionOwnership[T]) use(topic string, partition int32, epoch uint64,
 		owned = o.add(topic, partition)
 	}
 
+	if !owned.created {
+		owned.tracker = o.create()
+		owned.created = true
+	}
 	if o.trackFetchStarts && !owned.hasFetchStart && offset >= 0 {
 		owned.hasFetchStart = true
 		o.fetchStartsMut.Lock()
@@ -234,34 +250,36 @@ func (o *partitionOwnership[T]) use(topic string, partition int32, epoch uint64,
 	return partitionOwned
 }
 
-// tracker returns the tracker of a partition, if it is held.
+// tracker returns the tracker of a partition, if it is held and use has built
+// its tracker.
 func (o *partitionOwnership[T]) tracker(topic string, partition int32) (tracker T, held bool) {
 	o.mut.Lock()
 	defer o.mut.Unlock()
 
 	owned, exists := o.topics[topic][partition]
-	if !exists {
+	if !exists || !owned.created {
 		return tracker, false
 	}
 	return owned.tracker, true
 }
 
-// each calls fn with the tracker of every held partition, in no particular
-// order, until fn returns false. It holds mut meanwhile.
+// each calls fn with the tracker of every held partition that has one, in no
+// particular order, until fn returns false. It holds mut meanwhile.
 func (o *partitionOwnership[T]) each(fn func(tracker T) bool) {
 	o.mut.Lock()
 	defer o.mut.Unlock()
 
 	for _, parts := range o.topics {
 		for _, owned := range parts {
-			if !fn(owned.tracker) {
+			if owned.created && !fn(owned.tracker) {
 				return
 			}
 		}
 	}
 }
 
-// eachTopic calls fn with every topic that has held partitions and how many.
+// eachTopic calls fn with every topic that has held partitions and how many,
+// counting those that have no tracker yet.
 func (o *partitionOwnership[T]) eachTopic(fn func(topic string, partitions int)) {
 	o.mut.Lock()
 	defer o.mut.Unlock()

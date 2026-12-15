@@ -57,18 +57,23 @@ func TestPartitionOwnershipLifecycle(t *testing.T) {
 	_, held := owned.tracker("t", 0)
 	assert.False(t, held)
 
-	// The assignment does, before any record arrives.
+	// The assignment holds the partitions but builds no tracker.
 	owned.assign(map[string][]int32{"t": {0, 1}, "empty": {}})
-	assert.Equal(t, 2, *created)
-	first, held := owned.tracker("t", 0)
-	require.True(t, held)
+	assert.Zero(t, *created)
+	_, held = owned.tracker("t", 0)
+	assert.False(t, held, "no tracker before a record is accepted")
 	counts := map[string]int{}
 	owned.eachTopic(func(topic string, partitions int) { counts[topic] = partitions })
 	assert.Equal(t, map[string]int{"t": 2}, counts, "a topic with no partitions is not held")
 
+	// The first accepted record builds it.
 	epoch := owned.pollEpoch()
 	assert.Equal(t, partitionOwned, add(0, epoch, 7))
+	assert.Equal(t, 1, *created)
+	first, held := owned.tracker("t", 0)
+	require.True(t, held)
 	assert.Equal(t, partitionOwned, add(0, epoch, 8))
+	assert.Equal(t, 1, *created)
 	start, ok := owned.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start, "the first record is the start")
@@ -76,38 +81,46 @@ func TestPartitionOwnershipLifecycle(t *testing.T) {
 	// A cooperative assignment of another partition keeps everything of the
 	// ones already held, and records polled before it stay valid.
 	owned.assign(map[string][]int32{"t": {0, 2}})
-	assert.Equal(t, 3, *created)
 	same, _ := owned.tracker("t", 0)
 	assert.Same(t, first, same)
 	assert.Equal(t, partitionOwned, add(0, epoch, 9))
 	assert.Equal(t, partitionReassigned, add(2, epoch, 1), "partition 2 was assigned after that poll")
+	assert.Equal(t, 1, *created, "a rejected record builds no tracker")
 	assert.Equal(t, []int64{7, 8, 9}, first.records)
 
-	// A revoke releases the tracker and takes the start with it.
-	owned.revoke(t.Context(), map[string][]int32{"t": {0}, "unknown": {3}})
+	// A revoke releases the tracker and takes the start with it. Partition 1
+	// never had a tracker, so there is nothing to release.
+	owned.revoke(t.Context(), map[string][]int32{"t": {0, 1}, "unknown": {3}})
 	assert.True(t, first.released.Load())
 	assert.Equal(t, partitionNotAssigned, add(0, epoch, 10))
+	assert.Equal(t, partitionNotAssigned, add(1, epoch, 1))
 	_, ok = owned.fetchStart("t", 0)
 	assert.False(t, ok)
 
 	// Assigned back, the partition starts afresh, and what was polled before
 	// stays out.
 	owned.assign(map[string][]int32{"t": {0}})
+	assert.Equal(t, partitionReassigned, add(0, epoch, 10))
+	_, held = owned.tracker("t", 0)
+	assert.False(t, held)
+	_, ok = owned.fetchStart("t", 0)
+	assert.False(t, ok, "a rejected record sets no start")
+	assert.Equal(t, partitionOwned, add(0, owned.pollEpoch(), 7))
 	second, held := owned.tracker("t", 0)
 	require.True(t, held)
 	assert.NotSame(t, first, second)
 	assert.False(t, second.released.Load())
-	assert.Equal(t, partitionReassigned, add(0, epoch, 10))
-	_, ok = owned.fetchStart("t", 0)
-	assert.False(t, ok, "a rejected record sets no start")
-	assert.Equal(t, partitionOwned, add(0, owned.pollEpoch(), 7))
 	assert.Equal(t, []int64{7}, second.records)
 	assert.Equal(t, []int64{7, 8, 9}, first.records, "nothing reaches a released tracker")
 
-	// each stops when told to.
+	// each skips partitions without a tracker (partition 2) and stops when
+	// told to.
 	seen := 0
 	owned.each(func(*ownershipTestTracker) bool { seen++; return false })
 	assert.Equal(t, 1, seen)
+	assert.Equal(t, partitionOwned, add(2, owned.pollEpoch(), 1))
+	owned.each(func(*ownershipTestTracker) bool { seen++; return false })
+	assert.Equal(t, 2, seen)
 	owned.each(func(*ownershipTestTracker) bool { seen++; return true })
 	assert.Equal(t, 4, seen)
 }

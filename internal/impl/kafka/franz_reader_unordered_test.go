@@ -386,9 +386,10 @@ func TestUnorderedUnmanagedPartitionsAreAlwaysTracked(t *testing.T) {
 	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
 }
 
-// TestUnorderedTrackersFollowTheAssignment checks that the tracker and the
-// fetch start of a partition are created by its assignment, never by the poll
-// loop, and go away together when it is revoked.
+// TestUnorderedTrackersFollowTheAssignment checks that the tracker of a
+// partition is built by the first record accepted after its assignment, never
+// by the assignment or the poll loop alone, and goes away with the fetch start
+// when the partition is revoked.
 func TestUnorderedTrackersFollowTheAssignment(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
@@ -400,28 +401,33 @@ func TestUnorderedTrackersFollowTheAssignment(t *testing.T) {
 	parts := map[string][]int32{"t": {0}}
 
 	ct.assignTopicPartitions(parts)
-	first, held := ct.owned.tracker("t", 0)
-	require.True(t, held, "the assignment creates the tracker")
+	_, held := ct.owned.tracker("t", 0)
+	assert.False(t, held, "the assignment builds no tracker")
+	assert.False(t, ct.pauseFetch("t", 0, limit))
 
 	epoch := ct.assignmentEpoch()
 	ct.addRecord(ctx, unorderedRecord("t", 0, 7), epoch, limit)
+	first, held := ct.owned.tracker("t", 0)
+	require.True(t, held, "the first record builds the tracker")
 	ct.addRecord(ctx, unorderedRecord("t", 0, 8), epoch, limit)
 	start, ok := ct.owned.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 
-	// Revoked and assigned back: a new tracker with no start, which the rest
-	// of the old poll must not set.
+	// Revoked and assigned back: no tracker and no start, which the rest of
+	// the old poll must not set.
 	ct.removeTopicPartitions(ctx, parts)
 	ct.assignTopicPartitions(parts)
-	second, held := ct.owned.tracker("t", 0)
-	require.True(t, held)
-	assert.NotSame(t, first, second)
 	assert.False(t, ct.addRecord(ctx, unorderedRecord("t", 0, 9), epoch, limit))
+	_, held = ct.owned.tracker("t", 0)
+	assert.False(t, held, "a record polled before the reassignment builds no tracker")
 	_, ok = ct.owned.fetchStart("t", 0)
 	assert.False(t, ok, "a record polled before the reassignment sets no start")
 
 	ct.addRecord(ctx, unorderedRecord("t", 0, 7), ct.assignmentEpoch(), limit)
+	second, held := ct.owned.tracker("t", 0)
+	require.True(t, held)
+	assert.NotSame(t, first, second)
 	start, ok = ct.owned.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)

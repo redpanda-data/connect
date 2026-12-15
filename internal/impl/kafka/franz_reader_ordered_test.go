@@ -377,9 +377,10 @@ func TestOrderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
 	assert.Equal(t, []int64{3}, rec.offsetsFor("t", 1))
 }
 
-// TestOrderedCachesFollowTheAssignment checks that the cache and the fetch
-// start of a partition are created by its assignment, never by the poll loop,
-// and go away together when it is revoked.
+// TestOrderedCachesFollowTheAssignment checks that the cache of a partition is
+// built by the first records accepted after its assignment, never by the
+// assignment or the poll loop alone, and goes away with the fetch start when
+// the partition is revoked.
 func TestOrderedCachesFollowTheAssignment(t *testing.T) {
 	rec := newCommitRecorder()
 	ps := newPartitionState(rec.commitFunc, true, true)
@@ -387,29 +388,33 @@ func TestOrderedCachesFollowTheAssignment(t *testing.T) {
 	parts := map[string][]int32{"t": {0}}
 
 	ps.assignTopicPartitions(parts)
-	first, held := ps.owned.tracker("t", 0)
-	require.True(t, held, "the assignment creates the cache")
-	assert.Equal(t, 1, ps.tallyActivePartitions(nil))
+	_, held := ps.owned.tracker("t", 0)
+	assert.False(t, held, "the assignment builds no cache")
+	assert.Equal(t, 1, ps.tallyActivePartitions(nil), "a partition with no cache yet is active")
 
 	epoch := ps.assignmentEpoch()
 	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 2), epoch, bufSize, maxBatch)
+	first, held := ps.owned.tracker("t", 0)
+	require.True(t, held, "the first records build the cache")
 	start, ok := ps.owned.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 
-	// Revoked and assigned back: a new cache with no start, which the rest of
-	// the old poll must not set.
+	// Revoked and assigned back: no cache and no start, which the rest of the
+	// old poll must not set.
 	ps.removeTopicPartitions(parts)
 	ps.assignTopicPartitions(parts)
-	second, held := ps.owned.tracker("t", 0)
-	require.True(t, held)
-	assert.NotSame(t, first, second)
 	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 9, 1), epoch, 1, maxBatch))
+	_, held = ps.owned.tracker("t", 0)
+	assert.False(t, held, "records polled before the reassignment build no cache")
 	_, ok = ps.owned.fetchStart("t", 0)
 	assert.False(t, ok, "records polled before the reassignment set no start")
 	assert.Nil(t, ps.pop(), "the dropped records were not cached")
 
 	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 1), ps.assignmentEpoch(), bufSize, maxBatch)
+	second, held := ps.owned.tracker("t", 0)
+	require.True(t, held)
+	assert.NotSame(t, first, second)
 	start, ok = ps.owned.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
