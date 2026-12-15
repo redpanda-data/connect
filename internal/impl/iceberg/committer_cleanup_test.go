@@ -9,8 +9,10 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,7 +30,8 @@ import (
 // gives to committer.Commit after the commit fails. A failure that proves no
 // attempt landed removes them. An unknown outcome keeps them, because a
 // landed snapshot can reference them. commit.cleanup_on_failure: false keeps
-// them in all cases.
+// them in all cases. Kept files after an unknown outcome get a warning, so
+// an operator knows why they stay in storage.
 func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -37,6 +40,7 @@ func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 		disableCleanup bool
 		staleSchema    bool
 		wantRemoved    bool
+		wantWarning    bool
 	}{
 		{
 			name:        "append definitive rejection",
@@ -47,6 +51,7 @@ func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 			name:        "append unknown outcome",
 			outcomes:    []commitOutcome{commitUnknownNoLand, commitUnknownNoLand},
 			wantRemoved: false,
+			wantWarning: true,
 		},
 		{
 			name:           "append cleanup disabled",
@@ -70,6 +75,7 @@ func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 			rowDelta:    true,
 			outcomes:    []commitOutcome{commitUnknownNoLand, commitUnknownNoLand},
 			wantRemoved: false,
+			wantWarning: true,
 		},
 		{
 			name:           "row delta cleanup disabled",
@@ -91,8 +97,10 @@ func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 			_, mem := newTestTable(t)
 			cat := &scriptedCatalog{memCatalog: mem, outcomes: tc.outcomes}
 			tbl := cat.snapshot()
+			var logs bytes.Buffer
+			logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 			c, err := NewCommitter(tbl, cat, CommitConfig{MaxRetries: 2, DisableCleanupOnFailure: tc.disableCleanup},
-				func(context.Context) (*table.Table, error) { return cat.snapshot(), nil }, service.MockResources().Logger())
+				func(context.Context) (*table.Table, error) { return cat.snapshot(), nil }, logger)
 			require.NoError(t, err)
 			defer c.Close()
 
@@ -116,6 +124,12 @@ func TestCommitRemovesFilesOfDefinitiveFailure(t *testing.T) {
 				assert.Zero(t, countParquetFiles(t, tbl.Location()), "the failed commit's files must be removed")
 			} else {
 				assert.Equal(t, 1+len(input.DeleteFiles), countParquetFiles(t, tbl.Location()), "the failed commit's files must stay")
+			}
+			const warning = "the commit outcome is ambiguous"
+			if tc.wantWarning {
+				assert.Contains(t, logs.String(), warning)
+			} else {
+				assert.NotContains(t, logs.String(), warning)
 			}
 		})
 	}
