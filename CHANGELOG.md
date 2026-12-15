@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.7 - 2026-12-15
+
+### Fixed
+
+- oracledb_cdc: Various LOB parsing improvements
+
 ## 4.115.6 - 2026-12-11
 
 ### Fixed
