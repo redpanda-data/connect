@@ -549,7 +549,7 @@ type textSpan struct {
 // NCLOB alike), while the fragment data is UTF-8, so byte positions only line
 // up for ASCII. Fragments that do not overlap, the usual case of sequential
 // chunks, are concatenated in offset order without decoding; overlapping
-// fragments fall back to placing each character individually.
+// fragments go to assembleOverlappingText, where the later fragment wins.
 func (a *LobAccumulator) assembleText() string {
 	spans := make([]textSpan, 0, len(a.Fragments))
 	for _, f := range a.Fragments {
@@ -594,25 +594,137 @@ func (a *LobAccumulator) assembleText() string {
 	return sb.String()
 }
 
-// assembleOverlappingText places each character of each span, in arrival
-// order, so later fragments overwrite earlier ones.
+// assembleOverlappingText assembles spans, given in arrival order, where a
+// later span overwrites the characters of an earlier one.
+//
+// It works on the UTF-8 bytes: the spans are walked from the latest to the
+// earliest, and of each span only the character ranges that no later span
+// covers are kept. Those pieces are then written in position order, with the
+// gaps space-filled. The bytes of a span are copied as they are, so the result
+// is the same as on the non-overlap path, invalid UTF-8 included, and needs no
+// more memory than the value plus one small record per piece.
 func assembleOverlappingText(spans []textSpan) string {
-	var total int64
-	for _, s := range spans {
+	var (
+		covered []charRange // the positions written by later spans
+		pieces  = make([]textSpan, 0, len(spans))
+		total   int64 // length of the value in characters
+	)
+	for _, s := range slices.Backward(spans) {
+		// An empty span writes nothing, but one past the end of the data still
+		// extends the value to its position, as on the non-overlap path.
 		total = max(total, s.end)
-	}
-	chars := make([]rune, total)
-	for i := range chars {
-		chars[i] = ' '
-	}
-	for _, s := range spans {
-		i := s.start
-		for _, r := range string(s.data) {
-			chars[i] = r
-			i++
+		if s.start == s.end {
+			continue
 		}
+		// The pieces of one span are found in increasing position, so its data
+		// is scanned once, however many pieces it is cut into.
+		cur := charCursor{data: s.data, ascii: int64(len(s.data)) == s.end-s.start}
+		pos := s.start
+		next, _ := slices.BinarySearchFunc(covered, pos, func(r charRange, pos int64) int {
+			if r.end <= pos {
+				return -1
+			}
+			return 1
+		})
+		for pos < s.end {
+			if next < len(covered) && covered[next].start <= pos {
+				pos = covered[next].end
+				next++
+				continue
+			}
+			end := s.end
+			if next < len(covered) {
+				end = min(end, covered[next].start)
+			}
+			pieces = append(pieces, textSpan{start: pos, end: end, data: cur.slice(pos-s.start, end-s.start)})
+			pos = end
+		}
+		covered = addCharRange(covered, charRange{start: s.start, end: s.end})
 	}
-	return string(chars)
+	slices.SortFunc(pieces, func(x, y textSpan) int { return cmp.Compare(x.start, y.start) })
+
+	var (
+		size int64
+		pos  int64
+	)
+	for _, p := range pieces {
+		size += (p.start - pos) + int64(len(p.data))
+		pos = p.end
+	}
+	size += total - pos
+
+	var sb strings.Builder
+	sb.Grow(int(size))
+	pos = 0
+	for _, p := range pieces {
+		for ; pos < p.start; pos++ {
+			sb.WriteByte(' ') // fill gaps with spaces
+		}
+		sb.Write(p.data)
+		pos = p.end
+	}
+	for ; pos < total; pos++ {
+		sb.WriteByte(' ')
+	}
+	return sb.String()
+}
+
+// charRange is the half-open range [start, end) of 0-based character positions.
+type charRange struct {
+	start, end int64
+}
+
+// addCharRange adds r to ranges, which is sorted and holds ranges that neither
+// overlap nor touch, and keeps it so by merging r with the ranges it overlaps
+// or touches.
+func addCharRange(ranges []charRange, r charRange) []charRange {
+	lo, _ := slices.BinarySearchFunc(ranges, r.start, func(x charRange, start int64) int {
+		if x.end < start {
+			return -1
+		}
+		return 1
+	})
+	hi := lo
+	for ; hi < len(ranges) && ranges[hi].start <= r.end; hi++ {
+		r.start = min(r.start, ranges[hi].start)
+		r.end = max(r.end, ranges[hi].end)
+	}
+	return slices.Replace(ranges, lo, hi, r)
+}
+
+// charCursor converts character positions in UTF-8 data to byte positions. It
+// only moves forward, so a series of increasing positions costs one scan.
+type charCursor struct {
+	data  []byte
+	ascii bool // one byte per character: positions need no scan
+
+	char int64 // character position of the cursor
+	byt  int   // byte position of the cursor
+}
+
+// slice returns the bytes of the characters [from, to), which must not lie
+// before an earlier slice. As in utf8.RuneCount, a byte that is not valid
+// UTF-8 is one character.
+func (c *charCursor) slice(from, to int64) []byte {
+	if c.ascii {
+		return c.data[from:to]
+	}
+	c.advance(from)
+	start := c.byt
+	c.advance(to)
+	return c.data[start:c.byt]
+}
+
+func (c *charCursor) advance(to int64) {
+	for c.char < to && c.byt < len(c.data) {
+		if c.data[c.byt] < utf8.RuneSelf {
+			c.byt++
+		} else {
+			_, size := utf8.DecodeRune(c.data[c.byt:])
+			c.byt += size
+		}
+		c.char++
+	}
 }
 
 // TxnLOBState tracks LOB accumulation state for a single in-flight transaction.

@@ -12,6 +12,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -960,4 +963,168 @@ func TestMergeLOBsTimestampPK(t *testing.T) {
 		assert.Equal(t, time.Date(2026, 12, 14, 17, 3, 30, 0, time.UTC), unmerged[0].PKValues["EV_TIME"])
 		assert.Equal(t, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC), unmerged[0].PKValues["D"])
 	})
+}
+
+// A transaction that rewrites a CLOB gives fragments that overlap. Assembling
+// them must not need much more memory than the value itself.
+//
+// Do not call t.Parallel: MemStats counts the allocations of all goroutines in
+// the process, so a test that runs at the same time adds to the count.
+func TestAssembleOverlappingTextMemory(t *testing.T) {
+	const size = 1 << 20
+	value := strings.Repeat("a", size)
+
+	acc := &LobAccumulator{}
+	acc.AddFragment(1, []byte(strings.Repeat("b", size)))
+	acc.AddFragment(1, []byte(value))
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	got := acc.Assemble()
+	runtime.ReadMemStats(&after)
+
+	require.Equal(t, value, got)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	assert.LessOrEqual(t, allocated, uint64(3*size), "allocated %d bytes for a %d byte value", allocated, size)
+}
+
+func TestAssembleOverlappingText(t *testing.T) {
+	type frag struct {
+		offset int64
+		data   string
+	}
+	tests := []struct {
+		name  string
+		frags []frag
+		want  string
+	}{
+		{
+			name:  "full rewrite, later wins",
+			frags: []frag{{1, "aaaa"}, {1, "bbbb"}},
+			want:  "bbbb",
+		},
+		{
+			name:  "later write in the middle splits the earlier one",
+			frags: []frag{{1, "abcdefgh"}, {3, "XY"}},
+			want:  "abXYefgh",
+		},
+		{
+			name:  "earlier write shows through on both sides of several later ones",
+			frags: []frag{{1, "abcdefghij"}, {2, "X"}, {5, "YZ"}, {10, "W"}},
+			want:  "aXcdYZghiW",
+		},
+		{
+			name:  "three layers, the latest wins each position",
+			frags: []frag{{1, "aaaaaa"}, {2, "bbbb"}, {3, "cc"}},
+			want:  "abccba",
+		},
+		{
+			name:  "later write extends past the earlier one",
+			frags: []frag{{1, "abcd"}, {3, "XYZW"}},
+			want:  "abXYZW",
+		},
+		{
+			name:  "overlap and a gap, the gap is space-filled",
+			frags: []frag{{1, "abcd"}, {2, "X"}, {8, "end"}},
+			want:  "aXcd   end",
+		},
+		{
+			name:  "multi-byte characters are placed by character offset",
+			frags: []frag{{1, "日本語😀é"}, {2, "X"}, {4, "ñ"}},
+			want:  "日X語ñé",
+		},
+		{
+			name:  "later multi-byte write over ASCII",
+			frags: []frag{{1, "abcdef"}, {3, "😀日"}},
+			want:  "ab😀日ef",
+		},
+		{
+			name:  "identical ranges written three times",
+			frags: []frag{{1, "one"}, {1, "two"}, {1, "six"}},
+			want:  "six",
+		},
+		{
+			name:  "empty write past the end extends the value with spaces",
+			frags: []frag{{1, "abcd"}, {2, "X"}, {7, ""}},
+			want:  "aXcd  ",
+		},
+		{
+			name:  "empty write inside the data changes nothing",
+			frags: []frag{{1, "abcd"}, {2, "XY"}, {3, ""}},
+			want:  "aXYd",
+		},
+		{
+			// The non-overlap path keeps bytes as they are, so this path must too.
+			name:  "invalid UTF-8 bytes are kept, one character each",
+			frags: []frag{{1, "ab\xffcd"}, {1, "X"}},
+			want:  "Xb\xffcd",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			acc := &LobAccumulator{}
+			for _, f := range tc.frags {
+				acc.AddFragment(f.offset, []byte(f.data))
+			}
+			assert.Equal(t, tc.want, acc.Assemble())
+		})
+	}
+}
+
+// TestAssembleOverlappingTextMatchesRunePlacement checks the overlap path
+// against a reference that places every character of every fragment in
+// arrival order, on pseudo-random fragments.
+func TestAssembleOverlappingTextMatchesRunePlacement(t *testing.T) {
+	alphabet := []rune("ab'é日😀")
+	rng := rand.New(rand.NewSource(1))
+	for i := range 500 {
+		acc := &LobAccumulator{}
+		var ref []rune
+		for range 1 + rng.Intn(8) {
+			start := rng.Intn(30)
+			chars := make([]rune, rng.Intn(12))
+			for j := range chars {
+				chars[j] = alphabet[rng.Intn(len(alphabet))]
+			}
+			acc.AddFragment(int64(start)+1, []byte(string(chars)))
+			for len(ref) < start+len(chars) {
+				ref = append(ref, ' ')
+			}
+			copy(ref[start:], chars)
+		}
+		require.Equal(t, string(ref), acc.Assemble(), "case %d: fragments %v", i, acc.Fragments)
+	}
+}
+
+func BenchmarkAssembleOverlappingText(b *testing.B) {
+	const size = 1 << 20
+	b.Run("rewrite", func(b *testing.B) {
+		acc := &LobAccumulator{}
+		acc.AddFragment(1, []byte(strings.Repeat("b", size)))
+		acc.AddFragment(1, []byte(strings.Repeat("a", size)))
+		b.SetBytes(size)
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = acc.Assemble()
+		}
+	})
+	// Many small writes over one large value must not be quadratic.
+	for _, tc := range []struct{ name, base string }{
+		{"scattered-ascii", "b"},
+		{"scattered-multibyte", "é"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			acc := &LobAccumulator{}
+			acc.AddFragment(1, []byte(strings.Repeat(tc.base, size)))
+			for i := range 2000 {
+				acc.AddFragment(int64(i*500)+1, []byte("xyz"))
+			}
+			b.SetBytes(size)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = acc.Assemble()
+			}
+		})
+	}
 }
