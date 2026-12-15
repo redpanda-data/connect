@@ -716,17 +716,13 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	return cfg, nil
 }
 
-// maxProcesses is the PROCESSES limit of the shared container. Every
-// connection is one server process, and the image allows 200, of which the
-// instance itself takes about 90. The tests of a package run at the same
-// time, and each starts pipelines with several connections, so together they
-// passed the limit and the listener refused connections with ORA-12516.
+// maxProcesses is the container's PROCESSES limit. The image default of 200
+// is too low for the parallel tests: the listener refuses connections with
+// ORA-12516.
 const maxProcesses = 400
 
-// raiseProcessLimit sets the PROCESSES limit of the instance to maxProcesses.
-// SESSIONS is derived from it. The parameter is static, so the instance is
-// restarted, which needs a local SYSDBA session: a SQL connection does not
-// survive the shutdown.
+// raiseProcessLimit sets PROCESSES to maxProcesses. The parameter is static,
+// so the instance is restarted from a local SYSDBA session.
 func raiseProcessLimit(ctx context.Context, ctr testcontainers.Container) error {
 	script := fmt.Sprintf(
 		`echo -e "WHENEVER SQLERROR EXIT FAILURE\nALTER SYSTEM SET processes=%d SCOPE=SPFILE;\nSHUTDOWN IMMEDIATE;\nSTARTUP;\nALTER SYSTEM REGISTER;\nexit;" | sqlplus -S / as sysdba`,
@@ -761,8 +757,8 @@ func openDB(ctx context.Context, connStr string) (*sql.DB, error) {
 	db.SetMaxIdleConns(maxIdleConns)
 	db.SetConnMaxLifetime(time.Minute * 5)
 
-	// After the restart in raiseProcessLimit the listener takes a moment to
-	// learn the services again, and refuses connections until it has.
+	// The listener refuses connections for a moment after the restart in
+	// raiseProcessLimit.
 	deadline := time.Now().Add(time.Minute)
 	for {
 		err = db.PingContext(ctx)

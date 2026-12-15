@@ -3212,9 +3212,7 @@ oracledb_cdc:
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = kolkataDB.Close() })
 
-		// This pool is not the shared one, so the query opens a connection of
-		// its own. While the tests that run at the same time open theirs, the
-		// listener can refuse it (ORA-12516), so the query is retried.
+		// Retried: the listener can refuse this new connection (ORA-12516).
 		var gotDate, gotTS time.Time
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.NoError(c, kolkataDB.QueryRowContext(t.Context(), `SELECT
