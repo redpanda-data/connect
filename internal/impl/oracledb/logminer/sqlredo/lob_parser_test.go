@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -678,4 +679,108 @@ func BenchmarkParseLobWrite(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A length or offset that does not fit in an int64 must say which value
+// failed and why, as ParseLobTrim does.
+func TestParseLobWriteParamErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		sql     string
+		wantMsg string
+	}{
+		{
+			name:    "overflowing length",
+			sql:     " buf_c := 'a';\n dbms_lob.write(loc_c, 99999999999999999999, 1, buf_c);",
+			wantMsg: "parsing LOB write length",
+		},
+		{
+			name:    "overflowing offset",
+			sql:     " buf_c := 'a';\n dbms_lob.write(loc_c, 1, 99999999999999999999, buf_c);",
+			wantMsg: "parsing LOB write offset",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseLobWrite(tc.sql, false)
+			require.ErrorContains(t, err, tc.wantMsg)
+			require.ErrorIs(t, err, strconv.ErrRange)
+		})
+	}
+
+	t.Run("missing call keeps the generic error", func(t *testing.T) {
+		_, err := ParseLobWrite(" buf_c := 'abc';", false)
+		require.EqualError(t, err, "could not parse dbms_lob.write() call in LOB_WRITE SQL")
+	})
+}
+
+// When a literal has doubled quotes and the declared length matches it neither
+// as written nor unescaped, the choice between the two is a guess. The parser
+// must report that, so the caller can log the write.
+func TestParseLobWriteLengthMismatch(t *testing.T) {
+	tests := []struct {
+		name         string
+		sql          string
+		isBinary     bool
+		wantData     string
+		wantMismatch bool
+	}{
+		{
+			name:         "length matches neither form",
+			sql:          " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 99, 1, buf_c);",
+			wantData:     "say 'hi' now",
+			wantMismatch: true,
+		},
+		{
+			name:     "length matches the unescaped form (21c+)",
+			sql:      " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 12, 1, buf_c);",
+			wantData: "say 'hi' now",
+		},
+		{
+			name:     "length matches the raw form (11g)",
+			sql:      " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 14, 1, buf_c);",
+			wantData: "say ''hi'' now",
+		},
+		{
+			// With no doubled quotes there is nothing to choose between.
+			name:     "no doubled quotes, wrong length",
+			sql:      " buf_c := 'Hello';\n  dbms_lob.write(loc_c, 99, 1, buf_c);",
+			wantData: "Hello",
+		},
+		{
+			name:     "HEXTORAW data",
+			sql:      " buf_b := HEXTORAW('27273b');\n  dbms_lob.write(loc_b, 99, 1, buf_b);",
+			isBinary: true,
+			wantData: "'';",
+		},
+		{
+			// The statement does not end the literal right before the write
+			// call, so the literal is read up to its first lone quote.
+			name:         "fallback scan, length matches neither form",
+			sql:          " buf_c := 'a''b' || x;\n  dbms_lob.write(loc_c, 99, 1, buf_c);",
+			wantData:     "a'b",
+			wantMismatch: true,
+		},
+		{
+			// Read up to the first lone quote, the literal can only hold
+			// escaped quotes, so a length that fits it as written is no match.
+			name:         "fallback scan, length matches only the raw form",
+			sql:          " buf_c := 'a''b' || x;\n  dbms_lob.write(loc_c, 4, 1, buf_c);",
+			wantData:     "a'b",
+			wantMismatch: true,
+		},
+		{
+			name:     "fallback scan, length matches the unescaped form",
+			sql:      " buf_c := 'a''b' || x;\n  dbms_lob.write(loc_c, 3, 1, buf_c);",
+			wantData: "a'b",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseLobWrite(tc.sql, tc.isBinary)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantData, string(got.Data))
+			assert.Equal(t, tc.wantMismatch, got.LengthMismatch)
+		})
+	}
 }

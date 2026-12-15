@@ -56,6 +56,13 @@ type LobWriteInfo struct {
 	Data   []byte
 	Offset int64
 	Length int64
+	// LengthMismatch is set when a string literal contains doubled single
+	// quotes and Length does not confirm how to read them: it matches the
+	// literal neither with the quotes unescaped nor, where that reading is
+	// possible, as written. Data then holds the unescaped form, which is a
+	// guess: if the database does not escape quotes (11g), each real pair of
+	// quotes in the value was reduced to one.
+	LengthMismatch bool
 }
 
 // ParseLobTrim extracts the new length N from a dbms_lob.trim(locator, N) call
@@ -110,9 +117,9 @@ func ParseLobTrim(sql string) (int64, error) {
 //	buf_c := 'Hello';
 //	dbms_lob.write(loc_c, 5, 1, buf_c);
 func ParseLobWrite(sql string, isBinary bool) (*LobWriteInfo, error) {
-	length, offset, writeIdx, ok := parseLobWriteParams(sql)
-	if !ok {
-		return nil, errors.New("could not parse dbms_lob.write() call in LOB_WRITE SQL")
+	length, offset, writeIdx, err := parseLobWriteParams(sql)
+	if err != nil {
+		return nil, err
 	}
 
 	expr, hexData, isHex, structural, ok := findLobData(sql, writeIdx)
@@ -120,8 +127,10 @@ func ParseLobWrite(sql string, isBinary bool) (*LobWriteInfo, error) {
 		return nil, errors.New("could not find LOB data in LOB_WRITE SQL")
 	}
 
-	var data []byte
-	var err error
+	var (
+		data     []byte
+		mismatch bool
+	)
 	switch {
 	case isBinary && !isHex:
 		return nil, errors.New("could not find HEXTORAW() in LOB_WRITE BLOB data expression")
@@ -135,26 +144,22 @@ func ParseLobWrite(sql string, isBinary bool) (*LobWriteInfo, error) {
 			return nil, fmt.Errorf("hex-decoding CLOB data: %w", err)
 		}
 	default:
-		if structural {
-			expr = resolveLiteralEscapes(expr, length)
-		} else if strings.Contains(expr, "''") {
-			expr = strings.ReplaceAll(expr, "''", "'")
-		}
+		expr, mismatch = resolveLiteralEscapes(expr, length, structural)
 		data = []byte(expr)
 	}
-	return &LobWriteInfo{Data: data, Offset: offset, Length: length}, nil
+	return &LobWriteInfo{Data: data, Offset: offset, Length: length, LengthMismatch: mismatch}, nil
 }
 
 // parseLobWriteParams extracts length and offset from the dbms_lob.write call,
 // along with the index at which the call starts. The call follows the data
 // buffer assignment, so the search runs from the end of the statement to avoid
 // matching the same text inside LOB data.
-func parseLobWriteParams(sql string) (length, offset int64, writeIdx int, ok bool) {
+func parseLobWriteParams(sql string) (length, offset int64, writeIdx int, err error) {
 	const keyword = "dbms_lob.write"
 	for end := len(sql); end > 0; {
 		idx := lastIndexFold(sql[:end], keyword)
 		if idx < 0 {
-			return 0, 0, 0, false
+			break
 		}
 		end = idx
 		pos := skipSpace(sql, idx+len(keyword))
@@ -184,17 +189,15 @@ func parseLobWriteParams(sql string) (length, offset int64, writeIdx int, ok boo
 		if next >= len(sql) || sql[next] != ',' {
 			continue
 		}
-		l, err := strconv.ParseInt(lenStr, 10, 64)
-		if err != nil {
-			return 0, 0, 0, false
+		if length, err = strconv.ParseInt(lenStr, 10, 64); err != nil {
+			return 0, 0, 0, fmt.Errorf("parsing LOB write length: %w", err)
 		}
-		o, err := strconv.ParseInt(offStr, 10, 64)
-		if err != nil {
-			return 0, 0, 0, false
+		if offset, err = strconv.ParseInt(offStr, 10, 64); err != nil {
+			return 0, 0, 0, fmt.Errorf("parsing LOB write offset: %w", err)
 		}
-		return l, o, idx, true
+		return length, offset, idx, nil
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, errors.New("could not parse dbms_lob.write() call in LOB_WRITE SQL")
 }
 
 // findLobData locates the LOB payload preceding the dbms_lob.write call that
@@ -249,17 +252,26 @@ func findLobData(sql string, writeIdx int) (literal, hexData string, isHex, stru
 // resolveLiteralEscapes decides whether the doubled quotes in a literal are
 // escapes. Oracle 21c+ doubles single quotes inside the data while 11g emits
 // them raw, so the declared dbms_lob.write length (the character count of the
-// real data) is used to tell the two apart. If neither interpretation matches
-// the length, the data is treated as escaped.
-func resolveLiteralEscapes(raw string, declared int64) string {
+// real data) is used to tell the two apart. If the length confirms neither
+// reading, the data is treated as escaped and mismatch is set.
+//
+// rawPossible says the end of the literal was found from the write call, so
+// the literal may hold raw quotes. Otherwise the literal was read up to its
+// first lone quote, which only fits escaped data, so only the unescaped
+// reading is considered.
+func resolveLiteralEscapes(raw string, declared int64, rawPossible bool) (data string, mismatch bool) {
 	if !strings.Contains(raw, "''") {
-		return raw
+		return raw, false
 	}
 	unescaped := strings.ReplaceAll(raw, "''", "'")
-	if lengthMatches(unescaped, declared) || !lengthMatches(raw, declared) {
-		return unescaped
+	switch {
+	case lengthMatches(unescaped, declared):
+		return unescaped, false
+	case rawPossible && lengthMatches(raw, declared):
+		return raw, false
+	default:
+		return unescaped, true
 	}
-	return raw
 }
 
 // lengthMatches reports whether s has n characters. Oracle (11g and 23ai,
