@@ -721,7 +721,7 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 // instance itself takes about 90. The tests of a package run at the same
 // time, and each starts pipelines with several connections, so together they
 // passed the limit and the listener refused connections with ORA-12516.
-const maxProcesses = 1000
+const maxProcesses = 400
 
 // raiseProcessLimit sets the PROCESSES limit of the instance to maxProcesses.
 // SESSIONS is derived from it. The parameter is static, so the instance is
