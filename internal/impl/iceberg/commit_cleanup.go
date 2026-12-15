@@ -53,7 +53,9 @@ func (c *committer) commitOrRemove(ctx context.Context, files []iceberg.DataFile
 		// The next commit replaces c.table, so read it under the lock.
 		return c.table, landed, err
 	}()
-	if landed == landedNo && len(files) > 0 && c.mayRemoveWritten(landed, len(files)) {
+	// A landed commit references files. On landedUnknown, mayRemoveWritten
+	// refuses and logs why, so only landedNo removes.
+	if landed != landedYes && len(files) > 0 && c.mayRemoveWritten(landed, len(files)) {
 		removeUncommittedFiles(ctx, tbl, files, c.logger)
 	}
 	return err
