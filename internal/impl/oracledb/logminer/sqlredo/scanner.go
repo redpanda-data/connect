@@ -427,15 +427,30 @@ func (sc *redoScanner) doDelete(converter *OracleValueConverter) (newValues, old
 // IS NULL and IS NOT NULL predicates are excluded from the returned map.
 // Columns with a NULL equality value (= NULL) are also excluded.
 func (sc *redoScanner) doWhere(converter *OracleValueConverter) (map[string]any, error) {
+	result, err := sc.scanWhere(converter, false)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// scanWhere implements doWhere. With lob set, it parses the predicate list of
+// a SELECT_LOB_LOCATOR statement instead: the list ends at ";" or a "for"
+// keyword, and ROWID predicates are parsed but left out of the result. On
+// error the pairs read so far are returned along with the error.
+func (sc *redoScanner) scanWhere(converter *OracleValueConverter, lob bool) (map[string]any, error) {
 	result := make(map[string]any)
 	for !sc.done() {
 		sc.ws()
 		if sc.done() {
 			break
 		}
+		if lob && (sc.s[sc.i] == ';' || sc.keyword("for")) {
+			break
+		}
 		col, err := sc.readIdent()
 		if err != nil {
-			return nil, fmt.Errorf("WHERE clause: %w", err)
+			return result, fmt.Errorf("WHERE clause: %w", err)
 		}
 		sc.ws()
 
@@ -445,18 +460,18 @@ func (sc *redoScanner) doWhere(converter *OracleValueConverter) (map[string]any,
 			_ = sc.keyword("not")
 			sc.ws()
 			if !sc.keyword("null") {
-				return nil, fmt.Errorf("expected NULL after IS [NOT] for column %s", col)
+				return result, fmt.Errorf("expected NULL after IS [NOT] for column %s", col)
 			}
 		} else {
 			if sc.done() || sc.s[sc.i] != '=' {
-				return nil, fmt.Errorf("expected '=' or IS after column %s in WHERE", col)
+				return result, fmt.Errorf("expected '=' or IS after column %s in WHERE", col)
 			}
 			sc.i++
 			val, err := sc.readValue(converter)
 			if err != nil {
-				return nil, fmt.Errorf("WHERE column %s: %w", col, err)
+				return result, fmt.Errorf("WHERE column %s: %w", col, err)
 			}
-			if val != nil {
+			if val != nil && (!lob || !strings.EqualFold(col, "rowid")) {
 				result[col] = val
 			}
 		}
@@ -468,11 +483,89 @@ func (sc *redoScanner) doWhere(converter *OracleValueConverter) (map[string]any,
 	return result, nil
 }
 
+// seekWord advances to the next occurrence of kw (lowercase ASCII) that is not
+// part of a longer identifier and consumes it.
+func (sc *redoScanner) seekWord(kw string) bool {
+	for ; sc.i < len(sc.s); sc.i++ {
+		if (sc.i == 0 || !isIdentByte(sc.s[sc.i-1])) && sc.keyword(kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// readQuotedIdent reads a double-quoted identifier at the current position.
+func (sc *redoScanner) readQuotedIdent() (string, bool) {
+	if sc.done() || sc.s[sc.i] != '"' {
+		return "", false
+	}
+	name, err := sc.readIdent()
+	return name, err == nil
+}
+
+// doLobLocator parses the select statement of a SELECT_LOB_LOCATOR block:
+//
+//	select "COL" into loc_c from "SCHEMA"."TABLE" where "C1" = 'v1' and ... for update;
+//
+// A missing column or table is an error. Problems in the WHERE clause are
+// returned in LobLocatorInfo.WhereErr with the pairs read before them.
+func (sc *redoScanner) doLobLocator(converter *OracleValueConverter) (*LobLocatorInfo, error) {
+	info := &LobLocatorInfo{PKValues: make(map[string]any)}
+
+	for sc.seekWord("select") {
+		sc.ws()
+		col, ok := sc.readQuotedIdent()
+		if !ok {
+			continue
+		}
+		sc.ws()
+		if sc.keyword("into") {
+			info.Column = col
+			break
+		}
+	}
+	if info.Column == "" {
+		return nil, errors.New("could not find column name in SELECT_LOB_LOCATOR SQL")
+	}
+
+	for info.Table == "" && sc.seekWord("from") {
+		sc.ws()
+		schema, ok := sc.readQuotedIdent()
+		if !ok || sc.done() || sc.s[sc.i] != '.' {
+			continue
+		}
+		sc.i++
+		table, ok := sc.readQuotedIdent()
+		if !ok {
+			continue
+		}
+		info.Schema, info.Table = schema, table
+	}
+	if info.Table == "" {
+		return nil, errors.New("could not find schema.table in SELECT_LOB_LOCATOR SQL")
+	}
+
+	sc.ws()
+	if !sc.keyword("where") {
+		sc.skipBareWord()
+		sc.ws()
+		if !sc.keyword("where") {
+			return info, nil
+		}
+	}
+	info.PKValues, info.WhereErr = sc.scanWhere(converter, true)
+	return info, nil
+}
+
 // skipBareWord advances past a single bare identifier (no quotes, no parens).
 func (sc *redoScanner) skipBareWord() {
 	for !sc.done() && !isSpaceByte(sc.s[sc.i]) && sc.s[sc.i] != '(' && sc.s[sc.i] != '"' && sc.s[sc.i] != ';' {
 		sc.i++
 	}
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b == '$' || b == '#' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }

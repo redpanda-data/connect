@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/confx"
@@ -100,6 +101,95 @@ func VerifyUserTables(
 	}
 
 	return userTables, nil
+}
+
+// ColumnLogging is which monitored tables have ALL COLUMNS supplemental
+// logging, as found by DetectColumnLogging. It is a snapshot taken once at
+// startup: a table altered later keeps the mode it was found in until the
+// connector reconnects.
+//
+// LOB values are rebuilt from redo. With ALL COLUMNS logging every WHERE clause
+// lists all non-NULL columns, so a column it omits is NULL. Under key-only
+// logging the clauses list different columns and the reader has to match rows
+// by a subset of them, which is best effort.
+type ColumnLogging struct {
+	allColumns map[string]struct{}
+	// keyOnly are the tables found without it. A table whose logging could not
+	// be determined is in neither list and counts as key-only for AllColumns,
+	// but is not warned about.
+	keyOnly []UserTable
+}
+
+// IsZero reports whether nothing was detected.
+func (c ColumnLogging) IsZero() bool {
+	return len(c.allColumns) == 0
+}
+
+// AllColumns reports whether the table is known to have ALL COLUMNS logging,
+// for the schema and table as Oracle names them. An unknown table counts as
+// not having it: treating a table as key-only keeps the reader's subset
+// matching on, which is what a key-only table needs to keep a row in one piece,
+// whereas wrongly trusting ALL COLUMNS would split rows of a key-only table.
+func (c ColumnLogging) AllColumns(schema, table string) bool {
+	_, exists := c.allColumns[strings.ToUpper(schema+"."+table)]
+	return exists
+}
+
+// Warn logs a warning for each table found without ALL COLUMNS supplemental
+// logging. No warning is emitted when ALL COLUMNS logging is enabled
+// database-wide or for the PDB, as no per-table log group exists then.
+func (c ColumnLogging) Warn(log *service.Logger) {
+	for _, tbl := range c.keyOnly {
+		log.Warnf("Table '%s' does not have ALL COLUMNS supplemental logging. LOB values are reconstructed most reliably with it: ALTER TABLE %s ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS", tbl.FullName(), tbl.FullName())
+	}
+}
+
+// DetectColumnLogging finds which of the tables have ALL COLUMNS supplemental
+// logging, database-wide or for the PDB, or per table. A failed catalog query is
+// logged and does not stop the connector; the table is then left as unknown,
+// which AllColumns reports as key-only, see there.
+func DetectColumnLogging(ctx context.Context, db DBQuerier, tables []UserTable, log *service.Logger) ColumnLogging {
+	logging := ColumnLogging{allColumns: make(map[string]struct{}, len(tables))}
+	if allColumnLoggingEnabled(ctx, db, log) {
+		log.Debugf("ALL COLUMNS supplemental logging is enabled at the database level")
+		for _, tbl := range tables {
+			logging.allColumns[strings.ToUpper(tbl.FullName())] = struct{}{}
+		}
+		return logging
+	}
+	for _, tbl := range tables {
+		var allColumnGroups int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_LOG_GROUPS WHERE OWNER = :1 AND TABLE_NAME = :2 AND LOG_GROUP_TYPE = 'ALL COLUMN LOGGING'`, tbl.Schema, tbl.Name).Scan(&allColumnGroups); err != nil {
+			log.Debugf("Checking for ALL COLUMNS supplemental logging on table '%s', treating it as key-only: %v", tbl.FullName(), err)
+			continue
+		}
+		if allColumnGroups == 0 {
+			logging.keyOnly = append(logging.keyOnly, tbl)
+			continue
+		}
+		logging.allColumns[strings.ToUpper(tbl.FullName())] = struct{}{}
+	}
+	return logging
+}
+
+// allColumnLoggingEnabled reports whether ALL COLUMNS supplemental logging is
+// enabled for the whole database or PDB. DBA_SUPPLEMENTAL_LOGGING reflects
+// PDB-level settings, which V$DATABASE does not, so it is checked first and
+// V$DATABASE is only a fallback for when the view is missing or not granted.
+// When neither can be read the answer is false, and the per-table check decides.
+func allColumnLoggingEnabled(ctx context.Context, db DBQuerier, log *service.Logger) bool {
+	for _, query := range []string{
+		`SELECT ALL_COLUMN FROM DBA_SUPPLEMENTAL_LOGGING`,
+		`SELECT SUPPLEMENTAL_LOG_DATA_ALL FROM V$DATABASE`,
+	} {
+		var enabled string
+		if err := db.QueryRowContext(ctx, query).Scan(&enabled); err != nil {
+			log.Debugf("Checking for database level ALL COLUMNS supplemental logging with '%s': %v", query, err)
+			continue
+		}
+		return enabled == "YES"
+	}
+	return false
 }
 
 // Satisfy both *sql.DB and *sql.Conn, allowing NLS settings to be applied to both *sql.Db (snapshots) and *sql.Conn (streaming)

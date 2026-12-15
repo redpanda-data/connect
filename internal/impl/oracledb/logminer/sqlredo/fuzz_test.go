@@ -42,3 +42,21 @@ func FuzzScanSQLCommand(f *testing.F) {
 		_ = conv.ConvertValue(sql)
 	})
 }
+
+// FuzzParseSelectLobLocator asserts that no SELECT_LOB_LOCATOR input can
+// panic or hang the parser.
+func FuzzParseSelectLobLocator(f *testing.F) {
+	for _, s := range []string{
+		`BEGIN select "C" into loc_c from "S"."T" where "ID" = '1' and "T" = TO_TIMESTAMP('2026-01-02 03:04:05') and ROWID = 'x' for update;`,
+		`select "C" into l from "S"."T" where "A" IS NULL and "B" = 5 for update;`,
+		`select "C" into l from "S"."T"`,
+		`select "C" into`,
+		``,
+	} {
+		f.Add(s)
+	}
+	conv := NewOracleValueConverter(time.UTC)
+	f.Fuzz(func(_ *testing.T, sql string) {
+		_, _ = ParseSelectLobLocator(sql, &conv)
+	})
+}
