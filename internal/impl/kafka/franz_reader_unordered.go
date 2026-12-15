@@ -417,27 +417,26 @@ func (p *partitionTracker) close(ctx context.Context) error {
 
 //------------------------------------------------------------------------------
 
-// checkpointTracker hands the records of the poll loop to the partitionTracker
-// of their partition. Which partitions have one is decided by owned alone.
+// checkpointTracker hands the records of the poll loop to the
+// partitionTracker of their partition. Which partitions have one is decided
+// by the embedded partitionOwnership alone, whose assign and revoke the
+// rebalance callbacks call directly.
 type checkpointTracker struct {
-	owned *partitionOwnership[*partitionTracker]
-	res   *service.Resources
+	*partitionOwnership[*partitionTracker]
 }
 
-// newCheckpointTracker creates a checkpointTracker. groupManaged must be set
-// when a consumer group hands out the partitions, in which case
-// assignTopicPartitions and removeTopicPartitions must be called from the
-// rebalance callbacks.
+// newCheckpointTracker creates a checkpointTracker. createOnFirstRecord must
+// be set when no consumer group hands out the partitions, see
+// partitionOwnership.createOnFirstRecord.
 func newCheckpointTracker(
 	res *service.Resources,
 	batchChan chan<- batchWithAckFn,
 	releaseFn func(r *kgo.Record),
 	batchPol service.BatchPolicy,
-	groupManaged, trackFetchStarts bool,
+	createOnFirstRecord, trackFetchStarts bool,
 ) *checkpointTracker {
 	return &checkpointTracker{
-		res: res,
-		owned: newPartitionOwnership(groupManaged, trackFetchStarts, func() *partitionTracker {
+		partitionOwnership: newPartitionOwnership(res.Logger(), createOnFirstRecord, trackFetchStarts, func() *partitionTracker {
 			var batcher *service.Batcher
 			if !batchPol.IsNoop() {
 				var err error
@@ -455,48 +454,25 @@ func newCheckpointTracker(
 }
 
 func (c *checkpointTracker) close() {
-	c.owned.each(func(tracker *partitionTracker) bool {
+	c.each(func(tracker *partitionTracker) bool {
 		_ = tracker.close(context.Background())
 		return true
 	})
 }
 
-// assignTopicPartitions must be called from the OnPartitionsAssigned callback.
-func (c *checkpointTracker) assignTopicPartitions(m map[string][]int32) {
-	c.owned.assign(m)
-}
-
-// assignmentEpoch is taken right after a poll returns and passed to addRecord
-// for its records, see partitionOwnership.pollEpoch.
-func (c *checkpointTracker) assignmentEpoch() uint64 {
-	return c.owned.pollEpoch()
-}
-
 // addRecord tracks a record polled when the assignment epoch was epoch. A
 // record of a partition this input does not hold, or holds again since the
-// poll, is discarded, see partitionOwnership.use for why.
+// poll, is discarded, see partitionOwnership for why.
 func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, epoch uint64, limit int) (pauseFetch bool) {
-	switch c.owned.use(m.r.Topic, m.r.Partition, epoch, m.r.Offset, func(tracker *partitionTracker) {
+	c.admit(m.r.Topic, m.r.Partition, epoch, m.r.Offset, func(tracker *partitionTracker) {
 		pauseFetch = tracker.add(ctx, m, limit)
-	}) {
-	case partitionNotAssigned:
-		c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition is not assigned to this member", m.r.Topic, m.r.Partition, m.r.Offset)
-	case partitionReassigned:
-		c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition was assigned again after the record was polled", m.r.Topic, m.r.Partition, m.r.Offset)
-	case partitionOwned:
-	}
+	})
 	return pauseFetch
 }
 
 func (c *checkpointTracker) pauseFetch(topic string, partition int32, limit int) bool {
-	tracker, held := c.owned.tracker(topic, partition)
+	tracker, held := c.tracker(topic, partition)
 	return held && tracker.pauseFetch(limit)
-}
-
-// removeTopicPartitions must be called from the OnPartitionsRevoked and
-// OnPartitionsLost callbacks.
-func (c *checkpointTracker) removeTopicPartitions(ctx context.Context, m map[string][]int32) {
-	c.owned.revoke(ctx, m)
 }
 
 //------------------------------------------------------------------------------
@@ -547,7 +523,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 		}
 	}
 	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy,
-		f.consumerGroup != "", tracksFetchStarts(f.consumerGroup, f.uncommittedFromLogStart))
+		f.consumerGroup == "", tracksFetchStarts(f.consumerGroup, f.uncommittedFromLogStart))
 
 	clientOpts, err := f.clientOpts()
 	if err != nil {
@@ -560,14 +536,14 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
-				checkpoints.removeTopicPartitions(rctx, m)
+				checkpoints.revoke(rctx, m)
 			}),
 			kgo.OnPartitionsLost(func(rctx context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
-				checkpoints.removeTopicPartitions(rctx, m)
+				checkpoints.revoke(rctx, m)
 			}),
 			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
-				checkpoints.assignTopicPartitions(m)
+				checkpoints.assign(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -590,7 +566,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 		if f.consumerGroup != "" {
 			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
 			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
-			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, checkpoints.owned.fetchStartFn())
+			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, checkpoints.fetchStartFn())
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}
@@ -618,7 +594,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
 			fetches := cl.PollFetches(stallCtx)
 			pollDone()
-			assignEpoch := checkpoints.assignmentEpoch()
+			assignEpoch := checkpoints.pollEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client

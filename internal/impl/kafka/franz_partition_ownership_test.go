@@ -33,9 +33,9 @@ type ownershipTestTracker struct {
 
 // newOwnershipUnderTest returns a registry whose trackers are numbered in the
 // order they were created.
-func newOwnershipUnderTest(groupManaged bool) (owned *partitionOwnership[*ownershipTestTracker], created *int) {
+func newOwnershipUnderTest(groupManaged bool) (ownership *partitionOwnership[*ownershipTestTracker], created *int) {
 	created = new(int)
-	return newPartitionOwnership(groupManaged, true, func() *ownershipTestTracker {
+	return newPartitionOwnership(nil, !groupManaged, groupManaged, func() *ownershipTestTracker {
 		*created++
 		return &ownershipTestTracker{id: *created}
 	}, func(_ context.Context, tracker *ownershipTestTracker) {
@@ -44,69 +44,69 @@ func newOwnershipUnderTest(groupManaged bool) (owned *partitionOwnership[*owners
 }
 
 func TestPartitionOwnershipLifecycle(t *testing.T) {
-	owned, created := newOwnershipUnderTest(true)
-	add := func(partition int32, epoch uint64, offset int64) partitionOwnershipState {
-		return owned.use("t", partition, epoch, offset, func(tracker *ownershipTestTracker) {
+	ownership, created := newOwnershipUnderTest(true)
+	admit := func(partition int32, epoch uint64, offset int64) bool {
+		return ownership.admit("t", partition, epoch, offset, func(tracker *ownershipTestTracker) {
 			tracker.records = append(tracker.records, offset)
 		})
 	}
 
 	// The poll loop creates nothing.
-	assert.Equal(t, partitionNotAssigned, add(0, owned.pollEpoch(), 1))
+	assert.False(t, admit(0, ownership.pollEpoch(), 1), "not assigned")
 	assert.Zero(t, *created)
-	_, held := owned.tracker("t", 0)
+	_, held := ownership.tracker("t", 0)
 	assert.False(t, held)
 
 	// The assignment holds the partitions but builds no tracker.
-	owned.assign(map[string][]int32{"t": {0, 1}, "empty": {}})
+	ownership.assign(map[string][]int32{"t": {0, 1}, "empty": {}})
 	assert.Zero(t, *created)
-	_, held = owned.tracker("t", 0)
+	_, held = ownership.tracker("t", 0)
 	assert.False(t, held, "no tracker before a record is accepted")
 	counts := map[string]int{}
-	owned.eachTopic(func(topic string, partitions int) { counts[topic] = partitions })
+	ownership.eachTopic(func(topic string, partitions int) { counts[topic] = partitions })
 	assert.Equal(t, map[string]int{"t": 2}, counts, "a topic with no partitions is not held")
 
 	// The first accepted record builds it.
-	epoch := owned.pollEpoch()
-	assert.Equal(t, partitionOwned, add(0, epoch, 7))
+	epoch := ownership.pollEpoch()
+	assert.True(t, admit(0, epoch, 7))
 	assert.Equal(t, 1, *created)
-	first, held := owned.tracker("t", 0)
+	first, held := ownership.tracker("t", 0)
 	require.True(t, held)
-	assert.Equal(t, partitionOwned, add(0, epoch, 8))
+	assert.True(t, admit(0, epoch, 8))
 	assert.Equal(t, 1, *created)
-	start, ok := owned.fetchStart("t", 0)
+	start, ok := ownership.fetchStart("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start, "the first record is the start")
 
 	// A cooperative assignment of another partition keeps everything of the
 	// ones already held, and records polled before it stay valid.
-	owned.assign(map[string][]int32{"t": {0, 2}})
-	same, _ := owned.tracker("t", 0)
+	ownership.assign(map[string][]int32{"t": {0, 2}})
+	same, _ := ownership.tracker("t", 0)
 	assert.Same(t, first, same)
-	assert.Equal(t, partitionOwned, add(0, epoch, 9))
-	assert.Equal(t, partitionReassigned, add(2, epoch, 1), "partition 2 was assigned after that poll")
+	assert.True(t, admit(0, epoch, 9))
+	assert.False(t, admit(2, epoch, 1), "partition 2 was assigned after that poll")
 	assert.Equal(t, 1, *created, "a rejected record builds no tracker")
 	assert.Equal(t, []int64{7, 8, 9}, first.records)
 
 	// A revoke releases the tracker and takes the start with it. Partition 1
 	// never had a tracker, so there is nothing to release.
-	owned.revoke(t.Context(), map[string][]int32{"t": {0, 1}, "unknown": {3}})
+	ownership.revoke(t.Context(), map[string][]int32{"t": {0, 1}, "unknown": {3}})
 	assert.True(t, first.released.Load())
-	assert.Equal(t, partitionNotAssigned, add(0, epoch, 10))
-	assert.Equal(t, partitionNotAssigned, add(1, epoch, 1))
-	_, ok = owned.fetchStart("t", 0)
+	assert.False(t, admit(0, epoch, 10), "not assigned")
+	assert.False(t, admit(1, epoch, 1), "not assigned")
+	_, ok = ownership.fetchStart("t", 0)
 	assert.False(t, ok)
 
 	// Assigned back, the partition starts afresh, and what was polled before
 	// stays out.
-	owned.assign(map[string][]int32{"t": {0}})
-	assert.Equal(t, partitionReassigned, add(0, epoch, 10))
-	_, held = owned.tracker("t", 0)
+	ownership.assign(map[string][]int32{"t": {0}})
+	assert.False(t, admit(0, epoch, 10), "assigned again after the poll")
+	_, held = ownership.tracker("t", 0)
 	assert.False(t, held)
-	_, ok = owned.fetchStart("t", 0)
+	_, ok = ownership.fetchStart("t", 0)
 	assert.False(t, ok, "a rejected record sets no start")
-	assert.Equal(t, partitionOwned, add(0, owned.pollEpoch(), 7))
-	second, held := owned.tracker("t", 0)
+	assert.True(t, admit(0, ownership.pollEpoch(), 7))
+	second, held := ownership.tracker("t", 0)
 	require.True(t, held)
 	assert.NotSame(t, first, second)
 	assert.False(t, second.released.Load())
@@ -116,36 +116,36 @@ func TestPartitionOwnershipLifecycle(t *testing.T) {
 	// each skips partitions without a tracker (partition 2) and stops when
 	// told to.
 	seen := 0
-	owned.each(func(*ownershipTestTracker) bool { seen++; return false })
+	ownership.each(func(*ownershipTestTracker) bool { seen++; return false })
 	assert.Equal(t, 1, seen)
-	assert.Equal(t, partitionOwned, add(2, owned.pollEpoch(), 1))
-	owned.each(func(*ownershipTestTracker) bool { seen++; return false })
+	assert.True(t, admit(2, ownership.pollEpoch(), 1))
+	ownership.each(func(*ownershipTestTracker) bool { seen++; return false })
 	assert.Equal(t, 2, seen)
-	owned.each(func(*ownershipTestTracker) bool { seen++; return true })
+	ownership.each(func(*ownershipTestTracker) bool { seen++; return true })
 	assert.Equal(t, 4, seen)
 }
 
 func TestPartitionOwnershipUnmanaged(t *testing.T) {
-	owned, created := newOwnershipUnderTest(false)
-	assert.Nil(t, owned.fetchStartFn(), "no lag to correct without a consumer group")
+	ownership, created := newOwnershipUnderTest(false)
+	assert.Nil(t, ownership.fetchStartFn(), "no lag to correct without a consumer group")
 
 	// Nothing announces a partition, so the first records of it create it,
 	// whatever the epoch.
 	for range 2 {
-		assert.Equal(t, partitionOwned, owned.use("t", 0, 0, 5, func(*ownershipTestTracker) {}))
+		assert.True(t, ownership.admit("t", 0, 0, 5, func(*ownershipTestTracker) {}))
 	}
 	assert.Equal(t, 1, *created)
-	_, held := owned.tracker("t", 0)
+	_, held := ownership.tracker("t", 0)
 	assert.True(t, held)
-	_, ok := owned.fetchStart("t", 0)
+	_, ok := ownership.fetchStart("t", 0)
 	assert.False(t, ok)
 }
 
 // TestPartitionOwnershipConcurrentRebalance runs a poll loop against rebalance
 // callbacks that keep revoking and reassigning the same partition. No record
-// may ever reach a tracker that was released, since use holds off the revoke.
+// may ever reach a tracker that was released, since admit holds off the revoke.
 func TestPartitionOwnershipConcurrentRebalance(t *testing.T) {
-	owned, _ := newOwnershipUnderTest(true)
+	ownership, _ := newOwnershipUnderTest(true)
 	parts := map[string][]int32{"t": {0}}
 
 	var wg sync.WaitGroup
@@ -157,19 +157,19 @@ func TestPartitionOwnershipConcurrentRebalance(t *testing.T) {
 				return
 			default:
 			}
-			owned.assign(parts)
-			owned.revoke(context.Background(), parts)
+			ownership.assign(parts)
+			ownership.revoke(context.Background(), parts)
 		}
 	})
 
 	var accepted, toReleased int
 	for i := range 20000 {
-		epoch := owned.pollEpoch()
-		if owned.use("t", 0, epoch, int64(i), func(tracker *ownershipTestTracker) {
+		epoch := ownership.pollEpoch()
+		if ownership.admit("t", 0, epoch, int64(i), func(tracker *ownershipTestTracker) {
 			if tracker.released.Load() {
 				toReleased++
 			}
-		}) == partitionOwned {
+		}) {
 			accepted++
 		}
 	}
@@ -180,24 +180,24 @@ func TestPartitionOwnershipConcurrentRebalance(t *testing.T) {
 	t.Logf("accepted %v of 20000 records", accepted)
 }
 
-// TestPartitionOwnershipFetchStartDoesNotWaitForUse covers the unordered
-// reader under backpressure, where use blocks until the pipeline accepts a
+// TestPartitionOwnershipFetchStartDoesNotWaitForAdmit covers the unordered
+// reader under backpressure, where admit blocks until the pipeline accepts a
 // record. The lag refresh reads the fetch starts meanwhile.
-func TestPartitionOwnershipFetchStartDoesNotWaitForUse(t *testing.T) {
-	owned, _ := newOwnershipUnderTest(true)
-	owned.assign(map[string][]int32{"t": {0}})
+func TestPartitionOwnershipFetchStartDoesNotWaitForAdmit(t *testing.T) {
+	ownership, _ := newOwnershipUnderTest(true)
+	ownership.assign(map[string][]int32{"t": {0}})
 
-	inUse, unblock := make(chan struct{}), make(chan struct{})
+	inAdmit, unblock := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		owned.use("t", 0, owned.pollEpoch(), 7, func(*ownershipTestTracker) {
-			close(inUse)
+		ownership.admit("t", 0, ownership.pollEpoch(), 7, func(*ownershipTestTracker) {
+			close(inAdmit)
 			<-unblock
 		})
 	})
-	<-inUse
+	<-inAdmit
 
-	start, ok := owned.fetchStart("t", 0)
+	start, ok := ownership.fetchStart("t", 0)
 	assert.True(t, ok)
 	assert.Equal(t, int64(7), start)
 

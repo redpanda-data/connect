@@ -108,23 +108,23 @@ func newTestConsumerLagFrom(t *testing.T, fetch groupLagFetcher, uncommittedFrom
 
 // newTestOwnership returns the registry of an input in the consumer group "g".
 func newTestOwnership(uncommittedFromLogStart bool) *partitionOwnership[struct{}] {
-	return newPartitionOwnership(true, tracksFetchStarts("g", uncommittedFromLogStart),
+	return newPartitionOwnership(nil, false, tracksFetchStarts("g", uncommittedFromLogStart),
 		func() struct{} { return struct{}{} }, func(context.Context, struct{}) {})
 }
 
 // fetched stands in for the poll loop handing over records it just polled
 // from a partition, the first of which has the given offset.
-func fetched(owned *partitionOwnership[struct{}], topic string, partition int32, offset int64) partitionOwnershipState {
-	return owned.use(topic, partition, owned.pollEpoch(), offset, func(struct{}) {})
+func fetched(ownership *partitionOwnership[struct{}], topic string, partition int32, offset int64) bool {
+	return ownership.admit(topic, partition, ownership.pollEpoch(), offset, func(struct{}) {})
 }
 
 func newTestConsumerLagOwning(t *testing.T, fetch groupLagFetcher, uncommittedFromLogStart bool) (*ConsumerLag, *gaugeRecorder, *partitionOwnership[struct{}]) {
 	t.Helper()
 	pending := &gaugeRecorder{}
-	owned := newTestOwnership(uncommittedFromLogStart)
+	ownership := newTestOwnership(uncommittedFromLogStart)
 	cl := newConsumerLag(fetch, func() string { return "me" }, service.MockResources().Logger(),
-		&gaugeRecorder{}, pending, time.Hour, owned.fetchStartFn())
-	return cl, pending, owned
+		&gaugeRecorder{}, pending, time.Hour, ownership.fetchStartFn())
+	return cl, pending, ownership
 }
 
 func TestConsumerLagSnapshot(t *testing.T) {
@@ -262,26 +262,26 @@ func TestConsumerLagUncommittedPartitions(t *testing.T) {
 
 	// Starting at the log start, that lag is what the input will read.
 	parts := map[string][]int32{"a": {0, 1}}
-	cl, pending, owned := newTestConsumerLagOwning(t, nil, true)
-	owned.assign(parts)
-	fetched(owned, "a", 0, 290)
+	cl, pending, ownership := newTestConsumerLagOwning(t, nil, true)
+	ownership.assign(parts)
+	fetched(ownership, "a", 0, 290)
 	cl.apply(uncommitted, "me")
 	assert.Equal(t, []int64{304}, pending.values())
 
 	// Starting anywhere else, the partition adds nothing before the input
 	// fetched from it, then counts from the first record it fetched.
-	cl, pending, owned = newTestConsumerLagOwning(t, nil, false)
-	owned.assign(parts)
+	cl, pending, ownership = newTestConsumerLagOwning(t, nil, false)
+	ownership.assign(parts)
 	cl.apply(uncommitted, "me")
-	fetched(owned, "a", 0, 290)
-	fetched(owned, "a", 0, 295)
+	fetched(ownership, "a", 0, 290)
+	fetched(ownership, "a", 0, 295)
 	cl.apply(uncommitted, "me")
 	assert.Equal(t, []int64{4, 14}, pending.values(), "the first fetched offset is the start")
 	assert.Equal(t, int64(300), cl.Load("a", 0), "per partition lag is the brokers' lag")
 
 	// A revoked partition starts afresh if it comes back without a commit.
-	owned.revoke(t.Context(), map[string][]int32{"a": {0}})
-	owned.assign(map[string][]int32{"a": {0}})
+	ownership.revoke(t.Context(), map[string][]int32{"a": {0}})
+	ownership.assign(map[string][]int32{"a": {0}})
 	cl.apply(uncommitted, "me")
 	assert.Equal(t, []int64{4, 14, 4}, pending.values())
 
@@ -294,7 +294,7 @@ func TestConsumerLagUncommittedPartitions(t *testing.T) {
 	assert.Equal(t, []int64{4, 14, 4, 0}, pending.values())
 
 	// Once the partition has a commit the brokers' lag is used again.
-	fetched(owned, "a", 0, 290)
+	fetched(ownership, "a", 0, 290)
 	cl.apply(groupLags(map[string]map[int32]partLag{
 		"a": {0: {member: "me", lag: 2, end: 300}, 1: {member: "me", lag: 0, end: 904}},
 	}), "me")
@@ -306,35 +306,35 @@ func TestFetchStartsNotKeptWhenNotNeeded(t *testing.T) {
 	assert.False(t, tracksFetchStarts("", false), "no consumer group")
 	assert.True(t, tracksFetchStarts("g", false))
 
-	owned := newTestOwnership(true)
-	assert.Nil(t, owned.fetchStartFn())
-	owned.assign(map[string][]int32{"a": {0}})
-	assert.Equal(t, partitionOwned, fetched(owned, "a", 0, 1))
-	_, ok := owned.fetchStart("a", 0)
+	ownership := newTestOwnership(true)
+	assert.Nil(t, ownership.fetchStartFn())
+	ownership.assign(map[string][]int32{"a": {0}})
+	assert.True(t, fetched(ownership, "a", 0, 1))
+	_, ok := ownership.fetchStart("a", 0)
 	assert.False(t, ok)
 }
 
 func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
-	owned := newTestOwnership(false)
+	ownership := newTestOwnership(false)
 	parts := map[string][]int32{"a": {0}}
-	owned.assign(parts)
-	epoch := owned.pollEpoch()
+	ownership.assign(parts)
+	epoch := ownership.pollEpoch()
 
 	// Revoked after the poll: the records set no start.
-	owned.revoke(t.Context(), parts)
-	assert.Equal(t, partitionNotAssigned, owned.use("a", 0, epoch, 100, func(struct{}) {}))
-	_, ok := owned.fetchStart("a", 0)
+	ownership.revoke(t.Context(), parts)
+	assert.False(t, ownership.admit("a", 0, epoch, 100, func(struct{}) {}), "not assigned")
+	_, ok := ownership.fetchStart("a", 0)
 	assert.False(t, ok, "a poll from before the revoke sets no start")
 
 	// Assigned again after the poll: still none, as the input may resume
 	// the partition somewhere else.
-	owned.assign(parts)
-	assert.Equal(t, partitionReassigned, owned.use("a", 0, epoch, 100, func(struct{}) {}))
-	_, ok = owned.fetchStart("a", 0)
+	ownership.assign(parts)
+	assert.False(t, ownership.admit("a", 0, epoch, 100, func(struct{}) {}), "assigned again after the poll")
+	_, ok = ownership.fetchStart("a", 0)
 	assert.False(t, ok, "a poll from before the reassignment sets no start")
 
-	assert.Equal(t, partitionOwned, fetched(owned, "a", 0, 200))
-	v, ok := owned.fetchStart("a", 0)
+	assert.True(t, fetched(ownership, "a", 0, 200))
+	v, ok := ownership.fetchStart("a", 0)
 	assert.True(t, ok)
 	assert.Equal(t, int64(200), v)
 }
@@ -344,15 +344,15 @@ func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
 // Their first offset is the partition's start, even though another partition
 // was revoked during the same poll.
 func TestFetchStartsOfPartitionsAssignedDuringPoll(t *testing.T) {
-	owned := newTestOwnership(false)
-	owned.assign(map[string][]int32{"a": {0}})
+	ownership := newTestOwnership(false)
+	ownership.assign(map[string][]int32{"a": {0}})
 
 	// The poll starts here, and returns after the rebalance.
-	owned.revoke(t.Context(), map[string][]int32{"a": {0}})
-	owned.assign(map[string][]int32{"a": {1}})
+	ownership.revoke(t.Context(), map[string][]int32{"a": {0}})
+	ownership.assign(map[string][]int32{"a": {1}})
 
-	assert.Equal(t, partitionOwned, fetched(owned, "a", 1, 40))
-	v, ok := owned.fetchStart("a", 1)
+	assert.True(t, fetched(ownership, "a", 1, 40))
+	v, ok := ownership.fetchStart("a", 1)
 	assert.True(t, ok, "records of the new assignment set its start")
 	assert.Equal(t, int64(40), v)
 }
