@@ -358,7 +358,7 @@ array:list
 				).Description("Authentication configuration for the REST catalog. Only one authentication method can be active at a time.").
 					Optional(),
 				service.NewStringMapField(ioFieldCatalogHeaders).
-					Description("Custom HTTP headers to include in all requests to the catalog. The headers `Idempotency-Key` and `X-Idempotency-Key` are not allowed: with them, the HTTP client can send a commit request again after the catalog applied it, and the output then reads the commit as failed.").
+					Description("Custom HTTP headers to include in all requests to the catalog. The headers `Idempotency-Key` and `X-Idempotency-Key` are not allowed. With either header, the HTTP client can send a commit request again after the catalog already applied it. The output then reads that repeated commit as failed.").
 					Example(map[string]string{"X-Api-Key": "your-api-key"}).
 					Optional().
 					Advanced(),
