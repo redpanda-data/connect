@@ -70,89 +70,96 @@ type fixtureLOB struct {
 	chunks int
 }
 
+// reassembleFixtureLOBs parses every record of a redo fixture and returns the
+// LOB values reassembled from their LOB_WRITE chunks, with the lengths of the
+// LOB_TRIM records.
+func reassembleFixtureLOBs(t *testing.T, file string) (lobs []fixtureLOB, trims []int64) {
+	t.Helper()
+	type chunk struct {
+		offset int64
+		data   []byte
+	}
+	var (
+		pending []chunk
+		binary  bool
+	)
+	finish := func() {
+		if len(pending) == 0 {
+			return
+		}
+		arrival := slices.Clone(pending)
+		slices.SortFunc(pending, func(a, b chunk) int { return int(a.offset - b.offset) })
+		var (
+			data []byte
+			next int64 = 1
+		)
+		for _, c := range pending {
+			require.Equal(t, next, c.offset, "chunks must be contiguous")
+			data = append(data, c.data...)
+			if binary {
+				next += int64(len(c.data))
+			} else {
+				next += int64(utf8.RuneCount(c.data))
+			}
+		}
+		// Assemble must produce the same value from the chunks in the
+		// order LogMiner emitted them.
+		acc := &LobAccumulator{IsBinary: binary}
+		for _, c := range arrival {
+			acc.AddFragment(c.offset, c.data)
+		}
+		if binary {
+			require.Equal(t, data, acc.Assemble(), "Assemble")
+		} else {
+			require.Equal(t, string(data), acc.Assemble(), "Assemble")
+		}
+		lobs = append(lobs, fixtureLOB{binary: binary, data: data, chunks: len(pending)})
+		pending = nil
+	}
+
+	for i, rec := range loadRedoFixture(t, file) {
+		switch rec.op {
+		case "LOB_TRIM":
+			n, err := ParseLobTrim(rec.sql)
+			require.NoError(t, err, "record %d", i)
+			trims = append(trims, n)
+		case "LOB_WRITE":
+			isBinary := strings.Contains(rec.sql, "buf_b :=")
+			info, err := ParseLobWrite(rec.sql, isBinary)
+			require.NoError(t, err, "record %d", i)
+
+			got := int64(utf8.RuneCount(info.Data))
+			if isBinary {
+				got = int64(len(info.Data))
+			}
+			require.Equal(t, info.Length, got, "record %d: parsed data must have the declared length", i)
+
+			if info.Offset == 1 {
+				finish()
+				binary = isBinary
+			}
+			pending = append(pending, chunk{offset: info.Offset, data: info.Data})
+		default:
+			t.Fatalf("record %d: unexpected operation %q", i, rec.op)
+		}
+	}
+	finish()
+	return lobs, trims
+}
+
 // TestParseLobRedoFixtures parses real LogMiner LOB redo captured from Oracle
 // 11g and 23ai. 11g emits single quotes inside LOB data unescaped and 23ai
 // doubles them, and both declare dbms_lob.write amounts and offsets in
 // characters. Both captures come from the same writes, so the reassembled
 // values must be identical across versions despite different chunking.
 func TestParseLobRedoFixtures(t *testing.T) {
-	versions := map[string][]fixtureLOB{}
-	for _, tc := range []struct{ version, file string }{
+	fixtures := []struct{ version, file string }{
 		{"11g", "lob_redo_11g.txt"},
 		{"23ai", "lob_redo_23ai.txt"},
-	} {
+	}
+	for _, tc := range fixtures {
 		t.Run(tc.version, func(t *testing.T) {
-			type chunk struct {
-				offset int64
-				data   []byte
-			}
-			var (
-				lobs    []fixtureLOB
-				pending []chunk
-				binary  bool
-				trims   []int64
-			)
-			finish := func() {
-				if len(pending) == 0 {
-					return
-				}
-				arrival := slices.Clone(pending)
-				slices.SortFunc(pending, func(a, b chunk) int { return int(a.offset - b.offset) })
-				var (
-					data []byte
-					next int64 = 1
-				)
-				for _, c := range pending {
-					require.Equal(t, next, c.offset, "chunks must be contiguous")
-					data = append(data, c.data...)
-					if binary {
-						next += int64(len(c.data))
-					} else {
-						next += int64(utf8.RuneCount(c.data))
-					}
-				}
-				// Assemble must produce the same value from the chunks in the
-				// order LogMiner emitted them.
-				acc := &LobAccumulator{IsBinary: binary}
-				for _, c := range arrival {
-					acc.AddFragment(c.offset, c.data)
-				}
-				if binary {
-					require.Equal(t, data, acc.Assemble(), "Assemble")
-				} else {
-					require.Equal(t, string(data), acc.Assemble(), "Assemble")
-				}
-				lobs = append(lobs, fixtureLOB{binary: binary, data: data, chunks: len(pending)})
-				pending = nil
-			}
-
-			for i, rec := range loadRedoFixture(t, tc.file) {
-				switch rec.op {
-				case "LOB_TRIM":
-					n, err := ParseLobTrim(rec.sql)
-					require.NoError(t, err, "record %d", i)
-					trims = append(trims, n)
-				case "LOB_WRITE":
-					isBinary := strings.Contains(rec.sql, "buf_b :=")
-					info, err := ParseLobWrite(rec.sql, isBinary)
-					require.NoError(t, err, "record %d", i)
-
-					got := int64(utf8.RuneCount(info.Data))
-					if isBinary {
-						got = int64(len(info.Data))
-					}
-					require.Equal(t, info.Length, got, "record %d: parsed data must have the declared length", i)
-
-					if info.Offset == 1 {
-						finish()
-						binary = isBinary
-					}
-					pending = append(pending, chunk{offset: info.Offset, data: info.Data})
-				default:
-					t.Fatalf("record %d: unexpected operation %q", i, rec.op)
-				}
-			}
-			finish()
+			lobs, trims := reassembleFixtureLOBs(t, tc.file)
 
 			assert.Equal(t, []int64{4}, trims)
 			require.Len(t, lobs, 7)
@@ -169,14 +176,15 @@ func TestParseLobRedoFixtures(t *testing.T) {
 			assert.True(t, strings.HasPrefix(string(lobs[5].data), "😀z'😀''q😀''q"))
 			assert.Equal(t, 1687, utf8.RuneCount(lobs[6].data))
 			assert.True(t, strings.HasPrefix(string(lobs[6].data), "😀'😀'x😀'x"))
-
-			versions[tc.version] = lobs
 		})
 	}
 
+	// Each subtest loads the fixtures itself, so that it also passes when it
+	// is run alone with -run.
 	t.Run("versions agree", func(t *testing.T) {
-		require.Len(t, versions, 2)
-		v11, v23 := versions["11g"], versions["23ai"]
+		v11, _ := reassembleFixtureLOBs(t, fixtures[0].file)
+		v23, _ := reassembleFixtureLOBs(t, fixtures[1].file)
+		require.NotEmpty(t, v11)
 		require.Len(t, v23, len(v11))
 		for i := range v11 {
 			assert.Equal(t, string(v11[i].data), string(v23[i].data), "LOB %d", i)
