@@ -302,17 +302,25 @@ func parseCatalogConfig(conf *service.ParsedConfig) (catalogx.Config, error) {
 		if err != nil {
 			return cfg, err
 		}
-		// net/http treats a POST with one of these headers as replayable: on a
-		// reused HTTP/1.1 connection that fails, it sends the request again,
-		// also after the first send was written (http.Request.isReplayable).
-		// If the first send of a commit applied, the second gets a conflict,
-		// which the committer reads as "did not land". This checks only the
-		// client config: iceberg-go also adds header.* properties that the
-		// catalog's /v1/config returns, and the catalog is trusted.
+		// iceberg-go sends these headers with the same value on every
+		// request. That is wrong for an idempotency key in two ways:
+		//   - The Iceberg REST spec wants a new key for each request. A
+		//     catalog that supports keys answers a repeated key with the
+		//     stored result of the first commit and applies nothing, so
+		//     later commits are acked but lost.
+		//   - net/http treats a POST with one of these headers as
+		//     replayable (http.Request.isReplayable). When a reused
+		//     HTTP/1.1 connection fails, it sends the request again, also
+		//     after the first send was written. If the first send applied,
+		//     the second gets a conflict, which the committer reads as
+		//     "did not land".
+		// This checks only the client config: iceberg-go also adds header.*
+		// properties that the catalog's /v1/config returns, and the catalog
+		// is trusted.
 		for _, k := range slices.Sorted(maps.Keys(cfg.Headers)) {
 			switch http.CanonicalHeaderKey(k) {
 			case "Idempotency-Key", "X-Idempotency-Key":
-				return cfg, fmt.Errorf("%s.%s: header %s %s", ioFieldCatalog, ioFieldCatalogHeaders, k, replayableHeaderReason)
+				return cfg, fmt.Errorf("%s.%s: header %s %s", ioFieldCatalog, ioFieldCatalogHeaders, k, idempotencyHeaderReason)
 			}
 		}
 	}

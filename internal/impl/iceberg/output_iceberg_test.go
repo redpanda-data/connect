@@ -392,10 +392,9 @@ storage:
 }
 
 // TestIdempotencyHeadersLint pins that catalog.headers cannot set an
-// idempotency header. With one of these headers, net/http treats the commit
-// POST as replayable and can send it again after the first send was written.
-// A second send of a commit that landed gets a conflict, which the output
-// reads as "did not land".
+// idempotency header, in any case. The output sends each header with the same
+// value on every commit. A catalog that supports idempotency keys then drops
+// every commit after the first, and net/http can send a commit twice.
 func TestIdempotencyHeadersLint(t *testing.T) {
 	linter := service.GlobalEnvironment().NewComponentConfigLinter()
 	cases := []struct {
@@ -427,7 +426,7 @@ iceberg:
   namespace: ns
   table: t
 `,
-			wantLints: []string{"header Idempotency-Key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+			wantLints: []string{"header Idempotency-Key is not allowed: the output sends the same key on every commit, so the catalog can drop later commits and the HTTP client can send a commit twice"},
 		},
 		{
 			name: "x idempotency key",
@@ -440,7 +439,7 @@ iceberg:
   namespace: ns
   table: t
 `,
-			wantLints: []string{"header X-Idempotency-Key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+			wantLints: []string{"header X-Idempotency-Key is not allowed: the output sends the same key on every commit, so the catalog can drop later commits and the HTTP client can send a commit twice"},
 		},
 		{
 			name: "lower case idempotency key",
@@ -453,7 +452,7 @@ iceberg:
   namespace: ns
   table: t
 `,
-			wantLints: []string{"header idempotency-key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"},
+			wantLints: []string{"header idempotency-key is not allowed: the output sends the same key on every commit, so the catalog can drop later commits and the HTTP client can send a commit twice"},
 		},
 	}
 	for _, tc := range cases {
@@ -484,7 +483,7 @@ table: t
 	require.NoError(t, err)
 
 	_, err = parseCatalogConfig(conf)
-	require.EqualError(t, err, "catalog.headers: header x-idempotency-key is not allowed: it lets the HTTP client send a commit request again after the catalog applied it")
+	require.EqualError(t, err, "catalog.headers: header x-idempotency-key is not allowed: the output sends the same key on every commit, so the catalog can drop later commits and the HTTP client can send a commit twice")
 }
 
 // TestRuntimeNoticeWiring pins the startup log notices wired in

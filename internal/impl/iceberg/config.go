@@ -34,10 +34,10 @@ const (
 	ioFieldCatalogHeaders     = "headers"
 	ioFieldCatalogTLSSkipVer  = "tls_skip_verify"
 
-	// replayableHeaderReason is the error text for a catalog.headers entry
-	// that makes net/http treat a commit POST as replayable. Lint and parse
-	// errors share it, so they read the same.
-	replayableHeaderReason = "is not allowed: it lets the HTTP client send a commit request again after the catalog applied it"
+	// idempotencyHeaderReason is the error text for an idempotency header
+	// in catalog.headers. Lint and parse errors share it, so they read the
+	// same. See parseCatalogConfig for why the headers are not allowed.
+	idempotencyHeaderReason = "is not allowed: the output sends the same key on every commit, so the catalog can drop later commits and the HTTP client can send a commit twice"
 
 	// Table fields
 	ioFieldNamespace            = "namespace"
@@ -358,7 +358,7 @@ array:list
 				).Description("Authentication configuration for the REST catalog. Only one authentication method can be active at a time.").
 					Optional(),
 				service.NewStringMapField(ioFieldCatalogHeaders).
-					Description("Custom HTTP headers to include in all requests to the catalog. The headers `Idempotency-Key` and `X-Idempotency-Key` are not allowed. With either header, the HTTP client can send a commit request again after the catalog already applied it. The output then reads that repeated commit as failed.").
+					Description("Custom HTTP headers to include in all requests to the catalog. The output sends each header with the same value on every request, so the headers `Idempotency-Key` and `X-Idempotency-Key` are not allowed. A catalog that supports idempotency keys returns the result of the first commit for each later commit with the same key, and does not apply the later commits. Also, with either header the HTTP client can send a commit request again after the catalog already applied it. The output then reads that commit as failed.").
 					Example(map[string]string{"X-Api-Key": "your-api-key"}).
 					Optional().
 					Advanced(),
@@ -367,7 +367,7 @@ array:list
 					Default(false).
 					Advanced(),
 			).Description("REST catalog configuration.").
-				LintRule(`root = this.`+ioFieldCatalogHeaders+`.or({}).keys().catch([]).filter(k -> ["idempotency-key", "x-idempotency-key"].contains(k.lowercase())).map_each(k -> "header " + k + `+strconv.Quote(" "+replayableHeaderReason)+`)`),
+				LintRule(`root = this.`+ioFieldCatalogHeaders+`.or({}).keys().catch([]).filter(k -> ["idempotency-key", "x-idempotency-key"].contains(k.lowercase())).map_each(k -> "header " + k + `+strconv.Quote(" "+idempotencyHeaderReason)+`)`),
 
 			// Table identification
 			service.NewInterpolatedStringField(ioFieldNamespace).
