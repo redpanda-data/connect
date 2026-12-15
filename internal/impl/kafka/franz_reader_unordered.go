@@ -422,21 +422,23 @@ func (p *partitionTracker) close(ctx context.Context) error {
 // by the embedded partitionOwnership alone, whose assign and revoke the
 // rebalance callbacks call directly.
 type checkpointTracker struct {
-	*partitionOwnership[*partitionTracker]
+	*partitionOwnership[partitionTracker]
 }
 
-// newCheckpointTracker creates a checkpointTracker. createOnFirstRecord must
-// be set when no consumer group hands out the partitions, see
-// partitionOwnership.createOnFirstRecord.
+// newCheckpointTracker creates a checkpointTracker. holdOnFirstRecord must be
+// set when no consumer group hands out the partitions, see
+// partitionOwnership.holdOnFirstRecord, and starts is nil when the input
+// keeps no fetch starts.
 func newCheckpointTracker(
 	res *service.Resources,
 	batchChan chan<- batchWithAckFn,
 	releaseFn func(r *kgo.Record),
 	batchPol service.BatchPolicy,
-	createOnFirstRecord, trackFetchStarts bool,
+	holdOnFirstRecord bool,
+	starts *fetchStarts,
 ) *checkpointTracker {
 	return &checkpointTracker{
-		partitionOwnership: newPartitionOwnership(res.Logger(), createOnFirstRecord, trackFetchStarts, func() *partitionTracker {
+		partitionOwnership: newPartitionOwnership(res.Logger(), holdOnFirstRecord, starts, func() *partitionTracker {
 			var batcher *service.Batcher
 			if !batchPol.IsNoop() {
 				var err error
@@ -454,10 +456,9 @@ func newCheckpointTracker(
 }
 
 func (c *checkpointTracker) close() {
-	c.each(func(tracker *partitionTracker) bool {
+	for tracker := range c.trackers() {
 		_ = tracker.close(context.Background())
-		return true
-	})
+	}
 }
 
 // addRecord tracks a record polled when the assignment epoch was epoch. A
@@ -471,8 +472,8 @@ func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, epo
 }
 
 func (c *checkpointTracker) pauseFetch(topic string, partition int32, limit int) bool {
-	tracker, held := c.tracker(topic, partition)
-	return held && tracker.pauseFetch(limit)
+	tracker := c.tracker(topic, partition)
+	return tracker != nil && tracker.pauseFetch(limit)
 }
 
 //------------------------------------------------------------------------------
@@ -522,8 +523,8 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			cl.MarkCommitRecords(r)
 		}
 	}
-	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy,
-		f.consumerGroup == "", tracksFetchStarts(f.consumerGroup, f.uncommittedFromLogStart))
+	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
+	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy, f.consumerGroup == "", starts)
 
 	clientOpts, err := f.clientOpts()
 	if err != nil {
@@ -566,7 +567,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 		if f.consumerGroup != "" {
 			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
 			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
-			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, checkpoints.fetchStartFn())
+			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, starts)
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}

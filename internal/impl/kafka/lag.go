@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,11 +68,60 @@ type lagSnapshot struct {
 	totalKnown bool
 }
 
-// fetchStartFn returns the offset of the first record an input fetched from a
-// partition it holds, if it fetched any. A ConsumerLag is given none when the
-// input has no consumer group or reads a partition with no commit from its log
-// start, as the brokers' lag is then right as it is.
-type fetchStartFn func(topic string, partition int32) (int64, bool)
+// fetchStarts holds the offset of the first record an input fetched from
+// each partition it holds. It is nil when the input has no consumer group or
+// reads a partition with no commit from its log start, as the brokers' lag is
+// then right as it is.
+type fetchStarts struct {
+	mut sync.Mutex
+	m   map[partitionKey]int64
+}
+
+func newFetchStarts(consumerGroup string, uncommittedFromLogStart bool) *fetchStarts {
+	if consumerGroup == "" || uncommittedFromLogStart {
+		return nil
+	}
+	return &fetchStarts{m: map[partitionKey]int64{}}
+}
+
+// note records offset as the start of a partition unless one is held. Only
+// partitionOwnership calls it, for records that passed its ownership check.
+func (s *fetchStarts) note(topic string, partition int32, offset int64) {
+	if s == nil {
+		return
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	pk := partitionKey{topic, partition}
+	if _, exists := s.m[pk]; !exists {
+		s.m[pk] = offset
+	}
+}
+
+// forget drops the starts of partitions this input no longer holds. Should
+// one come back with no commit, the input starts on it afresh.
+func (s *fetchStarts) forget(m map[string][]int32) {
+	if s == nil {
+		return
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	for topic, parts := range m {
+		for _, p := range parts {
+			delete(s.m, partitionKey{topic, p})
+		}
+	}
+}
+
+func (s *fetchStarts) get(topic string, partition int32) (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	v, exists := s.m[partitionKey{topic, partition}]
+	return v, exists
+}
 
 // groupLagFetcher fetches the lag of a consumer group.
 type groupLagFetcher func(ctx context.Context) (kadm.DescribedGroupLags, error)
@@ -93,7 +143,7 @@ type ConsumerLag struct {
 	gauge         gaugeSetter
 	pending       gaugeSetter
 	refreshPeriod time.Duration
-	fetchStart    fetchStartFn
+	starts        *fetchStarts
 	snapshot      atomic.Pointer[lagSnapshot]
 }
 
@@ -104,7 +154,7 @@ func NewConsumerLag(
 	logger *service.Logger,
 	topicLagGauge, pendingGauge *service.MetricGauge,
 	topicLagRefreshPeriod time.Duration,
-	fetchStart fetchStartFn,
+	starts *fetchStarts,
 ) *ConsumerLag {
 	adminClient := kadm.NewClient(client)
 	return newConsumerLag(func(ctx context.Context) (kadm.DescribedGroupLags, error) {
@@ -112,7 +162,7 @@ func NewConsumerLag(
 	}, func() string {
 		id, _ := client.GroupMetadata()
 		return id
-	}, logger, topicLagGauge, pendingGauge, topicLagRefreshPeriod, fetchStart)
+	}, logger, topicLagGauge, pendingGauge, topicLagRefreshPeriod, starts)
 }
 
 func newConsumerLag(
@@ -122,7 +172,7 @@ func newConsumerLag(
 	topicLagGauge gaugeSetter,
 	pendingGauge gaugeSetter,
 	topicLagRefreshPeriod time.Duration,
-	fetchStart fetchStartFn,
+	starts *fetchStarts,
 ) *ConsumerLag {
 	cl := &ConsumerLag{
 		fetch:         fetch,
@@ -131,7 +181,7 @@ func newConsumerLag(
 		gauge:         topicLagGauge,
 		pending:       pendingGauge,
 		refreshPeriod: topicLagRefreshPeriod,
-		fetchStart:    fetchStart,
+		starts:        starts,
 	}
 	cl.lagUpdater = asyncroutine.NewPeriodicRunOnStart(topicLagRefreshPeriod, cl.refreshWithTimeout)
 	return cl
@@ -228,10 +278,10 @@ func (cl *ConsumerLag) apply(lags kadm.DescribedGroupLags, me string) {
 // it runs to the high watermark, so under read_committed it also counts the
 // records of open transactions.
 func (cl *ConsumerLag) pendingOf(pl kadm.GroupMemberLag, lag int64) int64 {
-	if pl.Commit.At >= 0 || cl.fetchStart == nil {
+	if pl.Commit.At >= 0 || cl.starts == nil {
 		return lag
 	}
-	start, ok := cl.fetchStart(pl.Topic, pl.Partition)
+	start, ok := cl.starts.get(pl.Topic, pl.Partition)
 	if !ok || pl.End.Err != nil {
 		return 0
 	}

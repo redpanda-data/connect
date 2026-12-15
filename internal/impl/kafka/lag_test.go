@@ -108,14 +108,14 @@ func newTestConsumerLagFrom(t *testing.T, fetch groupLagFetcher, uncommittedFrom
 
 // newTestOwnership returns the registry of an input in the consumer group "g".
 func newTestOwnership(uncommittedFromLogStart bool) *partitionOwnership[struct{}] {
-	return newPartitionOwnership(nil, false, tracksFetchStarts("g", uncommittedFromLogStart),
-		func() struct{} { return struct{}{} }, func(context.Context, struct{}) {})
+	return newPartitionOwnership(nil, false, newFetchStarts("g", uncommittedFromLogStart),
+		func() *struct{} { return &struct{}{} }, func(context.Context, *struct{}) {})
 }
 
 // fetched stands in for the poll loop handing over records it just polled
 // from a partition, the first of which has the given offset.
 func fetched(ownership *partitionOwnership[struct{}], topic string, partition int32, offset int64) bool {
-	return ownership.admit(topic, partition, ownership.pollEpoch(), offset, func(struct{}) {})
+	return ownership.admit(topic, partition, ownership.pollEpoch(), offset, func(*struct{}) {})
 }
 
 func newTestConsumerLagOwning(t *testing.T, fetch groupLagFetcher, uncommittedFromLogStart bool) (*ConsumerLag, *gaugeRecorder, *partitionOwnership[struct{}]) {
@@ -123,7 +123,7 @@ func newTestConsumerLagOwning(t *testing.T, fetch groupLagFetcher, uncommittedFr
 	pending := &gaugeRecorder{}
 	ownership := newTestOwnership(uncommittedFromLogStart)
 	cl := newConsumerLag(fetch, func() string { return "me" }, service.MockResources().Logger(),
-		&gaugeRecorder{}, pending, time.Hour, ownership.fetchStartFn())
+		&gaugeRecorder{}, pending, time.Hour, ownership.starts)
 	return cl, pending, ownership
 }
 
@@ -301,17 +301,19 @@ func TestConsumerLagUncommittedPartitions(t *testing.T) {
 	assert.Equal(t, []int64{4, 14, 4, 0, 2}, pending.values())
 }
 
-func TestFetchStartsNotKeptWhenNotNeeded(t *testing.T) {
-	assert.False(t, tracksFetchStarts("g", true), "reading from the log start")
-	assert.False(t, tracksFetchStarts("", false), "no consumer group")
-	assert.True(t, tracksFetchStarts("g", false))
+func TestFetchStartsNilWhenNotNeeded(t *testing.T) {
+	assert.Nil(t, newFetchStarts("g", true), "reading from the log start")
+	assert.Nil(t, newFetchStarts("", false), "no consumer group")
+
+	var s *fetchStarts
+	s.note("a", 0, 1)
+	s.forget(map[string][]int32{"a": {0}})
+	_, ok := s.get("a", 0)
+	assert.False(t, ok)
 
 	ownership := newTestOwnership(true)
-	assert.Nil(t, ownership.fetchStartFn())
 	ownership.assign(map[string][]int32{"a": {0}})
-	assert.True(t, fetched(ownership, "a", 0, 1))
-	_, ok := ownership.fetchStart("a", 0)
-	assert.False(t, ok)
+	assert.True(t, fetched(ownership, "a", 0, 1), "records are tracked without starts")
 }
 
 func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
@@ -322,19 +324,19 @@ func TestFetchStartsIgnoreRecordsPolledBeforeRevoke(t *testing.T) {
 
 	// Revoked after the poll: the records set no start.
 	ownership.revoke(t.Context(), parts)
-	assert.False(t, ownership.admit("a", 0, epoch, 100, func(struct{}) {}), "not assigned")
-	_, ok := ownership.fetchStart("a", 0)
+	assert.False(t, ownership.admit("a", 0, epoch, 100, func(*struct{}) {}), "not assigned")
+	_, ok := ownership.starts.get("a", 0)
 	assert.False(t, ok, "a poll from before the revoke sets no start")
 
 	// Assigned again after the poll: still none, as the input may resume
 	// the partition somewhere else.
 	ownership.assign(parts)
-	assert.False(t, ownership.admit("a", 0, epoch, 100, func(struct{}) {}), "assigned again after the poll")
-	_, ok = ownership.fetchStart("a", 0)
+	assert.False(t, ownership.admit("a", 0, epoch, 100, func(*struct{}) {}), "assigned again after the poll")
+	_, ok = ownership.starts.get("a", 0)
 	assert.False(t, ok, "a poll from before the reassignment sets no start")
 
 	assert.True(t, fetched(ownership, "a", 0, 200))
-	v, ok := ownership.fetchStart("a", 0)
+	v, ok := ownership.starts.get("a", 0)
 	assert.True(t, ok)
 	assert.Equal(t, int64(200), v)
 }
@@ -352,7 +354,7 @@ func TestFetchStartsOfPartitionsAssignedDuringPoll(t *testing.T) {
 	ownership.assign(map[string][]int32{"a": {1}})
 
 	assert.True(t, fetched(ownership, "a", 1, 40))
-	v, ok := ownership.fetchStart("a", 1)
+	v, ok := ownership.starts.get("a", 1)
 	assert.True(t, ok, "records of the new assignment set its start")
 	assert.Equal(t, int64(40), v)
 }

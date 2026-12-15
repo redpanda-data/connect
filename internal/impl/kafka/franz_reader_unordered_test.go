@@ -89,7 +89,7 @@ func unorderedRecord(topic string, partition int32, offset int64) *msgWithRecord
 func TestUnorderedRevokedPartitionBlocksCommit(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, nil)
 
 	ctx := context.Background()
 	const limit = 1024
@@ -124,7 +124,7 @@ func TestUnorderedRevokedPartitionBlocksCommit(t *testing.T) {
 func TestUnorderedReassignedPartitionUsesFreshTracker(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, nil)
 
 	ctx := context.Background()
 	const limit = 1024
@@ -157,7 +157,7 @@ func TestUnorderedReassignedPartitionUsesFreshTracker(t *testing.T) {
 func TestUnorderedRevokeRaceNoCommitLeak(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 1000)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, nil)
 
 	ctx := context.Background()
 	const limit = 1 << 20
@@ -292,7 +292,7 @@ func TestUnorderedTimedFlushTracksInOffsetOrder(t *testing.T) {
 func TestUnorderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, nil)
 
 	ctx := t.Context()
 	const limit = 1024
@@ -337,7 +337,7 @@ func TestUnorderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
 func TestUnorderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, nil)
 
 	ctx := t.Context()
 	const limit = 1024
@@ -379,7 +379,7 @@ func TestUnorderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
 func TestUnorderedUnmanagedPartitionsAreAlwaysTracked(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, false)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, true, nil)
 
 	ct.addRecord(t.Context(), unorderedRecord("t", 0, 5), 0, 1024)
 	(<-batchChan).onAck()
@@ -393,7 +393,7 @@ func TestUnorderedUnmanagedPartitionsAreAlwaysTracked(t *testing.T) {
 func TestUnorderedTrackersFollowTheAssignment(t *testing.T) {
 	rec := newCommitRecorder()
 	batchChan := make(chan batchWithAckFn, 100)
-	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, true)
+	ct := newCheckpointTracker(service.MockResources(), batchChan, rec.commitFunc, service.BatchPolicy{}, false, newFetchStarts("g", false))
 	t.Cleanup(ct.close)
 
 	ctx := t.Context()
@@ -401,16 +401,15 @@ func TestUnorderedTrackersFollowTheAssignment(t *testing.T) {
 	parts := map[string][]int32{"t": {0}}
 
 	ct.assign(parts)
-	_, held := ct.tracker("t", 0)
-	assert.False(t, held, "the assignment builds no tracker")
+	assert.Nil(t, ct.tracker("t", 0), "the assignment builds no tracker")
 	assert.False(t, ct.pauseFetch("t", 0, limit))
 
 	epoch := ct.pollEpoch()
 	ct.addRecord(ctx, unorderedRecord("t", 0, 7), epoch, limit)
-	first, held := ct.tracker("t", 0)
-	require.True(t, held, "the first record builds the tracker")
+	first := ct.tracker("t", 0)
+	require.NotNil(t, first, "the first record builds the tracker")
 	ct.addRecord(ctx, unorderedRecord("t", 0, 8), epoch, limit)
-	start, ok := ct.fetchStart("t", 0)
+	start, ok := ct.starts.get("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 
@@ -419,16 +418,15 @@ func TestUnorderedTrackersFollowTheAssignment(t *testing.T) {
 	ct.revoke(ctx, parts)
 	ct.assign(parts)
 	assert.False(t, ct.addRecord(ctx, unorderedRecord("t", 0, 9), epoch, limit))
-	_, held = ct.tracker("t", 0)
-	assert.False(t, held, "a record polled before the reassignment builds no tracker")
-	_, ok = ct.fetchStart("t", 0)
+	assert.Nil(t, ct.tracker("t", 0), "a record polled before the reassignment builds no tracker")
+	_, ok = ct.starts.get("t", 0)
 	assert.False(t, ok, "a record polled before the reassignment sets no start")
 
 	ct.addRecord(ctx, unorderedRecord("t", 0, 7), ct.pollEpoch(), limit)
-	second, held := ct.tracker("t", 0)
-	require.True(t, held)
+	second := ct.tracker("t", 0)
+	require.NotNil(t, second)
 	assert.NotSame(t, first, second)
-	start, ok = ct.fetchStart("t", 0)
+	start, ok = ct.starts.get("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 	assert.Len(t, batchChan, 3, "the dropped record was not delivered")

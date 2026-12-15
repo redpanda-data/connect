@@ -256,7 +256,7 @@ func TestOrderedCacheRevokedBlocksCommit(t *testing.T) {
 // referencing the old (revoked) cache can never commit.
 func TestOrderedReassignedPartitionUsesFreshCache(t *testing.T) {
 	rec := newCommitRecorder()
-	ps := newPartitionState(nil, rec.commitFunc, true, false)
+	ps := newPartitionState(nil, rec.commitFunc, true, nil)
 	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
 
 	// Old generation: a record on t/0 at offset 5, left in flight (not acked).
@@ -289,7 +289,7 @@ func TestOrderedReassignedPartitionUsesFreshCache(t *testing.T) {
 // offset for a partition that another group member may already own.
 func TestOrderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
 	rec := newCommitRecorder()
-	ps := newPartitionState(nil, rec.commitFunc, false, false)
+	ps := newPartitionState(nil, rec.commitFunc, false, nil)
 	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
 
 	// Nothing is assigned yet, so nothing is cached.
@@ -341,7 +341,7 @@ func TestOrderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
 // records still in flight in the revoked cache.
 func TestOrderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
 	rec := newCommitRecorder()
-	ps := newPartitionState(nil, rec.commitFunc, false, false)
+	ps := newPartitionState(nil, rec.commitFunc, false, nil)
 	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
 
 	ps.assign(map[string][]int32{"t": {0, 1}})
@@ -383,20 +383,19 @@ func TestOrderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
 // the partition is revoked.
 func TestOrderedCachesFollowTheAssignment(t *testing.T) {
 	rec := newCommitRecorder()
-	ps := newPartitionState(nil, rec.commitFunc, false, true)
+	ps := newPartitionState(nil, rec.commitFunc, false, newFetchStarts("g", false))
 	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
 	parts := map[string][]int32{"t": {0}}
 
 	ps.assign(parts)
-	_, held := ps.tracker("t", 0)
-	assert.False(t, held, "the assignment builds no cache")
+	assert.Nil(t, ps.tracker("t", 0), "the assignment builds no cache")
 	assert.Equal(t, 1, ps.tallyActivePartitions(nil), "a partition with no cache yet is active")
 
 	epoch := ps.pollEpoch()
 	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 2), epoch, bufSize, maxBatch)
-	first, held := ps.tracker("t", 0)
-	require.True(t, held, "the first records build the cache")
-	start, ok := ps.fetchStart("t", 0)
+	first := ps.tracker("t", 0)
+	require.NotNil(t, first, "the first records build the cache")
+	start, ok := ps.starts.get("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 
@@ -405,17 +404,16 @@ func TestOrderedCachesFollowTheAssignment(t *testing.T) {
 	ps.revoke(t.Context(), parts)
 	ps.assign(parts)
 	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 9, 1), epoch, 1, maxBatch))
-	_, held = ps.tracker("t", 0)
-	assert.False(t, held, "records polled before the reassignment build no cache")
-	_, ok = ps.fetchStart("t", 0)
+	assert.Nil(t, ps.tracker("t", 0), "records polled before the reassignment build no cache")
+	_, ok = ps.starts.get("t", 0)
 	assert.False(t, ok, "records polled before the reassignment set no start")
 	assert.Nil(t, ps.pop(), "the dropped records were not cached")
 
 	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 1), ps.pollEpoch(), bufSize, maxBatch)
-	second, held := ps.tracker("t", 0)
-	require.True(t, held)
+	second := ps.tracker("t", 0)
+	require.NotNil(t, second)
 	assert.NotSame(t, first, second)
-	start, ok = ps.fetchStart("t", 0)
+	start, ok = ps.starts.get("t", 0)
 	require.True(t, ok)
 	assert.Equal(t, int64(7), start)
 	assert.NotNil(t, ps.pop())
