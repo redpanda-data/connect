@@ -272,3 +272,5 @@ func callResult(op cacheOp, err error) (res error, done bool) {
 func (*memcachedCache) Close(context.Context) error {
 	return nil
 }
+
+// Throwaway change: it makes the filtered integration run test this package. Do not merge.
