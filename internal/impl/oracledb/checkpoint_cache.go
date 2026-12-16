@@ -41,7 +41,10 @@ const (
 	checkpointMergeProbeKey = "__rpcn_checkpoint_merge_probe"
 	// checkpointMergeProbeTimeout limits the probe. Concurrent probes of one
 	// table wait on the probe key until the first one rolls back. A probe
-	// blocked by a dead session times out, and Connect tries again.
+	// blocked by a dead session times out, and Connect tries again. It is not
+	// a field: the probe is one row on a key that no pipeline uses, so its
+	// time does not depend on the workload. It only limits how long a start
+	// up waits on a lock before it tries again.
 	checkpointMergeProbeTimeout = 10 * time.Second
 )
 
