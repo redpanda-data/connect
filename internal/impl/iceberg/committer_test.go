@@ -508,8 +508,7 @@ func TestCommitterDefinitiveFailureChecksForLandedCommit(t *testing.T) {
 			assert.Equal(t, tc.wantRefs, countDataFileRefs(t, ctx, cat.snapshot(), path))
 			// The metric records the final error, after the unknown-state
 			// join, so its label must match the error class.
-			assert.Equal(t, int64(1), rec.countersWithPrefix("iceberg_commits_total")["iceberg_commits_total{outcome="+tc.wantOutcome+"}"],
-				"outcome counters: %v", rec.countersWithPrefix("iceberg_commits_total"))
+			assert.Equal(t, int64(1), rec.Counter("iceberg_commits_total", tc.wantOutcome), "outcome counters: %v", commitCounters(rec))
 		})
 	}
 }
