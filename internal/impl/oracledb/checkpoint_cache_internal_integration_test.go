@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -124,7 +125,7 @@ func TestIntegrationCheckpointCacheProcedureFallback(t *testing.T) {
 
 	t.Log("Given a checkpoint table and the procedure that older versions created")
 	db.MustExecContext(t.Context(), `CREATE TABLE `+table+` (cache_key VARCHAR2(128) NOT NULL PRIMARY KEY, cache_val RAW(8))`)
-	require.NoError(t, createUpsertStoredProc(t.Context(), db.DB, mustCacheTable(t, table)))
+	createLegacyProcedure(t, db, table)
 
 	t.Log("And a user with the grants that older versions needed, so no INSERT on the table")
 	userConnStr := db.CreateUserWithGrants(t, connStr, user,
@@ -137,6 +138,43 @@ func TestIntegrationCheckpointCacheProcedureFallback(t *testing.T) {
 
 	t.Log("Then the procedure writes it to the table")
 	assert.Equal(t, map[string][]byte{"fallback": scnBytes(12345)}, cacheRows(t, db, table))
+}
+
+// TestIntegrationCheckpointCacheProcedureOfOtherTable makes sure that a user
+// without INSERT does not write checkpoints to the table of another pipeline.
+// Older versions created one procedure per schema, whose body names the table
+// of the first pipeline. With two tables in one schema, as in multitenant
+// mode, the procedure of the second pipeline writes to the first table. The
+// cache must fail to start, and leave the first table as it is.
+func TestIntegrationCheckpointCacheProcedureOfOtherTable(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+	tableA := db.Schema + ".CDC_CHECKPOINT_A"
+	tableB := db.Schema + ".CDC_CHECKPOINT_B"
+	user := db.Schema + "_B"
+
+	t.Log("Given two checkpoint tables and the procedure that older versions created for the first")
+	db.MustExecContext(t.Context(), `CREATE TABLE `+tableA+` (cache_key VARCHAR2(128) NOT NULL PRIMARY KEY, cache_val RAW(8))`)
+	db.MustExecContext(t.Context(), `CREATE TABLE `+tableB+` (cache_key VARCHAR2(128) NOT NULL PRIMARY KEY, cache_val RAW(8))`)
+	createLegacyProcedure(t, db, tableA)
+
+	t.Log("And a user with the grants that older versions needed on the second table")
+	userConnStr := db.CreateUserWithGrants(t, connStr, user,
+		"GRANT SELECT, UPDATE ON "+tableB+" TO "+user,
+		"GRANT EXECUTE ON "+db.Schema+".CDC_CHECKPOINT_CACHE_UPDATE TO "+user)
+
+	t.Log("When the user starts a cache on the second table")
+	cache, err := newCheckpointCache(t.Context(), userConnStr, tableB, "oracledb_cdc", service.MockResources().Metrics(), service.MockResources().Logger())
+	if cache != nil {
+		require.NoError(t, cache.Set(t.Context(), "oracledb_cdc", scnBytes(42), nil))
+		require.NoError(t, cache.Close(context.Background()))
+	}
+
+	t.Log("Then the cache fails to start, with the grant that the user needs")
+	require.ErrorContains(t, err, "GRANT SELECT, INSERT, UPDATE ON "+tableB)
+	assert.Empty(t, cacheRows(t, db, tableA))
 }
 
 // newTestCheckpointCache returns a checkpoint cache for table and closes it when
@@ -176,10 +214,28 @@ func scnBytes(scn uint64) []byte {
 	return b
 }
 
-// mustCacheTable parses table as the checkpoint_cache_table_name field does.
-func mustCacheTable(t *testing.T, table string) cacheTable {
+// createLegacyProcedure creates the checkpoint write procedure that older
+// versions created in the schema of table, with the body for table.
+func createLegacyProcedure(t *testing.T, db *oracledbtest.TestDB, table string) {
 	t.Helper()
 	tbl, err := validateCacheTableName(table)
 	require.NoError(t, err)
-	return tbl
+	db.MustExecContext(t.Context(), fmt.Sprintf(`
+		CREATE PROCEDURE %s.%s (
+			p_key IN VARCHAR2,
+			p_value IN RAW
+		)
+		AS
+			v_count NUMBER;
+		BEGIN
+			SELECT COUNT(*) INTO v_count FROM %[3]s WHERE cache_key = p_key;
+
+			IF v_count > 0 THEN
+				UPDATE %[3]s SET cache_val = p_value WHERE cache_key = p_key;
+			ELSE
+				INSERT INTO %[3]s (cache_key, cache_val) VALUES (p_key, p_value);
+			END IF;
+
+			COMMIT;
+		END;`, tbl.schema, defaultStoredProcName, tbl.String()))
 }

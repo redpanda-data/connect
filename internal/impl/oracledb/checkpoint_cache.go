@@ -64,7 +64,8 @@ func (t cacheTable) String() string {
 // privileges on the table cannot run it. Older versions wrote with the stored
 // procedure <schema>.CDC_CHECKPOINT_CACHE_UPDATE, which runs with the rights of
 // its owner, so such a user worked. For these users, Set falls back to the
-// procedure until a future version removes it.
+// procedure if it writes to the table of the cache, until a future version
+// removes it.
 type checkpointCache struct {
 	db             *sql.DB
 	cacheSetStmt   *sql.Stmt
@@ -163,13 +164,20 @@ func selectCheckpointWrite(ctx context.Context, db *sql.DB, tbl cacheTable, metr
 		return "", fmt.Errorf("checking if the Connect user can write checkpoints to '%s' with MERGE: %w", tbl.String(), err)
 	}
 
+	call, procErr := procedureWrite(ctx, db, tbl)
+	if procErr != nil {
+		return "", fmt.Errorf("the Connect user cannot write checkpoints to '%s' with MERGE (%v), "+
+			"and cannot use the deprecated stored procedure %s.%s: %w. "+
+			"Grant the privileges for MERGE: GRANT SELECT, INSERT, UPDATE ON %s TO <user>",
+			tbl.String(), err, tbl.schema, defaultStoredProcName, procErr, tbl.String())
+	}
 	legacyProc.Set(1)
 	log.Warnf("The Connect user cannot write checkpoints to '%s' with MERGE: %v. "+
 		"Checkpoints are written with the deprecated stored procedure %s.%s. "+
 		"A future version removes this procedure and then fails to start without these privileges. "+
 		"Grant them now: GRANT SELECT, INSERT, UPDATE ON %s TO <user>",
 		tbl.String(), err, tbl.schema, defaultStoredProcName, tbl.String())
-	return procedureWrite(ctx, db, tbl)
+	return call, nil
 }
 
 // mergeWrite returns the MERGE that upserts a checkpoint in tbl, with the key
@@ -193,12 +201,42 @@ func mergeWrite(ctx context.Context, db *sql.DB, tbl cacheTable) (string, error)
 }
 
 // procedureWrite returns the call of the deprecated stored procedure, with the
-// key as :1 and the value as :2. It creates the procedure if it does not exist.
+// key as :1 and the value as :2. It returns an error if the procedure does not
+// write to tbl. Older versions created one procedure per schema, for the table
+// of the first pipeline, so it can write to the table of another pipeline
+// (CON-1016).
 func procedureWrite(ctx context.Context, db *sql.DB, tbl cacheTable) (string, error) {
-	if err := createUpsertStoredProc(ctx, db, tbl); err != nil {
-		return "", fmt.Errorf("creating checkpoint cache write stored procedure: %w", err)
+	// A user with EXECUTE on the procedure sees its rows. Connect does not
+	// create the procedure: each version that used it created it at start up,
+	// so each user that still needs it has it.
+	rows, err := db.QueryContext(ctx, `
+		SELECT referenced_owner || '.' || referenced_name FROM all_dependencies
+		WHERE owner = :1 AND name = :2 AND type = 'PROCEDURE' AND referenced_type = 'TABLE'`,
+		strings.ToUpper(tbl.schema), defaultStoredProcName)
+	if err != nil {
+		return "", fmt.Errorf("reading the tables of the procedure: %w", err)
 	}
-	return fmt.Sprintf("BEGIN %s.%s(:1, :2); END;", tbl.schema, defaultStoredProcName), nil
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			return "", fmt.Errorf("reading the tables of the procedure: %w", err)
+		}
+		tables = append(tables, table)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("reading the tables of the procedure: %w", err)
+	}
+
+	switch {
+	case len(tables) == 0:
+		return "", errors.New("the procedure does not exist, or the Connect user has no EXECUTE privilege on it")
+	case len(tables) == 1 && tables[0] == strings.ToUpper(tbl.String()):
+		return fmt.Sprintf("BEGIN %s.%s(:1, :2); END;", tbl.schema, defaultStoredProcName), nil
+	default:
+		return "", fmt.Errorf("the procedure writes to %s, not to '%s'", strings.Join(tables, ", "), tbl.String())
+	}
 }
 
 // Get a cache item, we only do this at start up
@@ -330,48 +368,6 @@ func createCacheTable(ctx context.Context, db *sql.DB, tbl cacheTable, cacheKey 
 	}
 
 	return true, nil
-}
-
-func createUpsertStoredProc(ctx context.Context, db *sql.DB, cacheTable cacheTable) error {
-	// Check if stored proc already exists
-	var count int
-	q := `SELECT COUNT(*) FROM ALL_PROCEDURES WHERE OWNER = :1 AND OBJECT_NAME = :2 AND OBJECT_TYPE = 'PROCEDURE'`
-	if err := db.QueryRowContext(ctx, q, strings.ToUpper(cacheTable.schema), strings.ToUpper(defaultStoredProcName)).Scan(&count); err != nil {
-		return fmt.Errorf("checking if stored procedure exists: %w", err)
-	}
-	if count > 0 {
-		return nil
-	}
-
-	// Create the upsert procedure
-	// Note: go-ora driver handles []byte parameters as RAW type
-	storedProcFullName := fmt.Sprintf("%s.%s", cacheTable.schema, defaultStoredProcName)
-	tableName := cacheTable.String()
-
-	createQuery := fmt.Sprintf(`
-		CREATE PROCEDURE %s (
-			p_key IN VARCHAR2,
-			p_value IN RAW
-		)
-		AS
-			v_count NUMBER;
-		BEGIN
-			SELECT COUNT(*) INTO v_count FROM %s WHERE cache_key = p_key;
-
-			IF v_count > 0 THEN
-				UPDATE %s SET cache_val = p_value WHERE cache_key = p_key;
-			ELSE
-				INSERT INTO %s (cache_key, cache_val) VALUES (p_key, p_value);
-			END IF;
-
-			COMMIT;
-		END;`, storedProcFullName, tableName, tableName, tableName)
-
-	if _, err := db.ExecContext(ctx, createQuery); err != nil {
-		return fmt.Errorf("creating procedure: %w", err)
-	}
-
-	return nil
 }
 
 // Add is unused
