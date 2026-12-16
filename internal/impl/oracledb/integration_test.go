@@ -485,6 +485,130 @@ oracledb_cdc:
 	}
 }
 
+// TestIntegrationOracleDBCDCResumesInsideTransaction regression-tests CON-835.
+// A restart after only part of a multi-row transaction was acked must still
+// deliver the remaining rows of that transaction.
+func TestIntegrationOracleDBCDCResumesInsideTransaction(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".midtxn", "CREATE TABLE "+db.Schema+".midtxn (id NUMBER PRIMARY KEY)"))
+
+	// No batching period: a 10-row transaction is exactly two batches of 5.
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  snapshot_mode: none
+  logminer:
+    scn_window_size: 20000
+    min_scn_window_size: 0
+    backoff_interval: 1s
+  include: ["` + db.Schema + `.MIDTXN"]
+  batching:
+    count: 5`
+
+	// Run 1 acks the first batch and blocks on the second until the simulated
+	// crash, so only part of the transaction is acked.
+	t.Log("Launching run 1 (first batch acked, second never acked)...")
+	secondBatch := make(chan struct{}, 1)
+	var logs oracledbtest.SyncBuffer
+	run1Builder := service.NewStreamBuilder()
+	require.NoError(t, run1Builder.AddInputYAML(cfg))
+	run1Builder.SetLogger(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logs), &slog.HandlerOptions{Level: slog.LevelInfo})))
+	var run1Batches int
+	require.NoError(t, run1Builder.AddBatchConsumerFunc(func(ctx context.Context, _ service.MessageBatch) error {
+		run1Batches++
+		if run1Batches == 1 {
+			return nil
+		}
+		select {
+		case secondBatch <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	run1, err := run1Builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(run1.Resources())
+
+	run1Ctx, crash := context.WithCancel(t.Context())
+	defer crash()
+	run1Done := make(chan struct{})
+	go func() {
+		defer close(run1Done)
+		_ = run1.Run(run1Ctx)
+	}()
+	oracledbtest.WaitForStreaming(t, &logs)
+
+	_, err = db.Exec(`
+	BEGIN
+		FOR i IN 1..10 LOOP
+			INSERT INTO ` + db.Schema + `.midtxn (id) VALUES (i);
+		END LOOP;
+		COMMIT;
+	END;`)
+	require.NoError(t, err)
+
+	select {
+	case <-secondBatch:
+	case <-time.After(2 * time.Minute):
+		t.Fatal("second batch of the transaction never reached the run-1 output")
+	}
+	// The first batch's ack must have been persisted before the crash.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var checkpoints int
+		if !assert.NoError(c, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+db.CheckpointTable()).Scan(&checkpoints)) {
+			return
+		}
+		assert.Positive(c, checkpoints)
+	}, 30*time.Second, 500*time.Millisecond)
+
+	crash()
+	select {
+	case <-run1Done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("run 1 did not stop after the simulated crash")
+	}
+
+	t.Log("Launching run 2 to resume from the checkpoint...")
+	var (
+		mu        sync.Mutex
+		delivered = map[string]bool{}
+	)
+	run2 := oracledbtest.StartPipeline(t, cfg, func(_ context.Context, batch service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range batch {
+			v, err := msg.AsStructured()
+			if err != nil {
+				return err
+			}
+			row, ok := v.(map[string]any)
+			if !ok {
+				return fmt.Errorf("unexpected message type %T", v)
+			}
+			delivered[fmt.Sprint(row["ID"])] = true
+		}
+		return nil
+	})
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		mu.Lock()
+		defer mu.Unlock()
+		for id := 6; id <= 10; id++ {
+			assert.True(c, delivered[strconv.Itoa(id)], "row %d missing", id)
+		}
+	}, 90*time.Second, 500*time.Millisecond, "rows of the transaction that were not acked before the restart must be delivered again")
+
+	require.NoError(t, run2.StopWithin(30*time.Second))
+	mu.Lock()
+	t.Logf("run 2 delivered ids: %v", delivered)
+	mu.Unlock()
+}
+
 // TestIntegrationOracleDBCDCIdleCheckpoint regression-tests CON-583. The monitored table
 // stays quiet while another table commits changes. The saved checkpoint must still move
 // forward, or a restart fails with ORA-01291 after the archive logs are purged. It runs
