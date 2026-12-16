@@ -387,8 +387,7 @@ func TestIntegrationMySQLCDCAllTypes(t *testing.T) {
     mediumint_col MEDIUMINT,
     int_col INT,
     bigint_col BIGINT,
-    -- UNSIGNED, and the first row is full-width: the driver's column
-    -- metadata gives one digit too few for this in the snapshot.
+    -- UNSIGNED: the driver gives the snapshot one digit too few (CON-714).
     decimal_col DECIMAL(38, 2) UNSIGNED,
     numeric_col NUMERIC(10, 2),
     float_col FLOAT,
@@ -1050,14 +1049,11 @@ mysql_cdc:
 	}
 }
 
-// TestIntegrationMySQLCDCUnsignedDecimal (CON-714) checks that the snapshot and the
-// stream give the same value for DECIMAL and NUMERIC columns that hold their
-// full declared width, for UNSIGNED and signed columns, with and without a
-// scale. The snapshot used to take the precision from the driver's column
-// metadata, which is one digit too few for an UNSIGNED column, so it failed
-// on such a value and started again without end. It also covers ZEROFILL
-// columns, which MySQL pads with zeros in query results but not in the
-// binlog, so the snapshot must give the unpadded value like the stream.
+// TestIntegrationMySQLCDCUnsignedDecimal checks that the snapshot and the
+// stream give the same value for full-width DECIMAL and NUMERIC columns,
+// including UNSIGNED and ZEROFILL ones (CON-714). The driver reports one digit
+// too few for an UNSIGNED column, and MySQL pads a ZEROFILL value with zeros
+// in query results but not in the binlog.
 func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
 	for _, version := range []string{"8.0", "8.4"} {
 		t.Run(version, func(t *testing.T) {
@@ -1130,9 +1126,9 @@ mysql_cdc:
 					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "z_5_2": null, "z_3_0": null, "z_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
 				}
 			}
-			// checkOutput checks that the messages so far match want, in any
-			// order. It fails fast on a repeated row, because a snapshot that
-			// fails and starts again gives more messages than want.
+			// checkOutput checks the messages so far against want, in any
+			// order. Extra messages fail at once: a snapshot that restarts
+			// repeats rows.
 			checkOutput := func(c *assert.CollectT, want []string) {
 				outBatchMut.Lock()
 				defer outBatchMut.Unlock()
@@ -1153,9 +1149,9 @@ mysql_cdc:
 				checkOutput(c, snapshot)
 			}, 30*time.Second, 100*time.Millisecond)
 
-			// The input streams only after the snapshot ends. The copied
-			// rows have the same stored values, so the stream must give the
-			// same values as the snapshot.
+			// Streaming starts only after the snapshot ends. The copied rows
+			// hold the same values, so the stream must give what the
+			// snapshot gave.
 			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, z_5_2, z_3_0, z_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
 			assert.EventuallyWithT(t, func(c *assert.CollectT) {
 				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))

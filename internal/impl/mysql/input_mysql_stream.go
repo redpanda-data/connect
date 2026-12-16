@@ -718,12 +718,9 @@ func parseSnapshotTime(s string, loc *time.Location) (any, error) {
 
 // prepSnapshotScannerAndMappers gives a scan destination and a mapper for each
 // snapshot column. loc is the time zone of DATE, DATETIME and TIMESTAMP
-// values, from the loc DSN option.
-//
-// DECIMAL precision and scale come from the declared column type (declared,
-// keyed by column name), as in the binlog path. The driver under-reports the
-// precision of UNSIGNED decimals by one, and a sql.ColumnType cannot tell
-// them from signed ones.
+// values, from the loc DSN option. declared maps a column name to its declared
+// type, which gives DECIMAL precision and scale as in the stream: the driver
+// reports one digit too few for an UNSIGNED column.
 func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, declared map[string]schema.TableColumn, loc *time.Location) (values []any, mappers []func(any) (any, error)) {
 	stringMapping := func(mapper func(s string) (any, error)) func(any) (any, error) {
 		return func(v any) (any, error) {
@@ -738,8 +735,10 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, declared map[string]s
 		}
 	}
 	for _, col := range cols {
-		var val any
-		var mapper func(any) (any, error)
+		var (
+			val    any
+			mapper func(any) (any, error)
+		)
 		switch col.DatabaseTypeName() {
 		case "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB":
 			val = new(sql.Null[[]byte])
