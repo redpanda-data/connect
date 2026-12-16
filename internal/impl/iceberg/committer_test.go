@@ -181,6 +181,8 @@ const (
 	commitBadRequest                               // do NOT apply the update and report rest.ErrBadRequest (definitive 400)
 	commitLandThenDiverged                         // apply the update but report table.ErrCommitDiverged (definitive; does not wrap ErrCommitFailed)
 	commitReservedKeyRejected                      // do NOT apply the update and report a 400 that names a reserved property key (fatal)
+	commitNoSuchTable                              // do NOT apply the update and report catalog.ErrNoSuchTable (definitive 404)
+	commitForbidden                                // do NOT apply the update and report rest.ErrForbidden (definitive 403)
 )
 
 // scriptedCatalog drives per-call CommitTable outcomes so tests can model the
@@ -226,6 +228,10 @@ func (c *scriptedCatalog) CommitTable(ctx context.Context, ident table.Identifie
 		applies, retErr = true, fmt.Errorf("%w: base snapshot is gone", table.ErrCommitDiverged)
 	case commitReservedKeyRejected:
 		applies, retErr = false, fmt.Errorf("%w: Table properties contain prohibited keys: %sx", rest.ErrBadRequest, reservedTablePropertyPrefix)
+	case commitNoSuchTable:
+		applies, retErr = false, fmt.Errorf("%w: table was dropped", catalog.ErrNoSuchTable)
+	case commitForbidden:
+		applies, retErr = false, fmt.Errorf("%w: principal lost access", rest.ErrForbidden)
 	}
 
 	if applies {
@@ -361,15 +367,19 @@ func TestCommitterRetriesUnknownStateWithoutLanding(t *testing.T) {
 		"a file that did not land before an unknown-state response must be committed once on retry")
 }
 
-// reloadFailingFirst returns a reload function whose first n calls fail and
-// whose later calls return the catalog's current table. Commits run under the
-// committer's lock and reload runs inside it, so a plain counter is safe.
-func reloadFailingFirst(cat *scriptedCatalog, n int) func(context.Context) (*table.Table, error) {
+// errReloadUnavailable is a reload failure that says nothing about the table.
+var errReloadUnavailable = errors.New("catalog reload unavailable")
+
+// reloadFailingFirst returns a reload function whose first n calls fail with
+// reloadErr and whose later calls return the catalog's current table. Commits
+// run under the committer's lock and reload runs inside it, so a plain counter
+// is safe.
+func reloadFailingFirst(cat *scriptedCatalog, n int, reloadErr error) func(context.Context) (*table.Table, error) {
 	calls := 0
 	return func(context.Context) (*table.Table, error) {
 		calls++
 		if calls <= n {
-			return nil, errors.New("catalog reload unavailable")
+			return nil, reloadErr
 		}
 		return cat.snapshot(), nil
 	}
@@ -388,57 +398,91 @@ func TestCommitterDefinitiveFailureChecksForLandedCommit(t *testing.T) {
 		name           string
 		outcomes       []commitOutcome
 		reloadFailures int
+		reloadErr      error
 		wantErr        bool
 		wantUnknown    bool
 		wantRefs       int
+		wantOutcome    string
 	}{
 		{
 			name:           "landed then diverged",
 			outcomes:       []commitOutcome{commitLandThenDiverged},
 			reloadFailures: 0,
+			reloadErr:      nil,
 			wantErr:        false,
 			wantUnknown:    false,
 			wantRefs:       1,
+			wantOutcome:    "success",
 		},
 		{
 			name:           "bad request and reload fails",
 			outcomes:       []commitOutcome{commitBadRequest},
 			reloadFailures: 1,
+			reloadErr:      errReloadUnavailable,
 			wantErr:        true,
 			wantUnknown:    true,
 			wantRefs:       0,
+			wantOutcome:    "unknown_state",
 		},
 		{
 			name:           "bad request and reload works",
 			outcomes:       []commitOutcome{commitBadRequest},
 			reloadFailures: 0,
+			reloadErr:      nil,
 			wantErr:        true,
 			wantUnknown:    false,
 			wantRefs:       0,
+			wantOutcome:    "rejected",
 		},
 		{
 			name:           "landed conflict then conflicts and every reload fails",
 			outcomes:       []commitOutcome{commitLandThenFail, commitConflict, commitConflict},
 			reloadFailures: 3,
+			reloadErr:      errReloadUnavailable,
 			wantErr:        true,
 			wantUnknown:    true,
 			wantRefs:       1,
+			wantOutcome:    "unknown_state",
 		},
 		{
 			name:           "landed conflict then reserved key rejection",
 			outcomes:       []commitOutcome{commitLandThenFail, commitReservedKeyRejected},
 			reloadFailures: 1,
+			reloadErr:      errReloadUnavailable,
 			wantErr:        false,
 			wantUnknown:    false,
 			wantRefs:       1,
+			wantOutcome:    "success",
 		},
 		{
 			name:           "conflicts and only the last reload works",
 			outcomes:       []commitOutcome{commitConflict, commitConflict, commitConflict},
 			reloadFailures: 2,
+			reloadErr:      errReloadUnavailable,
 			wantErr:        true,
 			wantUnknown:    false,
 			wantRefs:       0,
+			wantOutcome:    "conflict",
+		},
+		{
+			name:           "missing table on commit and reload",
+			outcomes:       []commitOutcome{commitNoSuchTable},
+			reloadFailures: 1,
+			reloadErr:      fmt.Errorf("loading table: %w", catalog.ErrNoSuchTable),
+			wantErr:        true,
+			wantUnknown:    false,
+			wantRefs:       0,
+			wantOutcome:    "rejected",
+		},
+		{
+			name:           "forbidden on commit and reload",
+			outcomes:       []commitOutcome{commitForbidden},
+			reloadFailures: 1,
+			reloadErr:      fmt.Errorf("loading table: %w", rest.ErrForbidden),
+			wantErr:        true,
+			wantUnknown:    true,
+			wantRefs:       0,
+			wantOutcome:    "unknown_state",
 		},
 	}
 	for _, tc := range cases {
@@ -446,9 +490,11 @@ func TestCommitterDefinitiveFailureChecksForLandedCommit(t *testing.T) {
 			ctx := t.Context()
 			_, mem := newTestTable(t)
 			cat := &scriptedCatalog{memCatalog: mem, outcomes: tc.outcomes}
-			c, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3}, reloadFailingFirst(cat, tc.reloadFailures), service.MockResources().Logger())
+			c, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3}, reloadFailingFirst(cat, tc.reloadFailures, tc.reloadErr), service.MockResources().Logger())
 			require.NoError(t, err)
 			t.Cleanup(c.Close)
+			m, rec := newRecordingOpMetrics(t)
+			c.metrics = m
 
 			path := fmt.Sprintf("%s/data/definitive.parquet", cat.location)
 			df := synthDataFile(t, cat.snapshot().Spec(), path)
@@ -460,6 +506,10 @@ func TestCommitterDefinitiveFailureChecksForLandedCommit(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantUnknown, errors.Is(err, rest.ErrCommitStateUnknown), "unknown-state class of %v", err)
 			assert.Equal(t, tc.wantRefs, countDataFileRefs(t, ctx, cat.snapshot(), path))
+			// The metric records the final error, after the unknown-state
+			// join, so its label must match the error class.
+			assert.Equal(t, int64(1), rec.countersWithPrefix("iceberg_commits_total")["iceberg_commits_total{outcome="+tc.wantOutcome+"}"],
+				"outcome counters: %v", rec.countersWithPrefix("iceberg_commits_total"))
 		})
 	}
 }

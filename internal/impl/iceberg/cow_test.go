@@ -1428,7 +1428,7 @@ func TestCommitOverwriteKeepsFilesOfLandedAttempt(t *testing.T) {
 			seedTbl, mem := newCOWTable(t, sc)
 			_ = appendCOWRows(t, ctx, seedTbl, map[int64]string{1: "one", 2: "two", 3: "three"})
 			cat := &scriptedCatalog{memCatalog: mem, outcomes: tc.outcomes}
-			comm, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3}, reloadFailingFirst(cat, tc.reloadFailures), service.MockResources().Logger())
+			comm, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3}, reloadFailingFirst(cat, tc.reloadFailures, errReloadUnavailable), service.MockResources().Logger())
 			require.NoError(t, err)
 			defer comm.Close()
 			w := cowWriter(t, cat.snapshot(), "id")

@@ -670,7 +670,14 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 	//     request got the error. A reload after that error shows any attempt
 	//     that landed before it, because the token scan covers every snapshot
 	//     since startSnapshotID. So a successful reload clears this, and a
-	//     failed reload sets it.
+	//     failed reload sets it. Two failed reloads are special:
+	//       - catalog.ErrNoSuchTable clears it. The table is gone, so no live
+	//         snapshot can reference the files.
+	//       - Any other failure, a 403 for example, sets it, because it shows
+	//         nothing about the earlier send. When the commit and the reload
+	//         both fail every time, for example because the principal lost
+	//         access, each retry of the batch leaves its files for orphan-file
+	//         maintenance.
 	// The defer joins the set marker into an error that does not carry the
 	// sentinel yet, and the commit metrics record the final error.
 	var ambiguousErr, uncheckedErr error
@@ -754,7 +761,10 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 
 		// Reload after every failed send: the next attempt needs fresh
 		// metadata, and the token shows an attempt that landed.
-		if fresh, reloadErr := c.reloadTable(ctx); reloadErr != nil {
+		if fresh, reloadErr := c.reloadTable(ctx); errors.Is(reloadErr, catalog.ErrNoSuchTable) {
+			c.logger.Warnf("Table is gone after commit attempt %d: %v", attempt, reloadErr)
+			uncheckedErr = nil
+		} else if reloadErr != nil {
 			c.logger.Warnf("Failed to reload table after commit attempt %d: %v", attempt, reloadErr)
 			uncheckedErr = fmt.Errorf("%w: reloading the table to look for a landed attempt: %w", rest.ErrCommitStateUnknown, reloadErr)
 		} else {
