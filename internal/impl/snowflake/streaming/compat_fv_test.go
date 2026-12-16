@@ -57,3 +57,24 @@ func TestMissingColumnNameQuotedKeyWithDoubledQuotes(t *testing.T) {
 	assert.Equal(t, `"a""b"`, col)
 	assert.Equal(t, normalizeColumnName(`"a""b"`), normalizeColumnName(col))
 }
+
+// TestNonNullColumnNameIsQuoted: the column that schema evolution drops the
+// NOT NULL constraint of must be the column that the name reported by
+// Snowflake maps to, written as a valid identifier.
+func TestNonNullColumnNameIsQuoted(t *testing.T) {
+	for reported, want := range map[string]string{
+		`FOO`:        `"FOO"`,
+		`"foo"`:      `"foo"`,
+		`"my col"`:   `"my col"`,
+		`MY\ COL`:    `"MY COL"`,
+		`"a""b"`:     `"a""b"`,
+		`"select"`:   `"select"`,
+		`ORDER`:      `"ORDER"`,
+		`"x; DROP"`:  `"x; DROP"`,
+		`A"; DROP--`: `"A""; DROP--"`,
+	} {
+		col := NewNonNullColumnError(nil, reported).ColumnName()
+		assert.Equal(t, want, col, "reported name %q", reported)
+		assert.Equal(t, normalizeColumnName(reported), normalizeColumnName(col), "reported name %q", reported)
+	}
+}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // This file tests what happens when deleting the keys of a discarded
@@ -124,90 +125,33 @@ func (c *faultCache) allKeys() []string {
 	return keys
 }
 
-// gaugeLog records the net value of each gauge. The benthos gauge wrapper
-// builds a fresh gauge per Incr or Decr, so what the exporter is told is the
-// delta of each call; the net value is their sum.
-type gaugeLog struct {
-	mu  sync.Mutex
-	net map[string]int64
-}
-
-type gaugeLogGauge struct {
-	log  *gaugeLog
-	name string
-}
-
-func (g gaugeLogGauge) Set(v int64) {
-	g.log.add(g.name, v)
-}
-
-func (l *gaugeLog) add(name string, v int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.net[name] += v
-}
-
-func (*gaugeLog) NewCounterCtor(string, ...string) service.MetricsExporterCounterCtor {
-	return func(...string) service.MetricsExporterCounter { return nopCounter{} }
-}
-
-func (*gaugeLog) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(...string) service.MetricsExporterTimer { return nopTimer{} }
-}
-
-func (l *gaugeLog) NewGaugeCtor(name string, _ ...string) service.MetricsExporterGaugeCtor {
-	return func(...string) service.MetricsExporterGauge { return gaugeLogGauge{log: l, name: name} }
-}
-
-func (*gaugeLog) Close(context.Context) error { return nil }
-
-func (l *gaugeLog) value(name string) int64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.net[name]
-}
-
-type nopCounter struct{}
-
-func (nopCounter) Incr(int64) {}
-
-type nopTimer struct{}
-
-func (nopTimer) Timing(int64) {}
-
 // faultEnv is resources whose "txn_cache" is a faultCache and whose gauges are
 // readable.
 type faultEnv struct {
 	res    *service.Resources
 	cache  *faultCache
-	gauges *gaugeLog
+	gauges *servicetest.MetricsRecorder
 	logs   *logRecorder // what the cache resource logs
 }
 
 func newFaultEnv(t *testing.T) *faultEnv {
 	t.Helper()
 	fc := &faultCache{items: map[string][]byte{}, faults: map[string]int{}}
-	gl := &gaugeLog{net: map[string]int64{}}
 	env := service.NewEnvironment()
 	require.NoError(t, env.RegisterCache("fault", service.NewConfigSpec(), func(*service.ParsedConfig, *service.Resources) (service.Cache, error) {
 		return fc, nil
 	}))
-	require.NoError(t, env.RegisterMetricsExporter("gaugelog", service.NewConfigSpec(), func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
-		return gl, nil
-	}))
-	sb := env.NewStreamBuilder()
-	require.NoError(t, sb.AddCacheYAML("label: txn_cache\nfault: {}"))
-	require.NoError(t, sb.SetMetricsYAML("gaugelog: {}"))
-	stream, err := sb.Build()
-	require.NoError(t, err)
+	res, rec := servicetest.NewMetricsResources(t, env, func(b *service.ResourceBuilder) {
+		require.NoError(t, b.AddCacheYAML("label: txn_cache\nfault: {}"))
+	})
 
 	// The gauge reading relies on how the exporter is called. Check it.
-	probe := stream.Resources().Metrics().NewGauge("probe")
+	probe := res.Metrics().NewGauge("probe")
 	probe.Incr(3)
 	probe.Decr(1)
-	require.Equal(t, int64(2), gl.value("probe"), "the gauge log must add up Incr and Decr")
+	require.Equal(t, int64(2), rec.GaugeSum("probe"), "the gauge sum must add up Incr and Decr")
 
-	return &faultEnv{res: stream.Resources(), cache: fc, gauges: gl, logs: &logRecorder{}}
+	return &faultEnv{res: res, cache: fc, gauges: rec, logs: &logRecorder{}}
 }
 
 func (e *faultEnv) newCache(maxEvents int) *ConnectCacheResource {
@@ -215,9 +159,10 @@ func (e *faultEnv) newCache(maxEvents int) *ConnectCacheResource {
 	return NewConnectCacheResource(e.res, cfg, e.res.Metrics(), e.logs.logger())
 }
 
-func (e *faultEnv) activeGauge() int64 { return e.gauges.value("oracledb_cdc_transactions_active") }
+func (e *faultEnv) activeGauge() int64 { return e.gauges.GaugeSum("oracledb_cdc_transactions_active") }
+
 func (e *faultEnv) eventsGauge() int64 {
-	return e.gauges.value("oracledb_cdc_transactions_events_inflight")
+	return e.gauges.GaugeSum("oracledb_cdc_transactions_events_inflight")
 }
 
 // keysOf returns the keys the cache holds for the transaction.

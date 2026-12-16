@@ -27,12 +27,12 @@ import (
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/Jeffail/shutdown"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // newTestCheckpointer builds a Checkpointer for a pipeline with no prior
@@ -1295,92 +1295,12 @@ func TestShardReaderNilIteratorCompletesClosedShard(t *testing.T) {
 	})
 }
 
-// countingMetricsExporter is a metrics exporter recording counter totals and
-// the last gauge value by name, so tests can observe the input's metrics.
-type countingMetricsExporter struct {
-	mu       sync.Mutex
-	counters map[string]int64
-	gauges   map[string]int64
-}
-
-type countingMetricsCounter struct {
-	e    *countingMetricsExporter
-	name string
-}
-
-func (c countingMetricsCounter) Incr(count int64) { c.e.add(c.name, count) }
-
-func (c countingMetricsCounter) IncrFloat64(count float64) { c.Incr(int64(count)) }
-
-type noopMetricsTimer struct{}
-
-func (noopMetricsTimer) Timing(int64) {}
-
-type countingMetricsGauge struct {
-	e    *countingMetricsExporter
-	name string
-}
-
-func (g countingMetricsGauge) Set(value int64)   { g.e.set(g.name, value) }
-func (countingMetricsGauge) SetFloat64(float64)  {}
-func (countingMetricsGauge) IncrFloat64(float64) {}
-func (countingMetricsGauge) DecrFloat64(float64) {}
-
-func (e *countingMetricsExporter) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(...string) service.MetricsExporterCounter { return countingMetricsCounter{e: e, name: name} }
-}
-
-func (*countingMetricsExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(...string) service.MetricsExporterTimer { return noopMetricsTimer{} }
-}
-
-func (e *countingMetricsExporter) NewGaugeCtor(name string, _ ...string) service.MetricsExporterGaugeCtor {
-	return func(...string) service.MetricsExporterGauge { return countingMetricsGauge{e: e, name: name} }
-}
-
-func (*countingMetricsExporter) Close(context.Context) error { return nil }
-
-func (e *countingMetricsExporter) add(name string, count int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.counters[name] += count
-}
-
-func (e *countingMetricsExporter) counter(name string) int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.counters[name]
-}
-
-func (e *countingMetricsExporter) set(name string, value int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.gauges[name] = value
-}
-
-func (e *countingMetricsExporter) gauge(name string) int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.gauges[name]
-}
-
-// newCountingMetrics returns service metrics backed by a counting exporter.
-func newCountingMetrics(t *testing.T) (*service.Metrics, *countingMetricsExporter) {
+// newRecordedMetrics returns service metrics whose values the returned
+// recorder holds.
+func newRecordedMetrics(t *testing.T) (*service.Metrics, *servicetest.MetricsRecorder) {
 	t.Helper()
-	exporter := &countingMetricsExporter{counters: map[string]int64{}, gauges: map[string]int64{}}
-	env := service.NewEmptyEnvironment()
-	require.NoError(t, env.RegisterMetricsExporter("counting", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return exporter, nil }))
-	// The resource builder defaults to the "none" tracer, which lives in a
-	// plugin package this test binary does not import.
-	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(t, builder.SetMetricsYAML("counting: {}"))
-	res, closeFn, err := builder.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
-	return res.Metrics(), exporter
+	res, rec := servicetest.NewMetricsResources(t, service.NewEmptyEnvironment(), nil)
+	return res.Metrics(), rec
 }
 
 // levelRecorder is a slog handler recording the level of every message that

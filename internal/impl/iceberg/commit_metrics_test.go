@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -27,87 +26,30 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
-// recordingExporter is a metrics exporter that keeps counter values in memory,
-// so a test can read what the output emitted. A key is the metric name
-// followed by its label pairs, for example
-// iceberg_commits_total{outcome=success}.
-type recordingExporter struct {
-	mu       sync.Mutex
-	counters map[string]int64
+// newRecordingOpMetrics returns opMetrics whose values the returned recorder
+// holds.
+func newRecordingOpMetrics(tb testing.TB) (*opMetrics, *servicetest.MetricsRecorder) {
+	tb.Helper()
+	res, rec := servicetest.NewMetricsResources(tb, service.NewEnvironment(), nil)
+	return newOpMetrics(res.Metrics()), rec
 }
 
-func (r *recordingExporter) NewCounterCtor(name string, labelKeys ...string) service.MetricsExporterCounterCtor {
-	return func(labelValues ...string) service.MetricsExporterCounter {
-		pairs := make([]string, len(labelKeys))
-		for i, k := range labelKeys {
-			pairs[i] = k + "=" + labelValues[i]
-		}
-		key := name
-		if len(pairs) > 0 {
-			key += "{" + strings.Join(pairs, ",") + "}"
-		}
-		return &recordingCounter{exporter: r, key: key}
-	}
-}
-
-func (*recordingExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(...string) service.MetricsExporterTimer { return noopMetric{} }
-}
-
-func (*recordingExporter) NewGaugeCtor(string, ...string) service.MetricsExporterGaugeCtor {
-	return func(...string) service.MetricsExporterGauge { return noopMetric{} }
-}
-
-func (*recordingExporter) Close(context.Context) error { return nil }
-
-func (r *recordingExporter) add(key string, n int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.counters[key] += n
-}
-
-// countersWithPrefix returns a copy of the counter values, limited to keys
-// that start with prefix.
-func (r *recordingExporter) countersWithPrefix(prefix string) map[string]int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// commitCounters returns every value of the commit counters, with keys such as
+// iceberg_commits_total{outcome=success}. It lists all outcome labels, so a
+// test also sees an outcome that it does not expect.
+func commitCounters(rec *servicetest.MetricsRecorder) map[string]int64 {
 	out := map[string]int64{}
-	for k, v := range r.counters {
-		if strings.HasPrefix(k, prefix) {
-			out[k] = v
-		}
+	for outcome, v := range rec.Counters("iceberg_commits_total") {
+		out["iceberg_commits_total{outcome="+outcome+"}"] = v
+	}
+	if v, ok := rec.Counters("iceberg_commit_failures_total")[""]; ok {
+		out["iceberg_commit_failures_total"] = v
 	}
 	return out
-}
-
-type recordingCounter struct {
-	exporter *recordingExporter
-	key      string
-}
-
-func (c *recordingCounter) Incr(n int64) { c.exporter.add(c.key, n) }
-
-type noopMetric struct{}
-
-func (noopMetric) Timing(int64)       {}
-func (noopMetric) Set(int64)          {}
-func (noopMetric) SetFloat64(float64) {}
-
-// newRecordingOpMetrics returns opMetrics backed by a recordingExporter.
-func newRecordingOpMetrics(tb testing.TB) (*opMetrics, *recordingExporter) {
-	tb.Helper()
-	rec := &recordingExporter{counters: map[string]int64{}}
-	env := service.NewEnvironment()
-	require.NoError(tb, env.RegisterMetricsExporter("recording", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return rec, nil }))
-	b := env.NewResourceBuilder()
-	require.NoError(tb, b.SetMetricsYAML("recording: {}"))
-	res, stop, err := b.Build()
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = stop(context.Background()) })
-	return newOpMetrics(res.Metrics()), rec
 }
 
 // dropConnection is a commitResponse status that makes the fake REST server
@@ -342,7 +284,7 @@ func TestCommitOutcomeLabelFollowsRESTSpec(t *testing.T) {
 
 			df := synthDataFile(t, cat.snapshot().Spec(), fmt.Sprintf("%s/data/file.parquet", cat.location))
 			_ = c.Commit(t.Context(), CommitInput{Files: []iceberg.DataFile{df}, SchemaID: c.currentSchemaID()})
-			assert.Equal(t, tt.want, rec.countersWithPrefix("iceberg_commit"))
+			assert.Equal(t, tt.want, commitCounters(rec))
 		})
 	}
 }
@@ -397,7 +339,7 @@ func TestCommitMetricsCountStageFailure(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, "writing manifest: connection reset", strings.SplitN(err.Error(), "\n", 2)[0],
 				"the stage error text must not change")
-			assert.Equal(t, tt.want, rec.countersWithPrefix("iceberg_commit"))
+			assert.Equal(t, tt.want, commitCounters(rec))
 		})
 	}
 }

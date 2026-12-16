@@ -1488,7 +1488,7 @@ func TestBatcherRunPersistsOnWake(t *testing.T) {
 // write and logged at warning, until the store recovers; nothing else has to
 // drive it.
 func TestBatcherRunRetriesWithBackoff(t *testing.T) {
-	metrics, exporter := newCountingMetrics(t)
+	metrics, rec := newRecordedMetrics(t)
 	failures := metrics.NewCounter(metricCheckpointFailures)
 	var (
 		mu     sync.Mutex
@@ -1505,7 +1505,7 @@ func TestBatcherRunRetriesWithBackoff(t *testing.T) {
 	b.CloseShard("shard-a")
 	require.NoError(t, b.AckBatch(tb))
 
-	require.Eventually(t, func() bool { return exporter.counter(metricCheckpointFailures) >= 3 },
+	require.Eventually(t, func() bool { return rec.Counter(metricCheckpointFailures) >= 3 },
 		5*time.Second, time.Millisecond, "the persister must keep retrying the failed write")
 	assert.Equal(t, 1, b.TrackedShardCount(), "the entry stays until the write lands")
 
@@ -1528,7 +1528,7 @@ func TestBatcherRunRetriesWithBackoff(t *testing.T) {
 // without counting the interrupted writes as failures, and a Flush on a live
 // context then writes what it left.
 func TestBatcherRunStopsForFlush(t *testing.T) {
-	metrics, exporter := newCountingMetrics(t)
+	metrics, rec := newRecordedMetrics(t)
 	failures := metrics.NewCounter(metricCheckpointFailures)
 	cp := &ctxCheckpointer{mockCheckpointer{checkpointLimit: 1000}}
 	b := NewRecordBatcher(100, 1000, cp, failures, service.MockResources().Logger())
@@ -1544,14 +1544,14 @@ func TestBatcherRunStopsForFlush(t *testing.T) {
 	assert.True(t, completed)
 	assert.Equal(t, "00002", seq)
 	assert.Zero(t, b.TrackedShardCount())
-	assert.Zero(t, exporter.counter(metricCheckpointFailures), "a shutdown is not a checkpoint failure")
+	assert.Zero(t, rec.Counter(metricCheckpointFailures), "a shutdown is not a checkpoint failure")
 }
 
 // TestBatcherPersistCountsStoreFailuresOnly: a refused write counts as a
 // checkpoint failure; a write cut short by a cancelled context (shutdown)
 // does not.
 func TestBatcherPersistCountsStoreFailuresOnly(t *testing.T) {
-	metrics, exporter := newCountingMetrics(t)
+	metrics, rec := newRecordedMetrics(t)
 	failures := metrics.NewCounter(metricCheckpointFailures)
 	cp := &ctxCheckpointer{mockCheckpointer{checkpointLimit: 1000, completeErr: fmt.Errorf("boom")}}
 	b := NewRecordBatcher(100, 1000, cp, failures, service.MockResources().Logger())
@@ -1560,10 +1560,10 @@ func TestBatcherPersistCountsStoreFailuresOnly(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.Error(t, b.persist(ctx, false))
-	assert.Zero(t, exporter.counter(metricCheckpointFailures), "a cancelled pass is not a store failure")
+	assert.Zero(t, rec.Counter(metricCheckpointFailures), "a cancelled pass is not a store failure")
 
 	require.Error(t, b.persist(t.Context(), false))
-	assert.Equal(t, int64(1), exporter.counter(metricCheckpointFailures))
+	assert.Equal(t, int64(1), rec.Counter(metricCheckpointFailures))
 }
 
 // TestBatcherAckDuringWriteIsNotLost: progress settled while a shard's write
