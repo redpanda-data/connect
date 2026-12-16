@@ -3,6 +3,16 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.8 - 2026-12-16
+
+### Fixed
+
+- oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. This fix was listed under 4.115.6 but was not included in 4.115.6 or 4.115.7. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
+
+### Changed
+
+- oracledb_cdc: Oracle CDC now keeps the checkpoint current when monitored tables are idle by marking the mined position after each mining cycle, preventing archive log aging errors on restart. ([@Leward](https://github.com/Leward), [#4860](https://github.com/redpanda-data/connect/pull/4860))
+
 ## 4.115.7 - 2026-12-15
 
 ### Fixed
