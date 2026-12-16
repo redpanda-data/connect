@@ -1055,7 +1055,9 @@ mysql_cdc:
 // full declared width, for UNSIGNED and signed columns, with and without a
 // scale. The snapshot used to take the precision from the driver's column
 // metadata, which is one digit too few for an UNSIGNED column, so it failed
-// on such a value and started again without end.
+// on such a value and started again without end. It also covers ZEROFILL
+// columns, which MySQL pads with zeros in query results but not in the
+// binlog, so the snapshot must give the unpadded value like the stream.
 func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
 	for _, version := range []string{"8.0", "8.4"} {
 		t.Run(version, func(t *testing.T) {
@@ -1067,14 +1069,17 @@ func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
         u_5_2 NUMERIC(5,2) UNSIGNED,
         u_38_2 DECIMAL(38,2) UNSIGNED,
         u_bare DECIMAL UNSIGNED,
+        z_5_2 DECIMAL(5,2) UNSIGNED ZEROFILL,
+        z_3_0 DECIMAL(3,0) ZEROFILL,
+        z_bare DECIMAL ZEROFILL,
         s_3_1 DECIMAL(3,1),
         s_3_0 DECIMAL(3)
       )`)
 			db.Exec(`INSERT INTO unsigned_decimals VALUES
-        (1, 9.5, 5, 1.5, 0, 1, 9.5, 5),
-        (2, 15.0, 150, 150.00, 123456789012345678901234567890123456.78, 1234567890, 15.0, 150),
-        (3, 99.9, 999, 999.99, 999999999999999999999999999999999999.99, 9999999999, -99.9, -999),
-        (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
+        (1, 9.5, 5, 1.5, 0, 1, 1.5, 5, 7, 9.5, 5),
+        (2, 15.0, 150, 150.00, 123456789012345678901234567890123456.78, 1234567890, 150.00, 150, 1234567890, 15.0, 150),
+        (3, 99.9, 999, 999.99, 999999999999999999999999999999999999.99, 9999999999, 999.99, 999, 9999999999, -99.9, -999),
+        (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
 
 			streamOutBuilder := service.NewStreamBuilder()
 			require.NoError(t, streamOutBuilder.AddCacheYAML(`
@@ -1119,10 +1124,10 @@ mysql_cdc:
 
 			rows := func(idOffset int) []string {
 				return []string{
-					fmt.Sprintf(`{"id": %d, "u_3_1": "9.5", "u_3_0": "5", "u_5_2": "1.50", "u_38_2": "0.00", "u_bare": "1", "s_3_1": "9.5", "s_3_0": "5"}`, idOffset+1),
-					fmt.Sprintf(`{"id": %d, "u_3_1": "15.0", "u_3_0": "150", "u_5_2": "150.00", "u_38_2": "123456789012345678901234567890123456.78", "u_bare": "1234567890", "s_3_1": "15.0", "s_3_0": "150"}`, idOffset+2),
-					fmt.Sprintf(`{"id": %d, "u_3_1": "99.9", "u_3_0": "999", "u_5_2": "999.99", "u_38_2": "999999999999999999999999999999999999.99", "u_bare": "9999999999", "s_3_1": "-99.9", "s_3_0": "-999"}`, idOffset+3),
-					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "9.5", "u_3_0": "5", "u_5_2": "1.50", "u_38_2": "0.00", "u_bare": "1", "z_5_2": "1.50", "z_3_0": "5", "z_bare": "7", "s_3_1": "9.5", "s_3_0": "5"}`, idOffset+1),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "15.0", "u_3_0": "150", "u_5_2": "150.00", "u_38_2": "123456789012345678901234567890123456.78", "u_bare": "1234567890", "z_5_2": "150.00", "z_3_0": "150", "z_bare": "1234567890", "s_3_1": "15.0", "s_3_0": "150"}`, idOffset+2),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "99.9", "u_3_0": "999", "u_5_2": "999.99", "u_38_2": "999999999999999999999999999999999999.99", "u_bare": "9999999999", "z_5_2": "999.99", "z_3_0": "999", "z_bare": "9999999999", "s_3_1": "-99.9", "s_3_0": "-999"}`, idOffset+3),
+					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "z_5_2": null, "z_3_0": null, "z_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
 				}
 			}
 			// checkOutput checks that the messages so far match want, in any
@@ -1151,7 +1156,7 @@ mysql_cdc:
 			// The input streams only after the snapshot ends. The copied
 			// rows have the same stored values, so the stream must give the
 			// same values as the snapshot.
-			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
+			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, z_5_2, z_3_0, z_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
 			assert.EventuallyWithT(t, func(c *assert.CollectT) {
 				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))
 			}, 30*time.Second, 100*time.Millisecond)
