@@ -68,7 +68,7 @@ func fvSnapshotValue(t *testing.T, typ string, v driver.Value) (any, error) {
 	defer rows.Close()
 	cols, err := rows.ColumnTypes()
 	require.NoError(t, err)
-	vals, mappers := prepSnapshotScannerAndMappers(cols, time.UTC)
+	vals, mappers := prepSnapshotScannerAndMappers(cols, nil, time.UTC)
 	require.True(t, rows.Next())
 	require.NoError(t, rows.Err())
 	if err := rows.Scan(vals...); err != nil {

@@ -22,9 +22,9 @@ import (
 
 // mysqlDecimalRegex parses the precision/scale out of MySQL's DECIMAL/NUMERIC
 // raw column type. Matches "decimal(p,s)", "decimal(p)" and "decimal" (with
-// any case), with an optional trailing "unsigned" qualifier. MySQL aliases
+// any case), with optional trailing "unsigned" and "zerofill" qualifiers. MySQL aliases
 // NUMERIC to DECIMAL.
-var mysqlDecimalRegex = regexp.MustCompile(`(?i)^\s*(?:decimal|numeric)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\s*(?:unsigned)?\s*$`)
+var mysqlDecimalRegex = regexp.MustCompile(`(?i)^\s*(?:decimal|numeric)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\s*(?:unsigned)?\s*(?:zerofill)?\s*$`)
 
 // parseMySQLDecimal returns (precision, scale) for a MySQL DECIMAL/NUMERIC
 // column. Defaults match MySQL's: bare "decimal" -> (10, 0); "decimal(p)" ->
