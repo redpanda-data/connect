@@ -23,6 +23,9 @@ workflows:
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
         - 'actions/upload-artifact@v7.0.2'
+        - 'aws-actions/aws-secretsmanager-get-secrets@v3.0.2'
+        - 'aws-actions/configure-aws-credentials@v6.2.4'
+        - 'docker/login-action@v4.8.0'
     '.github/workflows/needs-review-digest.yml':
         - 'actions/checkout@v6.1.0'
         - 'slackapi/slack-github-action@v3.0.1'

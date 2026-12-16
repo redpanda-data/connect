@@ -35,6 +35,9 @@ jobs:
   integration-test:
     if: ${{ github.event_name != 'issue_comment' && github.event.inputs.filter == '' && (github.event_name != 'pull_request' || startsWith(github.event.pull_request.title, 'build(deps)')) }}
     runs-on: ubuntu-latest-32
+    permissions:
+      contents: read
+      id-token: write
     env:
       CGO_ENABLED: 0
     steps:
@@ -62,6 +65,29 @@ jobs:
       # with "io_setup() failed with EAGAIN" or exit early.
       - name: Raise the AIO limit
         run: sudo sysctl -w fs.aio-max-nr=1048576
+
+      # Anonymous Docker Hub pulls share a rate limit per runner IP and fail with 429. A login gives the pulls the
+      # account's limit. Fork and Dependabot runs get no OIDC token or secrets, so they pull anonymously.
+      - name: Configure AWS credentials for access to AWS Secrets Manager
+        if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+        uses: aws-actions/configure-aws-credentials@v6.2.4
+        with:
+          aws-region: ${{ vars.RP_AWS_CRED_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
+
+      - name: Get secrets from AWS Secrets Manager
+        if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+        uses: aws-actions/aws-secretsmanager-get-secrets@v3.0.2
+        with:
+          secret-ids: ',sdlc/prod/github/dockerhub'
+          parse-json-secrets: true
+
+      - name: Login to Docker Hub
+        if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ env.DOCKERHUB_USER }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Pull Latest Redpanda Image
         run: task docker:pull-redpanda
@@ -129,6 +155,10 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.event.inputs.filter != '')
       )
     runs-on: ubuntu-latest-32
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
     env:
       CGO_ENABLED: 0
     steps:
@@ -208,6 +238,46 @@ jobs:
       - name: Raise the AIO limit
         if: ${{ github.event_name != 'pull_request' || steps.detect.outputs.filters != '' || steps.detect.outputs.go_mod == 'true' }}
         run: sudo sysctl -w fs.aio-max-nr=1048576
+
+      # Anonymous Docker Hub pulls share a rate limit per runner IP and fail with 429. A login gives the pulls the
+      # account's limit. Fork and Dependabot runs get no OIDC token or secrets, so they pull anonymously. A comment
+      # on a fork pull request also skips the login, so the fork code cannot read the Docker Hub token.
+      - name: Check Docker Hub login
+        if: ${{ github.event_name != 'pull_request' || steps.detect.outputs.filters != '' || steps.detect.outputs.go_mod == 'true' }}
+        id: dockerhub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "${EVENT}" == "issue_comment" ]]; then
+            HEAD_REPO=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.issue.number }}" --jq '.head.repo.full_name')
+          fi
+          if [[ "${EVENT}" == "workflow_dispatch" || ("${HEAD_REPO}" == "${{ github.repository }}" && "${ACTOR}" != "dependabot[bot]") ]]; then
+            echo "login=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials for access to AWS Secrets Manager
+        if: ${{ steps.dockerhub.outputs.login == 'true' }}
+        uses: aws-actions/configure-aws-credentials@v6.2.4
+        with:
+          aws-region: ${{ vars.RP_AWS_CRED_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.RP_AWS_CRED_ACCOUNT_ID }}:role/${{ vars.RP_AWS_CRED_BASE_ROLE_NAME }}${{ github.event.repository.name }}
+
+      - name: Get secrets from AWS Secrets Manager
+        if: ${{ steps.dockerhub.outputs.login == 'true' }}
+        uses: aws-actions/aws-secretsmanager-get-secrets@v3.0.2
+        with:
+          secret-ids: ',sdlc/prod/github/dockerhub'
+          parse-json-secrets: true
+
+      - name: Login to Docker Hub
+        if: ${{ steps.dockerhub.outputs.login == 'true' }}
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ env.DOCKERHUB_USER }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
 
       # On a pull request the filter comes from the detect step. An empty
       # filter means every package in packages.json:
