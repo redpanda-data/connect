@@ -79,7 +79,7 @@ type partitionOffsets struct {
 // such as REPLICAS "[0 1 2]" as one cell.
 func fields(line string) []string {
 	var out []string
-	for _, f := range strings.Fields(line) {
+	for f := range strings.FieldsSeq(line) {
 		if n := len(out); n > 0 && strings.HasPrefix(out[n-1], "[") && !strings.HasSuffix(out[n-1], "]") {
 			out[n-1] += " " + f
 			continue
