@@ -414,6 +414,15 @@ oracledb_cdc:
 	require.NoError(t, stream.StopWithin(time.Second*10))
 }
 
+// distinctCount returns the number of distinct message bodies in msgs.
+func distinctCount(msgs []string) int {
+	seen := make(map[string]struct{}, len(msgs))
+	for _, m := range msgs {
+		seen[m] = struct{}{}
+	}
+	return len(seen)
+}
+
 func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -422,6 +431,9 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
 
+	// Delivery is at-least-once, so a restart may deliver rows again; count
+	// distinct rows to prove nothing is lost. The batching period flushes a
+	// batch that those extra rows leave short of the count.
 	var batch oracledbtest.Batch
 
 	cfg := `
@@ -435,7 +447,8 @@ oracledb_cdc:
     backoff_interval: 1s
   include: ["` + db.Schema + `.FOO"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 	t.Log("Launching component to stream initial data...")
 	{
@@ -451,8 +464,9 @@ oracledb_cdc:
 		require.NoError(t, err)
 
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 1000 records...", got)
+			msgs := batch.Clone()
+			got := distinctCount(msgs)
+			t.Logf("Found %d of 1000 distinct records (%d delivered)...", got, len(msgs))
 
 			return got == 1000
 		}, time.Minute*2, time.Millisecond*500)
@@ -475,8 +489,9 @@ oracledb_cdc:
 		streamResume := oracledbtest.StartPipeline(t, cfg, batch.Consumer(t))
 
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 2000 records...", got)
+			msgs := batch.Clone()
+			got := distinctCount(msgs)
+			t.Logf("Found %d of 2000 distinct records (%d delivered)...", got, len(msgs))
 
 			return got == 2000
 		}, time.Minute*2, time.Millisecond*500)
