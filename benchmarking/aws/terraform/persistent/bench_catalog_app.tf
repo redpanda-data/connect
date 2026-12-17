@@ -31,8 +31,8 @@ resource "aws_iam_role" "bench_catalog_app" {
   })
 }
 
-# Reads catalogue entries and writes plan objects; cannot delete or overwrite
-# anything outside plans/.
+# Reads catalogue entries and the bench queue, and writes plan objects; cannot
+# delete or overwrite anything outside plans/.
 resource "aws_iam_role_policy" "bench_catalog_app" {
   count = local.bench_catalog_app_enabled ? 1 : 0
   name  = "catalog-and-plans"
@@ -55,6 +55,10 @@ resource "aws_iam_role_policy" "bench_catalog_app" {
         Resource = [
           "${aws_s3_bucket.bench_catalog.arn}/catalog/v1/*",
           "${aws_s3_bucket.bench_catalog.arn}/plans/*",
+          # Read only: bench_status reports who is on the bench and the
+          # plan's place in line (benchplan lock status). Writes stay with
+          # the bench runs.
+          "${aws_s3_bucket.bench_catalog.arn}/locks/*",
         ]
       },
       {

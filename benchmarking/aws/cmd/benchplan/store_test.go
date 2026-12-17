@@ -15,6 +15,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,13 +48,16 @@ func (c *countingObjects) Get(ctx context.Context, k string) ([]byte, string, er
 
 // fakeEC2 reports a number of running bench instances per call, then none.
 type fakeEC2 struct {
-	running []int // instances reported on successive calls; empty after
+	mu      sync.Mutex // the queue test polls from two goroutines
+	running []int      // instances reported on successive calls; empty after
 	calls   int
 	errs    int // the first errs calls fail
 	inputs  []*ec2.DescribeInstancesInput
 }
 
 func (f *fakeEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.inputs = append(f.inputs, in)
 	if f.errs > 0 {
 		f.errs--
@@ -310,7 +314,8 @@ func TestLockMissingBucketStillWaitsForTheStack(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 3, run(s3LockArgs("acquire", "--holder", "soak-1", "--wait", "40ms", "--poll", "5ms"), &so, &se),
 		"a busy stack still times out with exit 3")
-	require.Zero(t, api.calls.Load(), "the lock is not tried while instances run")
+	require.Equal(t, int32(1), api.calls.Load(),
+		"one call finds there is no bucket (so no line to join); the lock is not tried while instances run")
 }
 
 func TestLockOtherS3ErrorsFail(t *testing.T) {
@@ -318,4 +323,107 @@ func TestLockOtherS3ErrorsFail(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 1, run(s3LockArgs("acquire", "--holder", "soak-1", "--wait", "1s", "--poll", "5ms"), &so, &se))
 	require.Equal(t, 1, run(s3LockArgs("release", "--holder", "soak-1"), &so, &se))
+}
+
+func TestLockQueueFirstComeFirstServed(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	status := func() plan.QueueState {
+		var so, se bytes.Buffer
+		require.Equal(t, 0, run(lockArgs("status", root), &so, &se), se.String())
+		var st plan.QueueState
+		require.NoError(t, json.Unmarshal(so.Bytes(), &st))
+		return st
+	}
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(lockArgs("acquire", root, "--holder", "on-bench", "--wait", "1s", "--poll", "5ms"), &so, &se), se.String())
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "early"), &so, &se), se.String())
+	require.Contains(t, se.String(), "early is #1 in line")
+
+	// early starts polling: from then on it is ahead of anyone who joined later.
+	done := make(chan int, 1)
+	go func() {
+		var so, se bytes.Buffer
+		done <- run(lockArgs("acquire", root, "--holder", "early", "--wait", "5s", "--poll", "5ms"), &so, &se)
+	}()
+	require.Eventually(t, func() bool {
+		st := status()
+		return len(st.Waiting) == 1 && st.Waiting[0].Ready
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "late"), &so, &se))
+	st := status()
+	require.Equal(t, "on-bench", st.Lanes[0].Holder)
+	require.Equal(t, []string{"early", "late"}, []string{st.Waiting[0].Holder, st.Waiting[1].Holder})
+
+	require.Equal(t, 0, run(lockArgs("release", root, "--holder", "on-bench"), &so, &se))
+	require.Equal(t, 3, run(lockArgs("acquire", root, "--holder", "late", "--wait", "30ms", "--poll", "5ms"), &so, &se),
+		"late may not jump ahead of early")
+	require.Equal(t, 0, <-done)
+	st = status()
+	require.Equal(t, "early", st.Lanes[0].Holder)
+	require.Empty(t, st.Waiting, "late left the line when it gave up; early left when it took the lane")
+}
+
+func TestLockReleaseAlsoLeavesTheLine(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "gave-up"), &so, &se))
+	require.Equal(t, 0, run(lockArgs("release", root, "--holder", "gave-up"), &so, &se))
+	so.Reset()
+	require.Equal(t, 0, run(lockArgs("status", root), &so, &se))
+	var st plan.QueueState
+	require.NoError(t, json.Unmarshal(so.Bytes(), &st))
+	require.Empty(t, st.Waiting)
+}
+
+func TestLockLanesLimited(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	var so, se bytes.Buffer
+	require.Equal(t, 2, run(lockArgs("acquire", root, "--holder", "a", "--lanes", "2"), &so, &se), "more lanes need isolated stacks")
+	require.Equal(t, 2, run(lockArgs("join", root, "--holder", "a/b"), &so, &se), "holder is checked")
+}
+
+// flakyObjects fails the first n List calls, as transient S3 errors would.
+type flakyObjects struct {
+	plan.Objects
+	n *atomic.Int32
+}
+
+func (f flakyObjects) List(ctx context.Context, prefix string) ([]string, error) {
+	if f.n.Add(-1) >= 0 {
+		return nil, errors.New("s3: 503 slow down")
+	}
+	return f.Objects.List(ctx, prefix)
+}
+
+func TestLockAcquireRetriesQueueErrors(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	n := &atomic.Int32{}
+	n.Store(3)
+	old := deps.s3Objects
+	deps.s3Objects = func(context.Context, string) (plan.Objects, error) {
+		return flakyObjects{Objects: plan.NewDirObjects(root), n: n}, nil
+	}
+	t.Cleanup(func() { deps.s3Objects = old })
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(s3LockArgs("acquire", "--holder", "a", "--wait", "5s", "--poll", "5ms"), &so, &se), se.String())
+	require.Contains(t, se.String(), "will retry")
+}
+
+func TestLockJoinWarnsInsteadOfFailingOnAReadError(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	n := &atomic.Int32{}
+	n.Store(1 << 20)
+	old := deps.s3Objects
+	deps.s3Objects = func(context.Context, string) (plan.Objects, error) {
+		return flakyObjects{Objects: plan.NewDirObjects(root), n: n}, nil
+	}
+	t.Cleanup(func() { deps.s3Objects = old })
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(s3LockArgs("join", "--holder", "a"), &so, &se), "an early place is optional: acquire joins again")
+	require.Contains(t, se.String(), "warning")
 }
