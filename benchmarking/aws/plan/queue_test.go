@@ -10,6 +10,8 @@ package plan
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,4 +227,35 @@ func TestQueueSameHolderNeverGetsASecondLane(t *testing.T) {
 	ok, err = q.Acquire(ctx, "soak-7", time.Hour)
 	require.NoError(t, err)
 	require.False(t, ok, "a second job with the same holder id waits like anyone else")
+}
+
+// failingDeletes fails every delete under prefix, as a transient S3 error
+// would.
+type failingDeletes struct {
+	Objects
+	prefix string
+}
+
+func (f failingDeletes) Delete(ctx context.Context, key, etag string) error {
+	if strings.HasPrefix(key, f.prefix) {
+		return errors.New("s3: transient delete failure")
+	}
+	return f.Objects.Delete(ctx, key, etag)
+}
+
+func TestQueueAcquireSucceedsWhenLeavingTheLineFails(t *testing.T) {
+	api := newFakeS3()
+	now := time.Unix(1700000000, 0)
+	q := &Queue{objs: failingDeletes{Objects: NewS3Objects(api, "bucket"), prefix: QueueKeyPrefix}, lanes: 1, now: func() time.Time { return now }}
+	ctx := context.Background()
+	require.NoError(t, q.Join(ctx, "a", 5*time.Minute))
+	ok, err := q.Acquire(ctx, "a", time.Hour)
+	require.NoError(t, err, "the lane is held: a leftover ticket is not a failure")
+	require.True(t, ok)
+	require.Contains(t, string(api.objs["locks/shared-stack"]), `"holder":"a"`)
+
+	now = now.Add(6 * time.Minute)
+	pos, err := q.Position(ctx, "a")
+	require.NoError(t, err)
+	require.Equal(t, 0, pos, "the leftover ticket expires on its own")
 }

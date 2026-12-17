@@ -273,7 +273,7 @@ func (q *Queue) Position(ctx context.Context, holder string) (int, error) {
 }
 
 // Acquire takes a lane for ttl when holder is within the first
-// free-lane-count runs in line, and then leaves the line. A holder with no
+// free-lane-count runs in line, and then leaves the line (best effort). A holder with no
 // ticket counts as last in line. It returns false, with no error, when it
 // is not holder's turn or another run won the free lane.
 func (q *Queue) Acquire(ctx context.Context, holder string, ttl time.Duration) (bool, error) {
@@ -310,7 +310,12 @@ func (q *Queue) Acquire(ctx context.Context, holder string, ttl time.Duration) (
 			return false, err
 		}
 		if ok {
-			return true, q.Leave(ctx, holder)
+			// The lane is held, so this acquire succeeded whatever happens to
+			// the ticket: a ticket left behind by a failed Leave expires
+			// within its ttl and State deletes it. Reporting the error would
+			// make the caller give up a lane it holds.
+			_ = q.Leave(ctx, holder)
+			return true, nil
 		}
 	}
 	return false, nil
