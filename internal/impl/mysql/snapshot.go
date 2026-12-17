@@ -176,6 +176,36 @@ ORDER BY ORDINAL_POSITION
 	return pks, nil
 }
 
+// getDecimalColumnTypes gives the declared type of each DECIMAL column of
+// table, such as "decimal(3,1) unsigned", by column name. It reads on the
+// snapshot's own connection, so the names are in the same character set as
+// the column names of the snapshot query.
+func (*Snapshot) getDecimalColumnTypes(ctx context.Context, tx *sql.Tx, table string) (map[string]string, error) {
+	const q = `
+SELECT COLUMN_NAME, COLUMN_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND DATA_TYPE = 'decimal'
+`
+	rows, err := tx.QueryContext(ctx, q, table)
+	if err != nil {
+		return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	types := map[string]string{}
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+		}
+		types[name] = typ
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+	}
+	return types, nil
+}
+
 func (s *Snapshot) querySnapshotTable(ctx context.Context, tx *sql.Tx, table string, pk []string, lastSeenPkVal *map[string]any, limit int) (*sql.Rows, error) {
 	snapshotQueryParts := []string{
 		"SELECT * FROM " + quoteIdentifiers([]string{table})[0],

@@ -68,7 +68,8 @@ func fvSnapshotValue(t *testing.T, typ string, v driver.Value) (any, error) {
 	defer rows.Close()
 	cols, err := rows.ColumnTypes()
 	require.NoError(t, err)
-	vals, mappers := prepSnapshotScannerAndMappers(cols, nil, time.UTC)
+	vals, mappers, err := prepSnapshotScannerAndMappers(cols, nil, time.UTC)
+	require.NoError(t, err)
 	require.True(t, rows.Next())
 	require.NoError(t, rows.Err())
 	if err := rows.Scan(vals...); err != nil {
@@ -106,4 +107,68 @@ func TestC202_UnsignedBigintNull(t *testing.T) {
 	got, err := fvSnapshotValue(t, "UNSIGNED BIGINT", nil)
 	require.NoError(t, err)
 	assert.Nil(t, got)
+}
+
+// TestSnapshotDecimalDeclaredType: the snapshot takes DECIMAL precision and
+// scale from the declared column type. A DECIMAL column with no declared type
+// fails before any row is read, so a snapshot that cannot go on gives no rows
+// (CON-714).
+func TestSnapshotDecimalDeclaredType(t *testing.T) {
+	prep := func(t *testing.T, declared map[string]string) ([]any, []func(any) (any, error), error) {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+			sqlmock.NewColumn("id").OfType("INT", int64(0)),
+			sqlmock.NewColumn("c").OfType("DECIMAL", ""),
+		).AddRow(int64(1), nil).AddRow(int64(2), []byte("15.0")))
+		rows, err := db.Query("SELECT id, c")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rows.Close() })
+		cols, err := rows.ColumnTypes()
+		require.NoError(t, err)
+		vals, mappers, err := prepSnapshotScannerAndMappers(cols, declared, time.UTC)
+		if err != nil {
+			require.NoError(t, rows.Err())
+			return nil, nil, err
+		}
+		// The first row holds NULL, the second holds the value.
+		for range 2 {
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(vals...))
+		}
+		require.NoError(t, rows.Err())
+		return vals, mappers, nil
+	}
+
+	t.Run("no declared type", func(t *testing.T) {
+		for _, declared := range []map[string]string{nil, {"other": "decimal(3,1)"}} {
+			_, _, err := prep(t, declared)
+			require.ErrorContains(t, err, `no declared type for decimal column "c"`)
+		}
+	})
+
+	t.Run("unsigned full width", func(t *testing.T) {
+		vals, mappers, err := prep(t, map[string]string{"c": "decimal(3,1) unsigned"})
+		require.NoError(t, err)
+		got, err := mappers[1](vals[1])
+		require.NoError(t, err)
+		assert.Equal(t, "15.0", got)
+	})
+
+	t.Run("value over declared precision names the column", func(t *testing.T) {
+		vals, mappers, err := prep(t, map[string]string{"c": "decimal(2,1)"})
+		require.NoError(t, err)
+		_, err = mappers[1](vals[1])
+		require.ErrorContains(t, err, `normalising decimal column "c"`)
+	})
+
+	t.Run("unparsed declared type gives the text", func(t *testing.T) {
+		vals, mappers, err := prep(t, map[string]string{"c": "decimal(3,1) other"})
+		require.NoError(t, err)
+		got, err := mappers[1](vals[1])
+		require.NoError(t, err)
+		assert.Equal(t, "15.0", got)
+	})
 }
