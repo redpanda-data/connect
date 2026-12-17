@@ -310,7 +310,8 @@ func TestLockMissingBucketStillWaitsForTheStack(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 3, run(s3LockArgs("acquire", "--holder", "soak-1", "--wait", "40ms", "--poll", "5ms"), &so, &se),
 		"a busy stack still times out with exit 3")
-	require.Zero(t, api.calls.Load(), "the lock is not tried while instances run")
+	require.Equal(t, int32(1), api.calls.Load(),
+		"one call finds there is no bucket (so no line to join); the lock is not tried while instances run")
 }
 
 func TestLockOtherS3ErrorsFail(t *testing.T) {
@@ -318,4 +319,56 @@ func TestLockOtherS3ErrorsFail(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 1, run(s3LockArgs("acquire", "--holder", "soak-1", "--wait", "1s", "--poll", "5ms"), &so, &se))
 	require.Equal(t, 1, run(s3LockArgs("release", "--holder", "soak-1"), &so, &se))
+}
+
+func TestLockQueueFirstComeFirstServed(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(lockArgs("acquire", root, "--holder", "on-bench", "--wait", "1s", "--poll", "5ms"), &so, &se), se.String())
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "early"), &so, &se), se.String())
+	require.Contains(t, se.String(), "early is #1 in line")
+	time.Sleep(2 * time.Millisecond)
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "late"), &so, &se))
+
+	so.Reset()
+	require.Equal(t, 0, run(lockArgs("status", root), &so, &se), se.String())
+	var st plan.QueueState
+	require.NoError(t, json.Unmarshal(so.Bytes(), &st))
+	require.Equal(t, "on-bench", st.Lanes[0].Holder)
+	require.Equal(t, []string{"early", "late"}, []string{st.Waiting[0].Holder, st.Waiting[1].Holder})
+
+	require.Equal(t, 0, run(lockArgs("release", root, "--holder", "on-bench"), &so, &se))
+	se.Reset()
+	require.Equal(t, 3, run(lockArgs("acquire", root, "--holder", "late", "--wait", "30ms", "--poll", "5ms"), &so, &se),
+		"late may not jump ahead of early")
+	require.Contains(t, se.String(), "#2 of 2 in line")
+	require.Equal(t, 0, run(lockArgs("acquire", root, "--holder", "early", "--wait", "1s", "--poll", "5ms"), &so, &se), se.String())
+
+	so.Reset()
+	require.Equal(t, 0, run(lockArgs("status", root), &so, &se))
+	require.NoError(t, json.Unmarshal(so.Bytes(), &st))
+	require.Equal(t, "early", st.Lanes[0].Holder)
+	require.Empty(t, st.Waiting, "late left the line when it gave up; early left when it took the lane")
+}
+
+func TestLockReleaseAlsoLeavesTheLine(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(lockArgs("join", root, "--holder", "gave-up"), &so, &se))
+	require.Equal(t, 0, run(lockArgs("release", root, "--holder", "gave-up"), &so, &se))
+	so.Reset()
+	require.Equal(t, 0, run(lockArgs("status", root), &so, &se))
+	var st plan.QueueState
+	require.NoError(t, json.Unmarshal(so.Bytes(), &st))
+	require.Empty(t, st.Waiting)
+}
+
+func TestLockLanesLimited(t *testing.T) {
+	root := t.TempDir()
+	useFakes(t, root, &fakeEC2{})
+	var so, se bytes.Buffer
+	require.Equal(t, 2, run(lockArgs("acquire", root, "--holder", "a", "--lanes", "2"), &so, &se), "more lanes need isolated stacks")
+	require.Equal(t, 2, run(lockArgs("join", root, "--holder", "a/b"), &so, &se), "holder is checked")
 }

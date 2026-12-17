@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -142,59 +143,97 @@ func runBuild(args []string, stdout io.Writer) error {
 	return printPlan(stdout, p)
 }
 
-func runLock(args []string, stderr io.Writer) error {
+func runLock(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("%w: lock <acquire|release> --store S --holder H", errUsage)
+		return fmt.Errorf("%w: lock <join|acquire|release|status> --store S [--holder H]", errUsage)
 	}
-	fs := newFlags("lock " + args[0])
+	sub := args[0]
+	fs := newFlags("lock " + sub)
 	var (
 		holder, store string
 		ttl, wait     = plan.DefaultLockTTL, plan.DefaultLockTTL
 		poll          = 2 * time.Minute
+		lanes         = 1
 	)
-	fs.StringVar(&holder, "holder", "", "lock holder id")
 	fs.StringVar(&store, "store", "", "s3://<bucket> or dir:<path>")
-	if args[0] == "acquire" {
+	fs.IntVar(&lanes, "lanes", lanes, fmt.Sprintf("bench lanes, 1..%d", plan.MaxLanes))
+	switch sub {
+	case "acquire":
 		fs.DurationVar(&ttl, "ttl", ttl, "lock lifetime")
 		fs.DurationVar(&wait, "wait", wait, "how long to wait for the stack")
 		fs.DurationVar(&poll, "poll", poll, "poll interval")
+	case "join":
+		// An early place in line, before the build and lint steps; acquire
+		// refreshes it once it starts polling.
+		ttl = 30 * time.Minute
+		fs.DurationVar(&ttl, "ttl", ttl, "how long the place is held without a refresh")
+	case "release", "status":
+	default:
+		return fmt.Errorf("%w: unknown lock subcommand %q", errUsage, sub)
 	}
-	if args[0] != "acquire" && args[0] != "release" {
-		return fmt.Errorf("%w: unknown lock subcommand %q", errUsage, args[0])
+	if sub != "status" {
+		fs.StringVar(&holder, "holder", "", "lock holder id")
 	}
 	if err := parse(fs, args[1:]); err != nil {
 		return err
 	}
 	switch {
-	case holder == "":
+	case sub != "status" && holder == "":
 		return fmt.Errorf("%w: --holder is required", errUsage)
+	case sub != "status" && !plan.ValidHolder(holder):
+		return fmt.Errorf("%w: --holder must be letters, digits, '.', '_' or '-'", errUsage)
 	case store == "":
 		return fmt.Errorf("%w: --store is required", errUsage)
 	case ttl <= 0 || wait < 0 || poll <= 0:
 		return fmt.Errorf("%w: --ttl and --poll must be positive and --wait not negative", errUsage)
+	case lanes < 1 || lanes > plan.MaxLanes:
+		return fmt.Errorf("%w: --lanes must be 1..%d until runs have isolated stacks", errUsage, plan.MaxLanes)
 	}
 	ctx := context.Background()
 	objs, err := openObjects(ctx, store)
 	if err != nil {
 		return err
 	}
-	lock := plan.NewLock(objs)
-	if args[0] == "release" {
-		if err := lock.Release(ctx, holder); err != nil {
+	q := plan.NewQueue(objs, lanes)
+	switch sub {
+	case "status":
+		st, err := q.State(ctx)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	case "join":
+		if err := q.Join(ctx, holder, ttl); err != nil {
+			if errors.Is(err, plan.ErrNoStore) {
+				fmt.Fprintf(stderr, "warning: lock store %s does not exist; no queue to join for %s\n", store, holder)
+				return nil
+			}
+			return err
+		}
+		pos, err := q.Position(ctx, holder)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "%s is #%d in line for the bench\n", holder, pos)
+		return nil
+	case "release":
+		if err := q.Release(ctx, holder); err != nil {
 			if errors.Is(err, plan.ErrNoStore) {
 				fmt.Fprintf(stderr, "warning: lock store %s does not exist; nothing to release for %s\n", store, holder)
 				return nil
 			}
 			return err
 		}
-		fmt.Fprintf(stderr, "released lock for %s (no-op if it was not the holder)\n", holder)
+		fmt.Fprintf(stderr, "released lock and place in line for %s (no-op if it held neither)\n", holder)
 		return nil
 	}
 	api, err := deps.ec2(ctx)
 	if err != nil {
 		return err
 	}
-	err = acquire(ctx, lock, api, holder, ttl, wait, poll, stderr)
+	err = acquire(ctx, q, api, holder, ttl, wait, poll, stderr)
 	if errors.Is(err, plan.ErrNoStore) {
 		// Bot runs need the bucket too, so with no bucket there is no other
 		// holder to collide with: the stack is ours once it is empty.
@@ -204,19 +243,35 @@ func runLock(args []string, stderr io.Writer) error {
 	return err
 }
 
-// acquire waits until no bench instance is running, then takes the lock;
-// the lock is only attempted once the stack is empty.
-func acquire(ctx context.Context, lock plan.Lock, api EC2API, holder string, ttl, wait, poll time.Duration, log io.Writer) error {
+// acquire keeps holder's place in line and waits until it is holder's turn
+// and no bench instance is running, then takes a lane. With one lane, "no
+// instance running" means the previous run's teardown has finished; with
+// isolated stacks (MaxLanes > 1) that check has to become per-session.
+func acquire(ctx context.Context, q *plan.Queue, api EC2API, holder string, ttl, wait, poll time.Duration, log io.Writer) error {
 	deadline := time.Now().Add(wait)
+	ticketTTL := 2*poll + time.Minute // survives one missed poll
+	noStore := false
 	var lastErr error
 	for {
+		if !noStore {
+			if err := q.Join(ctx, holder, ticketTTL); errors.Is(err, plan.ErrNoStore) {
+				noStore = true
+			} else if err != nil {
+				// Acquire below reads the line again and fails on a lasting error.
+				fmt.Fprintf(log, "error keeping a place in line (will retry): %v\n", err)
+			}
+		}
 		n, err := runningBenchInstances(ctx, api)
-		if err != nil {
+		switch {
+		case err != nil:
 			// Retry on the next poll; fail only if it persists to the deadline.
 			fmt.Fprintf(log, "error checking bench instances (will retry): %v\n", err)
 			lastErr = err
-		} else if lastErr = nil; n == 0 {
-			ok, err := lock.Acquire(ctx, holder, ttl)
+		case noStore && n == 0:
+			return plan.ErrNoStore
+		case n == 0:
+			lastErr = nil
+			ok, err := q.Acquire(ctx, holder, ttl)
 			if err != nil {
 				return err
 			}
@@ -224,11 +279,20 @@ func acquire(ctx context.Context, lock plan.Lock, api EC2API, holder string, ttl
 				fmt.Fprintf(log, "lock acquired by %s\n", holder)
 				return nil
 			}
-			fmt.Fprintln(log, "stack lock held by another run; waiting")
-		} else {
+			logPlace(ctx, q, holder, log)
+		default:
+			lastErr = nil
 			fmt.Fprintf(log, "%d bench instance(s) still running; waiting\n", n)
+			if !noStore {
+				logPlace(ctx, q, holder, log)
+			}
 		}
 		if !time.Now().Add(poll).Before(deadline) {
+			if !noStore {
+				if err := q.Leave(context.Background(), holder); err != nil {
+					fmt.Fprintf(log, "warning: could not leave the line: %v\n", err)
+				}
+			}
 			if lastErr != nil {
 				return lastErr
 			}
@@ -236,10 +300,37 @@ func acquire(ctx context.Context, lock plan.Lock, api EC2API, holder string, ttl
 		}
 		select {
 		case <-ctx.Done():
+			_ = q.Leave(context.Background(), holder)
 			return ctx.Err()
 		case <-time.After(poll):
 		}
 	}
+}
+
+// logPlace prints holder's place in line and who is on the bench.
+func logPlace(ctx context.Context, q *plan.Queue, holder string, log io.Writer) {
+	st, err := q.State(ctx)
+	if err != nil {
+		fmt.Fprintf(log, "waiting (could not read the line: %v)\n", err)
+		return
+	}
+	pos := 0
+	for _, w := range st.Waiting {
+		if w.Holder == holder {
+			pos = w.Position
+		}
+	}
+	var on []string
+	for _, ln := range st.Lanes {
+		if ln.Holder != "" {
+			on = append(on, fmt.Sprintf("%s until %s", ln.Holder, ln.ExpiresAt.Format(time.RFC3339)))
+		}
+	}
+	busy := "no one (previous teardown finishing)"
+	if len(on) > 0 {
+		busy = strings.Join(on, ", ")
+	}
+	fmt.Fprintf(log, "#%d of %d in line; on the bench: %s\n", pos, len(st.Waiting), busy)
 }
 
 func runningBenchInstances(ctx context.Context, api EC2API) (int, error) {

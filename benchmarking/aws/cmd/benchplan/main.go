@@ -68,7 +68,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "notify":
 		err = runNotify(args[1:], stdout)
 	case "lock":
-		err = runLock(args[1:], stderr)
+		err = runLock(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n%s\n", args[0], usageText)
 		return 2
