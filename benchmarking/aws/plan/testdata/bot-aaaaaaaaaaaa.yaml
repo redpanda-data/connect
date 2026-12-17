@@ -14,6 +14,8 @@ infra:
     runner:
         instance_type: c8g.4xlarge
     memory_per_vcpu_bytes: 4000000000
+    load_gen:
+        instance_type: c8g.2xlarge
 dataset:
     initial_rows: 0
     row_size_bytes: 1000 # from the plan workload

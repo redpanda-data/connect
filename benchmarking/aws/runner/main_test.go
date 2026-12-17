@@ -197,6 +197,14 @@ func TestSharedVarsGateSinkSecrets(t *testing.T) {
 	require.Equal(t, "false", vars(&Scenario{Soak: true})["sink_secrets_enabled"])
 }
 
+// The load generator keeps Terraform's default unless the scenario sizes it.
+func TestSharedVarsLoadGenInstanceType(t *testing.T) {
+	_, set := sharedStackVars(&Scenario{}, "us-east-2", "bench-x")["load_gen_instance_type"]
+	require.False(t, set)
+	s := &Scenario{Infra: InfraSpec{LoadGen: LoadGenSpec{InstanceType: "c8g.2xlarge"}}}
+	require.Equal(t, "c8g.2xlarge", sharedStackVars(s, "us-east-2", "bench-x")["load_gen_instance_type"])
+}
+
 func TestValidateBinaryFlagsRejectsE2E(t *testing.T) {
 	s := &Scenario{Name: "bot-x", Direction: DirectionE2E, Stack: "postgres", Matrix: MatrixSpec{Arms: []Arm{{ID: "a", Binary: "base"}}}}
 	require.ErrorContains(t, validateBinaryFlags(s, map[string]string{"base": "/tmp/x"}), "bot runs build from the checkout only")

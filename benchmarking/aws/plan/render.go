@@ -75,7 +75,15 @@ type renderInfra struct {
 	Source             map[string]any `yaml:"source,omitempty"`
 	Runner             renderRunner   `yaml:"runner"`
 	MemoryPerVCPUBytes int64          `yaml:"memory_per_vcpu_bytes"`
+	LoadGen            *renderRunner  `yaml:"load_gen,omitempty"`
 }
+
+// cdcLoadGenInstanceType sizes the load generator for the CDC stacks. The
+// writer sends every row's payload, ~150 MB/s at 150000 1 KB rows/s, and a
+// c8g.large's ~0.9 Gbit/s baseline network can't carry that (the stack-none
+// producer moved off that host for the same reason; see the runner's
+// producerCores). A c8g.2xlarge has ~3.75 Gbit/s baseline.
+const cdcLoadGenInstanceType = "c8g.2xlarge"
 
 type renderRunner struct {
 	InstanceType string `yaml:"instance_type"`
@@ -192,8 +200,10 @@ func Render(p Plan) ([]byte, error) {
 	switch p.Source {
 	case SourcePostgres:
 		sc.Infra.Source, sc.Infra.Runner.InstanceType, sc.Dataset, sc.Workload, sc.Reset = postgresBase()
+		sc.Infra.LoadGen = &renderRunner{InstanceType: cdcLoadGenInstanceType}
 	case SourceMySQL:
 		sc.Infra.Source, sc.Infra.Runner.InstanceType, sc.Dataset, sc.Workload, sc.Reset = mysqlBase()
+		sc.Infra.LoadGen = &renderRunner{InstanceType: cdcLoadGenInstanceType}
 		startingValue = true
 	default:
 		// The sweep consumes as fast as the pipeline allows, so the target

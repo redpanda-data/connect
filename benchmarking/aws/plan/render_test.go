@@ -183,3 +183,16 @@ func TestConnectConfigReplacesBenchPlaceholders(t *testing.T) {
 	_, err = ConnectConfig(Plan{Reason: "x"})
 	require.Error(t, err)
 }
+
+// A CDC writer pushes every row's payload over the network, which a
+// c8g.large's ~0.9 Gbit/s baseline can't carry at 150000 1 KB rows/s; the
+// stack-none producer moved off that host for the same reason.
+func TestRenderSizesTheCDCLoadGenerator(t *testing.T) {
+	out, err := Render(build(t, pgToSnowflake()))
+	require.NoError(t, err)
+	require.Contains(t, string(out), "load_gen:\n        instance_type: c8g.2xlarge")
+
+	out, err = Render(build(t, httpToDrop()))
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "load_gen:")
+}
