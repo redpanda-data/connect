@@ -35,8 +35,9 @@ const notifyAudience = "cloudv2-production.redpanda.cloud"
 
 // Overridable in tests.
 var (
-	notifyTokenURL   = "https://auth.prd.cloud.redpanda.com/oauth/token"
-	notifyHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	notifyTokenURL = "https://auth.prd.cloud.redpanda.com/oauth/token"
+	// No client timeout: each send's context bounds it (see sendTimeout).
+	notifyHTTPClient = &http.Client{}
 )
 
 // Env the workflow sets from repo vars and secrets.
@@ -110,9 +111,17 @@ func runNotify(args []string, stdout io.Writer) error {
 	if u, err := url.Parse(endpoint); err != nil || u.Scheme != "https" || u.Host == "" {
 		return fmt.Errorf("%s must be an https URL", envA2AURL)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	// The started message is blocking: the A2A reply comes only once the
+	// agent has posted it, so a run that fails seconds later can't have its
+	// result reach the thread first. The result message is the last one,
+	// so it needn't wait.
+	timeout := time.Minute
+	if started {
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := sendA2A(ctx, endpoint, id, secret, text); err != nil {
+	if err := sendA2A(ctx, endpoint, id, secret, text, started); err != nil {
 		return err
 	}
 	fmt.Fprintln(stdout, kind+" message sent")
@@ -125,9 +134,10 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// sendA2A posts a non-blocking JSON-RPC message/send. The token is minted
-// and used here only; neither it nor the secret is ever printed.
-func sendA2A(ctx context.Context, endpoint, clientID, clientSecret, text string) error {
+// sendA2A posts a JSON-RPC message/send; blocking waits for the agent to
+// finish handling it. The token is minted and used here only; neither it
+// nor the secret is ever printed.
+func sendA2A(ctx context.Context, endpoint, clientID, clientSecret, text string, blocking bool) error {
 	cfg := clientcredentials.Config{
 		ClientID:       clientID,
 		ClientSecret:   clientSecret,
@@ -141,7 +151,7 @@ func sendA2A(ctx context.Context, endpoint, clientID, clientSecret, text string)
 		"id":      newID(),
 		"method":  "message/send",
 		"params": map[string]any{
-			"configuration": map[string]any{"blocking": false},
+			"configuration": map[string]any{"blocking": blocking},
 			"message": map[string]any{
 				"role":      "user",
 				"parts":     []any{map[string]any{"kind": "text", "text": text}},

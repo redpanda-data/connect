@@ -193,6 +193,9 @@ func TestNotifyStartedSendsStartedMessage(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 0, run(startedArgs, &so, &se), se.String())
 	require.Equal(t, "Bearer "+testToken, f.auth)
+	// Blocking, so the step ends only once the agent has posted it: a run
+	// that fails seconds later can't have its result overtake this message.
+	require.Equal(t, map[string]any{"blocking": true}, f.body["params"].(map[string]any)["configuration"])
 	msg := f.body["params"].(map[string]any)["message"].(map[string]any)
 	require.Equal(t, []any{map[string]any{
 		"kind": "text",
