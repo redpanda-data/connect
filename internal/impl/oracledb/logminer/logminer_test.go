@@ -1804,3 +1804,72 @@ func (l *lockedBuffer) String() string {
 	defer l.mu.Unlock()
 	return l.b.String()
 }
+
+// A LOB_WRITE whose doubled quotes the declared length does not explain is
+// unescaped on a guess. The write must be logged with its SCN so that a value
+// changed this way can be traced.
+func TestLOBWriteLengthMismatchIsLogged(t *testing.T) {
+	tests := []struct {
+		name     string
+		write    string
+		wantWarn bool
+	}{
+		{
+			name:     "length matches neither reading",
+			write:    " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 99, 1, buf_c);",
+			wantWarn: true,
+		},
+		{
+			name:  "length matches the unescaped reading",
+			write: " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 12, 1, buf_c);",
+		},
+		{
+			name:  "length matches the raw reading",
+			write: " buf_c := 'say ''hi'' now';\n  dbms_lob.write(loc_c, 14, 1, buf_c);",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &logRecorder{}
+			cache := NewInMemoryCache(0, service.MockResources().Metrics(), logs.logger())
+			lm := newLogMiner(&publisherStub{}, cache)
+			lm.log = logs.logger()
+			lm.cfg.LOBEnabled = true
+			lm.lobColTypes = map[string]string{"TESTDB.T.DOC": "CLOB"}
+
+			events := []*sqlredo.RedoEvent{
+				{SCN: 100, Operation: sqlredo.OpStart, TransactionID: "txA"},
+				{
+					SCN:           103,
+					Operation:     sqlredo.OpSelectLobLocator,
+					TransactionID: "txA",
+					SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+					TableName:     sql.NullString{String: "T", Valid: true},
+					SQLRedo:       sql.NullString{String: `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`, Valid: true},
+				},
+				{
+					SCN:           104,
+					Operation:     sqlredo.OpLobWrite,
+					TransactionID: "txA",
+					SchemaName:    sql.NullString{String: "TESTDB", Valid: true},
+					TableName:     sql.NullString{String: "T", Valid: true},
+					SQLRedo:       sql.NullString{String: tc.write, Valid: true},
+				},
+			}
+			for _, ev := range events {
+				require.NoError(t, lm.processRedoEvent(t.Context(), ev))
+			}
+
+			warnings := logs.lines(slog.LevelWarn, "LOB_WRITE declares")
+			if !tc.wantWarn {
+				assert.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], "scn=104")
+			assert.Contains(t, warnings[0], "txn=txA")
+			assert.Contains(t, warnings[0], "TESTDB.T")
+			assert.Contains(t, warnings[0], "column=DOC")
+		})
+	}
+}

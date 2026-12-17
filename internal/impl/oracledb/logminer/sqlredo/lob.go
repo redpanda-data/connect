@@ -488,7 +488,7 @@ func (a *LobAccumulator) writtenAtOrAfter(ev *DMLEvent) bool {
 //
 // NOTE: this guards the two arithmetic crash paths (negative index, int64 overflow)
 // but does not bound the resulting allocation: a corrupt-but-non-overflowing offset
-// (e.g. 1<<50) still drives Assemble's make([]byte, totalLen) to panic/OOM. Fully
+// (e.g. 1<<50) still drives Assemble's allocation of the full LOB size to panic/OOM. Fully
 // closing that requires a maximum-LOB-size policy and is tracked as a follow-up;
 // legitimate Oracle output never produces such an offset.
 func (f LobFragment) usableOffset() bool {
@@ -496,12 +496,11 @@ func (f LobFragment) usableOffset() bool {
 }
 
 // Assemble assembles all fragments into the final column value:
-//   - BLOB → []byte (raw bytes, gaps zero-filled)
-//   - CLOB → string (plain string, gaps space-filled)
-//   - NCLOB → string (plain string from LOB_WRITE string literal, gaps space-filled)
+//   - BLOB → []byte (raw bytes placed by byte offset, gaps zero-filled)
+//   - CLOB/NCLOB → string (placed by character offset, gaps space-filled)
 //
-// Returns nil when there are no fragments, or an empty value after a trim to
-// zero.
+// Where fragments overlap, the later fragment wins. Returns nil when there
+// are no fragments, or an empty value after a trim to zero.
 func (a *LobAccumulator) Assemble() any {
 	if len(a.Fragments) == 0 {
 		switch {
@@ -513,40 +512,218 @@ func (a *LobAccumulator) Assemble() any {
 			return ""
 		}
 	}
+	if a.IsBinary {
+		return a.assembleBinary()
+	}
+	return a.assembleText()
+}
 
+func (a *LobAccumulator) assembleBinary() []byte {
 	var totalLen int64
 	for _, f := range a.Fragments {
 		if !f.usableOffset() {
 			continue // skip malformed offsets (< 1 or overflowing) rather than crashing
 		}
-		end := (f.Offset - 1) + int64(len(f.Data))
-		if end > totalLen {
-			totalLen = end
-		}
+		totalLen = max(totalLen, (f.Offset-1)+int64(len(f.Data)))
 	}
 
 	result := make([]byte, totalLen)
-	if !a.IsBinary {
-		// Fill with spaces for CLOB/NCLOB gaps.
-		for i := range result {
-			result[i] = ' '
-		}
-	}
-
 	for _, f := range a.Fragments {
 		if !f.usableOffset() {
 			continue
 		}
-		start := f.Offset - 1 // convert 1-based offset to 0-based
-		copy(result[start:], f.Data)
+		copy(result[f.Offset-1:], f.Data) // convert 1-based offset to 0-based
+	}
+	return result
+}
+
+// textSpan is a CLOB/NCLOB fragment positioned in characters: [start, end)
+// are 0-based character positions and data is its UTF-8 encoding.
+type textSpan struct {
+	start, end int64
+	data       []byte
+}
+
+// assembleText places CLOB/NCLOB fragments by character offset. Oracle
+// declares dbms_lob.write offsets in characters (on 11g and 23ai, for CLOB and
+// NCLOB alike), while the fragment data is UTF-8, so byte positions only line
+// up for ASCII. Fragments that do not overlap, the usual case of sequential
+// chunks, are concatenated in offset order without decoding; overlapping
+// fragments go to assembleOverlappingText, where the later fragment wins.
+func (a *LobAccumulator) assembleText() string {
+	spans := make([]textSpan, 0, len(a.Fragments))
+	for _, f := range a.Fragments {
+		if !f.usableOffset() {
+			continue // skip malformed offsets (< 1 or overflowing) rather than crashing
+		}
+		start := f.Offset - 1
+		spans = append(spans, textSpan{start: start, end: start + int64(utf8.RuneCount(f.Data)), data: f.Data})
 	}
 
-	switch {
-	case a.IsBinary:
-		return result
-	default:
-		// CLOB and NCLOB: Oracle delivers data as plain string literals in LOB_WRITE SQL.
-		return string(result)
+	sorted := slices.Clone(spans)
+	slices.SortStableFunc(sorted, func(x, y textSpan) int { return cmp.Compare(x.start, y.start) })
+
+	var (
+		size int64
+		pos  int64
+	)
+	for _, s := range sorted {
+		if s.start < pos {
+			if s.start == s.end {
+				continue // an empty fragment inside existing data changes nothing
+			}
+			return assembleOverlappingText(spans)
+		}
+		size += (s.start - pos) + int64(len(s.data))
+		pos = s.end
+	}
+
+	var sb strings.Builder
+	sb.Grow(int(size))
+	pos = 0
+	for _, s := range sorted {
+		if s.start < pos {
+			continue
+		}
+		for ; pos < s.start; pos++ {
+			sb.WriteByte(' ') // fill gaps with spaces
+		}
+		sb.Write(s.data)
+		pos = s.end
+	}
+	return sb.String()
+}
+
+// assembleOverlappingText assembles spans, given in arrival order, where a
+// later span overwrites the characters of an earlier one.
+//
+// It works on the UTF-8 bytes: the spans are walked from the latest to the
+// earliest, and of each span only the character ranges that no later span
+// covers are kept. Those pieces are then written in position order, with the
+// gaps space-filled. The bytes of a span are copied as they are, so the result
+// is the same as on the non-overlap path, invalid UTF-8 included, and needs no
+// more memory than the value plus one small record per piece.
+func assembleOverlappingText(spans []textSpan) string {
+	var (
+		covered []charRange // the positions written by later spans
+		pieces  = make([]textSpan, 0, len(spans))
+		total   int64 // length of the value in characters
+	)
+	for _, s := range slices.Backward(spans) {
+		// An empty span writes nothing, but one past the end of the data still
+		// extends the value to its position, as on the non-overlap path.
+		total = max(total, s.end)
+		if s.start == s.end {
+			continue
+		}
+		// The pieces of one span are found in increasing position, so its data
+		// is scanned once, however many pieces it is cut into.
+		cur := charCursor{data: s.data, ascii: int64(len(s.data)) == s.end-s.start}
+		pos := s.start
+		next, _ := slices.BinarySearchFunc(covered, pos, func(r charRange, pos int64) int {
+			if r.end <= pos {
+				return -1
+			}
+			return 1
+		})
+		for pos < s.end {
+			if next < len(covered) && covered[next].start <= pos {
+				pos = covered[next].end
+				next++
+				continue
+			}
+			end := s.end
+			if next < len(covered) {
+				end = min(end, covered[next].start)
+			}
+			pieces = append(pieces, textSpan{start: pos, end: end, data: cur.slice(pos-s.start, end-s.start)})
+			pos = end
+		}
+		covered = addCharRange(covered, charRange{start: s.start, end: s.end})
+	}
+	slices.SortFunc(pieces, func(x, y textSpan) int { return cmp.Compare(x.start, y.start) })
+
+	var (
+		size int64
+		pos  int64
+	)
+	for _, p := range pieces {
+		size += (p.start - pos) + int64(len(p.data))
+		pos = p.end
+	}
+	size += total - pos
+
+	var sb strings.Builder
+	sb.Grow(int(size))
+	pos = 0
+	for _, p := range pieces {
+		for ; pos < p.start; pos++ {
+			sb.WriteByte(' ') // fill gaps with spaces
+		}
+		sb.Write(p.data)
+		pos = p.end
+	}
+	for ; pos < total; pos++ {
+		sb.WriteByte(' ')
+	}
+	return sb.String()
+}
+
+// charRange is the half-open range [start, end) of 0-based character positions.
+type charRange struct {
+	start, end int64
+}
+
+// addCharRange adds r to ranges, which is sorted and holds ranges that neither
+// overlap nor touch, and keeps it so by merging r with the ranges it overlaps
+// or touches.
+func addCharRange(ranges []charRange, r charRange) []charRange {
+	lo, _ := slices.BinarySearchFunc(ranges, r.start, func(x charRange, start int64) int {
+		if x.end < start {
+			return -1
+		}
+		return 1
+	})
+	hi := lo
+	for ; hi < len(ranges) && ranges[hi].start <= r.end; hi++ {
+		r.start = min(r.start, ranges[hi].start)
+		r.end = max(r.end, ranges[hi].end)
+	}
+	return slices.Replace(ranges, lo, hi, r)
+}
+
+// charCursor converts character positions in UTF-8 data to byte positions. It
+// only moves forward, so a series of increasing positions costs one scan.
+type charCursor struct {
+	data  []byte
+	ascii bool // one byte per character: positions need no scan
+
+	char int64 // character position of the cursor
+	byt  int   // byte position of the cursor
+}
+
+// slice returns the bytes of the characters [from, to), which must not lie
+// before an earlier slice. As in utf8.RuneCount, a byte that is not valid
+// UTF-8 is one character.
+func (c *charCursor) slice(from, to int64) []byte {
+	if c.ascii {
+		return c.data[from:to]
+	}
+	c.advance(from)
+	start := c.byt
+	c.advance(to)
+	return c.data[start:c.byt]
+}
+
+func (c *charCursor) advance(to int64) {
+	for c.char < to && c.byt < len(c.data) {
+		if c.data[c.byt] < utf8.RuneSelf {
+			c.byt++
+		} else {
+			_, size := utf8.DecodeRune(c.data[c.byt:])
+			c.byt += size
+		}
+		c.char++
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	goora "github.com/sijms/go-ora/v2/network"
 
@@ -962,6 +963,13 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if err != nil {
 			lm.log.Warnf("Failed to parse LOB_WRITE SQL (scn=%d, txn=%s): %v\nSQL: %.500s", redoEvent.SCN, redoEvent.TransactionID, err, redoEvent.SQLRedo.String)
 			return nil
+		}
+		if writeInfo.LengthMismatch {
+			// The literal has doubled quotes and the declared length does not say
+			// whether they are escapes. They were unescaped, which changes the
+			// value if this database writes quotes unescaped (11g).
+			lm.log.Warnf("LOB_WRITE declares %d characters but its data has %d after unescaping doubled quotes (scn=%d, txn=%s, table=%s.%s, column=%s): the value may have lost quote characters",
+				writeInfo.Length, utf8.RuneCount(writeInfo.Data), redoEvent.SCN, redoEvent.TransactionID, acc.Schema, acc.Table, acc.Column)
 		}
 		acc.AddFragmentAt(writeInfo.Offset, writeInfo.Data, redoEvent.RSID.String, redoEvent.SSN.Int64)
 		acc.SetLastWrite(redoEvent.RSID.String, redoEvent.SSN.Int64)
