@@ -77,7 +77,7 @@ func sessionFields() []*service.ConfigField {
 				Optional().Advanced().Secret(),
 			service.NewStringField("token").
 				Description("The token for the AWS credentials in use. Required only when using short-term credentials.").
-				Optional().Advanced(),
+				Optional().Advanced().Secret(),
 			service.NewBoolField("from_ec2_role").
 				Description("Use the credentials of a host EC2 machine configured to assume https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_switch-role-ec2.html[an IAM role associated with the instance^].").
 				ShortDescription("Use the credentials of a host EC2 machine assuming an IAM role associated with the instance.").

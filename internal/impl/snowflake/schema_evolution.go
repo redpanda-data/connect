@@ -167,8 +167,8 @@ func (o *snowpipeSchemaEvolver) MigrateNotNullColumn(ctx context.Context, col *s
 	o.logger.Infof("identified new schema - attempting to alter table to remove null constraint on column: %s", col.ColumnName())
 	err := o.RunSQLMigration(
 		ctx,
-		// This looks very scary and it *should*. This is prone to SQL injection attacks. The column name here
-		// comes directly from the Snowflake API so it better not have a SQL injection :)
+		// This looks very scary and it *should*. This is prone to SQL injection attacks. The column name is
+		// quoted according to the rules in Snowflake's documentation (via col.ColumnName()).
 		fmt.Sprintf(`ALTER TABLE IDENTIFIER(?) ALTER
       %s DROP NOT NULL,
       %s COMMENT 'column altered to be nullable by schema evolution from Redpanda Connect'`,

@@ -337,12 +337,11 @@ func (b *RecordBatcher) otherShardActiveLocked(shardID string) bool {
 }
 
 // consumeReservationLocked removes up to n from a shard's outstanding
-// reservation, pruning the entry at zero, and returns how much was consumed.
-// Callers must hold b.mu.
-func (b *RecordBatcher) consumeReservationLocked(shardID string, n int) int {
+// reservation, pruning the entry at zero. Callers must hold b.mu.
+func (b *RecordBatcher) consumeReservationLocked(shardID string, n int) {
 	consumed := min(n, b.reservedByShard[shardID])
 	if consumed == 0 {
-		return 0
+		return
 	}
 	if rem := b.reservedByShard[shardID] - consumed; rem > 0 {
 		b.reservedByShard[shardID] = rem
@@ -350,7 +349,6 @@ func (b *RecordBatcher) consumeReservationLocked(shardID string, n int) int {
 		delete(b.reservedByShard, shardID)
 	}
 	b.reserved -= consumed
-	return consumed
 }
 
 // Release returns unused reservation for a shard (the read failed, returned

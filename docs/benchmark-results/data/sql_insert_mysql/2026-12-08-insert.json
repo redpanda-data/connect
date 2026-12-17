@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "suite": "sql_insert_mysql",
+  "component": "sql_insert",
+  "scenario": "insert",
+  "status": "ok",
+  "connect_version": "v4.121.0-40-gf6eebb77e",
+  "build_sha": "f6eebb77e34cb53e6cdeac63bb659d7864c1d80d",
+  "git_dirty": false,
+  "started_at": "2026-12-08T18:53:23.257089Z",
+  "finished_at": "2026-12-08T18:54:36.178021Z",
+  "duration_seconds": 72.920932,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 5000000
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "batch": "10000",
+    "idle_timeout": "30s"
+  },
+  "messages": 5000000,
+  "delivered": 5000000,
+  "summary": {
+    "samples": 40,
+    "median_mb_s": 4.145838,
+    "p5_mb_s": 0,
+    "p95_mb_s": 33.721453499999996,
+    "peak_mb_s": 34.017076,
+    "mean_mb_s": 8.830834475,
+    "median_msg_s": 58500,
+    "p5_msg_s": 0,
+    "p95_msg_s": 480000,
+    "peak_msg_s": 480000,
+    "mean_msg_s": 125000
+  },
+  "total": {
+    "msg_per_sec": 71722.19466516044,
+    "mb_per_sec": 5.066934634174078
+  }
+}

@@ -753,7 +753,25 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, loc *time.Location) (
 				}
 				return s.Int32, nil
 			}
-		case "BIGINT", "UNSIGNED INT", "UNSIGNED BIGINT":
+		case "UNSIGNED BIGINT":
+			// Above math.MaxInt64 a value does not fit sql.NullInt64. Map it
+			// as the binlog does (mapMessageColumn): int64 if it fits, else
+			// uint64.
+			val = new(sql.Null[uint64])
+			mapper = func(v any) (any, error) {
+				s, ok := v.(*sql.Null[uint64])
+				if !ok {
+					return nil, fmt.Errorf("expected %T got %T", uint64(0), v)
+				}
+				if !s.Valid {
+					return nil, nil
+				}
+				if s.V > math.MaxInt64 {
+					return s.V, nil
+				}
+				return int64(s.V), nil
+			}
+		case "BIGINT", "UNSIGNED INT":
 			val = new(sql.NullInt64)
 			mapper = func(v any) (any, error) {
 				s, ok := v.(*sql.NullInt64)
@@ -1091,6 +1109,11 @@ func (i *mysqlStreamInput) OnRow(e *canal.RowsEvent) error {
 
 func (i *mysqlStreamInput) onMessage(e *canal.RowsEvent, initValue, incrementValue int) error {
 	for pi := initValue; pi < len(e.Rows); pi += incrementValue {
+		// canal loads the table metadata from the live database. A row from
+		// before a DROP COLUMN can have more values than the table has columns.
+		if len(e.Rows[pi]) > len(e.Table.Columns) {
+			return fmt.Errorf("binlog row of table %s has %d values, but the table metadata has %d columns: the table changed after the row was written. Each restart reads this row again; to go on, delete the binlog position in the checkpoint cache (the input then starts at the current position or takes a new snapshot), which skips the binlog from this row on", e.Table.Name, len(e.Rows[pi]), len(e.Table.Columns))
+		}
 		message := map[string]any{}
 		for i, v := range e.Rows[pi] {
 			col := e.Table.Columns[i]
@@ -1238,12 +1261,21 @@ func mapMessageColumn(v any, col schema.TableColumn) (any, error) {
 		}
 		return col.EnumValues[ordinal-1], nil
 	case schema.TYPE_JSON:
-		s, ok := v.(string)
-		if !ok {
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
 			return nil, fmt.Errorf("expected string value for json column got: %T", v)
 		}
+		if len(raw) == 0 {
+			// An empty JSON document in the binlog.
+			return nil, nil
+		}
 		var decoded any
-		if err := json.Unmarshal([]byte(s), &decoded); err != nil {
+		if err := json.Unmarshal(raw, &decoded); err != nil {
 			return nil, err
 		}
 		return decoded, nil

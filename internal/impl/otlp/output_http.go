@@ -11,7 +11,6 @@ package otlp
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +18,14 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/klauspost/compress/gzip"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -45,25 +47,35 @@ import (
 const (
 	hoFieldEndpoint        = "endpoint"
 	hoFieldContentType     = "content_type"
+	hoFieldCompression     = "compression"
 	hoFieldHeaders         = "headers"
 	hoFieldTimeout         = "timeout"
 	hoFieldProxyURL        = "proxy_url"
 	hoFieldFollowRedirects = "follow_redirects"
 	hoFieldDisableHTTP2    = "disable_http2"
 	hoFieldTLS             = "tls"
+	hoFieldDropOnStatus    = "drop_on_status"
 
 	defaultContentType = "protobuf"
 
+	hoCompressionNone = "none"
+	hoCompressionGzip = "gzip"
+
 	maxErrorBodySize = 1024
+	// maxResponseBodySize is the most that is read of a 2xx response body.
+	// The OTLP specification recommends this limit.
+	maxResponseBodySize = 4 << 20
 )
 
 type httpOutputConfig struct {
 	Endpoint    string
 	ContentType string
+	Gzip        bool
 	Headers     map[string]*service.InterpolatedString
 	// StaticHeaders is set in place of Headers when the header values are
 	// not interpolated.
 	StaticHeaders   http.Header
+	DropOnStatus    []int
 	AuthToken       string
 	Timeout         time.Duration
 	ProxyURL        string
@@ -116,9 +128,11 @@ The `+"`content_type`"+` field supports two content types:
 
 == Responses
 
-Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points, and that fails the batch.
+Any 2xx response means the collector accepted the batch. The response body is only read for a partial success, where the collector reports rejected spans, log records or data points. The `+"`partial_success`"+` field sets whether that fails the batch.
 
-The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
+The body is decoded according to the `+"`Content-Type`"+` header of the response, which can differ from the content type of the request. If the header is missing or is neither JSON nor protobuf, a body that starts a JSON object is decoded as JSON, and any other body as the content type of the request. An empty body is treated as success. A body that cannot be read, or is larger than 4MiB, is treated as success and logs a warning, at most once a minute. A body that cannot be decoded fails the batch, unless the response declares JSON or protobuf: it is then treated as success and logs a warning, at most once a minute.
+
+Any other response fails the batch, and the batch is sent again. A collector answers some requests the same way every time, such as a 400 for a span it cannot accept. The `+"`drop_on_status`"+` field lists the status codes for which the batch is dropped instead.
 
 == Authentication
 
@@ -136,6 +150,11 @@ This output supports the following authentication methods:
 				Description("Content type for HTTP requests. Options: 'protobuf' or 'json'. The response is decoded according to its own `Content-Type` header, so a collector can answer in either.").
 				Default(defaultContentType).
 				Advanced(),
+			service.NewStringEnumField(hoFieldCompression, hoCompressionNone, hoCompressionGzip).
+				Description("How to compress the body of each request. With `gzip` the request has the header `Content-Encoding: gzip`, which the collector must support.").
+				Default(hoCompressionNone).
+				Advanced().
+				Version("4.122.0"),
 			service.NewInterpolatedStringMapField(hoFieldHeaders).
 				Description("A map of headers to add to the request.").
 				Example(map[string]any{
@@ -145,6 +164,13 @@ This output supports the following authentication methods:
 				Default(map[string]any{}).
 				Advanced(),
 			interpolateHeaderValuesField(),
+			partialSuccessField(),
+			service.NewIntListField(hoFieldDropOnStatus).
+				Description("A list of HTTP status codes of the collector for which the messages of the request are dropped. The output logs an error with the status and the message of the collector, and the messages are not sent again. Use this for a status that the collector repeats for the same request, so that one message it cannot accept does not block the ones behind it. The response does not say which messages caused it, so all messages of the request are lost. Do not list 429, 502, 503 or 504: a collector that is busy or down answers with those, and every batch sent meanwhile would be dropped.").
+				Example([]any{400, 413, 422}).
+				Default([]any{}).
+				Advanced().
+				Version("4.122.0"),
 			service.NewDurationField(hoFieldTimeout).
 				Description("Timeout for HTTP requests.").
 				Default("30s").
@@ -211,6 +237,17 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 	if conf.ContentType, err = pConf.FieldString(hoFieldContentType); err != nil {
 		return nil, err
 	}
+	compression, err := pConf.FieldString(hoFieldCompression)
+	if err != nil {
+		return nil, err
+	}
+	switch compression {
+	case hoCompressionNone:
+	case hoCompressionGzip:
+		conf.Gzip = true
+	default:
+		return nil, fmt.Errorf("invalid %s: %s", hoFieldCompression, compression)
+	}
 	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
 	if err != nil {
 		return nil, err
@@ -227,6 +264,14 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		conf.StaticHeaders = make(http.Header, len(headers))
 		for k, v := range headers {
 			conf.StaticHeaders.Set(k, v)
+		}
+	}
+	if conf.DropOnStatus, err = pConf.FieldIntList(hoFieldDropOnStatus); err != nil {
+		return nil, err
+	}
+	for _, code := range conf.DropOnStatus {
+		if code < 300 || code > 599 {
+			return nil, fmt.Errorf("%s: %d is not a status code from 300 to 599", hoFieldDropOnStatus, code)
 		}
 	}
 	if conf.Timeout, err = pConf.FieldDuration(hoFieldTimeout); err != nil {
@@ -251,6 +296,13 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		return authSigner(nil, req)
 	}
 
+	// Parse TLS config
+	if pConf.Contains(hoFieldTLS) {
+		if conf.TLS, err = parseTLSClientConfig(pConf.Namespace(hoFieldTLS)); err != nil {
+			return nil, err
+		}
+	}
+
 	// Parse OAuth2 config
 	if pConf.Contains("oauth2") {
 		if conf.OAuth2, err = oauth2.ParseConfig(pConf.Namespace("oauth2")); err != nil {
@@ -258,13 +310,6 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		}
 		if conf.OAuth2.Enabled && !conf.TLS.Enabled {
 			return nil, errors.New("oauth2 requires TLS to be enabled")
-		}
-	}
-
-	// Parse TLS config
-	if pConf.Contains(hoFieldTLS) {
-		if conf.TLS, err = parseTLSClientConfig(pConf.Namespace(hoFieldTLS)); err != nil {
-			return nil, err
 		}
 	}
 
@@ -295,8 +340,12 @@ func HTTPOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		return nil, fmt.Errorf("invalid content_type: %s", conf.ContentType)
 	}
 
+	base, err := newOTLPOutput(pConf, mgr)
+	if err != nil {
+		return nil, err
+	}
 	return &httpOTLPOutput{
-		otlpOutput: newOTLPOutput(mgr),
+		otlpOutput: base,
 		conf:       conf,
 
 		tracesURL:   tracesURL,
@@ -347,20 +396,10 @@ func (o *httpOTLPOutput) Connect(_ context.Context) error {
 		DialContext:       nd.DialContext,
 	}
 	if o.conf.TLS.Enabled {
-		tlsConf := &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: o.conf.TLS.SkipCertVerify,
+		tlsConf, err := o.conf.TLS.build()
+		if err != nil {
+			return err
 		}
-
-		// Load client certificate if provided
-		if o.conf.TLS.CertFile != "" && o.conf.TLS.KeyFile != "" {
-			cert, err := tls.LoadX509KeyPair(o.conf.TLS.CertFile, o.conf.TLS.KeyFile)
-			if err != nil {
-				return fmt.Errorf("load TLS certificate: %w", err)
-			}
-			tlsConf.Certificates = []tls.Certificate{cert}
-		}
-
 		tr.TLSClientConfig = tlsConf
 	}
 	if o.conf.ProxyURL != "" {
@@ -422,7 +461,7 @@ func (o *httpOTLPOutput) sendTraces(ctx context.Context, batch service.MessageBa
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.TracesFromRedpanda(spans), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeTrace, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeTrace, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatch) error {
@@ -436,7 +475,7 @@ func (o *httpOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatc
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.LogsFromRedpanda(logs), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeLog, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeLog, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageBatch) error {
@@ -450,7 +489,7 @@ func (o *httpOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageB
 		return fmt.Errorf("headers: %w", err)
 	}
 	body := marshalContentType(otlpconv.MetricsFromRedpanda(metrics), o.contentType)
-	return o.sendHTTPRequest(ctx, SignalTypeMetric, headers, body)
+	return o.sendHTTPRequest(ctx, SignalTypeMetric, len(batch), headers, body)
 }
 
 func (o *httpOTLPOutput) headersFrom(batch service.MessageBatch) (http.Header, error) {
@@ -475,6 +514,7 @@ func (o *httpOTLPOutput) headersFrom(batch service.MessageBatch) (http.Header, e
 func (o *httpOTLPOutput) sendHTTPRequest(
 	ctx context.Context,
 	signalType SignalType,
+	messages int,
 	headers http.Header,
 	body []byte,
 ) error {
@@ -490,6 +530,13 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 		panic("unreachable: invalid signal type")
 	}
 
+	if o.conf.Gzip {
+		var err error
+		if body, err = gzipBody(body); err != nil {
+			return fmt.Errorf("compress HTTP request: %w", err)
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create HTTP request: %w", redact.Error(err, redact.Conns(url)))
@@ -500,6 +547,9 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 		}
 	}
 	req.Header.Set("Content-Type", o.contentType)
+	if o.conf.Gzip {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 
 	// Apply authentication
 	if o.conf.AuthSigner != nil {
@@ -512,10 +562,32 @@ func (o *httpOTLPOutput) sendHTTPRequest(
 	if err != nil {
 		return fmt.Errorf("send HTTP request: %w", redact.Error(err, redact.Conns(url)))
 	}
-	return o.handleResponse(signalType, resp)
+	return o.handleResponse(signalType, messages, resp)
 }
 
-func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Response) error {
+var gzipWriters = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
+// gzipBody returns body compressed with gzip.
+func gzipBody(body []byte) ([]byte, error) {
+	w := gzipWriters.Get().(*gzip.Writer)
+	defer gzipWriters.Put(w)
+
+	var buf bytes.Buffer
+	w.Reset(&buf)
+	if _, err := w.Write(body); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// handleResponse returns an error if the collector did not take the request,
+// which held the given number of messages.
+func (o *httpOTLPOutput) handleResponse(signalType SignalType, messages int, resp *http.Response) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -527,15 +599,32 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			o.log.Warnf("Failed to discard response body: %v", err)
 		}
+		err = fmt.Errorf("unexpected HTTP status: %s", resp.Status)
 		if s := errorMessage(msg); s != "" {
-			return fmt.Errorf("unexpected HTTP status: %s: %s", resp.Status, s)
+			err = fmt.Errorf("%w: %s", err, s)
 		}
-		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
+		if slices.Contains(o.conf.DropOnStatus, resp.StatusCode) {
+			o.log.Errorf("Dropped %d %s messages, as %s lists this status: %v",
+				messages, signalType, hoFieldDropOnStatus, err)
+			return nil
+		}
+		return err
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	// The status code has already said that the collector accepted the batch.
+	// The body is only read for a partial success, so a body that cannot be
+	// read or is too large must not fail the batch: that would redeliver data
+	// the collector already has.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
+	if err == nil && len(body) > maxResponseBodySize {
+		err = fmt.Errorf("the body is larger than %d bytes", maxResponseBodySize)
+	}
 	if err != nil {
-		return fmt.Errorf("read response body: %w", err)
+		o.undecodableLog.Do(func() {
+			o.log.Warnf("Treating %s export as accepted: the collector answered %d with a body that could not be read, so any rejected items it reported are unknown. This is logged at most once a minute: %v",
+				signalType, resp.StatusCode, err)
+		})
+		return nil
 	}
 	var obj interface {
 		json.Unmarshaler
@@ -551,9 +640,6 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 	default:
 		panic("unreachable")
 	}
-	// The status code has already said that the collector accepted the batch.
-	// The body is only read for a partial success, so an empty body must not
-	// fail the batch: that would redeliver data the collector already has.
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
@@ -584,25 +670,17 @@ func (o *httpOTLPOutput) handleResponse(signalType SignalType, resp *http.Respon
 
 	switch r := obj.(type) {
 	case ptraceotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedSpans() > 0 {
-			return fmt.Errorf("export traces: %d spans were rejected by the collector: %s",
-				s.RejectedSpans(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("traces", "spans", s.RejectedSpans(), s.ErrorMessage())
 	case plogotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedLogRecords() > 0 {
-			return fmt.Errorf("export logs: %d log records were rejected by the collector: %s",
-				s.RejectedLogRecords(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("logs", "log records", s.RejectedLogRecords(), s.ErrorMessage())
 	case pmetricotlp.ExportResponse:
-		if s := r.PartialSuccess(); s.RejectedDataPoints() > 0 {
-			return fmt.Errorf("export metrics: %d metrics were rejected by the collector: %s",
-				s.RejectedDataPoints(), s.ErrorMessage())
-		}
+		s := r.PartialSuccess()
+		return o.partialSuccess("metrics", "data points", s.RejectedDataPoints(), s.ErrorMessage())
 	default:
 		panic("unreachable")
 	}
-
-	return nil
 }
 
 // responseContentType returns the content type to decode a response body

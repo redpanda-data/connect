@@ -172,7 +172,7 @@ func convertChunk(
 			t := transformers[i]
 			if err := t.converter.ValidateAndConvert(stats[i], v, buffers[i]); err != nil {
 				if errors.Is(err, errNullValue) {
-					return nil, &NonNullColumnError{msg, t.column.Name}
+					return nil, NewNonNullColumnError(msg, t.column.Name)
 				}
 				return nil, fmt.Errorf("invalid data for column %s: %w", t.name, err)
 			}

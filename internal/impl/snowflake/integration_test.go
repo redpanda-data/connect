@@ -508,6 +508,56 @@ snowflake_streaming:
 	t.Run("IncludeNull", func(t *testing.T) { runTest(t, false) })
 }
 
+// TestIntegrationSchemaEvolutionNotNullQuotedNames checks that schema
+// evolution drops the NOT NULL constraint on columns whose names need quoting
+// (a space, lower case, a reserved word), using the column names exactly as
+// the Snowflake API reports them.
+func TestIntegrationSchemaEvolutionNotNullQuotedNames(t *testing.T) {
+	integration.CheckSkip(t)
+	produce, stream := SetupSnowflakeStream(t, `
+label: snowpipe_streaming
+snowflake_streaming:
+  account: "$ACCOUNT"
+  user: "$USER"
+  role: $ROLE
+  database: "$DB"
+  schema: $SCHEMA
+  private_key_file: "$PRIVATE_KEY_FILE"
+  table: integration_test_not_null_quoted_names
+  init_statement: |
+    DROP TABLE IF EXISTS integration_test_not_null_quoted_names;
+    CREATE TABLE integration_test_not_null_quoted_names(
+      ID NUMBER,
+      "my col" VARIANT NOT NULL,
+      "order" VARIANT NOT NULL,
+      "ORDER" VARIANT NOT NULL
+    );
+  max_in_flight: 1
+  schema_evolution:
+    enabled: true
+    processors:
+      - mapping: |
+          root = "variant"
+`)
+	RunStreamInBackground(t, stream)
+	require.NoError(t, produce([]map[string]any{
+		{"id": 1},
+	}))
+	rows := RunSQLQuery(
+		t,
+		stream,
+		`SELECT column_name, is_nullable FROM $DB.information_schema.columns WHERE table_name = 'INTEGRATION_TEST_NOT_NULL_QUOTED_NAMES' AND table_schema = '$SCHEMA' ORDER BY column_name`,
+	)
+	require.Equal(t, [][]string{
+		{"ID", "YES"},
+		{"ORDER", "YES"},
+		{"my col", "YES"},
+		{"order", "YES"},
+	}, rows)
+	rows = RunSQLQuery(t, stream, `SELECT ID FROM integration_test_not_null_quoted_names`)
+	require.Equal(t, [][]string{{"1"}}, rows)
+}
+
 func TestIntegrationManualSchemaEvolution(t *testing.T) {
 	// This is sort of a stress test for race conditions when the schema changes separately
 	integration.CheckSkip(t)

@@ -27,6 +27,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/license"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 const (
@@ -921,78 +922,22 @@ checkpoint_cache: %s
 	})
 }
 
-// gaugeExporter records the latest value of every gauge by name. benthos
-// re-invokes the ctor on each update, so values live on the exporter.
-type gaugeExporter struct {
-	mu     sync.Mutex
-	gauges map[string]int64
-}
-
-func (*gaugeExporter) NewCounterCtor(string, ...string) service.MetricsExporterCounterCtor {
-	return func(...string) service.MetricsExporterCounter { return noopExporterMetric{} }
-}
-
-func (*gaugeExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(...string) service.MetricsExporterTimer { return noopExporterMetric{} }
-}
-
-func (e *gaugeExporter) NewGaugeCtor(name string, _ ...string) service.MetricsExporterGaugeCtor {
-	return func(...string) service.MetricsExporterGauge { return gaugeHandle{e: e, name: name} }
-}
-
-func (*gaugeExporter) Close(context.Context) error { return nil }
-
-func (e *gaugeExporter) set(name string, v int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.gauges[name] = v
-}
-
-func (e *gaugeExporter) get(name string) (int64, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	v, ok := e.gauges[name]
-	return v, ok
-}
-
-type gaugeHandle struct {
-	e    *gaugeExporter
-	name string
-}
-
-func (g gaugeHandle) Set(v int64) {
-	g.e.set(g.name, v)
-}
-
-type noopExporterMetric struct{}
-
-func (noopExporterMetric) Incr(int64)          {}
-func (noopExporterMetric) IncrFloat64(float64) {}
-func (noopExporterMetric) Timing(int64)        {}
-
 // resourcesWithGauges builds licensed resources holding the test cache, with
-// metrics routed to a gaugeExporter.
-func resourcesWithGauges(t *testing.T) (*service.Resources, *gaugeExporter) {
+// metrics routed to a recorder.
+func resourcesWithGauges(t *testing.T) (*service.Resources, *servicetest.MetricsRecorder) {
 	t.Helper()
-	exp := &gaugeExporter{gauges: map[string]int64{}}
-	env := service.NewEnvironment()
-	require.NoError(t, env.RegisterMetricsExporter("sap_hana_test_gauges", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return exp, nil }))
-	b := env.NewResourceBuilder()
-	require.NoError(t, b.SetMetricsYAML("sap_hana_test_gauges: {}"))
-	require.NoError(t, b.AddCacheYAML(fmt.Sprintf("label: %s\nmemory: {}", testCacheName)))
-	res, closeFn, err := b.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
+	res, rec := servicetest.NewMetricsResources(t, service.NewEnvironment(), func(b *service.ResourceBuilder) {
+		require.NoError(t, b.AddCacheYAML(fmt.Sprintf("label: %s\nmemory: {}", testCacheName)))
+	})
 	license.InjectTestService(res)
-	return res, exp
+	return res, rec
 }
 
 // The pending-messages gauge shows batches awaiting acks (a ReadBatch blocked
 // at checkpoint_limit looks idle otherwise), and the lag gauge shows how far
 // the checkpointed timestamp trails the database clock.
 func TestSAPHANAInputLagAndPendingGauges(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 	s, mock := newTestInput(t, res, fmt.Sprintf(`
 dsn: hdb://user:pass@host:39017
 mode: timestamp
@@ -1022,16 +967,16 @@ checkpoint_cache: %s
 	require.NoError(t, err)
 
 	t.Log("Then: it is pending until acknowledged, and the ack sets the lag")
-	pending, ok := exp.get("sap_hana_checkpoint_pending_messages")
+	pending, ok := rec.Gauge("sap_hana_checkpoint_pending_messages")
 	require.True(t, ok)
 	assert.Equal(t, int64(2), pending)
-	_, ok = exp.get("sap_hana_hwm_lag_seconds")
+	_, ok = rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.False(t, ok, "no lag before a checkpoint resolves")
 
 	require.NoError(t, ack(t.Context(), nil))
-	pending, _ = exp.get("sap_hana_checkpoint_pending_messages")
+	pending, _ = rec.Gauge("sap_hana_checkpoint_pending_messages")
 	assert.Equal(t, int64(0), pending)
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	// Checkpoint is t2 (the peeked t3 is later); database now is upper+30s.
 	assert.Equal(t, int64((10*time.Minute+30*time.Second)/time.Second), lag)
@@ -1041,14 +986,14 @@ checkpoint_cache: %s
 	s.cp.refreshLag()
 
 	t.Log("Then: the lag keeps growing with the estimated database clock")
-	lag, _ = exp.get("sap_hana_hwm_lag_seconds")
+	lag, _ = rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.Equal(t, int64((15*time.Minute+30*time.Second)/time.Second), lag)
 }
 
 // The lag refresh loop recomputes the gauge on its own, so a stalled pipeline
 // shows a growing lag without any poll or ack.
 func TestSAPHANAInputLagRefreshLoop(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 	c := newCheckpointer(res, &sapHANAInputConfig{checkpointLimit: 10})
 	var mu sync.Mutex
 	hostNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -1062,7 +1007,7 @@ func TestSAPHANAInputLagRefreshLoop(t *testing.T) {
 	c.observeDBClock(hostNow)
 	hwm := hostNow.Add(-time.Minute)
 	c.recordLag(&sapHANACheckpointState{TimestampHWM: &hwm})
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	assert.Equal(t, int64(60), lag)
 
@@ -1076,7 +1021,7 @@ func TestSAPHANAInputLagRefreshLoop(t *testing.T) {
 
 	t.Log("Then: the gauge catches up without a poll or an ack")
 	assert.Eventually(t, func() bool {
-		lag, _ := exp.get("sap_hana_hwm_lag_seconds")
+		lag, _ := rec.Gauge("sap_hana_hwm_lag_seconds")
 		return lag == int64((time.Hour+time.Minute)/time.Second)
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -1084,7 +1029,7 @@ func TestSAPHANAInputLagRefreshLoop(t *testing.T) {
 // The lag gauge follows the persisted checkpoint: when the cache write fails,
 // a restart resumes from the older position, so the gauge must not move.
 func TestSAPHANAInputLagIgnoresFailedPersist(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 	s, _ := newTestInput(t, res, fmt.Sprintf(`
 dsn: hdb://user:pass@host:39017
 mode: timestamp
@@ -1102,7 +1047,7 @@ checkpoint_cache: %s
 	ack, err := c.track(t.Context(), 1, int64(1), older)
 	require.NoError(t, err)
 	require.NoError(t, ack(t.Context(), nil))
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	assert.Equal(t, int64(60), lag)
 
@@ -1114,7 +1059,7 @@ checkpoint_cache: %s
 	require.NoError(t, ack(t.Context(), nil))
 
 	t.Log("Then: the gauge still shows the persisted checkpoint")
-	lag, _ = exp.get("sap_hana_hwm_lag_seconds")
+	lag, _ = rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.Equal(t, int64(60), lag)
 }
 
@@ -1122,7 +1067,7 @@ checkpoint_cache: %s
 // restart into a stall (downstream or cache down, no ack ever resolves) shows
 // a growing lag instead of no lag.
 func TestSAPHANAInputLagSeededFromLoadedCheckpoint(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 	dbNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	cpHWM := dbNow.Add(-10 * time.Minute)
 	raw, err := json.Marshal(&sapHANACheckpointState{Source: `"T"`, TimestampHWM: &cpHWM})
@@ -1148,7 +1093,7 @@ checkpoint_cache: %s
 	s.cp.now = func() time.Time { return hostNow }
 	_, err = s.loadCheckpoint(t.Context())
 	require.NoError(t, err)
-	_, ok := exp.get("sap_hana_hwm_lag_seconds")
+	_, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.False(t, ok, "no lag before a poll reads the database clock")
 
 	t.Log("When: a poll delivers a batch that is never acknowledged")
@@ -1160,7 +1105,7 @@ checkpoint_cache: %s
 	require.NoError(t, err)
 
 	t.Log("Then: the lag is the database clock minus the loaded checkpoint")
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	assert.Equal(t, int64((10*time.Minute)/time.Second), lag)
 
@@ -1169,14 +1114,14 @@ checkpoint_cache: %s
 	s.cp.refreshLag()
 
 	t.Log("Then: the lag keeps growing")
-	lag, _ = exp.get("sap_hana_hwm_lag_seconds")
+	lag, _ = rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.Equal(t, int64((15*time.Minute)/time.Second), lag)
 }
 
 // Without a loaded checkpoint, the lag gauge starts from
 // timestamp_initial_value, the position a restart would resume from.
 func TestSAPHANAInputLagSeededFromTimestampInitialValue(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 
 	t.Log("Given: a first start with an empty checkpoint cache and an initial value one hour behind the database clock")
 	s, mock := newTestInput(t, res, fmt.Sprintf(`
@@ -1207,7 +1152,7 @@ checkpoint_cache: %s
 	require.NoError(t, err)
 
 	t.Log("Then: the lag is the database clock minus the initial value")
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	assert.Equal(t, int64(time.Hour/time.Second), lag)
 }
@@ -1216,7 +1161,7 @@ checkpoint_cache: %s
 // timestamp_initial_value, the in-memory position before any ack, and then
 // follows the acknowledged in-memory position.
 func TestSAPHANAInputLagSeededWithoutCheckpointCache(t *testing.T) {
-	res, exp := resourcesWithGauges(t)
+	res, rec := resourcesWithGauges(t)
 
 	t.Log("Given: an input without checkpoint_cache and an initial value one hour behind the database clock")
 	s, mock := newTestInput(t, res, `
@@ -1246,7 +1191,7 @@ timestamp_delay: 0s
 	require.NoError(t, err)
 
 	t.Log("Then: the lag is the database clock minus the initial value")
-	lag, ok := exp.get("sap_hana_hwm_lag_seconds")
+	lag, ok := rec.Gauge("sap_hana_hwm_lag_seconds")
 	require.True(t, ok)
 	assert.Equal(t, int64(time.Hour/time.Second), lag)
 
@@ -1254,6 +1199,6 @@ timestamp_delay: 0s
 	require.NoError(t, ack(t.Context(), nil))
 
 	t.Log("Then: the lag follows the acknowledged window bound, not the initial value")
-	lag, _ = exp.get("sap_hana_hwm_lag_seconds")
+	lag, _ = rec.Gauge("sap_hana_hwm_lag_seconds")
 	assert.Equal(t, int64(0), lag)
 }

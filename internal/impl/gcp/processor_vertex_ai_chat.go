@@ -522,7 +522,11 @@ func (p *vertexAIChatProcessor) Process(ctx context.Context, msg *service.Messag
 			}
 			return nil, fmt.Errorf("unexpected number of candidate responses returned: %d", len(resp.Candidates))
 		}
-		respParts := resp.Candidates[0].Content.Parts
+		// A candidate that the safety filters stopped has no content.
+		var respParts []*genai.Part
+		if c := resp.Candidates[0].Content; c != nil {
+			respParts = c.Parts
+		}
 		reqParts = nil
 		for _, part := range respParts {
 			if part.FunctionCall == nil {

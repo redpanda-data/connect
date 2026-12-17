@@ -142,10 +142,20 @@ func (r *redpandaCache) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, fmt.Errorf("missing or unknown topic %s", r.topic)
 	}
 	partition := int32(kgo.StickyKeyPartitioner(nil).ForTopic(r.topic).Partition(kgo.KeyStringRecord(key, ""), len(partitionOffsets)))
-	var highWatermark int64 = -1
-	if partition, ok := partitionOffsets[partition]; ok {
-		// The offset here is the high watermark, so -1 gives the offset of the last existing record in the topic partition.
-		highWatermark = partition.Offset - 1
+	starts, err := admin.ListStartOffsets(ctx, r.topic)
+	if err != nil {
+		return nil, err
+	}
+	var start, end int64
+	if s, ok := starts.Lookup(r.topic, partition); ok {
+		start = s.Offset
+	}
+	if e, ok := partitionOffsets[partition]; ok {
+		end = e.Offset
+	}
+	highWatermark, ok := redpandaCacheLastOffset(start, end)
+	if !ok {
+		return nil, service.ErrKeyNotFound
 	}
 	client.AddConsumePartitions(map[string]map[int32]kgo.Offset{
 		r.topic: {partition: kgo.NewOffset().AtStart()},
@@ -168,6 +178,16 @@ func (r *redpandaCache) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, service.ErrKeyNotFound
 	}
 	return latest.Value, nil
+}
+
+// redpandaCacheLastOffset gives the offset of the last record that Get must
+// read, from the log start offset and the high watermark of the partition.
+// It is false when the partition has no record, so there is nothing to read.
+func redpandaCacheLastOffset(start, end int64) (int64, bool) {
+	if start >= end {
+		return -1, false
+	}
+	return end - 1, true
 }
 
 // Close implements service.Cache.

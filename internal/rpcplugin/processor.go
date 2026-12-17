@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc"
@@ -47,6 +48,7 @@ type ProcessorConfig struct {
 type processor struct {
 	cfgValue any
 	proc     *subprocess.Subprocess
+	sockDir  string
 	client   runtimepb.BatchProcessorServiceClient
 }
 
@@ -65,11 +67,11 @@ func RegisterProcessorPlugin(env *service.Environment, spec ProcessorConfig) err
 		if spec.Env == nil {
 			spec.Env = make(map[string]string)
 		}
-		socketPath, err := newUnixSocketAddr()
+		socketPath, sockDir, err := newUnixSocketAddr()
 		if err != nil {
 			return nil, err
 		}
-		var cleanup []func() error
+		cleanup := []func() error{func() error { return os.RemoveAll(sockDir) }}
 		defer func() {
 			for _, fn := range cleanup {
 				err := fn()
@@ -109,6 +111,7 @@ func RegisterProcessorPlugin(env *service.Environment, spec ProcessorConfig) err
 		p := &processor{
 			cfgValue: cfgValue,
 			proc:     proc,
+			sockDir:  sockDir,
 			client:   client,
 		}
 		cleanup = nil // Prevent cleanup from running.
@@ -193,17 +196,9 @@ func (p *processor) ProcessBatch(ctx context.Context, batch service.MessageBatch
 	return batches, nil
 }
 
-// Close implements service.BatchProcessor.
+// Close implements service.BatchProcessor. The plugin process is closed
+// also when the Close call fails.
 func (p *processor) Close(ctx context.Context) error {
 	resp, err := p.client.Close(ctx, &runtimepb.BatchProcessorCloseRequest{})
-	if err != nil {
-		return fmt.Errorf("unable to close plugin: %w", err)
-	}
-	if err := runtimepb.ProtoToError(resp.Error); err != nil {
-		return fmt.Errorf("plugin close error: %w", err)
-	}
-	if err := p.proc.Close(ctx); err != nil {
-		return fmt.Errorf("unable to close plugin process: %w", err)
-	}
-	return nil
+	return closePlugin(ctx, p.proc, p.sockDir, err, func() *runtimepb.Error { return resp.Error })
 }

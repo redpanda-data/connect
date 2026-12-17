@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -27,10 +26,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // nackTestInput is a batch input handing out the batches it is given and
@@ -103,82 +102,15 @@ func (l *logCapture) warnings() []string {
 	return out
 }
 
-// countingMetricsExporter records counter totals by name and label values so
-// the test can observe the wrapper's counter.
-type countingMetricsExporter struct {
-	mu       sync.Mutex
-	counters map[string]int64
-}
-
-type countingMetricsCounter struct {
-	e   *countingMetricsExporter
-	key string
-}
-
-func (c countingMetricsCounter) Incr(count int64) { c.e.add(c.key, count) }
-
-func (c countingMetricsCounter) IncrFloat64(count float64) { c.Incr(int64(count)) }
-
-type noopMetricsTimer struct{}
-
-func (noopMetricsTimer) Timing(int64) {}
-
-type noopMetricsGauge struct{}
-
-func (noopMetricsGauge) Set(int64)           {}
-func (noopMetricsGauge) SetFloat64(float64)  {}
-func (noopMetricsGauge) IncrFloat64(float64) {}
-func (noopMetricsGauge) DecrFloat64(float64) {}
-
-func (e *countingMetricsExporter) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(labelValues ...string) service.MetricsExporterCounter {
-		return countingMetricsCounter{e: e, key: name + "{" + strings.Join(labelValues, ",") + "}"}
-	}
-}
-
-func (*countingMetricsExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(...string) service.MetricsExporterTimer { return noopMetricsTimer{} }
-}
-
-func (*countingMetricsExporter) NewGaugeCtor(string, ...string) service.MetricsExporterGaugeCtor {
-	return func(...string) service.MetricsExporterGauge { return noopMetricsGauge{} }
-}
-
-func (*countingMetricsExporter) Close(context.Context) error { return nil }
-
-func (e *countingMetricsExporter) add(key string, count int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.counters[key] += count
-}
-
-func (e *countingMetricsExporter) counter(key string) int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.counters[key]
-}
-
 // newNackTestResources returns resources whose logger and metrics are
 // observable by the test.
-func newNackTestResources(t *testing.T) (*service.Resources, *logCapture, *countingMetricsExporter) {
+func newNackTestResources(t *testing.T) (*service.Resources, *logCapture, *servicetest.MetricsRecorder) {
 	t.Helper()
 	logs := &logCapture{}
-	exporter := &countingMetricsExporter{counters: map[string]int64{}}
-
-	env := service.NewEmptyEnvironment()
-	require.NoError(t, env.RegisterMetricsExporter("counting", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return exporter, nil }))
-	// The resource builder defaults to the "none" tracer, which lives in a
-	// plugin package this test binary does not import.
-	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(t, builder.SetMetricsYAML("counting: {}"))
-	builder.SetLogger(slog.New(logs))
-	res, closeFn, err := builder.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
-	return res, logs, exporter
+	res, metrics := servicetest.NewMetricsResources(t, service.NewEmptyEnvironment(), func(b *service.ResourceBuilder) {
+		b.SetLogger(slog.New(logs))
+	})
+	return res, logs, metrics
 }
 
 const testNackWarnInterval = 10 * time.Second
@@ -258,8 +190,8 @@ func TestNackWarningInputReplay(t *testing.T) {
 		defer child.mu.Unlock()
 		assert.Equal(t, []error{rejected, rejected, rejected, rejected, rejected, nil}, child.acks)
 
-		assert.Equal(t, int64(8), metrics.counter("redpanda_nacks{foo,0}"))
-		assert.Equal(t, int64(1), metrics.counter("redpanda_nacks{foo,1}"))
+		assert.Equal(t, int64(8), metrics.Counter("redpanda_nacks", "foo", "0"))
+		assert.Equal(t, int64(1), metrics.Counter("redpanda_nacks", "foo", "1"))
 	})
 }
 
@@ -279,7 +211,7 @@ func TestNackWarningInputDrop(t *testing.T) {
 	assert.Contains(t, warnings[0], "Output rejected 3 message(s) of topic bar partition 3 starting at offset 7")
 	assert.Contains(t, warnings[0], "auto_replay_nacks is false, so rejected messages are dropped")
 	assert.NotContains(t, warnings[0], "consecutive")
-	assert.Equal(t, int64(3), metrics.counter("kafka_nacks{bar,3}"))
+	assert.Equal(t, int64(3), metrics.Counter("kafka_nacks", "bar", "3"))
 }
 
 func TestNackWarningInputPassesErrors(t *testing.T) {
@@ -316,7 +248,7 @@ func TestNackWarningInputPartialBatchError(t *testing.T) {
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0], "Output rejected 2 message(s) of topic foo partition 2 starting at offset 102")
 	assert.Contains(t, warnings[0], "2 message(s) rejected since the last warning")
-	assert.Equal(t, int64(2), metrics.counter("redpanda_nacks{foo,2}"))
+	assert.Equal(t, int64(2), metrics.Counter("redpanda_nacks", "foo", "2"))
 
 	// A batch error without per message errors rejects the whole batch.
 	batch, aFn, err = in.ReadBatch(t.Context())
@@ -326,7 +258,7 @@ func TestNackWarningInputPartialBatchError(t *testing.T) {
 	warnings = logs.warnings()
 	require.Len(t, warnings, 2)
 	assert.Contains(t, warnings[1], "Output rejected 5 message(s) of topic foo partition 2 starting at offset 100")
-	assert.Equal(t, int64(7), metrics.counter("redpanda_nacks{foo,2}"))
+	assert.Equal(t, int64(7), metrics.Counter("redpanda_nacks", "foo", "2"))
 
 	// The child receives the batch error unchanged.
 	child.mu.Lock()

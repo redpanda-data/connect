@@ -117,6 +117,8 @@ type watchInput struct {
 
 	connMut sync.Mutex
 	msgChan chan *watchMsg
+	// watchDone is closed when the watch goroutine of the last Connect stops.
+	watchDone chan struct{}
 }
 
 func newWatchInput(pConf *service.ParsedConfig, mgr *service.Resources) (*watchInput, error) {
@@ -185,6 +187,7 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 		err = cacheErr
 	}
 	if err != nil {
+		_ = client.Close()
 		return fmt.Errorf("obtaining latest processed zed token: %v", err)
 	}
 	if lastZedToken != "" {
@@ -192,10 +195,16 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 			Token: lastZedToken,
 		}
 	}
-	// 4. start the watch
-	wi.msgChan = make(chan *watchMsg)
+	// 4. start the watch. The goroutine closes msgChan when it stops, and
+	// then Read reports a lost connection, so that Connect runs again.
+	msgChan := make(chan *watchMsg)
+	watchDone := make(chan struct{})
+	wi.msgChan, wi.watchDone = msgChan, watchDone
 	go func() {
-		defer wi.shutSig.TriggerHasStopped()
+		defer close(watchDone)
+		defer close(msgChan)
+		// Each Connect makes its own client: close it when its stream ends.
+		defer func() { _ = client.Close() }()
 		ctx, cancel := wi.shutSig.SoftStopCtx(ctx)
 		defer cancel()
 		stream, err := client.Watch(ctx, &v1.WatchRequest{
@@ -217,14 +226,14 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 			if err != nil {
 				wi.logger.Errorf("unable to watch stream: %s", err)
 				select {
-				case wi.msgChan <- &watchMsg{err: err}:
+				case msgChan <- &watchMsg{err: err}:
 				case <-wi.shutSig.SoftStopChan():
 				}
 				// If we encounter an error, we should stop the watch.
 				return
 			}
 			select {
-			case wi.msgChan <- &watchMsg{msg: watchResp}:
+			case msgChan <- &watchMsg{msg: watchResp}:
 			case <-wi.shutSig.SoftStopChan():
 				return
 			}
@@ -243,11 +252,18 @@ func (wi *watchInput) Read(ctx context.Context) (*service.Message, service.AckFu
 		return nil, nil, service.ErrNotConnected
 	}
 
-	var watchMsg *watchMsg
+	var (
+		watchMsg *watchMsg
+		open     bool
+	)
 	select {
-	case watchMsg = <-wi.msgChan:
+	case watchMsg, open = <-wi.msgChan:
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
+	}
+	if !open {
+		wi.msgChan = nil
+		return nil, nil, service.ErrNotConnected
 	}
 	if watchMsg.err != nil {
 		return nil, nil, watchMsg.err
@@ -273,12 +289,12 @@ func (wi *watchInput) Close(ctx context.Context) error {
 	go func() {
 		wi.shutSig.TriggerSoftStop()
 		wi.connMut.Lock()
-		if wi.msgChan == nil {
-			// Indicates that we were never connected, so indicate shutdown is
-			// complete.
-			wi.shutSig.TriggerHasStopped()
-		}
+		watchDone := wi.watchDone
 		wi.connMut.Unlock()
+		if watchDone != nil {
+			<-watchDone
+		}
+		wi.shutSig.TriggerHasStopped()
 	}()
 	select {
 	case <-wi.shutSig.HasStoppedChan():

@@ -517,6 +517,10 @@ func readBatchV0(b []byte) (service.MessageBatch, []byte, error) {
 	if parts, b, err = readUint32(b); err != nil {
 		return nil, nil, err
 	}
+	// Each message takes at least 8 bytes: its two lengths.
+	if uint64(parts) > uint64(len(b))/8 {
+		return nil, nil, errFailedParse
+	}
 
 	batch := make(service.MessageBatch, parts)
 	for i := uint32(0); i < parts; i++ {
@@ -535,12 +539,18 @@ func readMessageV0(b []byte) (*service.Message, []byte, error) {
 	if contentLen, b, err = readUint32(b); err != nil {
 		return nil, nil, err
 	}
+	if uint64(contentLen) > uint64(len(b)) {
+		return nil, nil, errFailedParse
+	}
 	metaBytes := b[:contentLen]
 	b = b[contentLen:]
 
 	// Content bytes.
 	if contentLen, b, err = readUint32(b); err != nil {
 		return nil, nil, err
+	}
+	if uint64(contentLen) > uint64(len(b)) {
+		return nil, nil, errFailedParse
 	}
 	contentBytes := b[:contentLen]
 	b = b[contentLen:]

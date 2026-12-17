@@ -363,12 +363,16 @@ func validateSetName(name string) error {
 
 // keyID identifies a record for deduplication. The digest is what the server
 // addresses records by, so two user keys with the same digest are one record.
+// The namespace and the set have a length prefix, because a name can contain
+// any byte.
 func keyID(k *as.Key) string {
 	var b strings.Builder
+	b.WriteString(strconv.Itoa(len(k.Namespace())))
+	b.WriteByte(':')
 	b.WriteString(k.Namespace())
-	b.WriteByte(0)
+	b.WriteString(strconv.Itoa(len(k.SetName())))
+	b.WriteByte(':')
 	b.WriteString(k.SetName())
-	b.WriteByte(0)
 	b.Write(k.Digest())
 	return b.String()
 }

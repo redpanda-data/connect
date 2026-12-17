@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "suite": "postgres_cdc",
+  "component": "postgres_cdc",
+  "scenario": "snapshot-wide",
+  "status": "ok",
+  "connect_version": "v4.120.0-22-gb90b91944",
+  "build_sha": "b90b9194421b7b77ace97fba117a4418e68643fa",
+  "git_dirty": false,
+  "started_at": "2026-12-02T17:16:32.649187Z",
+  "finished_at": "2026-12-02T17:18:48.969268Z",
+  "duration_seconds": 136.320081,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 150000,
+    "row_bytes": 650000
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "batch": "1000",
+    "idle_timeout": "30s"
+  },
+  "messages": 150000,
+  "summary": {
+    "samples": 103,
+    "median_mb_s": 650.28029,
+    "p5_mb_s": 650.27629,
+    "p95_mb_s": 1950.82887,
+    "peak_mb_s": 1950.84087,
+    "mean_mb_s": 947.0058163106809,
+    "median_msg_s": 1000,
+    "p5_msg_s": 1000,
+    "p95_msg_s": 3000,
+    "peak_msg_s": 3000,
+    "mean_msg_s": 1456.3106796116506
+  },
+  "total": {
+    "msg_per_sec": 1131.2940772736133,
+    "mb_per_sec": 735.6548888466755
+  }
+}

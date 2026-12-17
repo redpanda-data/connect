@@ -225,6 +225,8 @@ func (s *sqlInsertProcessor) ProcessBatch(ctx context.Context, batch service.Mes
 		if tx, err = s.db.Begin(); err != nil {
 			return nil, err
 		}
+		// A no-op after Commit; it ends the transaction on each early return.
+		defer func() { _ = tx.Rollback() }()
 		sqlStr, _, err := insertBuilder.ToSql()
 		if err != nil {
 			return nil, err

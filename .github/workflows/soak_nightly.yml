@@ -215,8 +215,11 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         env:
           RUN_ID: ${{ github.run_id }}
+          # One holder per matrix job: jobs sharing a holder would share one
+          # place in line, and a lane is never handed to a holder that has one.
+          JOB_INDEX: ${{ strategy.job-index }}
         run: |
-          "$RUNNER_TEMP/benchplan" lock acquire --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID" --ttl 4h --wait 2h --poll 2m
+          "$RUNNER_TEMP/benchplan" lock acquire --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID-$JOB_INDEX" --ttl 4h --wait 2h --poll 2m
 
       # The lock wait can use up to 2h of the 4h provisioner session.
       - name: Refresh AWS credentials
@@ -249,8 +252,11 @@ jobs:
         if: always() && steps.lock.outcome != 'skipped'
         env:
           RUN_ID: ${{ github.run_id }}
+          # One holder per matrix job: jobs sharing a holder would share one
+          # place in line, and a lane is never handed to a holder that has one.
+          JOB_INDEX: ${{ strategy.job-index }}
         run: |
-          "$RUNNER_TEMP/benchplan" lock release --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID"
+          "$RUNNER_TEMP/benchplan" lock release --store s3://redpanda-connect-bench-catalog --holder "soak-$RUN_ID-$JOB_INDEX"
 
       - name: Verify teardown actually completed
         if: always() && steps.gate.outputs.run == 'true'
