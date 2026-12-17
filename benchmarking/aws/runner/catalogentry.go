@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"slices"
@@ -107,7 +108,8 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	} else {
 		run.Pipeline = catalog.BenchSourcePipeline(s.Pipeline)
 	}
-	unverified, retried := false, false
+	unverified, retried, short := false, false, false
+	var mostWritten float64
 	for _, p := range r.Points {
 		rp := catalog.RunPoint{
 			VCPU:        p.VCPU,
@@ -131,8 +133,11 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 				unverified = true
 			case anomalySinkRetried:
 				retried = true
+			case anomalyWorkloadShort:
+				short = true
 			}
 		}
+		mostWritten = max(mostWritten, p.AchievedWorkloadRatePerSec)
 		for _, pp := range p.Prom {
 			rp.RSSBytes = append(rp.RSSBytes, pp.RSSBytes)
 		}
@@ -143,6 +148,12 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	}
 	if retried {
 		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatSinkRetried)
+	}
+	// A writer that fell short offered less than write_rate_per_sec:
+	// publish the most it wrote at any point, not a rate never written.
+	if short {
+		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatWorkloadShort)
+		run.OfferedRatePerSec = int(math.Round(mostWritten))
 	}
 	return catalog.EntryFromRun(run)
 }

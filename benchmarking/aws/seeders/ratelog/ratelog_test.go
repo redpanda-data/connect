@@ -42,3 +42,21 @@ func TestReporterSkipsAnEmptyInterval(t *testing.T) {
 	r.Report(start)
 	require.Empty(t, buf.String())
 }
+
+// SSM returns only the first 24,000 characters of a command's stdout, so a
+// long workload must space its lines out to stay under that.
+func TestIntervalForKeepsLongWorkloadsUnderTheSSMLimit(t *testing.T) {
+	require.Equal(t, 10*time.Second, IntervalFor(17*time.Minute))
+	for _, d := range []time.Duration{17 * time.Minute, time.Hour, 2 * time.Hour, 24 * time.Hour} {
+		iv := IntervalFor(d)
+		var buf bytes.Buffer
+		start := time.Unix(0, 0)
+		r := New(&buf, 150000, start)
+		for at := iv; at <= d; at += iv {
+			r.Add(1_500_000_000)
+			r.Report(start.Add(at))
+		}
+		r.Summary(start.Add(d))
+		require.Less(t, buf.Len(), 24000, "%s at %s", d, iv)
+	}
+}

@@ -198,8 +198,10 @@ type e2ePoint struct {
 	// point has no fixed-rate workload (stack none, a source scenario).
 	WorkloadRatePerSec float64
 	// AchievedWorkloadRatePerSec is the median rate the CDC writer reported
-	// reaching over the measured window; 0 when it reported none.
+	// reaching over the measured window. AchievedReported is false when it
+	// reported none, so a writer stalled at 0 still counts as short.
 	AchievedWorkloadRatePerSec float64
+	AchievedReported           bool
 }
 
 // e2ePointAnomalies returns an e2e point's point-level anomalies and
@@ -245,13 +247,13 @@ func e2ePointAnomalies(p e2ePoint) (out []Anomaly, fail bool) {
 			": neither a sink count nor Connect's output_sent could check what the sink received"})
 	}
 	offered := p.WorkloadRatePerSec
-	if offered > 0 && p.AchievedWorkloadRatePerSec > 0 && p.AchievedWorkloadRatePerSec < workloadBoundFraction*offered {
+	if offered > 0 && p.AchievedReported && p.AchievedWorkloadRatePerSec < workloadBoundFraction*offered {
 		out = append(out, Anomaly{Kind: anomalyWorkloadShort, Note: fmt.Sprintf(
 			"%s: the CDC writer reached %.0f rows/s of the %.0f asked for; the point was offered less than the scenario says",
 			anomalyWorkloadShort, p.AchievedWorkloadRatePerSec, offered)})
 		offered = p.AchievedWorkloadRatePerSec
 	}
-	if offered > 0 && p.MedianMsgPerSec >= workloadBoundFraction*offered {
+	if p.WorkloadRatePerSec > 0 && p.MedianMsgPerSec >= workloadBoundFraction*offered {
 		out = append(out, Anomaly{Kind: anomalyWorkloadBound, Note: fmt.Sprintf(
 			"%s: the median %.0f msg/s is at least %.0f%% of the workload's %.0f msg/s; the CDC source rate, not the pipeline, capped this point",
 			anomalyWorkloadBound, p.MedianMsgPerSec, workloadBoundFraction*100, offered)})

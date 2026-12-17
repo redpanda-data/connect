@@ -83,6 +83,31 @@ func TestCatalogEntryE2EWorkloadBound(t *testing.T) {
 	require.Contains(t, rec.Caveats, catalog.CaveatSourceRateLimited)
 }
 
+// A writer that fell short (the 2026-12-17 run: 150000 asked, ~16200
+// written) must not publish an offered rate that was never written.
+func TestCatalogEntryE2EWorkloadShort(t *testing.T) {
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	r := e2eCapacityResult(t, s.Name,
+		Anomaly{Kind: anomalyWorkloadShort, Note: "x"}, Anomaly{Kind: anomalyWorkloadBound, Note: "x"})
+	r.Points[0].AchievedWorkloadRatePerSec = 16200
+	r.Points = append(r.Points, PointResult{
+		VCPU: 2, Engine: "connect", Summary: Summary{MedianMsgPerSec: 10_000},
+		Anomalies:                  []Anomaly{{Kind: anomalyWorkloadShort, Note: "x"}},
+		AchievedWorkloadRatePerSec: 17900,
+	})
+	e, err := catalogEntryFromResult(s, r, catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.Contains(t, e.Caveats, catalog.CaveatWorkloadShort)
+	require.NotEmpty(t, catalog.KnownCaveats[catalog.CaveatWorkloadShort])
+	require.Equal(t, 17900, e.Workload.OfferedRatePerSec, "the most the writer reached at any point")
+
+	// A writer that kept up leaves both alone.
+	e, err = catalogEntryFromResult(s, e2eCapacityResult(t, s.Name), catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.NotContains(t, e.Caveats, catalog.CaveatWorkloadShort)
+	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
+}
+
 func TestCatalogEntryE2ESinkUnverifiedCaveat(t *testing.T) {
 	_, s := renderedScenario(t, pgToSnowflakeConfig())
 	e, err := catalogEntryFromResult(s, e2eCapacityResult(t, s.Name), catalogMeta{SessionID: "bench-1"})

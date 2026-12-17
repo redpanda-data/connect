@@ -264,7 +264,7 @@ func workload(ctx context.Context, tables []string, rowSize, rate int, dur time.
 	// of what the source was really offered (see ratelog).
 	achieved := ratelog.New(os.Stdout, rate, start)
 	reportCtx, stopReport := context.WithCancel(ctx)
-	go achieved.Run(reportCtx)
+	go achieved.Run(reportCtx, ratelog.IntervalFor(dur))
 	defer func() {
 		stopReport()
 		achieved.Summary(time.Now())

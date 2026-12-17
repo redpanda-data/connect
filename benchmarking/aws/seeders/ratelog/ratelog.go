@@ -24,8 +24,23 @@ import (
 	"time"
 )
 
-// Interval is how often Run reports the achieved rate.
+// Interval is how often Run reports the achieved rate on a workload of up
+// to maxLines intervals; longer workloads report less often (IntervalFor).
 const Interval = 10 * time.Second
+
+// maxLines caps the rate lines a workload prints. The runner reads them
+// through SSM, which returns only the first 24,000 characters of stdout,
+// and a line is under 100 characters.
+const maxLines = 200
+
+// IntervalFor is how often a workload of duration d reports, so that it
+// prints at most maxLines rate lines.
+func IntervalFor(d time.Duration) time.Duration {
+	if iv := (d + maxLines - 1) / maxLines; iv > Interval {
+		return iv.Round(time.Second) + time.Second
+	}
+	return Interval
+}
 
 // Reporter counts the rows a workload writes and reports its rate.
 type Reporter struct {
@@ -48,9 +63,9 @@ func New(w io.Writer, target int, start time.Time) *Reporter {
 // Add records n rows written.
 func (r *Reporter) Add(n int) { r.rows.Add(int64(n)) }
 
-// Run reports the rate every Interval until ctx is done.
-func (r *Reporter) Run(ctx context.Context) {
-	t := time.NewTicker(Interval)
+// Run reports the rate every interval until ctx is done.
+func (r *Reporter) Run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {

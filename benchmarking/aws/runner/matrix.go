@@ -178,6 +178,9 @@ type SweepPoint struct {
 	// Zero and nil for every other scenario.
 	ProducerRateMsgPerSec float64
 	ConsumerLagEnd        *int64
+	// AchievedWorkloadRatePerSec is the CDC writer's median reported rate
+	// over the window; 0 when it reported none or there is no writer.
+	AchievedWorkloadRatePerSec float64
 }
 
 // Run executes the full sweep. resetScript runs on the runner host between
@@ -484,10 +487,10 @@ func (m *MatrixRunner) Run(
 				anomalies = append(anomalies, a)
 			}
 		}
+		achievedRate, achievedOK := achieved.median(warmup)
 		var e2eFail bool
 		if m.E2E {
 			var extra []Anomaly
-			achievedRate, _ := achieved.median(warmup)
 			extra, e2eFail = e2ePointAnomalies(e2ePoint{
 				Samples:                    len(samples),
 				Counters:                   parseOutputCounters(promRaw),
@@ -496,6 +499,7 @@ func (m *MatrixRunner) Run(
 				MedianMsgPerSec:            summary.MedianMsgPerSec,
 				WorkloadRatePerSec:         m.WorkloadRatePerSec,
 				AchievedWorkloadRatePerSec: achievedRate,
+				AchievedReported:           achievedOK,
 			})
 			anomalies = append(anomalies, extra...)
 		}
@@ -534,6 +538,8 @@ func (m *MatrixRunner) Run(
 
 			ProducerRateMsgPerSec: producerRate,
 			ConsumerLagEnd:        lagEnd,
+
+			AchievedWorkloadRatePerSec: achievedRate,
 		})
 		if probeFail {
 			return out, fmt.Errorf("%w: %s at %d vCPU: the source topic gained no records during the window", errPointFailed, anomalyProducerUnreachable, n)

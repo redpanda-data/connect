@@ -640,6 +640,8 @@ func runBench(opts benchOpts) (errOut error) {
 
 			ProducerRateMsgPerSec: p.ProducerRateMsgPerSec,
 			ConsumerLagEnd:        p.ConsumerLagEnd,
+
+			AchievedWorkloadRatePerSec: p.AchievedWorkloadRatePerSec,
 		})
 	}
 	resultsDir := filepath.Join(opts.repoRoot, "benchmarking/aws/results")

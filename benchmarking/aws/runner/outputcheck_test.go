@@ -180,9 +180,13 @@ func TestE2EPointAnomalies(t *testing.T) {
 		{"under workload", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 940, WorkloadRatePerSec: 1000}, nil, false},
 		// Run 2026-12-17: 150000 rows/s asked, the writer reached ~16000 and
 		// Connect kept up with it. That is the writer's ceiling, not Connect's.
-		{"writer fell short and capped the point", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 16000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200}, []string{anomalyWorkloadShort, anomalyWorkloadBound}, false},
-		{"writer fell short but Connect was slower still", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 9000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200}, []string{anomalyWorkloadShort}, false},
-		{"writer reached its target", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 940, WorkloadRatePerSec: 1000, AchievedWorkloadRatePerSec: 1000}, nil, false},
+		{"writer fell short and capped the point", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 16000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200, AchievedReported: true}, []string{anomalyWorkloadShort, anomalyWorkloadBound}, false},
+		{"writer fell short but Connect was slower still", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 9000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200, AchievedReported: true}, []string{anomalyWorkloadShort}, false},
+		// A writer stalled for most of the window reports a median of 0,
+		// which is short, not "no report".
+		{"writer stalled", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 0.5, WorkloadRatePerSec: 150000, AchievedReported: true}, []string{anomalyWorkloadShort, anomalyWorkloadBound}, false},
+		{"writer reported nothing", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 900, WorkloadRatePerSec: 150000}, nil, false},
+		{"writer reached its target", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 940, WorkloadRatePerSec: 1000, AchievedWorkloadRatePerSec: 1000, AchievedReported: true}, nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
