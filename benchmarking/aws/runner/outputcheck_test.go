@@ -178,6 +178,11 @@ func TestE2EPointAnomalies(t *testing.T) {
 		{"drop sink needs no verification", e2ePoint{Samples: 600, SinkDrop: true, MedianMsgPerSec: 1000}, nil, false},
 		{"workload bound", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 960, WorkloadRatePerSec: 1000}, []string{anomalyWorkloadBound}, false},
 		{"under workload", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 940, WorkloadRatePerSec: 1000}, nil, false},
+		// Run 2026-12-17: 150000 rows/s asked, the writer reached ~16000 and
+		// Connect kept up with it. That is the writer's ceiling, not Connect's.
+		{"writer fell short and capped the point", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 16000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200}, []string{anomalyWorkloadShort, anomalyWorkloadBound}, false},
+		{"writer fell short but Connect was slower still", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 9000, WorkloadRatePerSec: 150000, AchievedWorkloadRatePerSec: 16200}, []string{anomalyWorkloadShort}, false},
+		{"writer reached its target", e2ePoint{Samples: 600, Counters: ok, MedianMsgPerSec: 940, WorkloadRatePerSec: 1000, AchievedWorkloadRatePerSec: 1000}, nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

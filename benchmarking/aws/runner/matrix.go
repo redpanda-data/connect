@@ -253,9 +253,16 @@ func (m *MatrixRunner) Run(
 		benchCtx, cancelBench := context.WithCancel(ctx)
 		workloadCtx, cancelWorkload := context.WithCancel(ctx)
 		workloadDone := make(chan error, 1)
+		// achieved collects the CDC writer's own rate lines for this point.
+		var achieved workloadRates
 		if workloadScript != "" {
+			logLoad := streamingOnLine(stdout, "load")
+			onLoad := func(line string) {
+				logLoad(line)
+				achieved.observe(line)
+			}
 			go func() {
-				werr := m.SSM.Run(workloadCtx, m.LoadGenInstance, workloadScript, streamingOnLine(stdout, "load"))
+				werr := m.SSM.Run(workloadCtx, m.LoadGenInstance, workloadScript, onLoad)
 				workloadDone <- werr
 				if werr != nil && !errors.Is(werr, context.Canceled) {
 					cancelBench()
@@ -480,13 +487,15 @@ func (m *MatrixRunner) Run(
 		var e2eFail bool
 		if m.E2E {
 			var extra []Anomaly
+			achievedRate, _ := achieved.median(warmup)
 			extra, e2eFail = e2ePointAnomalies(e2ePoint{
-				Samples:            len(samples),
-				Counters:           parseOutputCounters(promRaw),
-				SinkCounted:        sinkCounted,
-				SinkDrop:           m.SinkDrop,
-				MedianMsgPerSec:    summary.MedianMsgPerSec,
-				WorkloadRatePerSec: m.WorkloadRatePerSec,
+				Samples:                    len(samples),
+				Counters:                   parseOutputCounters(promRaw),
+				SinkCounted:                sinkCounted,
+				SinkDrop:                   m.SinkDrop,
+				MedianMsgPerSec:            summary.MedianMsgPerSec,
+				WorkloadRatePerSec:         m.WorkloadRatePerSec,
+				AchievedWorkloadRatePerSec: achievedRate,
 			})
 			anomalies = append(anomalies, extra...)
 		}

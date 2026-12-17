@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/redpanda-data/connect/benchmarking/aws/seeders/ratelog"
 )
 
 func openDB(maxConns int) (*sql.DB, error) {
@@ -255,7 +257,18 @@ func workload(ctx context.Context, tables []string, rowSize, rate int, dur time.
 	defer db.Close()
 
 	rates := perWorkerRate(rate, workers)
-	deadline := time.Now().Add(dur)
+	start := time.Now()
+	deadline := start.Add(dur)
+	// The achieved rate goes to stdout, which the runner reads: a writer
+	// that can't keep up loses ticks silently, so this is the only record
+	// of what the source was really offered (see ratelog).
+	achieved := ratelog.New(os.Stdout, rate, start)
+	reportCtx, stopReport := context.WithCancel(ctx)
+	go achieved.Run(reportCtx)
+	defer func() {
+		stopReport()
+		achieved.Summary(time.Now())
+	}()
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
 	for w := range workers {
@@ -320,6 +333,7 @@ func workload(ctx context.Context, tables []string, rowSize, rate int, dur time.
 						errCh <- err
 						return
 					}
+					achieved.Add(count)
 				}
 			}
 		}()

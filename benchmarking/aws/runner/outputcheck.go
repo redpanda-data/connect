@@ -40,6 +40,11 @@ const (
 	// offered rate, so the workload, not the pipeline, capped it. A
 	// caveat; the catalogue point is LimitedBy "workload".
 	anomalyWorkloadBound = "workload_bound"
+	// anomalyWorkloadShort: the CDC writer reached less than
+	// workloadBoundFraction of the write rate it was asked for, so the
+	// point was offered less than the scenario says. A caveat; the point is
+	// then judged workload_bound against the rate actually written.
+	anomalyWorkloadShort = "workload_short"
 )
 
 // sinkErrorFailShare is the share of sent batches output_error may reach
@@ -192,6 +197,9 @@ type e2ePoint struct {
 	// WorkloadRatePerSec is the CDC workload's offered rate; 0 when the
 	// point has no fixed-rate workload (stack none, a source scenario).
 	WorkloadRatePerSec float64
+	// AchievedWorkloadRatePerSec is the median rate the CDC writer reported
+	// reaching over the measured window; 0 when it reported none.
+	AchievedWorkloadRatePerSec float64
 }
 
 // e2ePointAnomalies returns an e2e point's point-level anomalies and
@@ -236,10 +244,17 @@ func e2ePointAnomalies(p e2ePoint) (out []Anomaly, fail bool) {
 		out = append(out, Anomaly{Kind: anomalySinkUnverified, Note: anomalySinkUnverified +
 			": neither a sink count nor Connect's output_sent could check what the sink received"})
 	}
-	if p.WorkloadRatePerSec > 0 && p.MedianMsgPerSec >= workloadBoundFraction*p.WorkloadRatePerSec {
+	offered := p.WorkloadRatePerSec
+	if offered > 0 && p.AchievedWorkloadRatePerSec > 0 && p.AchievedWorkloadRatePerSec < workloadBoundFraction*offered {
+		out = append(out, Anomaly{Kind: anomalyWorkloadShort, Note: fmt.Sprintf(
+			"%s: the CDC writer reached %.0f rows/s of the %.0f asked for; the point was offered less than the scenario says",
+			anomalyWorkloadShort, p.AchievedWorkloadRatePerSec, offered)})
+		offered = p.AchievedWorkloadRatePerSec
+	}
+	if offered > 0 && p.MedianMsgPerSec >= workloadBoundFraction*offered {
 		out = append(out, Anomaly{Kind: anomalyWorkloadBound, Note: fmt.Sprintf(
 			"%s: the median %.0f msg/s is at least %.0f%% of the workload's %.0f msg/s; the CDC source rate, not the pipeline, capped this point",
-			anomalyWorkloadBound, p.MedianMsgPerSec, workloadBoundFraction*100, p.WorkloadRatePerSec)})
+			anomalyWorkloadBound, p.MedianMsgPerSec, workloadBoundFraction*100, offered)})
 	}
 	return out, fail
 }
