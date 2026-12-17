@@ -207,7 +207,7 @@ incremental_snapshot:
 region: us-east-1
 `, service.NewEnvironment())
 	require.NoError(t, err)
-	d, err := newDynamoDBCDCInputFromConfig(pConf, service.MockResources())
+	d, err := newDynamoDBCDCInputFromConfig(pConf, licensedMockResources())
 	require.NoError(t, err)
 	d.awsConf = aws.Config{
 		Region:      "us-east-1",

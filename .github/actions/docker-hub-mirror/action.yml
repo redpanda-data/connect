@@ -1,0 +1,18 @@
+name: 'Docker Hub mirror'
+description: >-
+  Pull Docker Hub images through mirror.gcr.io. Anonymous Docker Hub pulls share a rate limit per runner IP and fail
+  with 429.
+
+runs:
+  using: "composite"
+  steps:
+    # mirror.gcr.io is a Google Cloud cache of popular Docker Hub images. It needs no credentials, and its pulls do not
+    # count against the Docker Hub limit. The Docker daemon pulls from Docker Hub when the mirror does not have an
+    # image. The jq merge keeps the runner's own daemon settings.
+    - name: Use the Docker Hub mirror
+      shell: bash
+      run: |
+        cfg=$(sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}')
+        jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' <<<"${cfg}" | sudo tee /etc/docker/daemon.json
+        sudo systemctl restart docker
+        docker info --format '{{.RegistryConfig.Mirrors}}'

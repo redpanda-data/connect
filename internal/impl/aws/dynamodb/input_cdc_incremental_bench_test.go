@@ -27,11 +27,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
+
+	"github.com/redpanda-data/connect/v4/internal/license"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // incSnapBenchCase is one backfill run: a table of items rows, read with the
@@ -125,24 +126,6 @@ func reportIncSnapBench(b *testing.B, c incSnapBenchCase, r incSnapBenchResult) 
 		c.name, secs, r.writes, r.events, c.items-r.readKeys, r.windowDropped, r.safetyViolations, r.orderRegressions, r.finalMismatches)
 }
 
-// newBenchResources returns resources whose metrics are recorded by a
-// counting exporter, so the run can watch dynamodb_cdc_snapshot_state.
-func newBenchResources(tb testing.TB) (*service.Resources, *countingMetricsExporter) {
-	tb.Helper()
-	exporter := &countingMetricsExporter{counters: map[string]int64{}, gauges: map[string]int64{}}
-	env := service.NewEmptyEnvironment()
-	require.NoError(tb, env.RegisterMetricsExporter("counting", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return exporter, nil }))
-	require.NoError(tb, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(tb, builder.SetMetricsYAML("counting: {}"))
-	res, closeFn, err := builder.Build()
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = closeFn(context.Background()) })
-	return res, exporter
-}
-
 func runIncSnapBenchCase(b *testing.B, port string, c incSnapBenchCase) incSnapBenchResult {
 	b.Helper()
 	ctx := b.Context()
@@ -228,7 +211,9 @@ credentials:
 `, tableName, checkpointTable, endpoint, modeYAML, c.segments, c.batchSize)
 	parsed, err := dynamoDBCDCInputConfig().ParseYAML(confStr, nil)
 	require.NoError(b, err)
-	res, metrics := newBenchResources(b)
+	// The recorder lets the run watch dynamodb_cdc_snapshot_state.
+	res, metrics := servicetest.NewMetricsResources(b, service.NewEmptyEnvironment(), nil)
+	license.InjectTestService(res)
 	input, err := newDynamoDBCDCInputFromConfig(parsed, res)
 	require.NoError(b, err)
 
@@ -294,7 +279,8 @@ credentials:
 	deadline := time.Now().Add(30 * time.Minute)
 	for {
 		require.True(b, time.Now().Before(deadline), "%s: backfill did not finish within 30m", c.name)
-		if !backfillDone && metrics.gauge(metricSnapshotState) == int64(snapshotStateComplete) {
+		state, _ := metrics.Gauge(metricSnapshotState)
+		if !backfillDone && state == int64(snapshotStateComplete) {
 			r.backfill = time.Since(start)
 			r.writes = writes.Load()
 			backfillDone = true
@@ -353,7 +339,7 @@ credentials:
 		}
 	}
 	r.readKeys = len(readKeys)
-	r.windowDropped = metrics.counter(metricSnapshotWindowDropped)
+	r.windowDropped = metrics.Counter(metricSnapshotWindowDropped)
 
 	table := map[string]int{}
 	var startKey map[string]types.AttributeValue

@@ -135,17 +135,22 @@ func (d *driver) Read(context.Context) (map[string]any, error) {
 
 // Close terminates the running query.
 func (d *driver) Close(context.Context) error {
-	d.cancel()
-
-	if err := d.rows.Close(); err != nil {
-		if !errors.Is(err, context.Canceled) {
-			return err
-		}
+	if d.cancel != nil {
+		d.cancel()
 	}
 
-	if err := d.rows.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) {
-			return err
+	// rows is nil when Run failed or was not called.
+	if d.rows != nil {
+		if err := d.rows.Close(); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				return err
+			}
+		}
+
+		if err := d.rows.Err(); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				return err
+			}
 		}
 	}
 

@@ -252,14 +252,16 @@ func newSQLRawOutputFromConfig(conf *service.ParsedConfig, mgr *service.Resource
 		return nil, err
 	}
 
-	var argsConverter argsConverter
-	if driverStr == "postgres" {
-		argsConverter = bloblValuesToPgSQLValues
-	} else {
-		argsConverter = func(v []any) []any { return v }
-	}
+	return newSQLRawOutput(mgr.Logger(), driverStr, dsnStr, queries, rawArgsConverter(driverStr), connSettings), nil
+}
 
-	return newSQLRawOutput(mgr.Logger(), driverStr, dsnStr, queries, argsConverter, connSettings), nil
+// rawArgsConverter is the argsConverter of the sql_raw output and processor
+// for a driver.
+func rawArgsConverter(driver string) argsConverter {
+	if driver == "postgres" || driver == "pgx" {
+		return bloblValuesToPgSQLValues
+	}
+	return func(v []any) []any { return v }
 }
 
 // hasWhenConditions reports whether any query has a when condition configured.

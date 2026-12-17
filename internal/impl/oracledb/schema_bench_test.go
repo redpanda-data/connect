@@ -48,7 +48,7 @@ func oracleAllTypesColumnMeta() []replication.ColumnMeta {
 func BenchmarkSeedFromColumnMeta(b *testing.B) {
 	// Alternates between two different column sets so every call rebuilds.
 	b.Run("rebuild", func(b *testing.B) {
-		sc := newSchemaCache(nil, "", service.NewLoggerFromSlog(slog.Default()))
+		sc := newSchemaCache(nil, "", replication.UnboundedNumberPrecise, service.NewLoggerFromSlog(slog.Default()))
 		tbl := replication.UserTable{Schema: "TESTDB", Name: "ALL_TYPES"}
 		metas := [2][]replication.ColumnMeta{oracleAllTypesColumnMeta(), oracleAllTypesColumnMeta()[1:]}
 
@@ -65,7 +65,7 @@ func BenchmarkSeedFromColumnMeta(b *testing.B) {
 	// schema rebuild. A skipped call doesn't replace the seeded slice, so meta
 	// never matches it by address and every call compares contents.
 	b.Run("equal_content", func(b *testing.B) {
-		sc := newSchemaCache(nil, "", service.NewLoggerFromSlog(slog.Default()))
+		sc := newSchemaCache(nil, "", replication.UnboundedNumberPrecise, service.NewLoggerFromSlog(slog.Default()))
 		tbl := replication.UserTable{Schema: "TESTDB", Name: "ALL_TYPES"}
 		sc.seedFromColumnMeta(tbl, oracleAllTypesColumnMeta())
 		meta := oracleAllTypesColumnMeta()
@@ -79,7 +79,7 @@ func BenchmarkSeedFromColumnMeta(b *testing.B) {
 	// After the first call this should cost little more than a mutex lock
 	// and a slice identity check, not a schema rebuild.
 	b.Run("same_slice", func(b *testing.B) {
-		sc := newSchemaCache(nil, "", service.NewLoggerFromSlog(slog.Default()))
+		sc := newSchemaCache(nil, "", replication.UnboundedNumberPrecise, service.NewLoggerFromSlog(slog.Default()))
 		tbl := replication.UserTable{Schema: "TESTDB", Name: "ALL_TYPES"}
 		meta := oracleAllTypesColumnMeta()
 

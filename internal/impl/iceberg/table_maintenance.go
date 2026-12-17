@@ -12,7 +12,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,11 +26,12 @@ import (
 	"github.com/apache/iceberg-go/table"
 )
 
-// Table maintenance covers the two table-level updates the commit.* fields
-// imply: snapshot expiry (commit.max_snapshot_age) and the
-// commit.manifest-merge.enabled table property (commit.manifest_merge_enabled).
-// Both are applied as their own commits, after a data commit has landed, and
-// never on the data commit itself. No rows ride on a maintenance commit, so
+// Table maintenance covers the table-level updates the config implies: the
+// table_properties keys that a table does not have, snapshot expiry
+// (commit.max_snapshot_age) and the commit.manifest-merge.enabled table
+// property (commit.manifest_merge_enabled). Each is applied as its own
+// commit, after a data commit has landed, and never on the data commit
+// itself. No rows ride on a maintenance commit, so
 // its failure never fails a data commit, and a catalog that rejects one
 // cannot block data. The pass runs synchronously after the data commit,
 // under the commit lock, so its round trips (one, or more when a conflict
@@ -55,8 +58,9 @@ const defaultMaintenanceInterval = 10 * time.Minute
 
 // Labels for the maintenance-failure counter, one per maintenance operation.
 const (
-	maintenanceOpExpireSnapshots = "expire_snapshots"
-	maintenanceOpMergeProperty   = "set_manifest_merge_property"
+	maintenanceOpExpireSnapshots    = "expire_snapshots"
+	maintenanceOpMergeProperty      = "set_manifest_merge_property"
+	maintenanceOpSetTableProperties = "set_table_properties"
 )
 
 // slowMaintenanceStage is how long staging one maintenance update may take
@@ -88,6 +92,9 @@ type tableMaintenanceState struct {
 	// of the table, so each is logged once per table.
 	manifestMergeWarnOnce sync.Once
 	tableAgeWarnOnce      sync.Once
+	// tablePropsWarnOnce: the table has a table_properties key with another
+	// value. The table keeps its value, so this is logged once per table.
+	tablePropsWarnOnce sync.Once
 }
 
 func newTableMaintenanceState() *tableMaintenanceState { return &tableMaintenanceState{} }
@@ -132,10 +139,12 @@ func (c *committer) maintainAfterCommitLocked(ctx context.Context, err error) {
 // runs synchronously: a pass in its own goroutine would race the next data
 // commit for the same branch head and turn into 409s on both sides.
 //
-// The merge property goes first so the data commit that follows the pass is
-// already merged. The retained-snapshot gauge is refreshed at the end of the
-// pass, not on every commit: reading the snapshot list clones it, which is
-// too much for the data path on a table with many snapshots.
+// The table properties go first, so the steps after them read the
+// properties a user configured (for example history.expire.* for expiry).
+// The merge property goes before expiry so the data commit that follows the
+// pass is already merged. The retained-snapshot gauge is refreshed at the
+// end of the pass, not on every commit: reading the snapshot list clones it,
+// which is too much for the data path on a table with many snapshots.
 //
 // The pass is best-effort all the way down: a panic inside it (the walk
 // reads metadata other engines wrote) is logged and counted, never allowed
@@ -151,7 +160,10 @@ func (c *committer) maintainLocked(ctx context.Context) {
 			c.logger.Errorf("Table maintenance for %s panicked and is skipped until the next pass in %s: %v\n%s", c.tableName(), c.cfg.MaintenanceInterval, r, debug.Stack())
 		}
 	}()
-	c.commitMaintenance(ctx, maintenanceOpMergeProperty, c.stageManifestMergeProperty)
+	c.commitMaintenance(ctx, maintenanceOpSetTableProperties, c.stageTableProperties)
+	if ctx.Err() == nil {
+		c.commitMaintenance(ctx, maintenanceOpMergeProperty, c.stageManifestMergeProperty)
+	}
 	if c.cfg.MaxSnapshotAge > 0 && ctx.Err() == nil {
 		c.warnTableAgeMismatch()
 		c.commitMaintenance(ctx, maintenanceOpExpireSnapshots, c.stageSnapshotExpiry)
@@ -288,6 +300,10 @@ func (c *committer) noteMaintenanceFailure(ctx context.Context, op string, err e
 		}
 	}
 	switch op {
+	case maintenanceOpSetTableProperties:
+		// No key is learned from a rejection: a refused key is the user's to
+		// remove, as at table creation.
+		c.logger.Warnf("Could not set the missing %s keys on %s; retrying in %s. If the catalog refuses a key, remove it from %s: %v", ioFieldTableProperties, c.tableName(), c.cfg.MaintenanceInterval, ioFieldTableProperties, err)
 	case maintenanceOpMergeProperty:
 		// A catalog that names the key as prohibited (Databricks Unity
 		// Catalog) is answered the same way the data path answers it: the
@@ -321,6 +337,31 @@ func (c *committer) observeRetainedSnapshots() {
 // tableName is the table's identifier as namespace.table, for logs and the
 // gauge label.
 func (c *committer) tableName() string { return strings.Join(c.table.Identifier(), ".") }
+
+// stageTableProperties stages the table_properties keys that the table does
+// not have, in one set-properties update. A key that the table has keeps the
+// table's value, like commit.manifest-merge.enabled. The difference is logged
+// once per table. diffTableProperties decides which keys are which.
+//
+// The bool reports whether a set-properties update was staged on txn.
+func (c *committer) stageTableProperties(txn *table.Transaction) (bool, error) {
+	missing, mismatched := diffTableProperties(c.cfg.TableProperties, c.table.Properties(), c.stripper.strip.has)
+	if len(mismatched) > 0 {
+		c.maint.tablePropsWarnOnce.Do(func() {
+			c.logger.Warnf("Table %s has table properties %v with values other than %s; keeping the table's values. Change the properties on the table to use the configured values.", c.tableName(), mismatched, ioFieldTableProperties)
+		})
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+	// The keys outlive this output on shared table metadata, so each attempt
+	// names them. A failure warning follows when the commit does not land.
+	c.logger.Infof("Setting table properties %v on %s", slices.Sorted(maps.Keys(missing)), c.tableName())
+	if err := txn.SetProperties(missing); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // stageManifestMergeProperty makes commit.manifest_merge_enabled take effect.
 // iceberg-go chooses between fast-append (one new manifest per commit) and

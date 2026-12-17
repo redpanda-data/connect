@@ -3,6 +3,52 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.123.0 - 2026-12-11
+
+### Added
+
+- otlp: Added root_cas and root_cas_file options to OTLP output TLS configuration to support collectors with certificates signed by private authorities. ([@Jeffail](https://github.com/Jeffail), [#5374](https://github.com/redpanda-data/connect/pull/5374))
+- sftp: Added atomic_writes option to SFTP output to safely write messages by using temporary files and atomic rename operations, preventing readers from accessing incomplete files. ([@Leward](https://github.com/Leward), [#5175](https://github.com/redpanda-data/connect/pull/5175))
+
+### Fixed
+
+- iceberg: Fixed batch writes to multiple Iceberg tables so that only messages from failed tables are retried, preventing duplicate writes to successful tables. ([@Leward](https://github.com/Leward), [#5358](https://github.com/redpanda-data/connect/pull/5358))
+- mongodb_cdc: Fixed MongoDB CDC snapshot reads on sharded clusters to report non-zero operation times by using the resume token's cluster time when mongos lacks majority optime. ([@Leward](https://github.com/Leward), [#5377](https://github.com/redpanda-data/connect/pull/5377))
+
+### Changed
+
+- oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
+- sftp: Changed SFTP output with all-bytes codec to close and replace the target file after each message instead of appending, matching documented behavior. ([@Leward](https://github.com/Leward), [#5383](https://github.com/redpanda-data/connect/pull/5383))
+
+## 4.122.0 - 2026-12-08
+
+### Added
+
+- general: Added gzip compression support and proper partial success handling to OTLP/HTTP trace exports with per-span error handling. ([@Jeffail](https://github.com/Jeffail), [#5361](https://github.com/redpanda-data/connect/pull/5361))
+- kafka: Added timestamp-based start offset support allowing Kafka inputs to start consumption from a specific RFC 3339 timestamp. ([@alenkacz](https://github.com/alenkacz), [#5343](https://github.com/redpanda-data/connect/pull/5343))
+- mongodb_cdc: Added merged change stream from collection-level streams with configurable credit-based flow control and deterministic ordering. ([@Leward](https://github.com/Leward), [#5310](https://github.com/redpanda-data/connect/pull/5310))
+- mongodb_cdc: Added stream_scope configuration option to open one change stream per collection for improved least-privilege security. ([@Leward](https://github.com/Leward), [#5312](https://github.com/redpanda-data/connect/pull/5312))
+- mongodb_cdc: Added mergeOrder to correctly order events from multiple collection-level change streams matching database-level stream behavior. ([@Leward](https://github.com/Leward), [#5328](https://github.com/redpanda-data/connect/pull/5328))
+- oracledb_cdc: Added unbounded_number_handling option to emit Oracle NUMBER columns with unlimited precision as float64 values for performance. ([@josephwoodward](https://github.com/josephwoodward), [#5348](https://github.com/redpanda-data/connect/pull/5348))
+- otlp: Added interpolate_header_values option to OTLP outputs to control whether header values are interpolated as expressions. ([@Jeffail](https://github.com/Jeffail), [#5337](https://github.com/redpanda-data/connect/pull/5337))
+- otlp: Added partial_success handling and drop_on_status option to OTLP outputs to properly handle partial rejections from collectors. ([@Jeffail](https://github.com/Jeffail), [#5345](https://github.com/redpanda-data/connect/pull/5345))
+- otlp: Added gzip compression support to otlp_http output and input to reduce bandwidth and comply with OTLP specification. ([@Jeffail](https://github.com/Jeffail), [#5346](https://github.com/redpanda-data/connect/pull/5346))
+
+### Fixed
+
+- confluent: Fixed Debezium Year and MicroTimestamp type decoding to correctly handle dates and timestamps across the full range. ([@Leward](https://github.com/Leward), [#5296](https://github.com/redpanda-data/connect/pull/5296))
+- oracledb_cdc: Do not mine past redo the log writer has not written. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
+
+### Changed
+
+- general: Upgraded Benthos to v4.86.0 with significant error handling improvements for strict mode and batch message processing. ([@Jeffail](https://github.com/Jeffail), [#5349](https://github.com/redpanda-data/connect/pull/5349))
+- mongodb_cdc: Change streams now use a stream interface internally, enabling future optimizations for collection-level streams. ([@Leward](https://github.com/Leward), [#5309](https://github.com/redpanda-data/connect/pull/5309))
+- mongodb_cdc: Change streams now report their own idle position, enabling accurate resumption for merged collection-level streams. ([@Leward](https://github.com/Leward), [#5351](https://github.com/redpanda-data/connect/pull/5351))
+- mongodb_cdc: Centralized position storage through positionStore to ensure consistent ordering of progress and resume token writes to cache. ([@Leward](https://github.com/Leward), [#5353](https://github.com/redpanda-data/connect/pull/5353))
+- mongodb_cdc: Read loop now accepts an open stream from watchStream, enabling testability without requiring a database server. ([@Leward](https://github.com/Leward), [#5354](https://github.com/redpanda-data/connect/pull/5354))
+- mongodb_cdc: Fixed transaction event release in collection-scoped streams to prevent events from being held indefinitely on quiet databases. ([@Leward](https://github.com/Leward), [#5356](https://github.com/redpanda-data/connect/pull/5356))
+- snowflake: Updated snowflake_streaming_pipe connector description to emphasize its high-performance architecture. ([@prakhargarg105](https://github.com/prakhargarg105), [#5355](https://github.com/redpanda-data/connect/pull/5355))
+
 ## 4.121.0 - 2026-12-04
 
 ### Added

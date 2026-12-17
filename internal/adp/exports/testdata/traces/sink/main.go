@@ -19,6 +19,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"flag"
 	"fmt"
 	"io"
@@ -36,7 +37,16 @@ func main() {
 		fmt.Fprintln(w, spans.Load())
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
+		var src io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			zr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			src = zr
+		}
+		body, err := io.ReadAll(src)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return

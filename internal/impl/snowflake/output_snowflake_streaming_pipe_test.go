@@ -26,9 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
-
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	v2 "github.com/redpanda-data/connect/v4/internal/impl/snowflake/streamingv2"
@@ -1405,119 +1402,13 @@ func realAppendError(t *testing.T, appendStatus int, appendBody string) error {
 	return err
 }
 
-// newCountingMetrics builds a *service.Metrics backed by an in-process
-// exporter plugin (the only public route to a readable Metrics is via a
-// ResourceBuilder) plus a reader for a named counter's value. The exporter
-// holds the values itself: benthos re-invokes the counter ctor on every
-// Incr, so a per-handle count would reset each time.
+// newCountingMetrics returns service metrics plus a reader for the total of
+// a named counter without labels.
 func newCountingMetrics(t *testing.T) (*service.Metrics, func(name string) int64) {
 	t.Helper()
-
-	exporter := &countingMetricsExporter{counts: map[string]int64{}}
-
-	env := service.NewEnvironment()
-	const pluginName = "counting_test_exporter"
-	if err := env.RegisterMetricsExporter(pluginName, service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
-			return exporter, nil
-		},
-	); err != nil {
-		t.Fatalf("newCountingMetrics: RegisterMetricsExporter: %v", err)
-	}
-
-	// Build needs a "none" tracer provider, normally registered by
-	// internal/impl/pure's init(), which this test binary doesn't import.
-	if err := env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) {
-			return noop.NewTracerProvider(), nil
-		},
-	); err != nil {
-		t.Fatalf("newCountingMetrics: RegisterOtelTracerProvider: %v", err)
-	}
-
-	builder := env.NewResourceBuilder()
-	if err := builder.SetMetricsYAML(fmt.Sprintf("%s: {}", pluginName)); err != nil {
-		t.Fatalf("newCountingMetrics: SetMetricsYAML: %v", err)
-	}
-
-	res, closeFn, err := builder.Build()
-	if err != nil {
-		t.Fatalf("newCountingMetrics: Build: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := closeFn(t.Context()); err != nil {
-			t.Errorf("newCountingMetrics: close: %v", err)
-		}
-	})
-
-	return res.Metrics(), exporter.get
+	res, rec := servicetest.NewMetricsResources(t, service.NewEnvironment(), nil)
+	return res.Metrics(), func(name string) int64 { return rec.Counter(name) }
 }
-
-// countingMetricsExporter accumulates counter values by metric name,
-// ignoring labels.
-type countingMetricsExporter struct {
-	mu     sync.Mutex
-	counts map[string]int64
-}
-
-var _ service.MetricsExporter = (*countingMetricsExporter)(nil)
-
-func (e *countingMetricsExporter) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(_ ...string) service.MetricsExporterCounter {
-		return &countingMetricsExporterCounter{exporter: e, name: name}
-	}
-}
-
-// NewTimerCtor and NewGaugeCtor are no-ops; only counters are asserted on.
-func (*countingMetricsExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(_ ...string) service.MetricsExporterTimer { return noopMetricsExporterTimer{} }
-}
-
-func (*countingMetricsExporter) NewGaugeCtor(string, ...string) service.MetricsExporterGaugeCtor {
-	return func(_ ...string) service.MetricsExporterGauge { return noopMetricsExporterGauge{} }
-}
-
-func (*countingMetricsExporter) Close(context.Context) error { return nil }
-
-func (e *countingMetricsExporter) get(name string) int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.counts[name]
-}
-
-// incr adds count to the named counter, taking the exporter's own lock
-// directly rather than having a caller reach through a chained
-// counter.exporter.mu selector.
-func (e *countingMetricsExporter) incr(name string, count int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.counts[name] += count
-}
-
-// countingMetricsExporterCounter mutates the exporter's shared map on Incr
-// (see newCountingMetrics for why it holds no state).
-type countingMetricsExporterCounter struct {
-	exporter *countingMetricsExporter
-	name     string
-}
-
-var _ service.MetricsExporterCounter = (*countingMetricsExporterCounter)(nil)
-
-func (c *countingMetricsExporterCounter) Incr(count int64) {
-	c.exporter.incr(c.name, count)
-}
-
-type noopMetricsExporterTimer struct{}
-
-var _ service.MetricsExporterTimer = noopMetricsExporterTimer{}
-
-func (noopMetricsExporterTimer) Timing(int64) {}
-
-type noopMetricsExporterGauge struct{}
-
-var _ service.MetricsExporterGauge = noopMetricsExporterGauge{}
-
-func (noopMetricsExporterGauge) Set(int64) {}
 
 // TestWriteBatchReplayAfterCommitTimeoutIsNotRefused: a batch whose commit
 // wait fails must not move the out-of-order mark, so its redelivery -- here

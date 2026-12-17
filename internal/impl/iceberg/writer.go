@@ -240,14 +240,11 @@ func (w *writer) Write(ctx context.Context, batch service.MessageBatch) error {
 }
 
 // cleanupFilesAfterCommitErr removes written-but-uncommitted files after a
-// failed commit — unless any attempt's outcome remains ambiguous
-// (rest.ErrCommitStateUnknown, which commitLocked guarantees on every error
-// return while any attempt's outcome is ambiguous — errors are normalised
-// onto the sentinel at classification and re-joined at return): an ambiguous
-// commit may still land server-side, and
-// deleting files a landed snapshot references corrupts the table. Ambiguous
-// leftovers are deferred to Iceberg orphan-file maintenance instead,
-// mirroring commitOverwrite's cleanup gate.
+// failed commit, unless the error carries rest.ErrCommitStateUnknown.
+// commitLocked returns that sentinel whenever it cannot prove that no attempt
+// landed or can still land, and deleting files that a landed snapshot
+// references corrupts the table. Those files are left for Iceberg orphan-file
+// maintenance instead, as in commitOverwrite's cleanup gate.
 //
 // It is also the single choke point for the `commit.cleanup_on_failure: false`
 // escape hatch on every writer-side commit path (append, merge-on-read, and

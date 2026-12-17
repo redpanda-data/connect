@@ -54,6 +54,7 @@ const (
 	ociFieldBatching                  = "batching"
 	ociFieldPDBName                   = "pdb_name"
 	ociFieldSnapshotMode              = "snapshot_mode"
+	ociFieldUnboundedNumberHandling   = "unbounded_number_handling"
 
 	//-- logminer specific
 	ociFieldLogMiner             = "logminer"
@@ -64,6 +65,7 @@ const (
 	ociFieldMiningInterval       = "mining_interval"
 	ociFieldMiningStrategy       = "strategy"
 	ociFieldMaxTransactionEvents = "max_transaction_events"
+	ociFieldMaxTransactionAge    = "max_transaction_age"
 	ociFieldLOBEnabled           = "lob_enabled"
 	ociFieldTransactionCache     = "transaction_cache"
 	ociFieldTransactionCacheKey  = "transaction_cache_key"
@@ -174,6 +176,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		Optional().
 		Version("4.99.0"),
 	).
+	Field(service.NewStringAnnotatedEnumField(ociFieldUnboundedNumberHandling, map[string]string{
+		string(replication.UnboundedNumberPrecise): "Emit these columns as arbitrary-precision decimals: schema type `BIG_DECIMAL` and canonical decimal string values. Lossless.",
+		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits. Integer values above 2^53 are rounded, so distinct keys can become equal.",
+	}).
+		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), and `NUMBER` with a negative scale. They also include `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
+		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
+		Default(string(replication.UnboundedNumberPrecise)).
+		Advanced().
+		Version("4.122.0"),
+	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField("Each reader reads one table, or one range chunk of a large table. Tables are only split into chunks when this is greater than 1.\n\nA table is not split, and is read by a single reader alongside the other tables, when it has a `" + ociFieldSnapshotFilters + "` entry. The same is true when it has no primary key, or one that isn't enabled and validated, or when it has too few distinct keys to split. It is also true when it has a key that must be sampled (anything other than a single NUMBER, FLOAT, DATE or TIMESTAMP column) but no optimizer statistics.\n\nTables are split into at most one chunk per 10,000 rows, so tables with fewer than 20,000 rows aren't split. The row count comes from the table's optimizer statistics. When those are missing or show fewer than 20,000 rows, for example because they're stale, the connector counts the table's rows instead, stopping once it has counted enough to plan every chunk.\n\nEach parallel reader holds its own database connection, so keep this well below the database's `processes` and `sessions` limits, allowing for the other connections the database serves. If the database runs out of connections, readers wait for one to be released and retry with backoff. The snapshot fails only if no reader can get a connection in time. See `" + ociFieldSnapshotConnBackoff + "`.").
 		LintRule(`root = if this <= 0 { [ "` + ociFieldMaxParallelSnapshotTables + ` must be greater than 0" ] }`),
 	).
@@ -232,9 +244,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			ShortDescription("How LogMiner retrieves data dictionary information. online_catalog performs best but cannot capture DDL.").
 			Default(logminer.DefaultMiningStrategy),
 		service.NewIntField(ociFieldMaxTransactionEvents).
-			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded and its events will not be emitted. Set to 0 to disable the limit.").
+			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded. Set to 0 to disable the limit.").
 			ShortDescription("Maximum events buffered for a single transaction. Exceeding it discards the transaction. Set to 0 to disable.").
 			Default(logminer.DefaultMaxTransactionEvents),
+		service.NewDurationField(ociFieldMaxTransactionAge).
+			Description("The longest a transaction may stay open. A transaction open for longer is discarded. The age is measured on the database's clock, not the connector's. Set to 0 to disable. While a transaction is open, the reader re-reads redo from the start of that transaction in every mining cycle. This is because LogMiner can hold back a row of a table with a LOB column until later redo is read. It applies to every open transaction, including one that has not changed a captured table, such as a session left idle in a transaction on another table. Such a transaction also holds back the checkpoint. A long-open transaction on a busy database therefore slows the reader. One that stays open for longer than archived redo logs are retained stops the connector, because the redo from its start is no longer available. Set this below the archived log retention to prevent that.").Version("4.123.0").
+			ShortDescription("Longest a transaction may stay open before it is discarded. Set to 0 to disable.").
+			Default(logminer.DefaultMaxTransactionAge.String()).
+			Example("30m").
+			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxTransactionAge+` must be 0 or greater" ] }`).
+			Advanced(),
 		service.NewBoolField(ociFieldLOBEnabled).
 			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. While a transaction that changed a LOB stays open, every mining window re-reads redo back to the start of that transaction, because LogMiner can only rebuild a LOB from a session that starts before it. Long-running transactions with LOB changes therefore increase mining work, and a window can read more redo than the scn_window_size and redo_volume settings imply.").Version("4.84.1").
 			ShortDescription("Include large object (CLOB, BLOB) columns in snapshot and change events. They are empty when disabled.").
@@ -320,6 +339,7 @@ type asyncMessage struct {
 type Config struct {
 	ConnectionString     string
 	SnapshotMode         SnapshotMode
+	UnboundedNumbers     replication.UnboundedNumberMode
 	SnapshotMaxBatchSize int
 	SnapshotMaxWorkers   int
 	SnapshotConnBackoff  *backoff.ExponentialBackOff
@@ -370,6 +390,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	var (
 		connectionString     string
 		snapshotMode         SnapshotMode
+		unboundedNumbers     replication.UnboundedNumberMode
 		snapshotMaxWorkers   int
 		snapshotMaxBatchSize int
 
@@ -391,6 +412,9 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		return nil, err
 	}
 	if snapshotMode, err = parseSnapshotMode(conf); err != nil {
+		return nil, err
+	}
+	if unboundedNumbers, err = parseUnboundedNumberMode(conf); err != nil {
 		return nil, err
 	}
 	if snapshotMaxWorkers, err = conf.FieldInt(ociFieldMaxParallelSnapshotTables); err != nil {
@@ -506,6 +530,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		cfg: Config{
 			ConnectionString:     connectionString,
 			SnapshotMode:         snapshotMode,
+			UnboundedNumbers:     unboundedNumbers,
 			SnapshotMaxWorkers:   snapshotMaxWorkers,
 			SnapshotMaxBatchSize: snapshotMaxBatchSize,
 			SnapshotConnBackoff:  snapshotConnBackoff,
@@ -579,9 +604,10 @@ func (o *oracleDBCDCInput) rebuildPublisherIfPoisoned() (*batchPublisher, error)
 
 func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	var (
-		userTables []replication.UserTable
-		cachedSCN  replication.SCN
-		isCDB      bool
+		userTables    []replication.UserTable
+		columnLogging replication.ColumnLogging
+		cachedSCN     replication.SCN
+		isCDB         bool
 	)
 	defer func() {
 		if hint := socketTimeoutHint(resErr); hint != "" {
@@ -675,6 +701,10 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			if userTables, err = replication.VerifyUserTables(ctx, conn, o.cfg.TablesFilter, o.log); err != nil {
 				return fmt.Errorf("verifying user defined tables: %w", err)
 			}
+			if o.lmCfg.LOBEnabled {
+				columnLogging = replication.DetectColumnLogging(ctx, conn, userTables, o.log)
+				columnLogging.Warn(o.log)
+			}
 
 			return nil
 		}(); err != nil {
@@ -683,6 +713,10 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	} else {
 		if userTables, err = replication.VerifyUserTables(ctx, o.db, o.cfg.TablesFilter, o.log); err != nil {
 			return fmt.Errorf("verifying user defined tables: %w", err)
+		}
+		if o.lmCfg.LOBEnabled {
+			columnLogging = replication.DetectColumnLogging(ctx, o.db, userTables, o.log)
+			columnLogging.Warn(o.log)
 		}
 	}
 
@@ -698,7 +732,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	if isCDB {
 		pdbNameForCache = o.cfg.PDBName
 	}
-	schemas := newSchemaCache(o.db, pdbNameForCache, o.log)
+	schemas := newSchemaCache(o.db, pdbNameForCache, o.cfg.UnboundedNumbers, o.log)
 	for _, t := range userTables {
 		if _, _, err := schemas.schemaForEvent(ctx, t, nil); err != nil {
 			o.log.Warnf("Failed to pre-fetch schema for %s.%s: %v", t.Schema, t.Name, err)
@@ -737,7 +771,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	// no cached SCN means we're not recovering from a restart
 	if !o.cfg.SnapshotMode.IsSnapshotNone() && cachedSCN == replication.InvalidSCN {
-		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
+		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, o.cfg.UnboundedNumbers, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
 			return fmt.Errorf("creating database snapshotter: %w", err)
 		}
 		defer func() {
@@ -754,7 +788,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		if o.lmCfg.TransactionCacheConfig.CacheName != "" {
 			txnCache = logminer.NewConnectCacheResource(o.res, o.lmCfg.TransactionCacheConfig, o.metrics, o.log)
 		}
-		streaming = logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner := logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner.SetColumnLogging(columnLogging)
+		streaming = miner
 	} else {
 		return errors.New("logminer configuration required for streaming")
 	}
@@ -1161,6 +1197,12 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 		}
 		if cfg.MaxTransactionEvents < 0 {
 			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %d", ociFieldMaxTransactionEvents, cfg.MaxTransactionEvents)
+		}
+		if cfg.MaxTransactionAge, err = lmConf.FieldDuration(ociFieldMaxTransactionAge); err != nil {
+			return nil, err
+		}
+		if cfg.MaxTransactionAge < 0 {
+			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %s", ociFieldMaxTransactionAge, cfg.MaxTransactionAge)
 		}
 		if cfg.LOBEnabled, err = lmConf.FieldBool(ociFieldLOBEnabled); err != nil {
 			return nil, err

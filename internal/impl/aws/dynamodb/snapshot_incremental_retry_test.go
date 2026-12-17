@@ -156,7 +156,7 @@ func TestRunBackfillQueueDrivesSnapshotState(t *testing.T) {
 	// The first Scan is t1's and fails; t2's and t1's retry succeed.
 	tr := &scanStubTransport{scanItems: failFirstScans(1)}
 	d := newBackfillTestInput(t, tr)
-	metrics, exporter := newCountingMetrics(t)
+	metrics, rec := newRecordedMetrics(t)
 	d.metrics = newDynamoDBCDCMetrics(metrics)
 	scheduled := make(chan struct{}, 1)
 	d.backfillRetryBackoff = func() backoff.BackOff {
@@ -169,7 +169,10 @@ func TestRunBackfillQueueDrivesSnapshotState(t *testing.T) {
 	d.backfills = incsnapshot.NewTableQueue()
 	d.backfills.Push("t1")
 	d.backfills.Push("t2")
-	state := func() int64 { return exporter.gauge(metricSnapshotState) }
+	state := func() int64 {
+		v, _ := rec.Gauge(metricSnapshotState)
+		return v
+	}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

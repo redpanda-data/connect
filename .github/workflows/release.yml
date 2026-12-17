@@ -68,17 +68,7 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev patchelf
-
-      - name: Install Microsoft Go
-        if: ${{ matrix.variant == 'connect-fips' }}
-        run: |
-          GO_VERSION=$(go version | cut -d' ' -f3 | cut -d'.' -f1,2)
-          curl -sSLf -o "$RUNNER_TEMP/msgo.tgz" https://aka.ms/golang/release/latest/${GO_VERSION}.linux-amd64.tar.gz
-          [[ -d "$RUNNER_TEMP/bin" ]] || install -d -m 0755 "$RUNNER_TEMP/bin"
-          [[ -d "$RUNNER_TEMP/microsoft" ]] || install -d -m 0755 "$RUNNER_TEMP/microsoft"
-          tar -C "$RUNNER_TEMP/microsoft" -xf "$RUNNER_TEMP/msgo.tgz"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev
 
       - name: Release Notes
         run: ./resources/scripts/release_notes.sh > ./release_notes.md

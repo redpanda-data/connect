@@ -256,19 +256,19 @@ func TestOrderedCacheRevokedBlocksCommit(t *testing.T) {
 // referencing the old (revoked) cache can never commit.
 func TestOrderedReassignedPartitionUsesFreshCache(t *testing.T) {
 	rec := newCommitRecorder()
-	ps := newPartitionState(rec.commitFunc)
+	ps := newPartitionState(nil, rec.commitFunc, true, nil)
 	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
 
 	// Old generation: a record on t/0 at offset 5, left in flight (not acked).
-	require.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 5, 1), bufSize, maxBatch))
+	require.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 5, 1), 0, bufSize, maxBatch))
 	oldAck := ps.pop()
 	require.NotNil(t, oldAck)
 
 	// Revoke t/0.
-	ps.removeTopicPartitions(map[string][]int32{"t": {0}})
+	ps.revoke(t.Context(), map[string][]int32{"t": {0}})
 
 	// Reassignment: a new record on t/0 at offset 100 creates a fresh cache.
-	require.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 100, 1), bufSize, maxBatch))
+	require.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 100, 1), 0, bufSize, maxBatch))
 	newAck := ps.pop()
 	require.NotNil(t, newAck)
 
@@ -280,4 +280,141 @@ func TestOrderedReassignedPartitionUsesFreshCache(t *testing.T) {
 	oldAck.onAck()
 	assert.Equal(t, []int64{100}, rec.offsetsFor("t", 0), "stale ack from revoked cache must not commit")
 	assert.NotContains(t, rec.offsetsFor("t", 0), int64(5), "old offset 5 must never be committed")
+}
+
+// TestOrderedRecordsOfRevokedPartitionAreDropped covers records that were
+// polled just before their partition was revoked and reach the partition state
+// after the revoke callback ran. They must not be delivered: a cache created
+// for them is not flagged as revoked, so acknowledging them would commit an
+// offset for a partition that another group member may already own.
+func TestOrderedRecordsOfRevokedPartitionAreDropped(t *testing.T) {
+	rec := newCommitRecorder()
+	ps := newPartitionState(nil, rec.commitFunc, false, nil)
+	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
+
+	// Nothing is assigned yet, so nothing is cached.
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 0, 1), 0, bufSize, maxBatch))
+	require.Nil(t, ps.pop())
+
+	ps.assign(map[string][]int32{"t": {0, 1}})
+	epoch := ps.pollEpoch()
+	ps.addRecords("t", 0, orderedBatch("t", 0, 5, 1), epoch, bufSize, maxBatch)
+	ack := ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	require.Equal(t, []int64{5}, rec.offsetsFor("t", 0))
+
+	// Partition 0 moves to another member while offsets 6 and 7 of the last
+	// poll are still waiting to be added.
+	ps.revoke(t.Context(), map[string][]int32{"t": {0}})
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 6, 2), epoch, 1, maxBatch))
+	ps.addRecords("t", 1, orderedBatch("t", 1, 3, 1), epoch, bufSize, maxBatch)
+
+	ack = ps.pop()
+	require.NotNil(t, ack)
+	require.Len(t, ack.batch, 1)
+	ack.onAck()
+	require.Nil(t, ps.pop(), "records of the revoked partition must not be delivered")
+
+	assert.Equal(t, []int64{5}, rec.offsetsFor("t", 0), "no offset may be committed for the revoked partition")
+	assert.Equal(t, []int64{3}, rec.offsetsFor("t", 1), "the partition still assigned commits normally")
+	assert.Equal(t, 1, ps.tallyActivePartitions(nil), "no cache may be left behind for the revoked partition")
+
+	// Losing the last partition of a topic leaves nothing behind either.
+	ps.revoke(t.Context(), map[string][]int32{"t": {1}})
+	assert.False(t, ps.addRecords("t", 1, orderedBatch("t", 1, 4, 1), epoch, bufSize, maxBatch))
+	assert.Equal(t, 0, ps.tallyActivePartitions(nil))
+
+	// Once the partition is assigned to this member again its records flow.
+	ps.assign(map[string][]int32{"t": {0}})
+	ps.addRecords("t", 0, orderedBatch("t", 0, 6, 1), ps.pollEpoch(), bufSize, maxBatch)
+	ack = ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	assert.Equal(t, []int64{5, 6}, rec.offsetsFor("t", 0))
+}
+
+// TestOrderedRecordsPolledBeforeReassignmentAreDropped covers a partition that
+// is revoked and assigned back to this member while records of a poll from
+// before the revoke are still waiting to be added. They must not go into the
+// cache of the new assignment: acknowledging them there would commit past
+// records still in flight in the revoked cache.
+func TestOrderedRecordsPolledBeforeReassignmentAreDropped(t *testing.T) {
+	rec := newCommitRecorder()
+	ps := newPartitionState(nil, rec.commitFunc, false, nil)
+	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
+
+	ps.assign(map[string][]int32{"t": {0, 1}})
+	oldEpoch := ps.pollEpoch()
+	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 1), oldEpoch, bufSize, maxBatch)
+	inFlight := ps.pop()
+	require.NotNil(t, inFlight)
+
+	// An eager rebalance revokes both partitions and gives them back.
+	ps.revoke(t.Context(), map[string][]int32{"t": {0, 1}})
+	ps.assign(map[string][]int32{"t": {0, 1}})
+
+	// Offset 8 of the old poll arrives after the reassignment.
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 8, 1), oldEpoch, bufSize, maxBatch))
+	require.Nil(t, ps.pop(), "records polled before the reassignment must not be delivered")
+
+	// The new assignment refetches from the committed offset and commits.
+	newEpoch := ps.pollEpoch()
+	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 2), newEpoch, bufSize, maxBatch)
+	ack := ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	inFlight.onAck()
+	assert.Equal(t, []int64{8}, rec.offsetsFor("t", 0), "only the refetched records commit")
+
+	// A cooperative assignment of another partition keeps the epoch of the
+	// partitions still assigned, so their records of an earlier poll flow.
+	ps.assign(map[string][]int32{"t": {2}})
+	ps.addRecords("t", 1, orderedBatch("t", 1, 3, 1), newEpoch, bufSize, maxBatch)
+	ack = ps.pop()
+	require.NotNil(t, ack)
+	ack.onAck()
+	assert.Equal(t, []int64{3}, rec.offsetsFor("t", 1))
+}
+
+// TestOrderedCachesFollowTheAssignment checks that the cache of a partition is
+// built by the first records accepted after its assignment, never by the
+// assignment or the poll loop alone, and goes away with the fetch start when
+// the partition is revoked.
+func TestOrderedCachesFollowTheAssignment(t *testing.T) {
+	rec := newCommitRecorder()
+	ps := newPartitionState(nil, rec.commitFunc, false, newFetchStarts("g", false))
+	const bufSize, maxBatch = uint64(1 << 20), uint64(10)
+	parts := map[string][]int32{"t": {0}}
+
+	ps.assign(parts)
+	assert.Nil(t, ps.tracker("t", 0), "the assignment builds no cache")
+	assert.Equal(t, 1, ps.tallyActivePartitions(nil), "a partition with no cache yet is active")
+
+	epoch := ps.pollEpoch()
+	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 2), epoch, bufSize, maxBatch)
+	first := ps.tracker("t", 0)
+	require.NotNil(t, first, "the first records build the cache")
+	start, ok := ps.starts.get("t", 0)
+	require.True(t, ok)
+	assert.Equal(t, int64(7), start)
+
+	// Revoked and assigned back: no cache and no start, which the rest of the
+	// old poll must not set.
+	ps.revoke(t.Context(), parts)
+	ps.assign(parts)
+	assert.False(t, ps.addRecords("t", 0, orderedBatch("t", 0, 9, 1), epoch, 1, maxBatch))
+	assert.Nil(t, ps.tracker("t", 0), "records polled before the reassignment build no cache")
+	_, ok = ps.starts.get("t", 0)
+	assert.False(t, ok, "records polled before the reassignment set no start")
+	assert.Nil(t, ps.pop(), "the dropped records were not cached")
+
+	ps.addRecords("t", 0, orderedBatch("t", 0, 7, 1), ps.pollEpoch(), bufSize, maxBatch)
+	second := ps.tracker("t", 0)
+	require.NotNil(t, second)
+	assert.NotSame(t, first, second)
+	start, ok = ps.starts.get("t", 0)
+	require.True(t, ok)
+	assert.Equal(t, int64(7), start)
+	assert.NotNil(t, ps.pop())
 }

@@ -142,7 +142,11 @@ func (e *tableEntry) noteProbeErr(tbl *table.Table, err error) bool {
 
 // Router routes message batches to per-table writers.
 type Router struct {
-	catalogCfg    catalogx.Config
+	// loadCatalog gives the catalog of each catalog client the router
+	// creates. NewRouter sets the REST loader. Tests in this package set a
+	// local catalog, so the recovery paths of writeWithRetry run without a
+	// catalog server.
+	loadCatalog   catalogx.Loader
 	namespaceStr  *service.InterpolatedString
 	tableStr      *service.InterpolatedString
 	caseSensitive bool
@@ -190,7 +194,7 @@ func NewRouter(
 	logger *service.Logger,
 ) *Router {
 	return &Router{
-		catalogCfg:    catalogCfg,
+		loadCatalog:   catalogx.RESTLoader(catalogCfg),
 		namespaceStr:  namespaceStr,
 		tableStr:      tableStr,
 		caseSensitive: caseSensitive,
@@ -223,8 +227,17 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 	}
 
-	// Group messages by table key
-	groups := make(map[tableKey]service.MessageBatch)
+	// Group messages by table key. A group keeps the index in batch of each of
+	// its messages, so that an error marks only the messages of its group.
+	// groups is in the order of the first message of each table, so the
+	// write order does not change from one run to the next.
+	type group struct {
+		key     tableKey
+		batch   service.MessageBatch
+		indexes []int
+	}
+	var groups []*group
+	byKey := make(map[tableKey]*group)
 
 	nsExec := batch.InterpolationExecutor(r.namespaceStr)
 	tableExec := batch.InterpolationExecutor(r.tableStr)
@@ -240,17 +253,47 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		groups[key] = append(groups[key], msg)
+		g, exists := byKey[key]
+		if !exists {
+			g = &group{key: key}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.batch = append(g.batch, msg)
+		g.indexes = append(g.indexes, i)
 	}
 
-	// Write each group to its writer with retry loop
-	for key, groupBatch := range groups {
-		if err := r.writeWithRetry(ctx, key, groupBatch); err != nil {
-			return err
+	// Each group is a separate commit to a separate table, so a group can
+	// commit when another group fails. Thus write every group, and mark only
+	// the messages of the failed groups. If the error marks the whole batch,
+	// the input sends the whole batch again, and the groups that committed
+	// write their rows a second time.
+	//
+	// After the context is done, the Router fails the other groups without a
+	// write: a failed write closes the cached writer of its table.
+	var errs []error
+	failed := make(map[int]error)
+	for _, g := range groups {
+		err := ctx.Err()
+		if err == nil {
+			err = r.writeWithRetry(ctx, g.key, g.batch)
+		}
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for _, i := range g.indexes {
+			failed[i] = err
 		}
 	}
-
-	return nil
+	if len(errs) == 0 {
+		return nil
+	}
+	batchErr := service.NewBatchError(batch, errors.Join(errs...))
+	for i, err := range failed {
+		batchErr.Failed(i, err)
+	}
+	return batchErr
 }
 
 // writeWithRetry writes a batch to a table with retry loop for schema evolution.
@@ -367,7 +410,7 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -465,7 +508,7 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -538,9 +581,13 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	// Pin the timestamp encoding at birth: tables created by this connector
 	// are spec-encoded from their first file, so the footer-probe bootstrap
 	// (resolveTimestampEncoding) never has to run for them.
-	createOpts = append(createOpts, catalog.WithProperties(iceberg.Properties{
+	// The table_properties keys go in the same call. A catalog that refuses
+	// one fails the create, and its error names the key.
+	props := iceberg.Properties{
 		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
-	}))
+	}
+	maps.Copy(props, r.commitCfg.TableProperties)
+	createOpts = append(createOpts, catalog.WithProperties(props))
 
 	// Create the table
 	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
@@ -753,7 +800,7 @@ func (r *Router) evolveSchema(ctx context.Context, key tableKey, schemaErr *Batc
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -842,7 +889,7 @@ func (r *Router) makeColumnOptional(ctx context.Context, key tableKey, reqNullEr
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -936,7 +983,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	nsParts := strings.Split(key.namespace, ".")
 
 	// Create catalog client for this namespace
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return nil, fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -967,7 +1014,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	// reloadTable creates a fresh catalog client and reloads the table,
 	// allowing the committer to recover from stale metadata or auth errors.
 	reloadTable := func(ctx context.Context) (*table.Table, error) {
-		rc, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+		rc, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 		if err != nil {
 			return nil, fmt.Errorf("creating catalog client for table reload: %w", err)
 		}

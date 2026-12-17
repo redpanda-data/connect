@@ -35,17 +35,19 @@ type Lock interface {
 }
 
 type lockBody struct {
-	Holder    string    `json:"holder"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Holder     string    `json:"holder"`
+	AcquiredAt time.Time `json:"acquired_at,omitzero"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
 type objectLock struct {
 	objs Objects
 	now  func() time.Time
+	key  string
 }
 
 // NewLock returns a Lock over any Objects.
-func NewLock(objs Objects) Lock { return &objectLock{objs: objs, now: time.Now} }
+func NewLock(objs Objects) Lock { return &objectLock{objs: objs, now: time.Now, key: StackLockKey} }
 
 // NewS3Lock returns a Lock kept in bucket.
 func NewS3Lock(api S3API, bucket string) Lock { return NewLock(NewS3Objects(api, bucket)) }
@@ -60,11 +62,12 @@ func (l *objectLock) Acquire(ctx context.Context, holder string, ttl time.Durati
 	if ttl <= 0 {
 		return false, errors.New("lock ttl must be positive")
 	}
-	body, err := json.Marshal(lockBody{Holder: holder, ExpiresAt: l.now().Add(ttl).UTC()})
+	now := l.now().UTC()
+	body, err := json.Marshal(lockBody{Holder: holder, AcquiredAt: now, ExpiresAt: now.Add(ttl)})
 	if err != nil {
 		return false, err
 	}
-	err = l.objs.Create(ctx, StackLockKey, body)
+	err = l.objs.Create(ctx, l.key, body)
 	switch {
 	case err == nil:
 		return true, nil
@@ -72,7 +75,7 @@ func (l *objectLock) Acquire(ctx context.Context, holder string, ttl time.Durati
 		return false, fmt.Errorf("acquiring stack lock: %w", err)
 	}
 
-	cur, etag, err := l.objs.Get(ctx, StackLockKey)
+	cur, etag, err := l.objs.Get(ctx, l.key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil // released between our two calls; let the caller poll again
 	}
@@ -87,7 +90,7 @@ func (l *objectLock) Acquire(ctx context.Context, holder string, ttl time.Durati
 		return false, nil
 	}
 	// Expired: replace against the ETag we read, so only one contender wins.
-	switch err := l.objs.Replace(ctx, StackLockKey, body, etag); {
+	switch err := l.objs.Replace(ctx, l.key, body, etag); {
 	case err == nil:
 		return true, nil
 	case errors.Is(err, ErrConflict):
@@ -98,7 +101,7 @@ func (l *objectLock) Acquire(ctx context.Context, holder string, ttl time.Durati
 }
 
 func (l *objectLock) Release(ctx context.Context, holder string) error {
-	cur, etag, err := l.objs.Get(ctx, StackLockKey)
+	cur, etag, err := l.objs.Get(ctx, l.key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -109,7 +112,7 @@ func (l *objectLock) Release(ctx context.Context, holder string) error {
 	if err := json.Unmarshal(cur, &held); err != nil || held.Holder != holder {
 		return nil
 	}
-	if err := l.objs.Delete(ctx, StackLockKey, etag); err != nil && !errors.Is(err, ErrConflict) {
+	if err := l.objs.Delete(ctx, l.key, etag); err != nil && !errors.Is(err, ErrConflict) {
 		return fmt.Errorf("releasing stack lock: %w", err)
 	}
 	return nil // a conflict means someone took it over after expiry; not ours any more

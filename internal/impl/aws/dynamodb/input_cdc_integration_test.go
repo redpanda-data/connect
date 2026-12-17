@@ -284,7 +284,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -336,7 +336,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -402,7 +402,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -468,7 +468,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -573,7 +573,7 @@ credentials:
 	require.NoError(t, err)
 
 	// First input instance
-	input1, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input1, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input1.Connect(ctx))
 
@@ -593,7 +593,7 @@ credentials:
 	require.NoError(t, input1.Close(ctx))
 
 	// Create second input instance (should resume from checkpoint)
-	input2, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input2, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input2.Connect(ctx))
 	t.Cleanup(func() {
@@ -688,6 +688,7 @@ aws_dynamodb_cdc:
 		require.NoError(t, sb.AddConsumerFunc(consume))
 		stream, err := sb.Build()
 		require.NoError(t, err)
+		license.InjectTestService(stream.Resources())
 		go func() {
 			if err := stream.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				t.Error(err)
@@ -793,7 +794,7 @@ credentials:
 		spec := dynamoDBCDCInputConfig()
 		parsed, err := spec.ParseYAML(confStr, nil)
 		require.NoError(t, err)
-		input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+		input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 		require.NoError(t, err)
 		require.NoError(t, input.Connect(ctx))
 
@@ -825,7 +826,7 @@ credentials:
 		spec := dynamoDBCDCInputConfig()
 		parsed, err := spec.ParseYAML(confStr, nil)
 		require.NoError(t, err)
-		input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+		input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 		require.NoError(t, err)
 		require.NoError(t, input.Connect(ctx))
 		t.Cleanup(func() { _ = input.Close(ctx) })
@@ -934,7 +935,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1023,7 +1024,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1111,7 +1112,7 @@ credentials:
 	require.NoError(t, err)
 
 	// First input instance - read some messages then close (simulating crash)
-	input1, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input1, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input1.Connect(ctx))
 
@@ -1132,7 +1133,7 @@ credentials:
 	require.NoError(t, input1.Close(ctx))
 
 	// Create second input instance - should resume from checkpoint
-	input2, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input2, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input2.Connect(ctx))
 	t.Cleanup(func() {
@@ -1240,7 +1241,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1309,7 +1310,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1376,7 +1377,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1542,7 +1543,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1609,7 +1610,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))

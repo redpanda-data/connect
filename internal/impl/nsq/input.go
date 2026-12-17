@@ -89,7 +89,10 @@ type nsqReader struct {
 	consumer *nsq.Consumer
 	cMut     sync.Mutex
 
-	unAckMsgs []*nsq.Message
+	// unAckMsgs holds each message that Read returned and that is not acked
+	// yet; Close requeues them.
+	unAckMut  sync.Mutex
+	unAckMsgs map[*nsq.Message]struct{}
 
 	tlsConf         *tls.Config
 	addresses       []string
@@ -110,6 +113,7 @@ func newNSQReaderFromParsed(conf *service.ParsedConfig, mgr *service.Resources) 
 	n = &nsqReader{
 		log:              mgr.Logger(),
 		internalMessages: make(chan *nsq.Message),
+		unAckMsgs:        map[*nsq.Message]struct{}{},
 		interruptChan:    make(chan struct{}),
 	}
 
@@ -260,11 +264,13 @@ func (n *nsqReader) read(ctx context.Context) (*nsq.Message, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-n.interruptChan:
-		for _, m := range n.unAckMsgs {
+		n.unAckMut.Lock()
+		for m := range n.unAckMsgs {
 			m.Requeue(-1)
 			m.Finish()
 		}
-		n.unAckMsgs = nil
+		clear(n.unAckMsgs)
+		n.unAckMut.Unlock()
 		_ = n.disconnect()
 		return nil, service.ErrEndOfInput
 	}
@@ -275,7 +281,9 @@ func (n *nsqReader) Read(ctx context.Context) (*service.Message, service.AckFunc
 	if err != nil {
 		return nil, nil, err
 	}
-	n.unAckMsgs = append(n.unAckMsgs, msg)
+	n.unAckMut.Lock()
+	n.unAckMsgs[msg] = struct{}{}
+	n.unAckMut.Unlock()
 
 	part := service.NewMessage(msg.Body)
 	part.MetaSetMut("nsq_attempts", strconv.Itoa(int(msg.Attempts)))
@@ -284,6 +292,9 @@ func (n *nsqReader) Read(ctx context.Context) (*service.Message, service.AckFunc
 	part.MetaSetMut("nsq_nsqd_address", msg.NSQDAddress)
 
 	return part, func(_ context.Context, res error) error {
+		n.unAckMut.Lock()
+		delete(n.unAckMsgs, msg)
+		n.unAckMut.Unlock()
 		if res != nil {
 			msg.Requeue(-1)
 		}

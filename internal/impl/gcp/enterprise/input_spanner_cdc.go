@@ -313,6 +313,8 @@ func (r *spannerCDCReader) emit(
 		// a batch acked out of order must not advance the watermark past
 		// still-unacked earlier batches, or a crash in that window would skip
 		// their records on restart.
+		batcher.ackMu.Lock()
+		defer batcher.ackMu.Unlock()
 		resolved := resolveFn()
 		if resolved == nil || resolved.IsZero() {
 			return nil
