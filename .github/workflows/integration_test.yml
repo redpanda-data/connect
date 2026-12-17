@@ -212,6 +212,7 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || steps.detect.outputs.filters != '' || steps.detect.outputs.go_mod == 'true' }}
         run: sudo sysctl -w fs.aio-max-nr=1048576
 
+      # Same condition as the test step: without tests there are no image pulls, so the Docker restart is skipped.
       - name: Use the Docker Hub mirror
         if: ${{ github.event_name != 'pull_request' || steps.detect.outputs.filters != '' || steps.detect.outputs.go_mod == 'true' }}
         uses: $/.github/actions/docker-hub-mirror
