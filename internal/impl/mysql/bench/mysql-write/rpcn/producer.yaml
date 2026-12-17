@@ -1,11 +1,9 @@
-# Produces COUNT synthetic events to the bench-events Kafka topic.
-#
-# Usage:
-#   COUNT=10000000 go run ../../../../../../cmd/redpanda-connect/main.go run ./producer.yaml
+# Produces BENCH_ROWS synthetic events to the bench-events Kafka topic. Run by
+# task bench:load.
 
 input:
   generate:
-    count: ${COUNT:1000000}
+    count: ${BENCH_ROWS:1000000}
     interval: ""
     mapping: |
       root = {
@@ -18,8 +16,8 @@ input:
 output:
   kafka_franz:
     seed_brokers:
-      - ${KAFKA_BOOTSTRAP:localhost:9092}
-    topic: bench-events
+      - localhost:9092
+    topic: ${BENCH_KAFKA_TOPIC:bench-events}
     compression: snappy
     batching:
       count: 3000

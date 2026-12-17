@@ -107,6 +107,7 @@ var traceObjectKeyRE = regexp.MustCompile(`^(?P<prefix>[^/]+)/(?P<time>year=\d{4
 //     ever commits past it.
 func TestIntegrationTraceExport(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	env := startEnv(t)
 	// Same partition count and record size limit as the production topics.
@@ -131,171 +132,185 @@ func TestIntegrationTraceExport(t *testing.T) {
 	expected := expectedSpans(t, md, fixtures)
 	t.Logf("produced %d records holding %d spans onto %s and %s (3 partitions each)", len(fixtures), len(expected), gatewayTopic, agentTopic)
 
-	t.Run("s3", func(t *testing.T) {
-		const prefix = "traces-run1"
-		logs, stopErr := env.runTraceS3Until(t, "s3-1", prefix, nil, func() bool {
-			return env.countRecords(t, prefix) >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr, "a healthy pipeline must stop cleanly")
-		assertNoErrorLogs(t, logs)
+	// These subtests read only the records produced above, each with its own
+	// pipeline id (so its own consumer group) and its own target or prefix, so
+	// they run in parallel. The group returns only when all of them are done:
+	// the subtests after it produce more records onto the same topics.
+	t.Run("produced records", func(t *testing.T) {
+		t.Run("s3", func(t *testing.T) {
+			t.Parallel()
+			const prefix = "traces-run1"
+			logs, stopErr := env.runTraceS3Until(t, "s3-1", prefix, nil, func() bool {
+				return env.countRecords(t, prefix) >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr, "a healthy pipeline must stop cleanly")
+			assertNoErrorLogs(t, logs)
 
-		lines := map[string]map[string]any{}
-		for _, key := range env.listObjects(t, prefix) {
-			records := env.fetchGzipNDJSON(t, key)
-			m := traceObjectKeyRE.FindStringSubmatch(key)
-			require.NotNil(t, m, "object key %q does not match the config's key scheme", key)
-			assert.Equal(t, strconv.Itoa(len(records)), m[traceObjectKeyRE.SubexpIndex("count")], "object %q: record count in key", key)
-			for _, rec := range records {
-				// Every span in an object belongs under the object's key.
-				assert.Equal(t, m[traceObjectKeyRE.SubexpIndex("time")], hourPartition(t, rec), "object %q: span filed under the wrong hour", key)
-				assert.Equal(t, m[traceObjectKeyRE.SubexpIndex("topic")], rec["source_topic"], "object %q: span from another topic", key)
-				id, _ := rec["span_id"].(string)
-				require.NotEmpty(t, id, "object %q: line without span_id: %v", key, rec)
-				assert.NotContains(t, lines, id, "span %s exported twice", id)
-				lines[id] = rec
+			lines := map[string]map[string]any{}
+			for _, key := range env.listObjects(t, prefix) {
+				records := env.fetchGzipNDJSON(t, key)
+				m := traceObjectKeyRE.FindStringSubmatch(key)
+				require.NotNil(t, m, "object key %q does not match the config's key scheme", key)
+				assert.Equal(t, strconv.Itoa(len(records)), m[traceObjectKeyRE.SubexpIndex("count")], "object %q: record count in key", key)
+				for _, rec := range records {
+					// Every span in an object belongs under the object's key.
+					assert.Equal(t, m[traceObjectKeyRE.SubexpIndex("time")], hourPartition(t, rec), "object %q: span filed under the wrong hour", key)
+					assert.Equal(t, m[traceObjectKeyRE.SubexpIndex("topic")], rec["source_topic"], "object %q: span from another topic", key)
+					id, _ := rec["span_id"].(string)
+					require.NotEmpty(t, id, "object %q: line without span_id: %v", key, rec)
+					assert.NotContains(t, lines, id, "span %s exported twice", id)
+					lines[id] = rec
+				}
 			}
-		}
-		require.Len(t, lines, len(expected))
-		for id, want := range expected {
-			assert.Equal(t, want.s3Line(false), lines[id], "span %s", id)
-		}
-	})
-
-	t.Run("s3 metadata mode", func(t *testing.T) {
-		// No prefix given, so this also covers the config's default.
-		const prefix = "traces"
-		_, stopErr := env.runTraceS3Until(t, "s3-2", "", map[string]string{"secrets.TRACE_EXPORT_CONTENT_MODE": "metadata"}, func() bool {
-			return env.countRecords(t, prefix) >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
-
-		seen := 0
-		for _, key := range env.listObjects(t, prefix) {
-			for _, rec := range env.fetchGzipNDJSON(t, key) {
-				id, _ := rec["span_id"].(string)
-				want, ok := expected[id]
-				require.True(t, ok, "unexpected span %q", id)
-				assert.Equal(t, want.s3Line(true), rec, "span %s", id)
-				seen++
+			require.Len(t, lines, len(expected))
+			for id, want := range expected {
+				assert.Equal(t, want.s3Line(false), lines[id], "span %s", id)
 			}
-		}
-		assert.Equal(t, len(expected), seen)
-	})
+		})
 
-	t.Run("otlp http", func(t *testing.T) {
-		target := newOTLPTarget(t, 0)
-		logs, stopErr := env.runTraceHTTPUntil(t, "http-1", target, nil, func() bool {
-			return target.spanCount() >= len(expected)
-		}, 2*time.Second)
-		require.NoError(t, stopErr, "a healthy pipeline must stop cleanly")
-		assertNoErrorLogs(t, logs)
+		t.Run("s3 metadata mode", func(t *testing.T) {
+			t.Parallel()
+			// No prefix given, so this also covers the config's default.
+			const prefix = "traces"
+			_, stopErr := env.runTraceS3Until(t, "s3-2", "", map[string]string{"secrets.TRACE_EXPORT_CONTENT_MODE": "metadata"}, func() bool {
+				return env.countRecords(t, prefix) >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
 
-		got, deliveries := target.spans()
-		require.Len(t, got, len(expected))
-		for id, want := range expected {
-			assert.Equal(t, want.otlp(false), got[id], "span %s", id)
-			assert.Equal(t, 1, deliveries[id], "span %s delivered more than once", id)
-		}
-		for _, req := range target.requests() {
-			assert.Equal(t, "/base/v1/traces", req.path)
-			assert.Equal(t, "application/json", req.header.Get("Content-Type"))
-			assert.Equal(t, traceAuthorization, req.header.Get("Authorization"))
-			assert.Equal(t, "4", req.header.Get("X-Langfuse-Ingestion-Version"))
-			assert.Empty(t, req.header.Get("Content-Encoding"), "the request body is not compressed")
-		}
-	})
+			seen := 0
+			for _, key := range env.listObjects(t, prefix) {
+				for _, rec := range env.fetchGzipNDJSON(t, key) {
+					id, _ := rec["span_id"].(string)
+					want, ok := expected[id]
+					require.True(t, ok, "unexpected span %q", id)
+					assert.Equal(t, want.s3Line(true), rec, "span %s", id)
+					seen++
+				}
+			}
+			assert.Equal(t, len(expected), seen)
+		})
 
-	t.Run("otlp http metadata mode", func(t *testing.T) {
-		target := newOTLPTarget(t, 0)
-		_, stopErr := env.runTraceHTTPUntil(t, "http-2", target, map[string]string{"secrets.TRACE_EXPORT_CONTENT_MODE": "metadata"}, func() bool {
-			return target.spanCount() >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
+		t.Run("otlp http", func(t *testing.T) {
+			t.Parallel()
+			target := newOTLPTarget(t, 0)
+			logs, stopErr := env.runTraceHTTPUntil(t, "http-1", target, nil, func() bool {
+				return target.spanCount() >= len(expected)
+			}, 2*time.Second)
+			require.NoError(t, stopErr, "a healthy pipeline must stop cleanly")
+			assertNoErrorLogs(t, logs)
 
-		got, _ := target.spans()
-		require.Len(t, got, len(expected))
-		for id, want := range expected {
-			assert.Equal(t, want.otlp(true), got[id], "span %s", id)
-		}
-	})
+			got, deliveries := target.spans()
+			require.Len(t, got, len(expected))
+			for id, want := range expected {
+				assert.Equal(t, want.otlp(false), got[id], "span %s", id)
+				assert.Equal(t, 1, deliveries[id], "span %s delivered more than once", id)
+			}
+			for _, req := range target.requests() {
+				assert.Equal(t, "/base/v1/traces", req.path)
+				assert.Equal(t, "application/json", req.header.Get("Content-Type"))
+				assert.Equal(t, traceAuthorization, req.header.Get("Authorization"))
+				assert.Equal(t, "4", req.header.Get("X-Langfuse-Ingestion-Version"))
+				assert.Empty(t, req.header.Get("Content-Encoding"), "the request body is not compressed")
+			}
+		})
 
-	t.Run("otlp http resource attributes", func(t *testing.T) {
-		// Through the real output: the configured attributes are on every
-		// span's resource at the target, one replacing what the span had.
-		target := newOTLPTarget(t, 0)
-		_, stopErr := env.runTraceHTTPUntil(t, "http-attrs", target, map[string]string{
-			"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=my project,service.name=replaced",
-		}, func() bool {
-			return target.spanCount() >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
+		t.Run("otlp http metadata mode", func(t *testing.T) {
+			t.Parallel()
+			target := newOTLPTarget(t, 0)
+			_, stopErr := env.runTraceHTTPUntil(t, "http-2", target, map[string]string{"secrets.TRACE_EXPORT_CONTENT_MODE": "metadata"}, func() bool {
+				return target.spanCount() >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
 
-		got, _ := target.spans()
-		require.Len(t, got, len(expected))
-		for id, want := range expected {
-			wantSpan := want.otlp(false)
-			wantSpan.Resource = maps.Clone(wantSpan.Resource)
-			wantSpan.Resource["openinference.project.name"] = "my project"
-			wantSpan.Resource["service.name"] = "replaced"
-			assert.Equal(t, wantSpan, got[id], "span %s", id)
-		}
-	})
+			got, _ := target.spans()
+			require.Len(t, got, len(expected))
+			for id, want := range expected {
+				assert.Equal(t, want.otlp(true), got[id], "span %s", id)
+			}
+		})
 
-	t.Run("otlp http protobuf", func(t *testing.T) {
-		target := newOTLPTarget(t, 0)
-		_, stopErr := env.runTraceHTTPUntil(t, "http-proto", target, map[string]string{
-			"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE": "protobuf",
-		}, func() bool {
-			return target.spanCount() >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
+		t.Run("otlp http resource attributes", func(t *testing.T) {
+			t.Parallel()
+			// Through the real output: the configured attributes are on every
+			// span's resource at the target, one replacing what the span had.
+			target := newOTLPTarget(t, 0)
+			_, stopErr := env.runTraceHTTPUntil(t, "http-attrs", target, map[string]string{
+				"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=my project,service.name=replaced",
+			}, func() bool {
+				return target.spanCount() >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
 
-		got, deliveries := target.spans()
-		require.Len(t, got, len(expected))
-		for id, want := range expected {
-			assert.Equal(t, want.otlp(false), got[id], "span %s", id)
-			assert.Equal(t, 1, deliveries[id], "span %s delivered more than once", id)
-		}
-		for _, req := range target.requests() {
-			assert.Equal(t, "application/x-protobuf", req.header.Get("Content-Type"))
-		}
-	})
+			got, _ := target.spans()
+			require.Len(t, got, len(expected))
+			for id, want := range expected {
+				wantSpan := want.otlp(false)
+				wantSpan.Resource = maps.Clone(wantSpan.Resource)
+				wantSpan.Resource["openinference.project.name"] = "my project"
+				wantSpan.Resource["service.name"] = "replaced"
+				assert.Equal(t, wantSpan, got[id], "span %s", id)
+			}
+		})
 
-	t.Run("phoenix routes by resource attribute", func(t *testing.T) {
-		// A real OTLP service, and one that files spans by a resource
-		// attribute: Phoenix puts a span in the project named by
-		// openinference.project.name. It takes protobuf only.
-		const project = "routed, by attribute"
-		phoenix := startPhoenix(t)
-		_, stopErr := env.runTraceHTTPWithEndpointUntil(t, "http-phoenix", phoenix.url, map[string]string{
-			"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE":   "protobuf",
-			"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=routed%2C by attribute",
-		}, func() bool {
-			return len(phoenix.spanIDs(t, project)) >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
+		t.Run("otlp http protobuf", func(t *testing.T) {
+			t.Parallel()
+			target := newOTLPTarget(t, 0)
+			_, stopErr := env.runTraceHTTPUntil(t, "http-proto", target, map[string]string{
+				"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE": "protobuf",
+			}, func() bool {
+				return target.spanCount() >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
 
-		got := phoenix.spanIDs(t, project)
-		assert.Len(t, got, len(expected), "spans in the project the attribute names")
-		for id := range expected {
-			assert.Contains(t, got, id, "span %s is not in the project", id)
-		}
-		assert.Empty(t, phoenix.spanIDs(t, "default"), "no span may fall back to the default project")
-	})
+			got, deliveries := target.spans()
+			require.Len(t, got, len(expected))
+			for id, want := range expected {
+				assert.Equal(t, want.otlp(false), got[id], "span %s", id)
+				assert.Equal(t, 1, deliveries[id], "span %s delivered more than once", id)
+			}
+			for _, req := range target.requests() {
+				assert.Equal(t, "application/x-protobuf", req.header.Get("Content-Type"))
+			}
+		})
 
-	t.Run("otlp http target failing first", func(t *testing.T) {
-		// Nothing may be committed for a request the target rejected, so
-		// every span must still arrive once the target recovers.
-		const failures = 8
-		target := newOTLPTarget(t, failures)
-		_, stopErr := env.runTraceHTTPUntil(t, "http-3", target, nil, func() bool {
-			return target.spanCount() >= len(expected)
-		}, 0)
-		require.NoError(t, stopErr)
+		t.Run("phoenix routes by resource attribute", func(t *testing.T) {
+			t.Parallel()
+			// A real OTLP service, and one that files spans by a resource
+			// attribute: Phoenix puts a span in the project named by
+			// openinference.project.name. It takes protobuf only.
+			const project = "routed, by attribute"
+			phoenix := startPhoenix(t)
+			_, stopErr := env.runTraceHTTPWithEndpointUntil(t, "http-phoenix", phoenix.url, map[string]string{
+				"secrets.TRACE_EXPORT_HTTP_CONTENT_TYPE":   "protobuf",
+				"secrets.TRACE_EXPORT_RESOURCE_ATTRIBUTES": "openinference.project.name=routed%2C by attribute",
+			}, func() bool {
+				return len(phoenix.spanIDs(t, project)) >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
 
-		got, _ := target.spans()
-		assert.Len(t, got, len(expected))
-		assert.Equal(t, failures, target.rejected(), "the target must have rejected its first requests")
+			got := phoenix.spanIDs(t, project)
+			assert.Len(t, got, len(expected), "spans in the project the attribute names")
+			for id := range expected {
+				assert.Contains(t, got, id, "span %s is not in the project", id)
+			}
+			assert.Empty(t, phoenix.spanIDs(t, "default"), "no span may fall back to the default project")
+		})
+
+		t.Run("otlp http target failing first", func(t *testing.T) {
+			t.Parallel()
+			// Nothing may be committed for a request the target rejected, so
+			// every span must still arrive once the target recovers.
+			const failures = 8
+			target := newOTLPTarget(t, failures)
+			_, stopErr := env.runTraceHTTPUntil(t, "http-3", target, nil, func() bool {
+				return target.spanCount() >= len(expected)
+			}, 0)
+			require.NoError(t, stopErr)
+
+			got, _ := target.spans()
+			assert.Len(t, got, len(expected))
+			assert.Equal(t, failures, target.rejected(), "the target must have rejected its first requests")
+		})
 	})
 
 	// Everything produced so far, added to as the subtests below produce more.
@@ -315,6 +330,42 @@ func TestIntegrationTraceExport(t *testing.T) {
 		maps.Copy(all, spans)
 		return spans
 	}
+
+	t.Run("otlp http rejected span", func(t *testing.T) {
+		// One span the target answers 400 to. It must be dropped alone:
+		// every other span arrives, and the pipeline commits past it.
+		marked := withAttribute(t, withNewSpanIDs(t, fixtures[0]), rejectAttribute, "1")
+		rec := marked.record(encoders[marked.topic])
+		rec.Partition = 0
+		require.NoError(t, manual.ProduceSync(t.Context(), rec).FirstErr())
+		maps.Copy(all, expectedSpans(t, md, []traceFixture{marked}))
+
+		target := newScriptedTarget(t, rejectMarked)
+		delivered := func() int {
+			target.mu.Lock()
+			defer target.mu.Unlock()
+			return len(target.deliveries)
+		}
+		// Linger past the commit period so the offsets checked below have
+		// been committed.
+		logs, stopErr := env.runTraceHTTPWithEndpointUntil(t, "http-reject", target.server.URL, nil, func() bool {
+			return delivered() >= len(all)-1
+		}, 12*time.Second)
+		require.NoError(t, stopErr)
+
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		require.Len(t, target.rejects, 1)
+		for id := range all {
+			if _, rejected := target.rejects[id]; rejected {
+				assert.NotContains(t, target.deliveries, id, "the rejected span was accepted")
+				continue
+			}
+			assert.Equal(t, 1, target.deliveries[id], "span %s", id)
+		}
+		assert.Equal(t, 1, strings.Count(logs, "Dropped 1 trace messages"), "the rejected span is logged once")
+		env.assertCommittedToEnd(t, "trace-export-http-http-reject")
+	})
 
 	t.Run("s3 resume", func(t *testing.T) {
 		const prefix = "traces-run3"
@@ -494,6 +545,26 @@ func TestIntegrationTraceExport(t *testing.T) {
 		assert.Regexp(t, fmt.Sprintf(`kafka_offset="?%d"?`, poison.Offset), logs, "poison record not logged with its offset")
 		env.assertStalledAt(t, "trace-export-http-http-4", poison)
 	})
+}
+
+// assertCommittedToEnd checks a consumer group has committed every partition
+// of both topics to the end.
+func (e *testEnv) assertCommittedToEnd(t *testing.T, group string) {
+	t.Helper()
+	admin := kadm.NewClient(e.kafka)
+	committed, err := admin.FetchOffsets(t.Context(), group)
+	require.NoError(t, err)
+	ends, err := admin.ListEndOffsets(t.Context(), gatewayTopic, agentTopic)
+	require.NoError(t, err)
+	for _, topic := range []string{gatewayTopic, agentTopic} {
+		for _, p := range []int32{0, 1, 2} {
+			c, ok := committed.Lookup(topic, p)
+			end, _ := ends.Lookup(topic, p)
+			if assert.True(t, ok, "%s partition %d: no committed offset", topic, p) {
+				assert.Equal(t, end.Offset, c.At, "%s partition %d: not committed to the end", topic, p)
+			}
+		}
+	}
 }
 
 // assertStalledAt checks a consumer group has not committed past the poison

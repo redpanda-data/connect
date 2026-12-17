@@ -33,7 +33,7 @@ func newTestOrder(t *testing.T, start bson.Raw, maxBatch int, opening ...string)
 // last of its batch, and reports whether it was dropped.
 func mustAddEvent(t *testing.T, o *mergeOrder, sub int, data string) bool {
 	t.Helper()
-	dropped, err := o.addEvent(sub, changeEvent(data, "coll"), nil)
+	dropped, err := o.addEvent(sub, changeEvent(data, "coll"), nil, nil)
 	require.NoError(t, err)
 	return dropped
 }
@@ -42,7 +42,7 @@ func mustAddEvent(t *testing.T, o *mergeOrder, sub int, data string) bool {
 // last of a batch with the post-batch token postBatch.
 func mustAddLastEvent(t *testing.T, o *mergeOrder, sub int, data, postBatch string) {
 	t.Helper()
-	_, err := o.addEvent(sub, changeEvent(data, "coll"), resumeToken(postBatch))
+	_, err := o.addEvent(sub, changeEvent(data, "coll"), resumeToken(postBatch), nil)
 	require.NoError(t, err)
 }
 
@@ -100,22 +100,25 @@ func TestMergeOrderKeepsOpeningTokenOfEmptyPoll(t *testing.T) {
 	assert.Empty(t, nextData(o))
 }
 
-func TestMergeOrderKeepsPositionOfEmptyPollAtLastEvent(t *testing.T) {
+func TestMergeOrderReleasesTransactionAtEmptyPollOfLastEvent(t *testing.T) {
 	// An empty poll that repeats the token of the stream's last event shows
-	// nothing new: after T10#1, the stream may still return T10#2 of the
-	// same transaction. So T10#3 of the other stream must wait, and T10#2
-	// must not fail the read.
+	// that the stream read the oplog to its end, so it has returned every
+	// event at T10: the server sends an empty batch only at EOF, and keeps
+	// the token when no later time was read. So T10#3 of the other stream
+	// must not wait for a later oplog entry.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
 	mustAddEvent(t, o, 0, "820000000A000000012B042C01000001")
-	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
-	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000003", "820000000B000000012B0429")
+	mustAddLastEvent(t, o, 1, "820000000A000000012B042C01000003", "820000000A000000012B042C01000003")
 	assert.Equal(t, "820000000A000000012B042C01000001", nextData(o))
-	assert.Empty(t, nextData(o), "T10#3 came out before T10#2")
+	assert.Empty(t, nextData(o), "T10#3 came out before stream 0 read past T10#1")
 
-	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
-	mustAddEmptyPoll(t, o, 0, "820000000B000000012B0429")
-	assert.Equal(t, "820000000A000000012B042C01000002", nextData(o))
+	mustAddEmptyPoll(t, o, 0, "820000000A000000012B042C01000001")
 	assert.Equal(t, "820000000A000000012B042C01000003", nextData(o))
+
+	// So T10#2 of stream 0 can no longer come. If it did, it must fail the
+	// read: T10#3 is already out, so it would come out of order.
+	_, err := o.addEvent(0, changeEvent("820000000A000000012B042C01000002", "coll"), nil, nil)
+	assert.Error(t, err)
 }
 
 func TestMergeOrderReleasesEventAtTimeOfRepeatedBatchEnd(t *testing.T) {
@@ -193,7 +196,7 @@ func TestMergeOrderRejectsEventAtOrBeforeItsStreamPosition(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
 			mustAddEvent(t, o, 0, "8200000014000000012B0204")
-			_, err := o.addEvent(0, changeEvent(tc.event, "coll"), nil)
+			_, err := o.addEvent(0, changeEvent(tc.event, "coll"), nil, nil)
 			assert.Error(t, err)
 		})
 	}
@@ -222,7 +225,7 @@ func TestMergeOrderRejectsEventWithoutResumeToken(t *testing.T) {
 			o := newTestOrder(t, nil, 10, beforeAll)
 			raw, err := bson.Marshal(tc.event)
 			require.NoError(t, err)
-			_, err = o.addEvent(0, raw, nil)
+			_, err = o.addEvent(0, raw, nil, nil)
 			assert.Error(t, err)
 		})
 	}
@@ -232,7 +235,7 @@ func TestMergeOrderRejectsPostBatchTokenWithoutData(t *testing.T) {
 	o := newTestOrder(t, nil, 10, beforeAll)
 	postBatch, err := bson.Marshal(bson.D{{Key: "x", Value: 1}})
 	require.NoError(t, err)
-	_, err = o.addEvent(0, changeEvent("820000000A000000012B0204", "coll"), postBatch)
+	_, err = o.addEvent(0, changeEvent("820000000A000000012B0204", "coll"), postBatch, nil)
 	assert.Error(t, err)
 }
 
@@ -253,10 +256,10 @@ func TestMergeOrderFailsEveryCallAfterAnError(t *testing.T) {
 	// must not take or release more events.
 	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
 	mustAddEvent(t, o, 0, "8200000014000000012B0204")
-	_, firstErr := o.addEvent(0, changeEvent("820000000A000000012B0204", "coll"), nil)
+	_, firstErr := o.addEvent(0, changeEvent("820000000A000000012B0204", "coll"), nil, nil)
 	require.Error(t, firstErr)
 
-	_, err := o.addEvent(1, changeEvent("820000000F000000012B0204", "coll"), resumeToken("8200000019000000010004"))
+	_, err := o.addEvent(1, changeEvent("820000000F000000012B0204", "coll"), resumeToken("8200000019000000010004"), nil)
 	assert.ErrorIs(t, err, firstErr)
 	assert.ErrorIs(t, o.addEmptyPoll(0, resumeToken("8200000019000000010004")), firstErr)
 	_, ok := o.next()
@@ -418,11 +421,39 @@ func TestMergeOrderPositionDoesNotKeepEventAlive(t *testing.T) {
 	// see if the position still has its token.
 	o := newTestOrder(t, nil, 10, beforeAll)
 	raw := changeEvent("820000000A000000012B0204", "coll")
-	_, err := o.addEvent(0, raw, nil)
+	_, err := o.addEvent(0, raw, nil, nil)
 	require.NoError(t, err)
 	_, ok := o.next()
 	require.True(t, ok)
 
 	clear(raw)
 	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(o))
+}
+
+func TestMergeOrderIdlePositionInTransaction(t *testing.T) {
+	// A transaction at T writes foo 1, bar 2 and foo 3. Once bar returned 2
+	// but did not poll again, the merge releases 1 and 2 and holds 3. An idle
+	// position at T would tell the incremental snapshot that every change at
+	// T was emitted, while foo 3 is still to come.
+	o := newTestOrder(t, nil, 10, beforeAll, beforeAll)
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000000")
+	mustAddEvent(t, o, 1, "820000000A000000012B042C01000001")
+	mustAddEvent(t, o, 0, "820000000A000000012B042C01000002")
+	require.Equal(t, "820000000A000000012B042C01000000", nextData(o))
+	require.Equal(t, "820000000A000000012B042C01000001", nextData(o))
+	require.Empty(t, nextData(o))
+
+	pos, err := o.idlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos)
+}
+
+func TestMergeOrderIdlePositionAtStart(t *testing.T) {
+	// Before the merge returns an event, it is at the start, which is the
+	// token of an event. The other events of its transaction can still come.
+	o := newTestOrder(t, resumeToken("820000000A000000012B042C01000000"), 10, beforeAll, beforeAll)
+
+	pos, err := o.idlePosition()
+	require.NoError(t, err)
+	assert.Equal(t, bson.Timestamp{T: 10, I: 0}, pos)
 }

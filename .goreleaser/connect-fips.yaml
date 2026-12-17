@@ -9,12 +9,17 @@ builds:
     binary: redpanda-connect-fips
     goos: [linux]
     goarch: [amd64]
+    # Native Go FIPS 140-3 build, like rpk-fips: GOFIPS140=certified compiles
+    # the newest CMVP-certified Go Cryptographic Module into a static binary
+    # with FIPS mode on by default. It needs no OpenSSL, so it runs under any
+    # rpk-fips. Resolved module version: `go version -m`.
     hooks:
       post:
-        - cmd: ./resources/scripts/fips_patchelf.sh "{{ .Path }}"
+        # Fail the build if the binary embeds no frozen FIPS module.
+        - cmd: grep -aq "GOFIPS140=v" "{{ .Path }}"
     env:
-      - CGO_ENABLED=1
-      - PATH={{ .Env.RUNNER_TEMP }}/microsoft/go/bin:{{ .Env.PATH }}
+      - CGO_ENABLED=0
+      - GOFIPS140=certified
     tags:
       - timetzdata
     ldflags: -s -w
@@ -40,20 +45,13 @@ nfpms:
     description: Redpanda Connect FIPS is a high performance and resilient stream processor.
     package_name: redpanda-connect-fips
     file_name_template: "{{ .ConventionalFileName }}"
-    bindir: /opt/redpanda/libexec
+    # this is the default value, but specifying explicitly it relates to the symlink creation below
+    bindir: /usr/bin
     contents:
-      - src: resources/scripts/fips_wrapper.sh
-        dst: /usr/bin/redpanda-connect-fips
-        file_info:
-          mode: 0755
-          owner: root
-          group: root
       # installs an alias so users can type `rpk connect`
-      - src: /opt/redpanda/libexec/redpanda-connect-fips
+      - src: /usr/bin/redpanda-connect-fips
         dst: /usr/bin/.rpk.ac-connect
         type: symlink
-    dependencies:
-      - redpanda-rpk-fips
     ids:
       - connect-fips
     vendor: Redpanda Data, Inc.

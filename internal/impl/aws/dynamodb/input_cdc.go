@@ -36,6 +36,7 @@ import (
 	baws "github.com/redpanda-data/connect/v4/internal/impl/aws"
 	"github.com/redpanda-data/connect/v4/internal/impl/aws/config"
 	incsnapshot "github.com/redpanda-data/connect/v4/internal/impl/aws/dynamodb/incrementalsnapshot"
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 type asyncMessage struct {
@@ -1231,6 +1232,10 @@ func dynamoCDCInputConfigFromParsed(pConf *service.ParsedConfig) (conf dynamoDBC
 }
 
 func newDynamoDBCDCInputFromConfig(pConf *service.ParsedConfig, mgr *service.Resources) (*dynamoDBCDCInput, error) {
+	if err := license.CheckRunningEnterprise(mgr); err != nil {
+		return nil, err
+	}
+
 	conf, err := dynamoCDCInputConfigFromParsed(pConf)
 	if err != nil {
 		return nil, err

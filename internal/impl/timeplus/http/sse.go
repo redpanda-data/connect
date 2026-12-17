@@ -129,6 +129,10 @@ func (c *sseClient) Run(sql string) error {
 
 			switch string(ev.Event) {
 			case "":
+				// SSE dispatches no event with empty data (a comment, an id line).
+				if len(ev.Data) == 0 {
+					continue
+				}
 				var events [][]any
 				if err := json.Unmarshal(ev.Data, &events); err != nil {
 					c.readErr = err

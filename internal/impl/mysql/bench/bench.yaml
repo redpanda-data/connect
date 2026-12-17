@@ -1,0 +1,13 @@
+name: mysql_cdc
+component: mysql_cdc
+kind: input
+summary: Snapshot read throughput of mysql_cdc on MySQL 8.0 in Docker, into drop
+results: docs/benchmark-results/mysql-cdc.md
+requires:
+  tools: [docker, go]
+  env: ["REDPANDA_LICENSE_FILEPATH|REDPANDA_LICENSE"]
+  ports: [3306]
+scenarios:
+  - name: snapshot
+    description: Snapshot of the cart table, 10M rows of about 600 B, into drop
+    max_duration: 10m

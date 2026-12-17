@@ -109,7 +109,7 @@ func newSignalConnectInput(t *testing.T, yaml string, stub *signalConnectStub) *
 	t.Helper()
 	pConf, err := dynamoDBCDCInputConfig().ParseYAML(yaml, service.NewEnvironment())
 	require.NoError(t, err)
-	d, err := newDynamoDBCDCInputFromConfig(pConf, service.MockResources())
+	d, err := newDynamoDBCDCInputFromConfig(pConf, licensedMockResources())
 	require.NoError(t, err)
 	d.awsConf = aws.Config{
 		Region:      "us-east-1",

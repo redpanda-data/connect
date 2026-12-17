@@ -44,7 +44,9 @@ services:
       - --gtid-mode=ON
       - --enforce-gtid-consistency=ON
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-u", "root", "-ppassword", "--silent"]
+      # Over TCP: the image first runs a temporary server without networking,
+      # before the database exists, and a socket ping would pass on it.
+      test: ["CMD", "mysql", "-h", "127.0.0.1", "-u", "root", "-ppassword", "-e", "SELECT 1"]
       interval: 5s
       timeout: 5s
       retries: 12

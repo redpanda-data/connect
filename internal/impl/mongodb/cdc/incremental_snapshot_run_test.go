@@ -15,8 +15,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,12 +25,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/redpanda-data/connect/v4/internal/replication/incrementalsnapshot"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 func TestRetryable(t *testing.T) {
@@ -136,89 +133,22 @@ func (f *fakeIncDeps) FetchChunk(ctx context.Context, table incrementalsnapshot.
 	return fetchChunk(ctx, &fakeChunkReader{t: f.t, ids: f.ids[table.Table]}, table, lower, upper, limit)
 }
 
-// recordingMetrics is a metrics exporter recording counter totals and gauge
-// values by name and label values.
-type recordingMetrics struct {
-	mu     sync.Mutex
-	values map[string]int64
-}
-
-type recordingMetric struct {
-	r   *recordingMetrics
-	key string
-}
-
-func (m recordingMetric) Incr(n int64)                { m.r.update(m.key, func(v int64) int64 { return v + n }) }
-func (m recordingMetric) IncrFloat64(n float64)       { m.Incr(int64(n)) }
-func (m recordingMetric) Set(n int64)                 { m.r.update(m.key, func(int64) int64 { return n }) }
-func (m recordingMetric) SetFloat64(n float64)        { m.Set(int64(n)) }
-func (m recordingMetric) DecrFloat64(n float64)       { m.Incr(-int64(n)) }
-func (recordingMetric) Timing(int64)                  {}
-func (*recordingMetrics) Close(context.Context) error { return nil }
-
-func metricKey(name string, labels []string) string {
-	return strings.Join(append([]string{name}, labels...), "|")
-}
-
-func (r *recordingMetrics) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(labels ...string) service.MetricsExporterCounter {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) NewTimerCtor(name string, _ ...string) service.MetricsExporterTimerCtor {
-	return func(labels ...string) service.MetricsExporterTimer {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) NewGaugeCtor(name string, _ ...string) service.MetricsExporterGaugeCtor {
-	return func(labels ...string) service.MetricsExporterGauge {
-		return recordingMetric{r: r, key: metricKey(name, labels)}
-	}
-}
-
-func (r *recordingMetrics) update(key string, fn func(int64) int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.values[key] = fn(r.values[key])
-}
-
-func (r *recordingMetrics) get(name string, labels ...string) int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.values[metricKey(name, labels)]
-}
-
-func newRecordingResources(t *testing.T, logs *logCapture) (*service.Resources, *recordingMetrics) {
-	t.Helper()
-	rec := &recordingMetrics{values: map[string]int64{}}
-	env := service.NewEmptyEnvironment()
-	require.NoError(t, env.RegisterMetricsExporter("recording", service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return rec, nil }))
-	// The resource builder defaults to the "none" tracer, which lives in a
-	// plugin package this test binary does not import.
-	require.NoError(t, env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) { return noop.NewTracerProvider(), nil }))
-	builder := env.NewResourceBuilder()
-	require.NoError(t, builder.SetMetricsYAML("recording: {}"))
-	builder.SetLogger(slog.New(logs))
-	res, closeFn, err := builder.Build()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = closeFn(context.Background()) })
-	return res, rec
-}
-
 func TestIncSnapshotRunMetricsAndLogs(t *testing.T) {
 	logs := &logCapture{}
-	res, rec := newRecordingResources(t, logs)
+	res, rec := servicetest.NewMetricsResources(t, service.NewEmptyEnvironment(), func(b *service.ResourceBuilder) {
+		b.SetLogger(slog.New(logs))
+	})
+	remaining := func() int64 {
+		v, _ := rec.Gauge(metricIncSnapshotRemaining)
+		return v
+	}
 	deps := &fakeIncDeps{t: t, ids: map[string][]int32{"a": {1, 2, 3}, "b": {1, 2}}, failing: 1}
 
 	run := newIncSnapshotRunBase("db", res.Logger(), res.Metrics())
 	require.NoError(t, run.setUp(deps, []string{"a", "b"}, 2, 0, nil))
 	require.NoError(t, run.start(t.Context()))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotDeferred), "the first read failed transiently")
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotRemaining))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotDeferred), "the first read failed transiently")
+	assert.EqualValues(t, 2, remaining())
 
 	var released []int32
 	emit := func(rows []incrementalsnapshot.Row) error {
@@ -231,12 +161,12 @@ func TestIncSnapshotRunMetricsAndLogs(t *testing.T) {
 	}
 
 	assert.Len(t, released, 5)
-	assert.EqualValues(t, 3, rec.get(metricIncSnapshotDocuments, "a"))
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotDocuments, "b"))
-	assert.EqualValues(t, 2, rec.get(metricIncSnapshotChunks, "a"))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotChunks, "b"))
-	assert.EqualValues(t, 1, rec.get(metricIncSnapshotDeferred))
-	assert.EqualValues(t, 0, rec.get(metricIncSnapshotRemaining))
+	assert.EqualValues(t, 3, rec.Counter(metricIncSnapshotDocuments, "a"))
+	assert.EqualValues(t, 2, rec.Counter(metricIncSnapshotDocuments, "b"))
+	assert.EqualValues(t, 2, rec.Counter(metricIncSnapshotChunks, "a"))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotChunks, "b"))
+	assert.EqualValues(t, 1, rec.Counter(metricIncSnapshotDeferred))
+	assert.EqualValues(t, 0, remaining())
 
 	assert.Len(t, logs.matching("Incremental snapshot reading collection a"), 1)
 	assert.Len(t, logs.matching("Incremental snapshot finished reading collection a, 3 documents"), 1)
@@ -254,40 +184,32 @@ type loadFixture struct {
 
 func newLoadFixture(t *testing.T) *loadFixture {
 	t.Helper()
-	const cacheName = "checkpoints"
-	res := service.MockResources(service.MockResourcesOptAddCache(cacheName))
+	position := newTestPositionStore(t)
 	// Connect does not dial: only the database name is used.
 	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
-	raw, err := bson.Marshal(bson.M{"_data": "position"})
-	require.NoError(t, err)
 	return &loadFixture{
 		m: &mongoCDC{
-			logger:      res.Logger(),
+			logger:      position.logger,
 			db:          client.Database("db"),
 			collections: []string{"foo", "bar"},
 			incremental: true,
-			checkpoint:  &checkpointCache{cacheEntry{resources: res, cacheName: cacheName, cacheKey: "key"}},
-			incStateStore: &incStateCache{cacheEntry{
-				resources: res, cacheName: cacheName, cacheKey: "key" + incSnapshotKeySuffix,
-			}},
+			position:    position,
 		},
-		token: bson.Raw(raw),
-		res:   res,
+		token: testToken(t, "position"),
+		res:   service.MockResources(),
 	}
 }
 
 func (f *loadFixture) storeProgress(t *testing.T, b []byte) {
 	t.Helper()
-	require.NoError(t, f.m.incStateStore.Store(t.Context(), b))
+	require.NoError(t, f.m.position.progress.Store(t.Context(), b))
 }
 
 func (f *loadFixture) storedToken(t *testing.T) bson.Raw {
 	t.Helper()
-	token, err := f.m.checkpoint.Load(t.Context())
-	require.NoError(t, err)
-	return token
+	return storedTokenOf(t, f.m.position)
 }
 
 func TestLoadIncSnapshotState(t *testing.T) {
@@ -302,11 +224,10 @@ func TestLoadIncSnapshotState(t *testing.T) {
 	t.Run("no stream position ignores stored progress", func(t *testing.T) {
 		f := newLoadFixture(t)
 		f.storeProgress(t, []byte(`{`))
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), nil)
+		state, err := f.m.loadIncSnapshotState(t.Context(), nil)
 		require.NoError(t, err)
 		assert.Nil(t, state)
-		assert.Nil(t, token)
-		stale, err := f.m.incStateStore.get(t.Context())
+		stale, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stale, "progress without a position is removed, or it could pair with the position this start stores")
 	})
@@ -318,14 +239,13 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f.m.incremental = false
 		f.m.signalCollection = "signals"
 		f.storeProgress(t, []byte(`{`))
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), nil)
+		state, err := f.m.loadIncSnapshotState(t.Context(), nil)
 		require.NoError(t, err)
-		assert.Nil(t, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
 		assert.Nil(t, state.CurrentTable)
-		stale, err := f.m.incStateStore.get(t.Context())
+		stale, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stale, "stale progress is removed")
 
@@ -339,9 +259,8 @@ func TestLoadIncSnapshotState(t *testing.T) {
 
 	t.Run("position without progress marks every collection read", func(t *testing.T) {
 		f := newLoadFixture(t)
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -367,9 +286,8 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f.m.signalCollection = "signals"
 		storeProgressWithoutBar(t, f)
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
@@ -397,7 +315,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, err)
 		f.storeProgress(t, b)
 
-		state, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		assert.Equal(t, want, state, "a collection queued or being read is a requested read, not an unknown one")
 	})
@@ -406,7 +324,7 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f := newLoadFixture(t)
 		storeProgressWithoutBar(t, f)
 
-		state, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo"), state.Tables, "the progress is returned as stored")
@@ -420,16 +338,16 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		f := newLoadFixture(t)
 		f.m.incremental = false
 		f.m.signalCollection = "signals"
-		require.NoError(t, f.m.checkpoint.Store(t.Context(), f.token))
+		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token, "the stream must resume from its position")
+		assert.Equal(t, f.token, f.storedToken(t), "the stored position must survive")
 		require.NotNil(t, state)
 		assert.Equal(t, tables("foo", "bar"), state.Tables)
 		assert.Empty(t, state.RemainingTables)
-		stored, err := f.m.incStateStore.Load(t.Context())
+		stored, err := f.m.position.progress.Load(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stored, "the corrupt progress is cleared")
 
@@ -440,15 +358,14 @@ func TestLoadIncSnapshotState(t *testing.T) {
 
 	t.Run("corrupt progress keeps the position and queues every collection", func(t *testing.T) {
 		f := newLoadFixture(t)
-		require.NoError(t, f.m.checkpoint.Store(t.Context(), f.token))
+		require.NoError(t, f.m.position.tokens.Store(t.Context(), f.token))
 		f.storeProgress(t, []byte(`{`))
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
 		assert.Nil(t, state, "no progress, so every collection is read again")
-		assert.Equal(t, f.token, token, "the stream must resume from its position, or deletes since it are lost")
 		assert.Equal(t, f.token, f.storedToken(t), "the stored position must survive")
-		stored, err := f.m.incStateStore.Load(t.Context())
+		stored, err := f.m.position.progress.Load(t.Context())
 		require.NoError(t, err)
 		assert.Nil(t, stored, "the corrupt progress is cleared")
 
@@ -471,16 +388,15 @@ func TestLoadIncSnapshotState(t *testing.T) {
 		require.NoError(t, err)
 		f.storeProgress(t, b)
 
-		state, token, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		state, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.NoError(t, err)
-		assert.Equal(t, f.token, token)
 		assert.Equal(t, want, state)
 	})
 
 	t.Run("unreadable cache fails", func(t *testing.T) {
 		f := newLoadFixture(t)
-		f.m.incStateStore.cacheName = "missing"
-		_, _, err := f.m.loadIncSnapshotState(t.Context(), f.token)
+		f.m.position.progress.cacheName = "missing"
+		_, err := f.m.loadIncSnapshotState(t.Context(), f.token)
 		require.ErrorContains(t, err, "unable to load incremental snapshot progress")
 	})
 }
@@ -491,17 +407,17 @@ func TestLoadIncSnapshotState(t *testing.T) {
 // back.
 func TestCommitPositionStoresProgressBeforeToken(t *testing.T) {
 	f := newLoadFixture(t)
-	epoch := f.m.beginTokenEpoch(nil)
-	f.m.incStateStore.cacheName = "missing" // every progress write fails
+	epoch := f.m.position.beginTokenEpoch(nil)
+	f.m.position.progress.cacheName = "missing" // every progress write fails
 
-	err := f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)})
+	err := f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)})
 	require.ErrorContains(t, err, "storing incremental snapshot progress")
 	assert.Nil(t, f.storedToken(t), "the token must not be stored ahead of its progress")
 
-	f.m.incStateStore.cacheName = "checkpoints"
-	require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)}))
+	f.m.position.progress.cacheName = "checkpoints"
+	require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: []byte(`{"version":1}`)}))
 	assert.Equal(t, f.token, f.storedToken(t))
-	stored, err := f.m.incStateStore.get(t.Context())
+	stored, err := f.m.position.progress.get(t.Context())
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"version":1}`, string(stored))
 }
@@ -515,43 +431,39 @@ func TestCommitPositionRefreshesProgress(t *testing.T) {
 	finished := []byte(`{"version":1,"tables":[{"schema":"db","table":"foo"}]}`)
 	expire := func(t *testing.T, f *loadFixture) {
 		t.Helper()
-		require.NoError(t, f.m.incStateStore.Delete(t.Context()))
+		require.NoError(t, f.m.position.progress.Delete(t.Context()))
 	}
 	stored := func(t *testing.T, f *loadFixture) []byte {
 		t.Helper()
-		b, err := f.m.incStateStore.get(t.Context())
+		b, err := f.m.position.progress.get(t.Context())
 		require.NoError(t, err)
 		return b
 	}
 
 	t.Run("pending progress is rewritten with each token", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		expire(t, f)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		assert.JSONEq(t, string(pending), string(stored(t, f)))
 	})
 
 	t.Run("pending progress is not rewritten without a token write", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: pending}))
 		expire(t, f)
-		m := f.m
-		m.resumeTokenMu.Lock()
-		err := m.storeIncStateLocked(t.Context(), false)
-		m.resumeTokenMu.Unlock()
-		require.NoError(t, err)
+		require.NoError(t, f.m.position.flush(t.Context()))
 		assert.Nil(t, stored(t, f))
 	})
 
 	t.Run("finished progress is rewritten with each token", func(t *testing.T) {
 		f := newLoadFixture(t)
-		epoch := f.m.beginTokenEpoch(nil)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
+		epoch := f.m.position.beginTokenEpoch(nil)
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
 		expire(t, f)
-		require.NoError(t, f.m.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
+		require.NoError(t, f.m.position.commitPosition(t.Context(), epoch, streamPosition{token: f.token, incState: finished}))
 		assert.JSONEq(t, string(finished), string(stored(t, f)))
 	})
 }

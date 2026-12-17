@@ -187,9 +187,25 @@ task lint   # lint the codebase
 task test   # unit and template tests
 ```
 
+## External Contributions
+
+Submit external source code contributions as [GitHub issues](https://github.com/redpanda-data/connect/issues). Each issue must define:
+
+- The problem and its impact.
+- Steps to reproduce, if applicable.
+- The proposed solution and its technical rationale.
+- Acceptance criteria and expected behavior.
+- A link to a reference implementation, if available.
+
+AI has made code generation easier. However, the increase in security attacks and spam has led us to temporarily suspend external pull requests. Our engineering teams and coding agents will work from GitHub issues.
+
+Redpanda powers some of the world's most critical systems across government, transportation, payments, and logistics. We must maintain high standards of code quality, correctness, and security.
+
+We intend to resume external pull requests when we can safely accept and verify contributions at scale.
+
 ## Contributing
 
-Contributions are welcome. Before opening a pull request, please make sure it has been:
+Before opening a pull request, make sure it has been:
 
 - Unit tested with `task test`
 - Linted with `task lint`

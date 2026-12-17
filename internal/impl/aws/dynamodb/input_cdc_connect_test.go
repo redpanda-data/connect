@@ -288,7 +288,7 @@ func TestStartTableCoordinatorStartsPersister(t *testing.T) {
 // main. The batcher counts only writes the store refused, so the input
 // counts the interrupted flush once.
 func TestFlushCheckpointCountsTimedOutFlush(t *testing.T) {
-	metrics, exporter := newCountingMetrics(t)
+	metrics, rec := newRecordedMetrics(t)
 	d := &dynamoDBCDCInput{
 		log:     service.MockResources().Logger(),
 		metrics: newDynamoDBCDCMetrics(metrics),
@@ -301,8 +301,8 @@ func TestFlushCheckpointCountsTimedOutFlush(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	assert.True(t, d.flushCheckpoint(ctx, b, "single-table"))
-	assert.Equal(t, int64(1), exporter.counter(metricCheckpointFailures))
+	assert.Equal(t, int64(1), rec.Counter(metricCheckpointFailures))
 
 	assert.False(t, d.flushCheckpoint(t.Context(), b, "single-table"))
-	assert.Equal(t, int64(1), exporter.counter(metricCheckpointFailures))
+	assert.Equal(t, int64(1), rec.Counter(metricCheckpointFailures))
 }

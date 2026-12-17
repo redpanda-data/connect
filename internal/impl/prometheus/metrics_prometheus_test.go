@@ -172,6 +172,126 @@ func TestPrometheusMetrics(t *testing.T) {
 	assert.Contains(t, body, "\ngaugethree 10.452")
 }
 
+func TestPrometheusInvalidUTF8LabelValues(t *testing.T) {
+	const invalid = "caf\xe9\xff"
+	const sanitized = "caf\uFFFD"
+
+	for _, histogram := range []bool{false, true} {
+		t.Run(fmt.Sprintf("histogram_%v", histogram), func(t *testing.T) {
+			nm := promFromYAML(t, "use_histogram_timing: %v", histogram)
+			handler := nm.HandlerFunc()
+
+			labelValues := []string{"valid", invalid}
+
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("counterutf", "label1", "label2")(labelValues...).Incr(3)
+				nm.NewGaugeCtor("gaugeutf", "label1", "label2")(labelValues...).Set(4)
+				nm.NewTimerCtor("timerutf", "label1", "label2")(labelValues...).Timing(5)
+			})
+			assert.Equal(t, []string{"valid", invalid}, labelValues, "the caller's label values must not be modified")
+
+			body := getPage(t, handler)
+			labels := `{label1="valid",label2="` + sanitized + `"}`
+			assert.Contains(t, body, "\ncounterutf"+labels+" 3")
+			assert.Contains(t, body, "\ngaugeutf"+labels+" 4")
+			assert.Contains(t, body, "\ntimerutf_count"+labels+" 1")
+
+			// The same invalid value resolves to the same series.
+			nm.NewCounterCtor("counterutf", "label1", "label2")("valid", invalid).Incr(1)
+			assert.Contains(t, getPage(t, handler), "\ncounterutf"+labels+" 4")
+		})
+	}
+}
+
+func TestPrometheusSameNameDifferentTypes(t *testing.T) {
+	for _, histogram := range []bool{false, true} {
+		t.Run(fmt.Sprintf("histogram_%v", histogram), func(t *testing.T) {
+			nm := promFromYAML(t, `
+use_histogram_timing: %v
+add_go_metrics: true
+`, histogram)
+
+			// The first registration of a name wins.
+			nm.NewCounterCtor("shared", "label")("a").Incr(3)
+
+			// Every later use of the name with another type, or with other
+			// label names, is skipped instead of panicking.
+			require.NotPanics(t, func() {
+				nm.NewGaugeCtor("shared", "label")("a").Set(7)
+				nm.NewTimerCtor("shared", "label")("a").Timing(11)
+				nm.NewGaugeCtor("shared", "other")("a").Set(7)
+				// Requested again, as each component using the name does.
+				nm.NewGaugeCtor("shared", "label")("a").Set(7)
+			})
+
+			// A name owned by the Go collector is skipped as well.
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("go_goroutines")().Incr(1)
+			})
+
+			nm.NewGaugeCtor("gauge_first")().Set(5)
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("gauge_first")().Incr(1)
+				nm.NewTimerCtor("gauge_first")().Timing(1)
+			})
+
+			nm.NewTimerCtor("timer_first")().Timing(1)
+			require.NotPanics(t, func() {
+				nm.NewCounterCtor("timer_first")().Incr(1)
+				nm.NewGaugeCtor("timer_first")().Set(1)
+			})
+
+			// The skipped metrics leave the registered ones usable.
+			nm.NewCounterCtor("shared", "label")("a").Incr(1)
+
+			body := getPage(t, nm.HandlerFunc())
+			assert.Contains(t, body, "# TYPE shared counter\n")
+			assert.Contains(t, body, `shared{label="a"} 4`)
+			assert.NotContains(t, body, "# TYPE shared gauge")
+			assert.Contains(t, body, "# TYPE gauge_first gauge\n")
+			assert.Contains(t, body, "gauge_first 5")
+			assert.Contains(t, body, "# TYPE go_goroutines gauge\n")
+			if histogram {
+				assert.Contains(t, body, "# TYPE timer_first histogram\n")
+			} else {
+				assert.Contains(t, body, "# TYPE timer_first summary\n")
+			}
+		})
+	}
+}
+
+func TestPrometheusSecondsSuffixNameCollision(t *testing.T) {
+	nm := promFromYAML(t, `
+use_histogram_timing: true
+histogram_timing_seconds_suffix: true
+`)
+
+	// The timer `latency_ns` is renamed to `latency_seconds`, which a counter
+	// already owns.
+	nm.NewCounterCtor("latency_seconds")().Incr(1)
+	require.NotPanics(t, func() {
+		nm.NewTimerCtor("latency_ns")().Timing(1)
+	})
+
+	body := getPage(t, nm.HandlerFunc())
+	assert.Contains(t, body, "# TYPE latency_seconds counter\n")
+	assert.Contains(t, body, "\nlatency_seconds 1\n")
+	assert.NotContains(t, body, "# TYPE latency_seconds histogram")
+}
+
+func TestValidLabelValues(t *testing.T) {
+	valid := []string{"a", "h\u00e9llo", ""}
+	out := validLabelValues(valid)
+	assert.Same(t, &valid[0], &out[0], "valid values are returned without copying")
+
+	assert.Empty(t, validLabelValues(nil))
+
+	assert.Equal(t,
+		[]string{"a", "b\uFFFD", "c", "\uFFFD(d"},
+		validLabelValues([]string{"a", "b\xff\xfe", "c", "\xc3\x28d"}),
+	)
+}
+
 func TestPrometheusDeleteSeriesPartialMatch(t *testing.T) {
 	nm, handler := getTestProm(t)
 

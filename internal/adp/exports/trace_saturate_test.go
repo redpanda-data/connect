@@ -58,6 +58,7 @@ import (
 //	SATURATE_BATCH_PERIOD      TRACE_EXPORT_S3_BATCH_PERIOD or TRACE_EXPORT_HTTP_BATCH_PERIOD (config default)
 //	SATURATE_BATCH_BYTES       the output's batching byte_size (config value)
 //	SATURATE_MAX_IN_FLIGHT     s3 only: the output's max_in_flight (config value)
+//	SATURATE_COMPRESSION       http only: TRACE_EXPORT_HTTP_COMPRESSION (config default)
 //	SATURATE_OUT               output directory ($TMPDIR/trace-export-saturate/<time>)
 //
 // What is counted as exported is spans: for s3, the counts the config writes
@@ -148,6 +149,7 @@ func TestSaturateTraceExport(t *testing.T) {
 		})
 		setIfGiven(inputs, "secrets.TRACE_EXPORT_HTTP_BATCH_COUNT", k.batchCount)
 		setIfGiven(inputs, "secrets.TRACE_EXPORT_HTTP_BATCH_PERIOD", k.batchPeriod)
+		setIfGiven(inputs, "secrets.TRACE_EXPORT_HTTP_COMPRESSION", os.Getenv("SATURATE_COMPRESSION"))
 		r.group = "trace-export-http-" + id
 		r.countExported = sink.count
 		r.exportedNote = "In flight is the pipeline's `input_received` times the mean spans per record, minus the spans the sink has received."

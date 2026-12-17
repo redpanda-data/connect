@@ -1,0 +1,13 @@
+name: sql_insert_mysql
+component: sql_insert
+kind: output
+summary: Write throughput of sql_insert into MySQL 8.0, from a Kafka topic, the counterpart of the JDBC sink comparison
+results: docs/benchmark-results/mysql-cdc.md
+requires:
+  tools: [docker, go]
+  ports: [3306, 9092]
+  notes: Runs Kafka (cp-kafka 7.7.8) and MySQL with Docker Compose. bench:load produces the events to a topic of 16 partitions; the run counts the rows that reached MySQL.
+scenarios:
+  - name: insert
+    description: Write 5M events of about 70 B from Kafka into the bench_events table
+    max_duration: 10m

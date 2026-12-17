@@ -178,7 +178,7 @@ ORDER BY ORDINAL_POSITION
 
 func (s *Snapshot) querySnapshotTable(ctx context.Context, tx *sql.Tx, table string, pk []string, lastSeenPkVal *map[string]any, limit int) (*sql.Rows, error) {
 	snapshotQueryParts := []string{
-		"SELECT * FROM " + table,
+		"SELECT * FROM " + quoteIdentifiers([]string{table})[0],
 	}
 
 	if lastSeenPkVal == nil {

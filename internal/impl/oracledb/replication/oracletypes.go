@@ -10,6 +10,29 @@ package replication
 
 import "github.com/redpanda-data/benthos/v4/public/schema"
 
+// UnboundedNumberMode selects how NUMBER-family columns that would otherwise
+// map to BigDecimal are typed and emitted. The zero value is
+// UnboundedNumberPrecise.
+type UnboundedNumberMode string
+
+const (
+	// UnboundedNumberPrecise types such columns as BigDecimal and emits
+	// canonical decimal strings, which is lossless.
+	UnboundedNumberPrecise UnboundedNumberMode = "precise"
+	// UnboundedNumberFloat64 types such columns as Float64 and emits float64
+	// values, which loses precision beyond roughly 15-17 significant digits.
+	UnboundedNumberFloat64 UnboundedNumberMode = "float64"
+)
+
+// unboundedNumber returns the common type for a column that has no lossless
+// bounded representation, according to mode.
+func unboundedNumber(name string, mode UnboundedNumberMode) schema.Common {
+	if mode == UnboundedNumberFloat64 {
+		return schema.Common{Name: name, Type: schema.Float64, Optional: true}
+	}
+	return schema.NewBigDecimal(name, true)
+}
+
 // NumberToCommon builds the schema.Common entry for an Oracle NUMBER-family
 // column from its precision and scale. It is the single source of truth for
 // NUMBER → common-type derivation, shared by the snapshot path (which reads
@@ -31,19 +54,19 @@ import "github.com/redpanda-data/benthos/v4/public/schema"
 //     schema sources disagree on the same column.
 //   - otherwise: Decimal(precision, scale), falling back to BigDecimal when the
 //     precision exceeds the bounded Decimal cap.
-func NumberToCommon(name string, precision, scale int64, hasDecimalInfo bool) schema.Common {
+func NumberToCommon(name string, precision, scale int64, hasDecimalInfo bool, mode UnboundedNumberMode) schema.Common {
 	if !hasDecimalInfo {
-		return schema.NewBigDecimal(name, true)
+		return unboundedNumber(name, mode)
 	}
 	if scale < 0 {
-		return schema.NewBigDecimal(name, true)
+		return unboundedNumber(name, mode)
 	}
 	// Scale greater than precision covers both the driver's undeclared-scale
 	// sentinel (e.g. go-ora's (38, 255) for bare NUMBER) and Oracle's legal
 	// declared form NUMBER(p, s>p) (e.g. NUMBER(2,5)); neither fits a bounded
 	// Decimal, so both map to BigDecimal.
 	if scale > precision {
-		return schema.NewBigDecimal(name, true)
+		return unboundedNumber(name, mode)
 	}
 	if scale == 0 && precision > 0 && precision <= MaxInt64DecimalPrecision {
 		return schema.Common{Name: name, Type: schema.Int64, Optional: true}
@@ -52,6 +75,6 @@ func NumberToCommon(name string, precision, scale int64, hasDecimalInfo bool) sc
 		return c
 	}
 	// Precision out of bounds for the bounded Decimal type — fall back to
-	// BigDecimal so the source remains lossless.
-	return schema.NewBigDecimal(name, true)
+	// BigDecimal so the source remains lossless (or Float64 when mode asks for it).
+	return unboundedNumber(name, mode)
 }

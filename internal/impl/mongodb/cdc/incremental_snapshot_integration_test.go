@@ -180,6 +180,11 @@ type replayed struct {
 	interleaved map[string]bool
 	// lastReadTime is the operation_time of the latest snapshot read.
 	lastReadTime bson.Timestamp
+	// readTimes counts snapshot reads by operation_time.
+	readTimes map[bson.Timestamp]int
+	// firstStreamedTime is the operation_time of the first message that is
+	// not a snapshot read. It is zero until a change is streamed.
+	firstStreamedTime bson.Timestamp
 	// signals counts signal inserts emitted from the signal collection,
 	// which are otherwise left out of the replay.
 	signals int
@@ -195,7 +200,7 @@ type replayed struct {
 func replay(o *outputHelper) replayed {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	r := replayed{docs: map[string]float64{}, readByColl: map[string]int{}, ops: map[string]int{}, reads: map[string]int{}, interleaved: map[string]bool{}}
+	r := replayed{docs: map[string]float64{}, readByColl: map[string]int{}, ops: map[string]int{}, reads: map[string]int{}, interleaved: map[string]bool{}, readTimes: map[bson.Timestamp]int{}}
 	streamed := false
 	for _, b := range o.batches {
 		for _, m := range b {
@@ -286,6 +291,9 @@ func (r *replayed) checkOperationTime(m *service.Message, op, coll string) {
 	}
 	if op == "read" {
 		r.lastReadTime = ts
+		r.readTimes[ts]++
+	} else if r.firstStreamedTime.IsZero() {
+		r.firstStreamedTime = ts
 	}
 }
 
@@ -340,10 +348,21 @@ func dbState(t *testing.T, db *databaseHelper, coll string) map[string]float64 {
 
 func TestIntegrationMongoCDCIncrementalSnapshotConcurrentWrites(t *testing.T) {
 	t.Parallel()
+	testIncrementalSnapshotConcurrentWrites(t, streamScopeDatabase)
+}
+
+// The merged stream feeds the snapshot's watermarks with its own position.
+func TestIntegrationMongoCDCIncrementalSnapshotConcurrentWritesCollectionScope(t *testing.T) {
+	t.Parallel()
+	testIncrementalSnapshotConcurrentWrites(t, streamScopeCollection)
+}
+
+func testIncrementalSnapshotConcurrentWrites(t *testing.T, streamScope string) {
 	stream, db, output := setup(t, `
 mongodb_cdc:
   url: '$URI'
   database: '$DATABASE'
+  stream_scope: `+streamScope+`
   checkpoint_cache: '$CACHE'
   json_marshal_mode: relaxed
   incremental_snapshot:

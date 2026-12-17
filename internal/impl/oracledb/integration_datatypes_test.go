@@ -11,7 +11,11 @@ package oracledb_test
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -31,6 +35,13 @@ import (
 
 	oracledbtest "github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
+
+// updateGolden rewrites testdata/schema_golden.json from the precise-mode
+// snapshot phase's schema instead of comparing against it. Only use it when an
+// intentional change to the emitted schema has been made.
+var updateGolden = flag.Bool("update", false, "rewrite testdata/schema_golden.json from the precise-mode snapshot schema instead of comparing")
+
+const schemaGoldenPath = "testdata/schema_golden.json"
 
 // capturedMessage holds a single emitted CDC message decoded for type analysis
 // alongside the common schema that travelled with it in metadata.
@@ -59,15 +70,98 @@ func decodeWithNumber(t *testing.T, raw string) map[string]any {
 	return m
 }
 
+// numberMode is one run of the data type consistency test: a value for the
+// unbounded_number_handling input field (omitted entirely when empty, so the
+// default is exercised too) and the number of rows seeded for the snapshot.
+type numberMode struct {
+	name string
+	// field is the unbounded_number_handling value; empty omits the field.
+	field string
+	// seedRows is the number of rows inserted before launch. Zero means one.
+	seedRows int
+}
+
+// unboundedColumns are the columns that `replication.NumberToCommon` types
+// BigDecimal by default and that unbounded_number_handling: float64 retypes as
+// Float64. Pinned by name so a silent change in which columns are affected
+// fails the test rather than moving both modes together.
+var unboundedColumns = []string{"ID", "NUM_NEG", "NUM_PLAIN", "FLT"}
+
+// unboundedValues holds, per unbounded column, the numeric value Oracle stores
+// after the INSERT (index 0) and after the UPDATE (index 1). NUM_NEG is
+// NUMBER(5,-2) so Oracle rounds 1234 to 1200 and 8765 to 8800. ID is generated
+// and asserted separately.
+var unboundedValues = map[string][2]float64{
+	"NUM_PLAIN": {12345.678, 100},
+	"NUM_NEG":   {1200, 8800},
+	"FLT":       {3.5, 9},
+}
+
 // TestIntegrationOracleDBCDCDataTypeConsistency verifies that the snapshot
 // (sql.Scan) and streaming (LogMiner) paths agree on both the yielded schema
 // and the Go type of every column value, and that the value is consistent with
 // the schema. In particular decimal columns must surface as canonical string
 // values (never a bare JSON number / json.Number), since downstream Avro
 // encoding rejects json.Number for string-typed fields.
+//
+// It runs once with the default unbounded_number_handling (precise) and once
+// with float64, where every column that is BigDecimal by default must instead
+// be Float64 with numeric values in every phase.
 func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
+
+	modes := []numberMode{
+		{name: "precise"},
+		// Too few rows to be split into chunks; this only checks that each
+		// is read exactly once.
+		{name: "float64", field: "float64", seedRows: 25},
+	}
+
+	var (
+		mu      sync.Mutex
+		schemas = map[string]map[string]schema.Common{}
+	)
+	// The group subtest returns only once its parallel children have finished,
+	// so the cross-mode comparison below sees both schemas.
+	t.Run("modes", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				t.Parallel()
+				ref := runDataTypeConsistency(t, mode)
+				mu.Lock()
+				defer mu.Unlock()
+				schemas[mode.name] = ref
+			})
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// float64 must differ from precise in exactly the unbounded columns, and
+	// there only by BigDecimal becoming a plain optional Float64.
+	precise, float64Mode := schemas["precise"], schemas["float64"]
+	require.NotEmpty(t, precise)
+	require.Len(t, float64Mode, len(precise))
+	var bigDecimals []string
+	for col, want := range precise {
+		if want.Type == schema.BigDecimal {
+			bigDecimals = append(bigDecimals, col)
+			want = schema.Common{Name: col, Type: schema.Float64, Optional: true}
+		}
+		assert.Equalf(t, want, float64Mode[col], "float64 mode schema for %q", col)
+	}
+	assert.ElementsMatch(t, unboundedColumns, bigDecimals, "columns typed BigDecimal in precise mode")
+}
+
+// runDataTypeConsistency runs the four-phase consistency check against its own
+// schema, table and checkpoint table (so modes are independent and can run in
+// parallel) and returns the snapshot's column schema for cross-mode comparison.
+func runDataTypeConsistency(t *testing.T, mode numberMode) map[string]schema.Common {
+	t.Helper()
+	isFloat64 := mode.field == "float64"
+	seedRows := max(mode.seedRows, 1)
 
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
@@ -92,6 +186,10 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 		dt          DATE,
 		ts          TIMESTAMP,
 		ts_tz       TIMESTAMP WITH TIME ZONE,
+		ts_ltz      TIMESTAMP WITH LOCAL TIME ZONE,
+		ts_9        TIMESTAMP(9),
+		ts_frac     TIMESTAMP(6),
+		nch         NCHAR(5),
 		rw          RAW(16)
 	)`
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), fullTable, create))
@@ -100,7 +198,7 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 	// LogMiner SQL_REDO reports. Used once before launch (snapshot) and once
 	// after launch (streaming).
 	insertSQL := `INSERT INTO ` + db.Schema + `.all_types
-		(num_plain, num_38, num_38_0, num_38_2, num_10_2, num_5_0, num_star_2, num_neg, num_int, flt, bin_float, bin_double, vc, ch, nvc, dt, ts, ts_tz, rw)
+		(num_plain, num_38, num_38_0, num_38_2, num_10_2, num_5_0, num_star_2, num_neg, num_int, flt, bin_float, bin_double, vc, ch, nvc, dt, ts, ts_tz, ts_ltz, ts_9, ts_frac, nch, rw)
 		VALUES (
 			12345.678,
 			123456789012345678901234567890,
@@ -118,6 +216,10 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 			TO_DATE('2024-01-15','YYYY-MM-DD'),
 			TO_TIMESTAMP('2024-01-15 10:30:00','YYYY-MM-DD HH24:MI:SS'),
 			TO_TIMESTAMP_TZ('2024-01-15 10:30:00.000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+			TO_TIMESTAMP_TZ('2024-01-15 10:30:00.000000 +05:00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'),
+			TO_TIMESTAMP('2024-01-15 10:30:00.123456789','YYYY-MM-DD HH24:MI:SS.FF9'),
+			TO_TIMESTAMP('2024-01-15 10:30:00.123456','YYYY-MM-DD HH24:MI:SS.FF6'),
+			N'nch',
 			HEXTORAW('48656C6C6F')
 		)`
 
@@ -138,12 +240,30 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 		flt        = 9,
 		vc         = 'updated'`
 
-	// Seed one row for the snapshot.
-	db.MustExec(insertSQL)
+	// Seed the snapshot rows.
+	for range seedRows {
+		db.MustExec(insertSQL)
+	}
+
+	// The generated IDs the snapshot must return, each exactly once.
+	var seededIDs []float64
+	{
+		rows, err := db.QueryContext(t.Context(), `SELECT id FROM `+fullTable+` ORDER BY id`)
+		require.NoError(t, err)
+		for rows.Next() {
+			var id float64
+			require.NoError(t, rows.Scan(&id))
+			seededIDs = append(seededIDs, id)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Len(t, seededIDs, seedRows)
+	}
 
 	var (
 		mu       sync.Mutex
 		captured []capturedMessage
+		readIDs  []json.Number
 		stream   *service.Stream
 	)
 
@@ -154,8 +274,21 @@ func TestIntegrationOracleDBCDCDataTypeConsistency(t *testing.T) {
 			b, aErr := msg.AsBytes()
 			assert.NoError(t, aErr)
 			op, _ := msg.MetaGet("operation")
+			body := decodeWithNumber(t, string(b))
+			if op == "read" {
+				// Tracked apart from captured, which phase waits drain. ID is
+				// a string in precise mode (BigDecimal), a number in float64.
+				switch id := body["ID"].(type) {
+				case json.Number:
+					readIDs = append(readIDs, id)
+				case string:
+					readIDs = append(readIDs, json.Number(id))
+				default:
+					assert.Failf(t, "snapshot ID", "unexpected type %T", id)
+				}
+			}
 			captured = append(captured, capturedMessage{
-				body:      decodeWithNumber(t, string(b)),
+				body:      body,
 				schema:    oracledbtest.ExtractSchema(t, msg),
 				operation: op,
 			})
@@ -204,7 +337,7 @@ oracledb_cdc:
   checkpoint_cache_table_name: ` + db.CheckpointTable() + `
   stream_snapshot: true
   snapshot_max_batch_size: 10
-  logminer:
+` + unboundedNumberField(mode) + `  logminer:
     scn_window_size: 20000
     min_scn_window_size: 0
     backoff_interval: 1s
@@ -218,6 +351,14 @@ oracledb_cdc:
 	phases := map[string]capturedMessage{}
 	phases["snapshot"] = waitForOperation("read")
 
+	// Every seeded row must be read exactly once, whatever the ID type: in
+	// float64 mode the primary key is emitted as a float64.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(readIDs) >= seedRows
+	}, time.Minute*5, time.Second, "waiting for %d snapshot rows", seedRows)
+
 	db.MustExec(insertSQL)
 	phases["stream-insert"] = waitForOperation("insert")
 
@@ -225,6 +366,17 @@ oracledb_cdc:
 	phases["stream-update"] = waitForOperation("update")
 
 	require.NoError(t, stream.StopWithin(time.Second*10))
+
+	mu.Lock()
+	var gotIDs []float64
+	for _, id := range readIDs {
+		f, err := id.Float64()
+		require.NoErrorf(t, err, "snapshot ID %q is not numeric", id)
+		gotIDs = append(gotIDs, f)
+	}
+	mu.Unlock()
+	sort.Float64s(gotIDs)
+	require.Equal(t, seededIDs, gotIDs, "snapshot must return each seeded row exactly once")
 
 	// Restart leg: rebuild an identical stream, which resumes from the
 	// persisted SCN checkpoint and therefore SKIPS the snapshot. With no
@@ -295,8 +447,72 @@ oracledb_cdc:
 		t.Log(b.String())
 	}
 
+	// Which columns are unbounded is pinned by name, and the mode decides their
+	// type: BigDecimal by default, Float64 under float64. In float64 mode no
+	// BigDecimal may remain in ANY phase's schema.
+	wantUnboundedType := schema.BigDecimal
+	if isFloat64 {
+		wantUnboundedType = schema.Float64
+	}
+	if isFloat64 {
+		for _, p := range phaseNames {
+			for col, c := range childSchemaMap(phases[p].schema) {
+				assert.NotEqualf(t, schema.BigDecimal, c.Type, "BigDecimal column %q in phase %q under float64", col, p)
+			}
+		}
+	} else {
+		var bigDecimals []string
+		for col, c := range refSchema {
+			if c.Type == schema.BigDecimal {
+				bigDecimals = append(bigDecimals, col)
+			}
+		}
+		assert.ElementsMatch(t, unboundedColumns, bigDecimals, "columns typed BigDecimal in precise mode")
+	}
+	for _, col := range unboundedColumns {
+		assert.Equalf(t, schema.Common{Name: col, Type: wantUnboundedType, Optional: true}, refSchema[col],
+			"unbounded column %q schema (a Float64 child must be optional with no Logical)", col)
+	}
+
+	// The golden pins the absolute emitted schema of the default (precise)
+	// mode; float64 mode's schema is pinned relative to it by the caller.
+	var golden map[string]string
+	if !isFloat64 {
+		if *updateGolden {
+			writeSchemaGolden(t, refSchema)
+		}
+		golden = loadSchemaGolden(t)
+	}
+
+	// The per-column check below only visits published columns, so a golden
+	// column that drops out of a phase's schema must be caught here.
+	for _, p := range phaseNames {
+		published := childSchemaMap(phases[p].schema)
+		for col := range golden {
+			_, ok := published[col]
+			assert.Truef(t, ok, "golden column %q is missing from the schema published in phase %q", col, p)
+		}
+	}
+
 	for _, col := range sortedCols {
 		t.Run(col, func(t *testing.T) {
+			if golden != nil {
+				for _, p := range phaseNames {
+					got, ok := childSchemaMap(phases[p].schema)[col]
+					if !ok {
+						continue
+					}
+					want, ok := golden[col]
+					if !assert.Truef(t, ok, "column %q (phase %q) has no entry in %s", col, p, schemaGoldenPath) {
+						continue
+					}
+					assert.Equalf(t, want, schemaGoldenJSON(t, got),
+						"emitted schema for column %q changed in phase %q. This alters the schema that "+
+							"schema_registry_encode registers. If intended, rerun with -update and describe "+
+							"the change as an upgrade note in the commit message and PR description", col, p)
+				}
+			}
+
 			// The FULL column schema — type, optionality, and logical decimal
 			// precision/scale — must agree across all phases that carry one.
 			// Comparing only the CommonType would let a Decimal(38,2) vs
@@ -342,6 +558,35 @@ oracledb_cdc:
 				}
 			}
 
+			// Under float64 the unbounded columns are numbers, not strings, in
+			// EVERY phase, and carry the value Oracle actually stored.
+			if isFloat64 && slices.Contains(unboundedColumns, col) {
+				for _, p := range phaseNames {
+					v, ok := phases[p].body[col]
+					if !assert.Truef(t, ok && v != nil, "unbounded column %q missing or NULL in phase %q", col, p) {
+						continue
+					}
+					n, isNum := v.(json.Number)
+					if !assert.Truef(t, isNum, "unbounded column %q in phase %q is %T (%v), want json.Number", col, p, v, v) {
+						continue
+					}
+					f, err := n.Float64()
+					require.NoErrorf(t, err, "column %q in phase %q: %q", col, p, n)
+					if col == "ID" {
+						// A generated identity: a positive integer.
+						assert.Truef(t, f > 0 && f == math.Trunc(f), "ID in phase %q is %v, want a positive integer", p, n)
+						continue
+					}
+					want, known := unboundedValues[col]
+					require.Truef(t, known, "no expected values for unbounded column %q", col)
+					idx := 0
+					if p == "stream-update" {
+						idx = 1
+					}
+					assert.Equalf(t, want[idx], f, "column %q in phase %q (%v)", col, p, n)
+				}
+			}
+
 			// Timestamp columns must render as RFC 3339 in EVERY phase.
 			// Matching Go types (%T == string) alone would let the streaming
 			// coercion leave a raw redo rendering ("2024-01-15 10:30:00") in
@@ -359,8 +604,45 @@ oracledb_cdc:
 					}
 				}
 			}
+
+			// The streamed value comes from an offset-less TO_TIMESTAMP_TZ rendered
+			// in the session zone (UTC), not from the insert's +05:00 offset.
+			if col == "TS_LTZ" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T05:30:00Z", phases[p].body[col],
+						"ts_ltz in phase %q not normalised to UTC", p)
+				}
+			}
+
+			// The schema declares microseconds, but the published value keeps all
+			// nine digits in every phase.
+			if col == "TS_9" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T10:30:00.123456789Z", phases[p].body[col],
+						"ts_9 in phase %q lost fractional seconds", p)
+				}
+			}
+
+			// Checks the snapshot/LogMiner parse path, not the Avro micros fix,
+			// which the golden unit pins.
+			if col == "TS_FRAC" {
+				for _, p := range phaseNames {
+					assert.Equalf(t, "2024-01-15T10:30:00.123456Z", phases[p].body[col],
+						"ts_frac in phase %q lost fractional seconds", p)
+				}
+			}
 		})
 	}
+	return refSchema
+}
+
+// unboundedNumberField renders the unbounded_number_handling config line for a
+// mode, or nothing so the field's default is exercised.
+func unboundedNumberField(mode numberMode) string {
+	if mode.field == "" {
+		return ""
+	}
+	return "  unbounded_number_handling: " + mode.field + "\n"
 }
 
 // childSchemaMap indexes a record schema's children by name, keeping the FULL
@@ -382,4 +664,65 @@ func describeColumnSchema(c schema.Common) string {
 		return fmt.Sprintf("%s(%d,%d)", c.Type.String(), c.Logical.Decimal.Precision, c.Logical.Decimal.Scale)
 	}
 	return c.Type.String()
+}
+
+// schemaGoldenJSON renders a column schema as canonical JSON via ToAny(),
+// dropping the derived "fingerprint" key (recursively) to keep diffs quiet.
+// Decimal precision/scale and timestamp unit/adjust_to_utc are included.
+func schemaGoldenJSON(t *testing.T, c schema.Common) string {
+	t.Helper()
+	b, err := json.MarshalIndent(stripFingerprint(c.ToAny()), "", "  ")
+	require.NoError(t, err)
+	return string(b)
+}
+
+func stripFingerprint(v any) any {
+	switch m := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(m))
+		for k, e := range m {
+			if k == "fingerprint" {
+				continue
+			}
+			out[k] = stripFingerprint(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(m))
+		for i, e := range m {
+			out[i] = stripFingerprint(e)
+		}
+		return out
+	}
+	return v
+}
+
+func writeSchemaGolden(t *testing.T, cols map[string]schema.Common) {
+	t.Helper()
+	out := make(map[string]json.RawMessage, len(cols))
+	for name, c := range cols {
+		out[name] = json.RawMessage(schemaGoldenJSON(t, c))
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(schemaGoldenPath), 0o755))
+	require.NoError(t, os.WriteFile(schemaGoldenPath, append(b, '\n'), 0o644))
+	t.Logf("rewrote %s", schemaGoldenPath)
+}
+
+// loadSchemaGolden returns the golden per-column schemas, re-indented to the
+// same canonical form as schemaGoldenJSON.
+func loadSchemaGolden(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(schemaGoldenPath)
+	require.NoError(t, err, "reading golden schema; generate it with -update")
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(b, &raw))
+	out := make(map[string]string, len(raw))
+	for name, v := range raw {
+		nb, err := json.MarshalIndent(v, "", "  ")
+		require.NoError(t, err)
+		out[name] = string(nb)
+	}
+	return out
 }

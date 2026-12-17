@@ -1038,7 +1038,11 @@ func (r dorisStreamLoadResponse) errorMessage() string {
 }
 
 func (d *dorisStreamLoadOutput) getOrCreateLabel(batch service.MessageBatch) string {
-	if label, ok := batch[0].MetaGet(dsMetaLabel); ok && label != "" {
+	labels := make([]string, len(batch))
+	for i, msg := range batch {
+		labels[i], _ = msg.MetaGet(dsMetaLabel)
+	}
+	if label, ok := sharedLabel(labels); ok {
 		return label
 	}
 
@@ -1047,6 +1051,21 @@ func (d *dorisStreamLoadOutput) getOrCreateLabel(batch service.MessageBatch) str
 		msg.MetaSetMut(dsMetaLabel, label)
 	}
 	return label
+}
+
+// sharedLabel returns the label of a retried batch: the one non-empty label
+// that each message carries. A batch with mixed labels gets a new label, else
+// the Doris job of one label acks messages that it did not load.
+func sharedLabel(labels []string) (string, bool) {
+	if len(labels) == 0 || labels[0] == "" {
+		return "", false
+	}
+	for _, l := range labels[1:] {
+		if l != labels[0] {
+			return "", false
+		}
+	}
+	return labels[0], true
 }
 
 func (d *dorisStreamLoadOutput) labelForBatch(batch service.MessageBatch) string {

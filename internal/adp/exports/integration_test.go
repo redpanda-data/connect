@@ -84,6 +84,7 @@ var objectKeyRE = regexp.MustCompile(`^(?P<prefix>.+/)(?P<date>\d{4}/\d{2}/\d{2}
 //     (the pipeline stalls there instead of skipping it).
 func TestIntegrationAuditLogExport(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	env := startEnv(t)
 

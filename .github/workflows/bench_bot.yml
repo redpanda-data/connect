@@ -10,9 +10,10 @@ name: Bench Bot
 # (plans/<id>.run) before doing anything paid, so a duplicate dispatch stops.
 #
 # Serialisation: no `concurrency:` group. A group cancels queued runs, which
-# would silently drop approved plans. Runs (bot and soak alike) serialise on
-# the shared-stack lock (locks/shared-stack in the catalogue bucket), which
-# waits for the stack to be empty before it is taken.
+# would silently drop approved plans. Runs (bot and soak alike) queue first
+# come, first served for the shared-stack lock (locks/shared-stack, with the
+# line under locks/queue/ in the catalogue bucket), which waits for the stack
+# to be empty before it is taken. `benchplan lock status` shows the line.
 #
 # Timing: up to 2h waiting for the lock + a ~2h sweep fits in 330 minutes.
 # The provisioner session is 4h at most, so credentials are refreshed once
@@ -120,6 +121,18 @@ jobs:
           fi
           exit "$rc"
 
+      # Early, so the run's place in line dates from its approval rather than
+      # from after the build and lint steps. Until the lock step starts
+      # polling, the place only orders the line and never holds up a free
+      # lane. Optional: the lock step joins again, so an error here only warns.
+      - name: Join the bench queue
+        id: join
+        continue-on-error: true
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          "$RUNNER_TEMP/benchplan" lock join --store "$PLAN_STORE" --holder "$RUN_ID"
+
       - name: Summarise and render the plan
         id: render
         shell: bash
@@ -222,10 +235,12 @@ jobs:
           fi
           echo "account clean: no bench EC2, no RDS"
 
-      # Release is a no-op unless this run holds the lock.
+      # Release is a no-op unless this run holds the lock or a place in line.
+      # It runs whenever the run joined the line, also when it never got the
+      # lock (lint failed, cancelled), so its place frees at once.
       - name: Release the shared-stack lock
         id: release
-        if: always() && steps.lock.outcome != 'skipped'
+        if: always() && (steps.lock.outcome != 'skipped' || steps.join.outcome != 'skipped')
         env:
           RUN_ID: ${{ github.run_id }}
         run: |

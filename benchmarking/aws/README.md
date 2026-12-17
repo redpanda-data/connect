@@ -281,8 +281,12 @@ with outcome `invalid_config` and spends nothing.
   connections reject IAM tokens); the credential-rotation soak window
   belongs to the mysql_cdc soak, which runs password auth today — the IAM
   increment is still open (see SOAK.md).
-- One-lane serialization: soaks and benches queue on the shared stack.
-  Session-scoped isolation is the tracked scaling path.
+- One lane: soaks and benches queue first come, first served for the shared
+  stack (`plan/queue.go`; `benchplan lock status` shows the line). The queue
+  has lanes, but `plan.MaxLanes` stays 1 until each run gets an isolated
+  stack (session-scoped Terraform state and resource names, and its own
+  Snowflake warehouse); the stack-empty check in `benchplan lock acquire`
+  must then become per-session too.
 - The weekly 24h soak needs a reaper exemption tag + a non-GitHub conductor
   (6h job cap) before it can exist.
 
