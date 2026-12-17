@@ -9,6 +9,7 @@
 package iceberg
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -472,23 +473,13 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// the landed attempt's files on a retried success. Safety argument in one
 	// line: authored-by-us AND not-referenced ⇒ orphan of a losing attempt.
 	//
-	// Two further guards:
-	//   - Cleanup on failure runs ONLY when every attempt's outcome was a
-	//     definitive server-side rejection (isDefinitiveCommitRejection): the
-	//     destructive step requires PROOF that no attempt could still land. Any
-	//     other failure — the catalog's explicit ErrCommitStateUnknown (5xx),
-	//     but equally a raw transport error (timeout, connection reset, EOF) on
-	//     the commit request — may have applied server-side, possibly AFTER we
-	//     stopped looking: even a successful reload that does not show our
-	//     commit-id token only proves the attempt had not landed YET, never
-	//     that it won't (the server may be mid-apply). commitLocked therefore
-	//     keeps the ambiguity marker sticky for the whole call — the returned
-	//     error is unknown-class whenever ANY attempt's outcome was ambiguous,
-	//     even when a later attempt's definitive failure terminated the loop —
-	//     and cleanup is skipped, leaving the files for Iceberg orphan-file
-	//     maintenance. Deleting them and having the ambiguous attempt land
-	//     afterwards would leave a committed snapshot referencing deleted
-	//     files: table corruption.
+	// Three further guards:
+	//   - Cleanup on failure runs ONLY when err does not carry
+	//     rest.ErrCommitStateUnknown, that is, when commitLocked proved that
+	//     no attempt landed or can still land (see its defer). Otherwise the
+	//     files stay for Iceberg orphan-file maintenance: deleting them and
+	//     having the attempt land afterwards would leave a committed snapshot
+	//     that references deleted files.
 	//   - On SUCCESS we only clean when the commit was retried: a first-attempt
 	//     success wrote exactly the files it committed, so there is nothing to
 	//     reclaim and the reference scan is skipped.
@@ -643,105 +634,77 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 	return refs, nil
 }
 
-// commitLocked stages a transaction via stage and commits it, retrying on
-// concurrent-commit conflicts and reloading table metadata between attempts.
-// The stage callback's reloaded argument is false on the first attempt and
-// true once the table has been reloaded after a failed attempt, so callers can
-// guard against re-adding files a lost-but-landed attempt already committed.
+// commitLocked stages a transaction via stage and commits it. After a failed
+// attempt it reloads the table, and it tries again on a conflict, or on an
+// ambiguous error when retryOnUnknownState is set. The stage callback's
+// reloaded argument is true once the table was reloaded, so stage can skip
+// files that a landed attempt already committed.
 //
-// retryOnUnknownState controls whether an ErrCommitStateUnknown result (the
-// commit may have landed server-side, e.g. a 5xx/timeout response) is retried.
-// It is only safe to set when stage is idempotent across a reload — otherwise a
-// retry of a commit that actually landed would duplicate it. Two mechanisms
-// provide that idempotency:
-//   - a non-empty commitID: it is stamped into the snapshot summary
-//     (commitIDProp) so that, after a reload, committedSnapshotHasID can detect a
-//     prior attempt that landed and short-circuit to success. Every commit path
-//     passes one — the mutation paths (copy-on-write Overwrite/Delete and
-//     merge-on-read RowDelta) rely on it exclusively, since their stage
-//     callbacks are not path-idempotent on their own.
-//   - stage dropping files the reloaded snapshot already references (the append
-//     path's dropAlreadyCommitted). The append path carries BOTH mechanisms:
-//     the token survives an external rewrite compacting the landed files away,
-//     which the path-keyed check cannot see.
+// Every attempt stamps commitID into the snapshot summary (commitIDProp).
+// After a failed send, a reloaded snapshot that carries it means an attempt
+// landed, and commitLocked returns success instead of applying the commit
+// again. retryOnUnknownState is safe only when stage is idempotent across a
+// reload. Every path passes a commitID, and the append path also drops files
+// that the reloaded snapshot references (dropAlreadyCommitted).
 //
-// The first return value is retried: true when more than one attempt ran, i.e.
-// the stage executed more than once and so may have written data files that are
-// not part of the final committed snapshot. commitOverwrite uses this to decide
-// whether success-path orphan cleanup is warranted: a first-attempt success has
-// no such leftovers, and cleaning then would be unsafe under concurrent
-// committers (see commitOverwrite).
+// retried is true when more than one attempt ran, so stage may have written
+// data files that the final snapshot does not reference. commitOverwrite uses
+// it to decide whether to sweep orphans after a success.
 //
-// Ambiguity stickiness: an attempt whose txn.Commit error is not a definitive
-// server-side rejection (isDefinitiveCommitRejection) may have landed
-// server-side — that covers the catalog's explicit ErrCommitStateUnknown
-// (5xx) and equally raw transport failures (client timeout, connection reset,
-// EOF) where no verdict ever arrived. Within a call, the only observation
-// that resolves such an ambiguity is finding our commit-id token in reloaded
-// metadata — the attempt landed and we return success. The token's ABSENCE
-// resolves nothing: it proves the attempt had not landed YET, not that it
-// won't (the server may still be mid-apply). The ambiguity is therefore
-// sticky across the WHOLE retry history: whenever commitLocked returns an
-// error while some attempt's outcome is ambiguous — regardless of which
-// attempt's error terminated the loop (exhausted retries, a non-retryable
-// error, a stage failure, ...) — the returned error satisfies
-// errors.Is(err, rest.ErrCommitStateUnknown) (each ambiguous error is
-// normalised onto that sentinel where it is classified, and
-// joinUnresolvedUnknown re-attaches earlier ambiguity to a later,
-// differently-classed terminating error — so callers need no new check).
-// Callers that gate
-// destructive follow-up work on the absence of unknown state
-// (commitOverwrite's orphan cleanup) rely on this: cleanup requires proof of
-// non-application, and absence of proof of application is not that.
-// (A commit that ultimately SUCCEEDS returns nil even after earlier ambiguous
-// attempts: our commits carry requirements pinned to the base snapshot, so
-// once a later attempt lands, an earlier straggler can no longer apply.)
+// An error return carries rest.ErrCommitStateUnknown unless commitLocked can
+// prove that no attempt landed or can still land (see the defer below).
+// Callers delete written files only when it does not.
 //
 // Callers must hold c.commitMu.
 func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (retried bool, err error) {
-	// Every exit counts once, so the outcome counter and the failure counter
-	// cannot miss a return path.
-	defer func() { c.metrics.recordCommit(err) }()
+	// A failed commit is definitive, so callers may delete the files it
+	// wrote, only when neither of these is set:
+	//   - ambiguousErr: an attempt got no definitive rejection
+	//     (isDefinitiveCommitRejection), for example a 5xx or a transport
+	//     failure. That attempt may have landed, or may still land while the
+	//     catalog finishes it, so nothing clears this.
+	//   - uncheckedErr: the reload after the last failed send failed. A
+	//     definitive error proves only that its own request did not apply. An
+	//     earlier send of the same commit can have landed, for example when a
+	//     proxy re-sent the POST after the first send applied, and the re-sent
+	//     request got the error. A reload after that error shows any attempt
+	//     that landed before it, because the token scan covers every snapshot
+	//     since startSnapshotID. So a successful reload clears this, and a
+	//     failed reload sets it. Two failed reloads are special:
+	//       - catalog.ErrNoSuchTable clears it. The table is gone, so no live
+	//         snapshot can reference the files.
+	//       - Any other failure, a 403 for example, sets it, because it shows
+	//         nothing about the earlier send. When the commit and the reload
+	//         both fail every time, for example because the principal lost
+	//         access, each retry of the batch leaves its files for orphan-file
+	//         maintenance.
+	// The defer joins the set marker into an error that does not carry the
+	// sentinel yet, and the commit metrics record the final error.
+	var ambiguousErr, uncheckedErr error
+	defer func() {
+		if unknown := cmp.Or(ambiguousErr, uncheckedErr); err != nil && unknown != nil && !errors.Is(err, rest.ErrCommitStateUnknown) {
+			err = errors.Join(err, unknown)
+		}
+		c.metrics.recordCommit(err)
+	}()
 
-	// props are the SNAPSHOT summary properties every stage callback passes
-	// to iceberg-go. commit.manifest-merge.enabled and the snapshot-retention
-	// keys do not belong here: iceberg-go resolves both from TABLE metadata
-	// properties and never reads a snapshot summary for them, so placing them
-	// here is inert. Both are applied by the maintenance pass that follows a
-	// landed data commit (maintainLocked), never on the data commit itself.
+	// props are the snapshot summary properties. Table-level settings such as
+	// commit.manifest-merge.enabled do not belong here: iceberg-go reads them
+	// from table metadata, so maintainLocked sets them after a landed commit.
 	props := iceberg.Properties{}
-	// Stamp the idempotency token into the snapshot props so the committed
-	// snapshot carries it. props is reused across attempts, so this holds for
-	// every stage attempt. iceberg-go copies it verbatim into Summary.Properties.
 	if commitID != "" {
 		props[commitIDProp] = commitID
 	}
 
-	// Record the snapshot current before our first attempt so the post-reload
-	// idempotency scan can stop once it walks past it: any snapshot our commit
-	// created is strictly newer than this one.
+	// Any snapshot that our commit created is newer than this one, so the
+	// token scan stops here.
 	var startSnapshotID int64 = -1
 	if snap := c.table.CurrentSnapshot(); snap != nil {
 		startSnapshotID = snap.SnapshotID
 	}
 
 	var commitErr error
-	// unresolvedUnknown is non-nil once some attempt's outcome is ambiguous:
-	// its txn.Commit error was not a definitive server-side rejection
-	// (isDefinitiveCommitRejection), so the commit may have landed — or may
-	// STILL land — server-side. Nothing on an error path ever clears it: a
-	// reloaded snapshot without our commit-id token only proves the ambiguous
-	// attempt has not landed YET, never that it won't (the server may be
-	// mid-apply), so token absence is deliberately not treated as resolution.
-	// The only resolutions are token FOUND (the attempt landed; we return
-	// success) and a later attempt SUCCEEDING (its snapshot-pinned
-	// requirements then fence out any straggler). Every error return joins the
-	// marker into the returned error (joinUnresolvedUnknown) so callers'
-	// errors.Is(err, rest.ErrCommitStateUnknown) checks stay true even when a
-	// later attempt's differently-classed error terminates the loop.
-	var unresolvedUnknown error
-	// budget is the number of attempts this call may make: cfg.MaxRetries plus
-	// one per learn-and-strip retry.
+	// budget is cfg.MaxRetries plus one per learn-and-strip retry.
 	budget := c.cfg.MaxRetries
 	attempt := 0
 	reloaded := false
@@ -753,150 +716,76 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				c.logger.Warnf("Upgrading iceberg table to format version %d to support row-level deletes; this change is irreversible", CurrentIcebergVersion)
 			})
 			if err := txn.UpgradeFormatVersion(CurrentIcebergVersion); err != nil {
-				return attempt > 1, fmt.Errorf("upgrading version: %w", joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown))
+				return attempt > 1, fmt.Errorf("upgrading version: %w", &stageError{err: err})
 			}
 		}
 		if err := stage(txn, props, reloaded); err != nil {
-			// Stage failures ARE commit failures for observability: they
-			// stall the pipeline like a rejected commit, and a dashboard
-			// watching the commit metrics must see them. stageError keeps
-			// them apart from catalog rejections, because staging also reads
-			// and writes manifests in object storage, and that can fail for
-			// a short time.
-			return attempt > 1, joinUnresolvedUnknown(&stageError{err: err}, unresolvedUnknown)
+			// stageError keeps stage failures apart from catalog rejections in
+			// the commit metrics: staging also reads and writes manifests in
+			// object storage, and that can fail for a short time.
+			return attempt > 1, &stageError{err: err}
 		}
 		tbl, err := txn.Commit(ctx)
-		// ambiguous is THE classification for this attempt's outcome; the
-		// guards below reuse it rather than re-deriving it from the error
-		// chain, so they cannot drift from the normalisation that follows.
-		ambiguous := err != nil && !isDefinitiveCommitRejection(err)
+		if err == nil {
+			c.table = tbl
+			return attempt > 1, nil
+		}
+
+		ambiguous := !isDefinitiveCommitRejection(err)
+		fatal := false
 		if ambiguous {
-			// Anything short of a definitive server-side rejection may have
-			// landed (or may still land) server-side: the catalog's explicit
-			// ErrCommitStateUnknown (5xx), but equally a raw transport failure
-			// (client timeout, connection reset, EOF) on the commit request.
-			// Normalise err itself onto the one existing sentinel so EVERY
-			// downstream errors.Is(err, rest.ErrCommitStateUnknown) check —
-			// including callers' cleanup gates — sees the whole ambiguous
-			// class, not just errors the catalog happened to wrap in the
-			// sentinel already. Also sticky for the rest of the call (see
-			// unresolvedUnknown above).
+			// Put the error on the sentinel, so every errors.Is check of the
+			// callers sees the whole ambiguous class, not only the errors that
+			// the catalog already wrapped in it.
 			if !errors.Is(err, rest.ErrCommitStateUnknown) {
 				err = fmt.Errorf("%w: %w", rest.ErrCommitStateUnknown, err)
 			}
-			unresolvedUnknown = err
-		}
-		// Some engine-backed catalogs (Databricks Unity Catalog) reject a
-		// commit whose set-properties updates touch reserved keys, naming the
-		// offending keys in the error (e.g. "Table properties contain
-		// prohibited keys: schema.name-mapping.default"). Learn those keys,
-		// arm the stripper, and retry: the rejection is a clean 400 (nothing
-		// landed), so re-staging from the same base is safe, and the next
-		// attempt commits with the keys filtered out. Keys under
-		// reservedTablePropertyPrefix are never stripped — they carry
-		// connector semantics (e.g. the timestamp-encoding pin) — so a
-		// catalog prohibiting them fails the commit loudly instead.
-		//
-		// An ambiguous-class error is never treated as a prohibited-keys
-		// rejection, even if its text mentions them: the commit may have
-		// landed server-side, and the prohibited-keys retry re-stages WITHOUT
-		// the reload + commit-id idempotency check below, so it could apply
-		// the mutation twice. Unknown-state takes precedence.
-		if err != nil && !ambiguous {
-			if retry, fatalErr := c.noteProhibitedKeys(attempt, err); fatalErr != nil {
-				// Reload so the next call uses fresh metadata, mirroring the
-				// non-retryable branch below.
-				if reloaded, reloadErr := c.reloadTable(ctx); reloadErr == nil {
-					c.table = reloaded
-				}
-				return attempt > 1, joinUnresolvedUnknown(fatalErr, unresolvedUnknown)
-			} else if retry {
-				// This learn-and-strip retry exists for one catalog behaviour:
-				// the Databricks Unity Catalog rejects a commit whose table
-				// properties carry a key it prohibits and names that key in
-				// the 400 (prohibitedKeysRe). No other supported catalog does
-				// this. A catalog that never names a key never reaches this
-				// branch, so the retry is inert everywhere else.
-				//
-				// With max_retries: 1 the stripped commit would otherwise never
-				// run, and a catalog that names a key as prohibited would wedge
-				// the table. It cannot loop: noteProhibitedKeys asks for a retry
-				// only when it learns a key the commit sent, and the commit
-				// sends a finite set of keys.
-				commitErr = err
-				budget++
-				continue
-			}
-		}
-		// A clean conflict (our commit did not land) is retried: a
-		// reload-and-retry re-adds our files exactly once. Matched via
-		// table.ErrCommitFailed, which rest.ErrCommitFailed (the 409) wraps —
-		// iceberg-go's client-side conflict-validation sentinels
-		// (ErrConflictingDataFiles etc., armed by commit.retry.num-retries)
-		// wrap ONLY the table sentinel, so matching the rest one would let
-		// those clean conflicts escape the retry loop after one attempt. An
-		// ambiguous outcome means the commit may have landed; retrying is only
-		// safe when stage dedupes against the reloaded snapshot
-		// (retryOnUnknownState), in which case a landed attempt becomes a
-		// no-op and an unlanded one re-adds once.
-		if errors.Is(err, table.ErrCommitFailed) ||
-			(retryOnUnknownState && ambiguous) {
+			ambiguousErr = err
+		} else if retry, fatalErr := c.noteProhibitedKeys(attempt, err); fatalErr != nil {
+			// The catalog prohibits a reserved key, which the connector cannot
+			// strip.
+			err, fatal = fatalErr, true
+		} else if retry {
+			// The Databricks Unity Catalog rejects a commit whose table
+			// properties carry a key that it prohibits, and names the key in
+			// the 400. The stripper now drops that key, so try again at once.
+			// This needs no reload: every send of the old body gets the same
+			// 400, so it cannot have landed. The extra budget lets the
+			// stripped commit run even with max_retries: 1. It cannot loop:
+			// a retry comes only for a key that the commit sent and that was
+			// not stripped yet.
 			commitErr = err
-			c.logger.Warnf("Commit attempt %d failed: %v", attempt, err)
-			if reloadedTbl, reloadErr := c.reloadTable(ctx); reloadErr == nil {
-				c.table = reloadedTbl
-				reloaded = true
-				// A successful reload can resolve a pending ambiguity in one
-				// direction only: the commit-id check just below finding our
-				// token (the ambiguous attempt landed — we return success).
-				// The token's ABSENCE resolves nothing — it proves the attempt
-				// has not landed YET, not that it won't (the server may still
-				// be mid-apply and land it after this reload) — so
-				// unresolvedUnknown is deliberately NOT cleared here.
-				// Idempotency: a failed or ambiguous response may still have
-				// landed the commit server-side. If the reloaded table already
-				// carries our commit-id, the prior attempt succeeded — return
-				// success rather than re-applying the mutation (which would
-				// duplicate it). Every commit path passes a commitID; the
-				// append path additionally prunes already-landed files via
-				// dropAlreadyCommitted in its stage.
-				if commitID != "" && c.committedSnapshotHasID(commitID, startSnapshotID) {
-					c.logger.Debugf("Commit %s already landed on a prior attempt (found in reloaded snapshot); treating retry as success", commitID)
-					return attempt > 1, nil
-				}
-			} else {
-				c.logger.Warnf("Failed to reload table during commit retry: %v", reloadErr)
-			}
+			budget++
 			continue
-		} else if err != nil {
-			// Non-retryable error: reload so the next call uses fresh metadata.
-			// (Like every reload, this one cannot clear unresolvedUnknown —
-			// only finding the commit-id token, which returns success, proves
-			// anything about an ambiguous attempt.)
-			if reloaded, reloadErr := c.reloadTable(ctx); reloadErr == nil {
-				c.table = reloaded
-			}
-			return attempt > 1, fmt.Errorf("committing transaction: %w", joinUnresolvedUnknown(err, unresolvedUnknown))
 		}
-		c.table = tbl
-		return attempt > 1, nil
-	}
-	return attempt > 1, fmt.Errorf("committing transaction after %d attempts: %w", attempt, joinUnresolvedUnknown(commitErr, unresolvedUnknown))
-}
 
-// joinUnresolvedUnknown attaches an unresolved ambiguous commit outcome — an
-// earlier attempt whose failure was not a definitive rejection and whose
-// possible landing was never observed (see commitLocked's ambiguity
-// stickiness) — to err, so that errors.Is on the result reports the unknown
-// state no matter which attempt's error terminated the retry loop. When there
-// is no unresolved ambiguity, or err already carries the unknown-state
-// sentinel, err is returned unchanged, preserving the existing error message
-// exactly.
-func joinUnresolvedUnknown(err, unresolved error) error {
-	if unresolved == nil || errors.Is(err, rest.ErrCommitStateUnknown) {
-		return err
+		// Reload after every failed send: the next attempt needs fresh
+		// metadata, and the token shows an attempt that landed.
+		if fresh, reloadErr := c.reloadTable(ctx); errors.Is(reloadErr, catalog.ErrNoSuchTable) {
+			c.logger.Warnf("Table is gone after commit attempt %d: %v", attempt, reloadErr)
+			uncheckedErr = nil
+		} else if reloadErr != nil {
+			c.logger.Warnf("Failed to reload table after commit attempt %d: %v", attempt, reloadErr)
+			uncheckedErr = fmt.Errorf("%w: reloading the table to look for a landed attempt: %w", rest.ErrCommitStateUnknown, reloadErr)
+		} else {
+			c.table, reloaded, uncheckedErr = fresh, true, nil
+			if commitID != "" && c.committedSnapshotHasID(commitID, startSnapshotID) {
+				c.logger.Debugf("Commit %s already landed (found in the table reloaded after attempt %d); treating it as success", commitID, attempt)
+				return attempt > 1, nil
+			}
+		}
+
+		// Retry a clean conflict: table.ErrCommitFailed, which the 409 and
+		// iceberg-go's conflict validators wrap. Retry an ambiguous error only
+		// when stage is idempotent across a reload.
+		if !fatal && (errors.Is(err, table.ErrCommitFailed) || (retryOnUnknownState && ambiguous)) {
+			c.logger.Warnf("Commit attempt %d failed: %v", attempt, err)
+			commitErr = err
+			continue
+		}
+		return attempt > 1, fmt.Errorf("committing transaction: %w", err)
 	}
-	return errors.Join(err, unresolved)
+	return attempt > 1, fmt.Errorf("committing transaction after %d attempts: %w", attempt, commitErr)
 }
 
 // isDefinitiveCommitRejection reports whether a txn.Commit error is a
@@ -911,10 +800,12 @@ func joinUnresolvedUnknown(err, unresolved error) error {
 //     rest.ErrCommitFailed (a 409, which wraps it) and the client-side
 //     conflict-validation sentinels, all of which mean the commit was
 //     rejected without applying.
-//   - table.ErrCommitDiverged — iceberg-go's client-side refresh-and-replay
-//     (commit.retry.num-retries > 0) concluding the base snapshot left the
-//     branch BEFORE any CommitTable call: nothing was sent, so
-//     non-application is proven. It deliberately does not wrap
+//   - table.ErrCommitDiverged: iceberg-go's client-side refresh-and-replay
+//     (commit.retry.num-retries > 0) gives it only after a 409, when the
+//     refreshed metadata no longer has the base snapshot (or a data file to
+//     rewrite) on the branch. It ends the replay before the next CommitTable
+//     call, so the replay sent nothing; the 409 before it is the verdict on
+//     the request that was sent. It deliberately does not wrap
 //     ErrCommitFailed, hence its own entry.
 //   - rest.ErrBadRequest (400), catalog.ErrNoSuchTable (404, updateTable's
 //     override), rest.ErrUnauthorized (401), rest.ErrForbidden (403) and
@@ -931,11 +822,7 @@ func joinUnresolvedUnknown(err, unresolved error) error {
 // cost of being wrong is a duplicate, cheap insurance. For CLEANUP the cost
 // of the same wrongness would be deleting a landed snapshot's files, so this
 // classification leans on the REST spec instead: a spec-compliant catalog's
-// 409 is evaluated-and-refused, nothing applied. A catalog that violates
-// that, combined with reloads failing across the whole retry loop (hiding
-// the landed token), is the one residual shape where cleanup could remove a
-// landed file — accepted, and worth remembering if a catalog is ever caught
-// applying-then-409ing in the wild.
+// 409 is evaluated-and-refused, nothing applied.
 //   - A prohibited-keys rejection recognised by text
 //     (parseProhibitedPropertyKeys) — that text is only ever authored by a
 //     catalog that evaluated and refused the request (in the wild it arrives
@@ -950,6 +837,19 @@ func joinUnresolvedUnknown(err, unresolved error) error {
 // unrecognised error. Notably, bare rest.ErrRESTError is excluded even though
 // a 422 maps to it: it is also the wrapper for undecodable error responses of
 // any status, so it cannot prove non-application.
+//
+// A definitive verdict covers only the request it answers. An earlier send
+// of the same commit can still have landed: a proxy re-sends a POST whose
+// first send applied, and the re-sent request gets a 409 (then
+// ErrCommitDiverged if iceberg-go replays), or a 401, 403 or 419 when the
+// credentials expired in between. So commitLocked does not trust the verdict
+// alone. After each failed send it reloads and looks for the commit-id
+// token, and if no reload succeeds after the last failed send, it returns an
+// unknown-state error (see uncheckedErr in commitLocked). The residual shape is
+// a reload that does not show a landed commit yet (stale reads behind a
+// cache or a replica): the token scan misses it, and cleanup can remove a
+// landed file. That is accepted, and worth remembering if a catalog is ever
+// caught serving stale metadata after a commit.
 func isDefinitiveCommitRejection(err error) bool {
 	if err == nil {
 		return false
@@ -1003,7 +903,9 @@ func commitOutcomeLabel(err error) string {
 		// https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java#L119-L135
 		// commitLocked also adds this sentinel to other 5xx codes and to
 		// transport failures (see isDefinitiveCommitRejection), because
-		// nothing proves that those did not land.
+		// nothing proves that those did not land. It adds it also when no
+		// reload succeeded after the last failed send, because only a reload
+		// can show that an earlier send landed.
 		//
 		// This case comes first. Once one attempt was ambiguous, commitLocked
 		// joins this sentinel into the error it returns, even when a later
