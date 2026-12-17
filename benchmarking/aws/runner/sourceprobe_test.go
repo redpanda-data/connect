@@ -38,6 +38,15 @@ func TestParseTopicPartitionsCaptured(t *testing.T) {
 		2: {LogStart: 0, HighWatermark: 0},
 	}, got)
 
+	// Three brokers: rpk prints REPLICAS as "[0 1 2]", with spaces inside
+	// the one cell (the first Bench Bot run failed on "2]").
+	got, err = parseTopicPartitions(readCapture(t, "rpk-topic-describe-p-rf3.txt"))
+	require.NoError(t, err)
+	require.Equal(t, map[int]partitionOffsets{
+		0: {LogStart: 0, HighWatermark: 120},
+		1: {LogStart: 5, HighWatermark: 7},
+	}, got)
+
 	_, err = parseTopicPartitions([]string{"PARTITION  LEADER  EPOCH  REPLICAS  LOG-START-OFFSET  HIGH-WATERMARK"})
 	require.ErrorContains(t, err, "no partitions")
 	_, err = parseTopicPartitions([]string{"unable to describe topic"})

@@ -75,11 +75,25 @@ type partitionOffsets struct {
 	HighWatermark int64
 }
 
+// fields splits an rpk table line on whitespace, keeping a bracketed list
+// such as REPLICAS "[0 1 2]" as one cell.
+func fields(line string) []string {
+	var out []string
+	for _, f := range strings.Fields(line) {
+		if n := len(out); n > 0 && strings.HasPrefix(out[n-1], "[") && !strings.HasSuffix(out[n-1], "]") {
+			out[n-1] += " " + f
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 // table finds the header row starting with first and returns the column
 // index of each header and the rows that follow it, up to a blank line.
 func table(lines []string, first string) (map[string]int, [][]string, bool) {
 	for i, l := range lines {
-		f := strings.Fields(l)
+		f := fields(l)
 		if len(f) == 0 || f[0] != first {
 			continue
 		}
@@ -89,7 +103,7 @@ func table(lines []string, first string) (map[string]int, [][]string, bool) {
 		}
 		var rows [][]string
 		for _, r := range lines[i+1:] {
-			rf := strings.Fields(r)
+			rf := fields(r)
 			if len(rf) == 0 {
 				break
 			}
