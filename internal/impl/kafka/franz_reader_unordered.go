@@ -421,6 +421,16 @@ type checkpointTracker struct {
 	mut    sync.Mutex
 	topics map[string]map[int32]*partitionTracker
 
+	// assigned holds the partitions the consumer group currently assigns to
+	// this member, each with the epoch of its assignment. It is nil when
+	// partitions are not handed out by a consumer group, in which case every
+	// partition is tracked. Records of a partition that is not assigned, or
+	// that was assigned again after they were polled, are discarded by
+	// addRecord, see there for why.
+	assigned map[string]map[int32]uint64
+	// epoch counts the calls to assignTopicPartitions.
+	epoch uint64
+
 	res       *service.Resources
 	batchChan chan<- batchWithAckFn
 	commitFn  func(r *kgo.Record)
@@ -453,9 +463,87 @@ func (c *checkpointTracker) close() {
 	}
 }
 
-func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
+// trackAssignments restricts addRecord to the partitions handed over by
+// assignTopicPartitions and not yet removed by removeTopicPartitions. It must
+// be called before the tracker is used, and only when a consumer group manages
+// the partitions.
+func (c *checkpointTracker) trackAssignments() {
 	c.mut.Lock()
 	defer c.mut.Unlock()
+
+	if c.assigned == nil {
+		c.assigned = map[string]map[int32]uint64{}
+	}
+}
+
+// assignTopicPartitions records partitions the consumer group assigned to this
+// member under a new epoch. It must be called from the OnPartitionsAssigned
+// callback, which franz-go runs before it fetches from the new partitions.
+// A partition that is still assigned keeps its epoch, as its records in flight
+// remain valid.
+func (c *checkpointTracker) assignTopicPartitions(m map[string][]int32) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	if c.assigned == nil {
+		c.assigned = map[string]map[int32]uint64{}
+	}
+	c.epoch++
+	for topic, parts := range m {
+		if len(parts) == 0 {
+			continue
+		}
+		assignedTopic := c.assigned[topic]
+		if assignedTopic == nil {
+			assignedTopic = map[int32]uint64{}
+			c.assigned[topic] = assignedTopic
+		}
+		for _, part := range parts {
+			if _, exists := assignedTopic[part]; !exists {
+				assignedTopic[part] = c.epoch
+			}
+		}
+	}
+}
+
+// assignmentEpoch is taken right after a poll returns and passed to addRecord
+// for its records. Taking it before the poll would be wrong: PollFetches can
+// block across an assignment and return records of the new partitions, which
+// addRecord would then drop.
+func (c *checkpointTracker) assignmentEpoch() uint64 {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+	return c.epoch
+}
+
+// addRecord tracks a record polled when the assignment epoch was epoch.
+func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, epoch uint64, limit int) (pauseFetch bool) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	if c.assigned != nil {
+		if assignedAt, exists := c.assigned[m.r.Topic][m.r.Partition]; !exists || assignedAt > epoch {
+			// The record was polled before its partition was revoked or lost,
+			// and the rebalance callback ran before it got here. Tracking it
+			// would put it in a tracker that is not flagged as revoked: either
+			// a new one for a partition that another member may already own,
+			// or the one of a later assignment of the partition to this
+			// member, where its ack could commit past a record still in
+			// flight in the revoked tracker. The record was never committed,
+			// so whoever owns the partition now reads it again.
+			//
+			// franz-go drops buffered fetches of revoked partitions, so a
+			// poll that returns after an assignment holds only records of
+			// it. What remains is a rebalance that completes between a poll
+			// returning and assignmentEpoch, which this does not cover.
+			if exists {
+				c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition was assigned again after the record was polled", m.r.Topic, m.r.Partition, m.r.Offset)
+			} else {
+				c.res.Logger().Debugf("Dropping record of topic %v partition %v offset %v: the partition is not assigned to this member", m.r.Topic, m.r.Partition, m.r.Offset)
+			}
+			return false
+		}
+	}
 
 	topicTracker := c.topics[m.r.Topic]
 	if topicTracker == nil {
@@ -501,6 +589,15 @@ func (c *checkpointTracker) removeTopicPartitions(ctx context.Context, m map[str
 	defer c.mut.Unlock()
 
 	for topicName, lostTopic := range m {
+		if assignedTopic, exists := c.assigned[topicName]; exists {
+			for _, lostPartition := range lostTopic {
+				delete(assignedTopic, lostPartition)
+			}
+			if len(assignedTopic) == 0 {
+				delete(c.assigned, topicName)
+			}
+		}
+
 		trackedTopic, exists := c.topics[topicName]
 		if !exists {
 			continue
@@ -574,6 +671,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 	}
 
 	if f.consumerGroup != "" {
+		checkpoints.trackAssignments()
 		clientOpts = append(clientOpts,
 			kgo.OnPartitionsRevoked(func(rctx context.Context, c *kgo.Client, m map[string][]int32) {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
@@ -586,6 +684,9 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 				// No point trying to commit our offsets, just clean up our topic map
 				checkpoints.removeTopicPartitions(rctx, m)
 				starts.forget(m)
+			}),
+			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+				checkpoints.assignTopicPartitions(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -637,6 +738,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			startsGen := starts.generation()
 			fetches := cl.PollFetches(stallCtx)
 			pollDone()
+			assignEpoch := checkpoints.assignmentEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client
@@ -686,7 +788,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				record := iter.Next()
-				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), f.checkpointLimit) {
+				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), assignEpoch, f.checkpointLimit) {
 					pauseTopicPartitions[record.Topic] = append(pauseTopicPartitions[record.Topic], record.Partition)
 				}
 			}
