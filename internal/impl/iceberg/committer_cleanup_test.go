@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/catalog/rest"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -156,6 +157,60 @@ func TestCommitBatchRemovesFilesOfEveryInput(t *testing.T) {
 	require.ErrorAs(t, err, new(*StaleSchemaError))
 
 	assert.Zero(t, countParquetFiles(t, tbl.Location()), "the files of every input in the failed batch must be removed")
+}
+
+// TestCommitCancelledAppendFilesFollowOutcome checks an append whose caller
+// context ends while the commit is in flight on the batcher. Commit returns
+// an unknown outcome to the caller at once. The batch continues, and when it
+// ends, the files follow the real outcome: a definitive rejection removes
+// them, and a landed commit keeps them.
+func TestCommitCancelledAppendFilesFollowOutcome(t *testing.T) {
+	tests := []struct {
+		name        string
+		outcome     commitOutcome
+		wantRemoved bool
+	}{
+		{
+			name:        "rejected after cancel",
+			outcome:     commitBadRequest,
+			wantRemoved: true,
+		},
+		{
+			name:        "landed after cancel",
+			outcome:     commitSucceed,
+			wantRemoved: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mem := newTestTable(t)
+			cat := newGatedCatalog(&scriptedCatalog{memCatalog: mem, outcomes: []commitOutcome{tc.outcome}})
+			tbl := tableBoundTo(mem, cat)
+			c, err := NewCommitter(tbl, cat, CommitConfig{MaxRetries: 2},
+				func(context.Context) (*table.Table, error) { return tableBoundTo(mem, cat), nil }, service.MockResources().Logger())
+			require.NoError(t, err)
+			defer c.Close()
+			require.NoError(t, os.MkdirAll(filepath.Join(tbl.Location(), "data"), 0o755))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			errc := make(chan error, 1)
+			go func() { errc <- c.Commit(ctx, newAppendInput(t, tbl)) }()
+			<-cat.entered
+			cancel()
+			require.ErrorIs(t, <-errc, rest.ErrCommitStateUnknown)
+			close(cat.release)
+
+			// The batcher runs one batch at a time, so this commit returns
+			// only after the first batch, and its cleanup, is done.
+			require.NoError(t, c.Commit(t.Context(), newAppendInput(t, tbl)))
+
+			if tc.wantRemoved {
+				assert.Equal(t, 1, countParquetFiles(t, tbl.Location()), "the rejected commit's file must be removed")
+			} else {
+				assert.Equal(t, 2, countParquetFiles(t, tbl.Location()), "the landed commit's file must stay")
+			}
+		})
+	}
 }
 
 // newAppendInput writes one placeholder data file under the data directory
