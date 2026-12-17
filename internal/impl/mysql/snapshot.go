@@ -188,7 +188,7 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND DATA_TYPE = 'decimal'
 `
 	rows, err := tx.QueryContext(ctx, q, table)
 	if err != nil {
-		return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+		return nil, fmt.Errorf("getting decimal column types of table %s: %w", table, err)
 	}
 	defer rows.Close()
 
@@ -196,12 +196,12 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND DATA_TYPE = 'decimal'
 	for rows.Next() {
 		var name, typ string
 		if err := rows.Scan(&name, &typ); err != nil {
-			return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+			return nil, fmt.Errorf("getting decimal column types of table %s: %w", table, err)
 		}
 		types[name] = typ
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("get decimal column types of table %s: %w", table, err)
+		return nil, fmt.Errorf("getting decimal column types of table %s: %w", table, err)
 	}
 	return types, nil
 }
