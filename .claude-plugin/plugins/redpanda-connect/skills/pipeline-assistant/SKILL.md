@@ -328,6 +328,7 @@ Each recipe includes:
 **Secure the HTTP server before you turn on the streams API:**
 - `--bind-http` on `rpk connect streams` registers endpoints that accept pipeline configuration and run it, and it adds no authentication of its own
 - Before enabling it, read the `http` section of the root config (the `-o` file)
+- If there is no `-o` file, the server listens on `0.0.0.0:4195` with no authentication, so treat it as exposed
 - If the server listens beyond localhost with no `basic_auth`, add `http.basic_auth`, or an `http.address` or network restriction that admits only the callers that need the API, in the same change
 - If you can't do that, stop and ask the user how to secure it. Never enable the API first and warn afterwards
 

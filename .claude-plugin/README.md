@@ -7,7 +7,7 @@ AI-powered assistant for building Redpanda Connect streaming pipelines with natu
 - Pipeline generation from descriptions
 - Bloblang transformation authoring
 - Configuration validation and fixing
-- Safe operation of CDC inputs (snapshots, backfills, checkpoints)
+- Safe operation of CDC inputs (snapshots, backfills, checkpoints), in Claude Code only for now
 
 ## Use in Claude Code
 
