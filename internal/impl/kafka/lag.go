@@ -75,9 +75,6 @@ type lagSnapshot struct {
 type fetchStarts struct {
 	mut sync.Mutex
 	m   map[partitionKey]int64
-	// gen counts the calls to forget, so that records polled before a
-	// partition was revoked cannot set its start again.
-	gen uint64
 }
 
 func newFetchStarts(consumerGroup string, uncommittedFromLogStart bool) *fetchStarts {
@@ -87,27 +84,14 @@ func newFetchStarts(consumerGroup string, uncommittedFromLogStart bool) *fetchSt
 	return &fetchStarts{m: map[partitionKey]int64{}}
 }
 
-// generation is taken before a poll and passed to note for its records.
-func (s *fetchStarts) generation() uint64 {
-	if s == nil {
-		return 0
-	}
-	s.mut.Lock()
-	defer s.mut.Unlock()
-	return s.gen
-}
-
-// note records offset as the start of a partition unless one is held, or a
-// partition was revoked or lost since the poll that fetched it.
-func (s *fetchStarts) note(gen uint64, topic string, partition int32, offset int64) {
+// note records offset as the start of a partition unless one is held. Only
+// partitionOwnership calls it, for records that passed its ownership check.
+func (s *fetchStarts) note(topic string, partition int32, offset int64) {
 	if s == nil {
 		return
 	}
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	if gen != s.gen {
-		return
-	}
 	pk := partitionKey{topic, partition}
 	if _, exists := s.m[pk]; !exists {
 		s.m[pk] = offset
@@ -122,7 +106,6 @@ func (s *fetchStarts) forget(m map[string][]int32) {
 	}
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	s.gen++
 	for topic, parts := range m {
 		for _, p := range parts {
 			delete(s.m, partitionKey{topic, p})

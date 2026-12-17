@@ -216,10 +216,6 @@ type partitionCache struct {
 	// and the commit within a batch's ack callback are atomic with respect to
 	// revocation. See markRevoked for the full rationale.
 	revoked bool
-	// assignedEpoch is the partitionState epoch at which the consumer group
-	// assigned this partition to this member. It is read and written under
-	// the partitionState mut.
-	assignedEpoch uint64
 }
 
 func newPartitionCache(commitFn func(r *kgo.Record)) *partitionCache {
@@ -375,177 +371,58 @@ func (p *partitionCache) markRevoked() {
 
 //------------------------------------------------------------------------------
 
+// partitionState hands the records of the poll loop to the partitionCache of
+// their partition. Which partitions have one is decided by the embedded
+// partitionOwnership alone, whose assign and revoke the rebalance callbacks
+// call directly.
 type partitionState struct {
-	mut    sync.Mutex
-	topics map[string]map[int32]*partitionCache
-
-	// groupManaged is set when partitions are handed out by a consumer group.
-	// The tracked partitions are then exactly the ones currently assigned to
-	// this member: assignTopicPartitions adds them and removeTopicPartitions
-	// drops them. Records of any other partition, or of a partition assigned
-	// again after they were polled, are discarded by addRecords, see there
-	// for why.
-	groupManaged bool
-	// epoch counts the calls to assignTopicPartitions.
-	epoch uint64
-
-	commitFn func(r *kgo.Record)
-	log      *service.Logger
+	*partitionOwnership[partitionCache]
 }
 
-func newPartitionState(releaseFn func(r *kgo.Record)) *partitionState {
+// newPartitionState creates a partitionState. holdOnFirstRecord must be set
+// when no consumer group hands out the partitions, see
+// partitionOwnership.holdOnFirstRecord, and starts is nil when the input keeps
+// no fetch starts.
+func newPartitionState(log *service.Logger, releaseFn func(r *kgo.Record), holdOnFirstRecord bool, starts *fetchStarts) *partitionState {
 	return &partitionState{
-		topics:   map[string]map[int32]*partitionCache{},
-		commitFn: releaseFn,
+		partitionOwnership: newPartitionOwnership(log, holdOnFirstRecord, starts, func() *partitionCache {
+			return newPartitionCache(releaseFn)
+		}, func(_ context.Context, partCache *partitionCache) {
+			partCache.markRevoked()
+		}),
 	}
 }
 
 func (c *partitionState) pop() *batchWithAckFn {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for _, v := range c.topics {
-		for _, p := range v {
-			if b := p.pop(); b != nil {
-				return b
-			}
+	for partCache := range c.trackers() {
+		if b := partCache.pop(); b != nil {
+			return b
 		}
 	}
 	return nil
 }
 
-// addRecords caches records polled when the assignment epoch was epoch.
+// addRecords caches records polled when the assignment epoch was epoch. The
+// batch must not be empty. Records of a partition this input does not hold,
+// or holds again since the poll, are discarded, see partitionOwnership for
+// why.
 func (c *partitionState) addRecords(topic string, partition int32, batch *batchWithRecords, epoch, bufferSize, maxBatchSize uint64) (pauseFetch bool) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	partCache := c.topics[topic][partition]
-	if c.groupManaged && (partCache == nil || partCache.assignedEpoch > epoch) {
-		// The records were polled before their partition was revoked or
-		// lost, and the rebalance callback ran before they got here. Caching
-		// them would put them in a cache that is not flagged as revoked:
-		// either a new one for a partition that another member may already
-		// own, or the one of a later assignment of the partition to this
-		// member, where their ack could commit past records still in flight
-		// in the revoked cache. The records were never committed, so whoever
-		// owns the partition now reads them again.
-		//
-		// franz-go drops buffered fetches of revoked partitions, so a poll
-		// that returns after an assignment holds only records of it. What
-		// remains is a rebalance that completes between a poll returning and
-		// assignmentEpoch, which this does not cover.
-		if batch != nil && len(batch.b) > 0 {
-			reason := "the partition is not assigned to this member"
-			if partCache != nil {
-				reason = "the partition was assigned again after the records were polled"
-			}
-			c.log.Debugf("Dropping %v records of topic %v partition %v from offset %v: %v", len(batch.b), topic, partition, batch.b[0].r.Offset, reason)
-		}
-		return false
-	}
-
-	if partCache == nil {
-		topicTracker := c.topics[topic]
-		if topicTracker == nil {
-			topicTracker = map[int32]*partitionCache{}
-			c.topics[topic] = topicTracker
-		}
-		partCache = newPartitionCache(c.commitFn)
-		topicTracker[partition] = partCache
-	}
-
-	if batch != nil {
-		return partCache.push(bufferSize, maxBatchSize, batch)
-	}
-	return partCache.pauseFetch(bufferSize)
-}
-
-// assignTopicPartitions starts tracking partitions the consumer group assigned
-// to this member under a new epoch, and from then on restricts addRecords to
-// assigned partitions. It must be called from the OnPartitionsAssigned
-// callback, which franz-go runs before it fetches from the new partitions. A
-// partition that is still assigned keeps its cache and epoch, as its records
-// in flight remain valid.
-func (c *partitionState) assignTopicPartitions(m map[string][]int32) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	c.groupManaged = true
-	c.epoch++
-	for topic, parts := range m {
-		topicTracker := c.topics[topic]
-		if topicTracker == nil {
-			topicTracker = map[int32]*partitionCache{}
-			c.topics[topic] = topicTracker
-		}
-		for _, part := range parts {
-			if topicTracker[part] == nil {
-				partCache := newPartitionCache(c.commitFn)
-				partCache.assignedEpoch = c.epoch
-				topicTracker[part] = partCache
-			}
-		}
-		if len(topicTracker) == 0 {
-			delete(c.topics, topic)
-		}
-	}
-}
-
-// assignmentEpoch is taken right after a poll returns and passed to
-// addRecords for its records. Taking it before the poll would be wrong:
-// PollFetches can block across an assignment and return records of the new
-// partitions, which addRecords would then drop.
-func (c *partitionState) assignmentEpoch() uint64 {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-	return c.epoch
+	c.admit(topic, partition, epoch, batch.b[0].r.Offset, func(partCache *partitionCache) {
+		pauseFetch = partCache.push(bufferSize, maxBatchSize, batch)
+	})
+	return pauseFetch
 }
 
 func (c *partitionState) pauseFetch(topic string, partition int32, limit uint64) bool {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	topicTracker := c.topics[topic]
-	if topicTracker == nil {
-		return false
-	}
-	partTracker := topicTracker[partition]
-	if partTracker == nil {
-		return false
-	}
-
-	return partTracker.pauseFetch(limit)
-}
-
-func (c *partitionState) removeTopicPartitions(m map[string][]int32) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for topicName, lostTopic := range m {
-		trackedTopic, exists := c.topics[topicName]
-		if !exists {
-			continue
-		}
-		for _, lostPartition := range lostTopic {
-			if partCache, exists := trackedTopic[lostPartition]; exists {
-				partCache.markRevoked()
-			}
-			delete(trackedTopic, lostPartition)
-		}
-		if len(trackedTopic) == 0 {
-			delete(c.topics, topicName)
-		}
-	}
+	partCache := c.tracker(topic, partition)
+	return partCache != nil && partCache.pauseFetch(limit)
 }
 
 func (c *partitionState) tallyActivePartitions(pausedPartitions map[string][]int32) (tally int) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
 	// This may not be 100% accurate, and perhaps even flakey, but as long as
 	// we're able to detect 0 active partitions then we're happy.
-	for topic, parts := range c.topics {
-		tally += (len(parts) - len(pausedPartitions[topic]))
+	for topic, partitions := range c.partitionsPerTopic() {
+		tally += partitions - len(pausedPartitions[topic])
 	}
 	return
 }
@@ -600,10 +477,8 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 		}
 	}
 
-	checkpoints := newPartitionState(commitFn)
-	checkpoints.groupManaged = f.consumerGroup != ""
-	checkpoints.log = f.log
 	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
+	checkpoints := newPartitionState(f.log, commitFn, f.consumerGroup == "", starts)
 
 	if f.consumerGroup != "" {
 		clientOpts = append(clientOpts,
@@ -611,16 +486,14 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
-				checkpoints.removeTopicPartitions(m)
-				starts.forget(m)
+				checkpoints.revoke(rctx, m)
 			}),
-			kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+			kgo.OnPartitionsLost(func(rctx context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
-				checkpoints.removeTopicPartitions(m)
-				starts.forget(m)
+				checkpoints.revoke(rctx, m)
 			}),
 			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
-				checkpoints.assignTopicPartitions(m)
+				checkpoints.assign(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -670,10 +543,9 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 			// In this case we don't want to actually resume any of them yet so
 			// I add a forced timeout to deal with it.
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
-			startsGen := starts.generation()
 			fetches := f.Client.PollFetches(stallCtx)
 			pollDone()
-			assignEpoch := checkpoints.assignmentEpoch()
+			assignEpoch := checkpoints.pollEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client
@@ -716,8 +588,6 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				if len(p.Records) == 0 {
 					return
 				}
-				starts.note(startsGen, p.Topic, p.Partition, p.Records[0].Offset)
-
 				batch := recordsToBatch(p.Records, consumerLag)
 				if len(batch.b) == 0 {
 					return
