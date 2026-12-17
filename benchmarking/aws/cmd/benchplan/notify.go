@@ -59,6 +59,11 @@ var (
 // 1), which leaves it for a retry.
 var errNotifySkipped = errors.New("completion message skipped: notify config unset")
 
+// startedText is the message the agent posts as "the bench has started".
+func startedText(planID, runURL string) string {
+	return fmt.Sprintf("BENCH STARTED plan=%s run=%s", planID, runURL)
+}
+
 // resultText is the completion message the agent parses.
 func resultText(planID, runURL, outcome, entry string) string {
 	return fmt.Sprintf("BENCH RESULT plan=%s run=%s outcome=%s entry=%s", planID, runURL, outcome, entry)
@@ -67,6 +72,8 @@ func resultText(planID, runURL, outcome, entry string) string {
 func runNotify(args []string, stdout io.Writer) error {
 	fs := newFlags("notify")
 	var planID, runURL, outcome, entry string
+	var started bool
+	fs.BoolVar(&started, "started", false, "send the started message instead of the completion message; --outcome and --entry are not used")
 	fs.StringVar(&planID, "plan", "", "plan id")
 	fs.StringVar(&runURL, "run-url", "", "workflow run URL, or none")
 	fs.StringVar(&outcome, "outcome", "", "run outcome")
@@ -79,18 +86,24 @@ func runNotify(args []string, stdout io.Writer) error {
 		return fmt.Errorf("%w: --plan must be a plan id", errUsage)
 	case runURL != "none" && !runURLPattern.MatchString(runURL):
 		return fmt.Errorf("%w: --run-url must be an https workflow run URL or none", errUsage)
+	case started && (outcome != "" || entry != "none"):
+		return fmt.Errorf("%w: --started takes no --outcome or --entry", errUsage)
+	case started:
 	case !plan.ValidOutcome(outcome):
 		return fmt.Errorf("%w: --outcome %q is not a known outcome", errUsage, outcome)
 	case entry != "none" && !entryPattern.MatchString(entry):
 		return fmt.Errorf("%w: --entry must be a bench session id or none", errUsage)
 	}
-	text := resultText(planID, runURL, outcome, entry)
+	text, kind := resultText(planID, runURL, outcome, entry), "completion"
+	if started {
+		text, kind = startedText(planID, runURL), "started"
+	}
 	fmt.Fprintln(stdout, text)
 
 	endpoint, id, secret := os.Getenv(envA2AURL), os.Getenv(envClientID), os.Getenv(envClientSecret)
 	for _, e := range [][2]string{{envA2AURL, endpoint}, {envClientID, id}, {envClientSecret, secret}} {
 		if e[1] == "" {
-			fmt.Fprintf(stdout, "::warning::%s is not set; the Bench Bot completion message was not sent\n", e[0])
+			fmt.Fprintf(stdout, "::warning::%s is not set; the Bench Bot %s message was not sent\n", e[0], kind)
 			return errNotifySkipped
 		}
 	}
@@ -102,7 +115,7 @@ func runNotify(args []string, stdout io.Writer) error {
 	if err := sendA2A(ctx, endpoint, id, secret, text); err != nil {
 		return err
 	}
-	fmt.Fprintln(stdout, "completion message sent")
+	fmt.Fprintln(stdout, kind+" message sent")
 	return nil
 }
 

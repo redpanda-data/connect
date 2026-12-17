@@ -182,3 +182,47 @@ func TestNotifyRequiresHTTPSEndpoint(t *testing.T) {
 	var so, se bytes.Buffer
 	require.Equal(t, 1, run(notifyArgs, &so, &se), "the bearer token never goes over plain http")
 }
+
+var startedArgs = []string{
+	"notify", "--started", "--plan", "0123456789ab",
+	"--run-url", "https://github.com/redpanda-data/connect/actions/runs/123",
+}
+
+func TestNotifyStartedSendsStartedMessage(t *testing.T) {
+	f := startNotifyFakes(t)
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(startedArgs, &so, &se), se.String())
+	require.Equal(t, "Bearer "+testToken, f.auth)
+	msg := f.body["params"].(map[string]any)["message"].(map[string]any)
+	require.Equal(t, []any{map[string]any{
+		"kind": "text",
+		"text": "BENCH STARTED plan=0123456789ab run=https://github.com/redpanda-data/connect/actions/runs/123",
+	}}, msg["parts"])
+	require.Contains(t, so.String(), "started message sent")
+	out := so.String() + se.String()
+	require.NotContains(t, out, testToken)
+	require.NotContains(t, out, testClientSecret)
+}
+
+func TestNotifyStartedSkipsWhenUnconfigured(t *testing.T) {
+	f := startNotifyFakes(t)
+	t.Setenv("BENCH_BOT_ADP_CLIENT_SECRET", "")
+	var so, se bytes.Buffer
+	require.Equal(t, 5, run(startedArgs, &so, &se))
+	require.Contains(t, so.String(), "::warning::BENCH_BOT_ADP_CLIENT_SECRET is not set; the Bench Bot started message was not sent")
+	require.Nil(t, f.body)
+}
+
+func TestNotifyStartedRejectsResultFlags(t *testing.T) {
+	f := startNotifyFakes(t)
+	for name, extra := range map[string][]string{
+		"outcome": {"--outcome", "success"},
+		"entry":   {"--entry", "bench-20261120-120000"},
+	} {
+		var so, se bytes.Buffer
+		require.Equal(t, 2, run(append(append([]string(nil), startedArgs...), extra...), &so, &se), name)
+	}
+	var so, se bytes.Buffer
+	require.Equal(t, 2, run([]string{"notify", "--started", "--plan", "../x", "--run-url", "none"}, &so, &se), "plan id is still checked")
+	require.Nil(t, f.body)
+}
