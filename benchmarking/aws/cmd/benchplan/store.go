@@ -164,8 +164,10 @@ func runLock(args []string, stdout, stderr io.Writer) error {
 		fs.DurationVar(&poll, "poll", poll, "poll interval")
 	case "join":
 		// An early place in line, before the build and lint steps; acquire
-		// refreshes it once it starts polling.
-		ttl = 30 * time.Minute
+		// refreshes it once it starts polling. Until then it only orders the
+		// line: it never holds up a free lane, so a long ttl (covering a
+		// cold build and lint) cannot block anyone.
+		ttl = 90 * time.Minute
 		fs.DurationVar(&ttl, "ttl", ttl, "how long the place is held without a refresh")
 	case "release", "status":
 	default:
@@ -205,16 +207,16 @@ func runLock(args []string, stdout, stderr io.Writer) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	case "join":
-		if err := q.Join(ctx, holder, ttl); err != nil {
-			if errors.Is(err, plan.ErrNoStore) {
-				fmt.Fprintf(stderr, "warning: lock store %s does not exist; no queue to join for %s\n", store, holder)
-				return nil
-			}
-			return err
+		// An early place is optional (acquire joins again on every poll), so
+		// a failure here only warns and never stops the run.
+		if err := q.Join(ctx, holder, ttl, false); err != nil {
+			fmt.Fprintf(stderr, "warning: could not take an early place in line for %s: %v\n", holder, err)
+			return nil
 		}
 		pos, err := q.Position(ctx, holder)
 		if err != nil {
-			return err
+			fmt.Fprintf(stderr, "warning: joined the line but could not read the place for %s: %v\n", holder, err)
+			return nil
 		}
 		fmt.Fprintf(stderr, "%s is #%d in line for the bench\n", holder, pos)
 		return nil
@@ -254,7 +256,7 @@ func acquire(ctx context.Context, q *plan.Queue, api EC2API, holder string, ttl,
 	var lastErr error
 	for {
 		if !noStore {
-			if err := q.Join(ctx, holder, ticketTTL); errors.Is(err, plan.ErrNoStore) {
+			if err := q.Join(ctx, holder, ticketTTL, true); errors.Is(err, plan.ErrNoStore) {
 				noStore = true
 			} else if err != nil {
 				// Acquire below reads the line again and fails on a lasting error.
@@ -272,14 +274,18 @@ func acquire(ctx context.Context, q *plan.Queue, api EC2API, holder string, ttl,
 		case n == 0:
 			lastErr = nil
 			ok, err := q.Acquire(ctx, holder, ttl)
-			if err != nil {
-				return err
-			}
-			if ok {
+			switch {
+			case err != nil:
+				// Like an EC2 error: retry on the next poll, fail only if it
+				// lasts to the deadline (which leaves the line first).
+				fmt.Fprintf(log, "error reading the line (will retry): %v\n", err)
+				lastErr = err
+			case ok:
 				fmt.Fprintf(log, "lock acquired by %s\n", holder)
 				return nil
+			default:
+				logPlace(ctx, q, holder, log)
 			}
-			logPlace(ctx, q, holder, log)
 		default:
 			lastErr = nil
 			fmt.Fprintf(log, "%d bench instance(s) still running; waiting\n", n)

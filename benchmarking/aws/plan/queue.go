@@ -34,9 +34,12 @@ const QueueKeyPrefix = "locks/queue/"
 var holderPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 // Queue hands the bench's lanes to waiting runs first come, first served.
-// A run joins the queue, refreshes its ticket while it waits (a ticket that
-// is not refreshed expires, so a crashed waiter drops out), and takes a
-// lane only when it is within the first free-lane-count runs in line. Lane
+// A run can join early, before it is ready to use a lane (a Bench Bot run
+// joins at approval, then builds and lints for several minutes): that place
+// counts for the order, but a run that is not ready never holds up a free
+// lane. Once ready, a run refreshes its ticket every poll (a ticket that is
+// not refreshed expires, so a crashed waiter drops out) and takes a lane
+// only when it is within the first free-lane-count ready runs in line. Lane
 // 0 is StackLockKey, so a holder that took the lock without a ticket still
 // blocks the queue.
 type Queue struct {
@@ -67,11 +70,14 @@ type Lane struct {
 	ExpiresAt  time.Time `json:"expires_at,omitzero"`
 }
 
-// Waiter is one run in line; Position counts from 1.
+// Waiter is one run in line; Position counts from 1 over every waiter.
+// Ready is false for a run that joined early and is not yet waiting for a
+// lane.
 type Waiter struct {
 	Holder     string    `json:"holder"`
 	EnqueuedAt time.Time `json:"enqueued_at"`
 	Position   int       `json:"position"`
+	Ready      bool      `json:"ready"`
 }
 
 // QueueState is who is on the bench and who is waiting, in order.
@@ -84,6 +90,7 @@ type ticketBody struct {
 	Holder     string    `json:"holder"`
 	EnqueuedAt time.Time `json:"enqueued_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
+	Ready      bool      `json:"ready,omitempty"`
 }
 
 func laneKey(i int) string {
@@ -131,8 +138,9 @@ func (q *Queue) ticketKeys(ctx context.Context, holder string) ([]string, error)
 }
 
 // Join puts holder in line, or refreshes its ticket for another ttl while
-// keeping its place.
-func (q *Queue) Join(ctx context.Context, holder string, ttl time.Duration) error {
+// keeping its place. ready marks the run as waiting for a lane; once set it
+// stays set.
+func (q *Queue) Join(ctx context.Context, holder string, ttl time.Duration, ready bool) error {
 	if err := checkHolder(holder); err != nil {
 		return err
 	}
@@ -157,6 +165,7 @@ func (q *Queue) Join(ctx context.Context, holder string, ttl time.Duration) erro
 			continue
 		}
 		t.ExpiresAt = now.Add(ttl)
+		t.Ready = t.Ready || ready
 		body, err := json.Marshal(t)
 		if err != nil {
 			return err
@@ -170,7 +179,7 @@ func (q *Queue) Join(ctx context.Context, holder string, ttl time.Duration) erro
 			return fmt.Errorf("refreshing queue ticket: %w", err)
 		}
 	}
-	body, err := json.Marshal(ticketBody{Holder: holder, EnqueuedAt: now, ExpiresAt: now.Add(ttl)})
+	body, err := json.Marshal(ticketBody{Holder: holder, EnqueuedAt: now, ExpiresAt: now.Add(ttl), Ready: ready})
 	if err != nil {
 		return err
 	}
@@ -253,7 +262,7 @@ func (q *Queue) State(ctx context.Context) (QueueState, error) {
 			continue
 		}
 		seen[holder] = true
-		st.Waiting = append(st.Waiting, Waiter{Holder: holder, EnqueuedAt: t.EnqueuedAt.UTC(), Position: len(st.Waiting) + 1})
+		st.Waiting = append(st.Waiting, Waiter{Holder: holder, EnqueuedAt: t.EnqueuedAt.UTC(), Position: len(st.Waiting) + 1, Ready: t.Ready})
 	}
 	return st, nil
 }
@@ -273,8 +282,9 @@ func (q *Queue) Position(ctx context.Context, holder string) (int, error) {
 }
 
 // Acquire takes a lane for ttl when holder is within the first
-// free-lane-count runs in line, and then leaves the line (best effort). A holder with no
-// ticket counts as last in line. It returns false, with no error, when it
+// free-lane-count ready runs in line, and then leaves the line (best
+// effort). A holder with no ticket counts as last in line; runs that are
+// not ready are skipped. It returns false, with no error, when it
 // is not holder's turn or another run won the free lane.
 func (q *Queue) Acquire(ctx context.Context, holder string, ttl time.Duration) (bool, error) {
 	if err := checkHolder(holder); err != nil {
@@ -287,11 +297,19 @@ func (q *Queue) Acquire(ctx context.Context, holder string, ttl time.Duration) (
 	if err != nil {
 		return false, err
 	}
-	pos := len(st.Waiting) + 1
+	// holder's place among the ready runs; without a ticket, after them.
+	pos, ahead := 0, 0
 	for _, w := range st.Waiting {
 		if w.Holder == holder {
-			pos = w.Position
+			pos = ahead + 1
+			break
 		}
+		if w.Ready {
+			ahead++
+		}
+	}
+	if pos == 0 {
+		pos = ahead + 1
 	}
 	var free []int
 	// A lane holder already has is not free, even for holder: two runs

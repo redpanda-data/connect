@@ -241,12 +241,15 @@ func TestWorkflowSoaksTakeTheSharedLock(t *testing.T) {
 			require.Less(t, reauth, bench)
 			require.Less(t, bench, release)
 			require.Contains(t, steps[lock].Run, "lock acquire")
-			for _, f := range []string{`--holder "soak-$RUN_ID"`, "--ttl 4h", "--wait 2h"} {
+			for _, f := range []string{`--holder "soak-$RUN_ID-$JOB_INDEX"`, "--ttl 4h", "--wait 2h"} {
 				require.Contains(t, steps[lock].Run, f)
 			}
 			require.Equal(t, "${{ github.run_id }}", steps[lock].Env["RUN_ID"])
+			// One holder per matrix job, so jobs never share a place in line.
+			require.Equal(t, "${{ strategy.job-index }}", steps[lock].Env["JOB_INDEX"])
 			require.Contains(t, steps[release].Run, "lock release")
-			require.Contains(t, steps[release].Run, `--holder "soak-$RUN_ID"`)
+			require.Contains(t, steps[release].Run, `--holder "soak-$RUN_ID-$JOB_INDEX"`)
+			require.Equal(t, "${{ strategy.job-index }}", steps[release].Env["JOB_INDEX"])
 			requireAlways(t, steps[release])
 			// The wait is added to the job budget: 2h wait + the soak.
 			require.GreaterOrEqual(t, job.TimeoutMinutes, 120+200)

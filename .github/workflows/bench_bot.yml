@@ -122,10 +122,12 @@ jobs:
           exit "$rc"
 
       # Early, so the run's place in line dates from its approval rather than
-      # from after the build and lint steps. The place is held 30 min without
-      # a refresh; the lock step refreshes it while it waits.
+      # from after the build and lint steps. Until the lock step starts
+      # polling, the place only orders the line and never holds up a free
+      # lane. Optional: the lock step joins again, so an error here only warns.
       - name: Join the bench queue
         id: join
+        continue-on-error: true
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
@@ -238,7 +240,7 @@ jobs:
       # lock (lint failed, cancelled), so its place frees at once.
       - name: Release the shared-stack lock
         id: release
-        if: always() && (steps.lock.outcome != 'skipped' || steps.join.outcome == 'success')
+        if: always() && (steps.lock.outcome != 'skipped' || steps.join.outcome != 'skipped')
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
