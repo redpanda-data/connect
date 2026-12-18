@@ -361,10 +361,41 @@ jobs:
             echo ":warning: Auto-merge could not be enabled; merge [${PR_URL##*/}](${PR_URL}) manually." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # Other repos track the newest Connect release. A patch tag on an older line
+  # (v4.115.3 after v4.120.0) must not bump them back or regenerate their docs
+  # for a release they have already documented. On 2026-11-30 v4.115.3 opened
+  # a helm-charts PR from 4.118.0 to 4.115.3 and an rp-connect-docs PR that
+  # re-diffed 4.120.0.
+  latest-release:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+    outputs:
+      is_latest: ${{ steps.check.outputs.is_latest }}
+    steps:
+      - name: Check whether this tag is the newest release
+        id: check
+        run: |
+          newest=$(git ls-remote --tags --refs "https://github.com/${GITHUB_REPOSITORY}.git" 'v*' \
+            | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V | tail -n 1)
+          if [ -z "$newest" ]; then
+            echo "::error::Found no release tags"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_NAME" = "$newest" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$GITHUB_REF_NAME is older than $newest, so downstream repos are not updated"
+          fi
+
   update-downstream:
     runs-on: ubuntu-latest
-    needs: goreleaser
-    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: [goreleaser, latest-release]
+    if: github.event_name == 'push' && !contains(github.ref_name, '-') && needs.latest-release.outputs.is_latest == 'true'
     permissions:
       id-token: write
       contents: read
@@ -551,8 +582,8 @@ jobs:
   # which has no component summaries.
   update-cloud-docs:
     runs-on: ubuntu-latest
-    needs: docs-asset
-    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: [docs-asset, latest-release]
+    if: github.event_name == 'push' && !contains(github.ref_name, '-') && needs.latest-release.outputs.is_latest == 'true'
     permissions:
       id-token: write
       contents: read
@@ -576,7 +607,7 @@ jobs:
 
   notify-slack:
     runs-on: ubuntu-latest
-    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, update-downstream, update-cloud-docs]
+    needs: [goreleaser, docs-generate, docs-check, docs-asset, update-bundles, latest-release, update-downstream, update-cloud-docs]
     # always() is required because update-bundles/update-downstream/update-cloud-docs may be skipped
     # (pre-release/RC), and by default a skipped dependency skips this job too.
     if: always() && github.event_name == 'push' && endsWith(github.ref_name, '.0') && !contains(github.ref_name, '-rc')
@@ -595,6 +626,7 @@ jobs:
           DOCS_CHECK_RESULT: ${{ needs.docs-check.result }}
           DOCS_ASSET_RESULT: ${{ needs.docs-asset.result }}
           BUNDLES_RESULT: ${{ needs.update-bundles.result }}
+          LATEST_RELEASE_RESULT: ${{ needs.latest-release.result }}
           DOWNSTREAM_RESULT: ${{ needs.update-downstream.result }}
           CLOUD_DOCS_RESULT: ${{ needs.update-cloud-docs.result }}
         run: |
@@ -621,6 +653,9 @@ jobs:
           fi
           if [ "$BUNDLES_RESULT" = "failure" ]; then
             FAILURES="${FAILURES}:red_circle: update-bundles failed  "
+          fi
+          if [ "$LATEST_RELEASE_RESULT" = "failure" ]; then
+            FAILURES="${FAILURES}:red_circle: latest-release failed, so update-downstream and update-cloud-docs were skipped (dispatch them by hand)  "
           fi
           if [ "$DOWNSTREAM_RESULT" = "failure" ]; then
             FAILURES="${FAILURES}:red_circle: update-downstream failed  "
