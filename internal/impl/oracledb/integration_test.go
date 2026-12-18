@@ -3212,11 +3212,16 @@ oracledb_cdc:
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = kolkataDB.Close() })
 
+		// This opens its own connection to the shared container, which can be
+		// briefly out of processes while the rest of the suite runs in parallel
+		// (ORA-12516), so retry until the listener accepts it.
 		var gotDate, gotTS time.Time
-		require.NoError(t, kolkataDB.QueryRowContext(t.Context(), `SELECT
-			TO_DATE('2026-01-15 10:30:00', 'YYYY-MM-DD HH24:MI:SS'),
-			TO_TIMESTAMP('2026-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')
-			FROM DUAL`).Scan(&gotDate, &gotTS))
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, kolkataDB.QueryRowContext(t.Context(), `SELECT
+				TO_DATE('2026-01-15 10:30:00', 'YYYY-MM-DD HH24:MI:SS'),
+				TO_TIMESTAMP('2026-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')
+				FROM DUAL`).Scan(&gotDate, &gotTS))
+		}, time.Minute, 500*time.Millisecond, "could not query over the SERVER LOCATION connection")
 
 		const msg = "go-ora now applies the server time zone to DATE/TIMESTAMP values (see sijms/go-ora#686). " +
 			"Pin the driver to UTC (go-ora option \"SERVER LOCATION=UTC\") in the oracledb_cdc connection string overrides so column values and " +
