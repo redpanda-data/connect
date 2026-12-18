@@ -650,9 +650,9 @@ func TerminateShared() error {
 	return errors.Join(errs...)
 }
 
-// startContainer starts an Oracle Free container, opens connections to
-// CDB$ROOT and FREEPDB1, and enables the database-level supplemental logging
-// that CDC needs. On error, it stops the container.
+// startContainer starts an Oracle Free container, raises its process limit,
+// opens connections to CDB$ROOT and FREEPDB1, and enables the database-level
+// supplemental logging that CDC needs. On error, it stops the container.
 func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	container, err := testcontainers.Run(ctx, "container-registry.oracle.com/database/free:latest-lite",
 		testcontainers.WithExposedPorts("1521/tcp"),
@@ -678,6 +678,10 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 		return cfg, err
 	}
 	cfg.container = container
+
+	if err = raiseProcessLimit(ctx, container); err != nil {
+		return cfg, err
+	}
 
 	port, err := container.MappedPort(ctx, "1521/tcp")
 	if err != nil {
@@ -712,6 +716,31 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	return cfg, nil
 }
 
+// maxProcesses is the container's PROCESSES limit. The image default of 200
+// is too low for the parallel tests: the listener refuses connections with
+// ORA-12516.
+const maxProcesses = 400
+
+// raiseProcessLimit sets PROCESSES to maxProcesses. The parameter is static,
+// so the instance is restarted from a local SYSDBA session.
+func raiseProcessLimit(ctx context.Context, ctr testcontainers.Container) error {
+	script := fmt.Sprintf(
+		`echo -e "WHENEVER SQLERROR EXIT FAILURE\nALTER SYSTEM SET processes=%d SCOPE=SPFILE;\nSHUTDOWN IMMEDIATE;\nSTARTUP;\nALTER SYSTEM REGISTER;\nexit;" | sqlplus -S / as sysdba`,
+		maxProcesses)
+	code, reader, err := ctr.Exec(ctx, []string{"bash", "-c", script}, tcexec.Multiplexed())
+	if err != nil {
+		return fmt.Errorf("raising the process limit: %w", err)
+	}
+	out, err := io.ReadAll(reader)
+	if err != nil {
+		return fmt.Errorf("raising the process limit: reading output: %w", err)
+	}
+	if code != 0 || !strings.Contains(string(out), "Database opened.") {
+		return fmt.Errorf("raising the process limit: sqlplus exited with code %d: %s", code, out)
+	}
+	return nil
+}
+
 // The parallel tests share the connection pools of the shared container, so
 // the pools are large enough for all of them at the same time.
 const (
@@ -727,11 +756,21 @@ func openDB(ctx context.Context, connStr string) (*sql.DB, error) {
 	db.SetMaxOpenConns(maxOpenConns)
 	db.SetMaxIdleConns(maxIdleConns)
 	db.SetConnMaxLifetime(time.Minute * 5)
-	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return nil, err
+
+	// The listener refuses connections for a moment after the restart in
+	// raiseProcessLimit.
+	deadline := time.Now().Add(time.Minute)
+	for {
+		err = db.PingContext(ctx)
+		if err == nil {
+			return db, nil
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			_ = db.Close()
+			return nil, err
+		}
+		time.Sleep(time.Second)
 	}
-	return db, nil
 }
 
 // SyncBuffer a buffer used for buffering log output
