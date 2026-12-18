@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 - salesforce_cdc: Fixed checkpoint handling to prevent late acknowledgements from erasing replay IDs when executors are replaced. ([@squiidz](https://github.com/squiidz), [#5389](https://github.com/redpanda-data/connect/pull/5389))
 - salesforce_cdc: Fixed snapshot cursor resumption to track by sObject name instead of list position, and handle sObjects that disappear or fail during describe. ([@squiidz](https://github.com/squiidz), [#5395](https://github.com/redpanda-data/connect/pull/5395))
 - snowflake_streaming: Fixed schema evolution to properly quote column names when dropping NOT NULL constraints. ([@squiidz](https://github.com/squiidz), [#5387](https://github.com/redpanda-data/connect/pull/5387))
+- mysql_cdc: Take snapshot DECIMAL precision from the declared column type. ([@josephwoodward](https://github.com/josephwoodward), [#5421](https://github.com/redpanda-data/connect/pull/5421))
 
 ### Changed
 
