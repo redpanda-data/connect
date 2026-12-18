@@ -7,17 +7,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- general: Added shared MetricsRecorder utility for tests to consolidate in-memory metrics collection and reduce duplication across test packages. ([@Leward](https://github.com/Leward), [#5415](https://github.com/redpanda-data/connect/pull/5415))
 - iceberg: Added iceberg_commits_total counter with outcome labels (success, conflict, rejected, stage_failed, unknown_state) to track commit transaction results and failure rates. ([@Leward](https://github.com/Leward), [#5375](https://github.com/redpanda-data/connect/pull/5375))
 - iceberg: Added table_properties configuration to set Iceberg table properties on new tables, with startup validation for connector and reserved keys. ([@Leward](https://github.com/Leward), [#5380](https://github.com/redpanda-data/connect/pull/5380))
 - iceberg: Extended table_properties to apply to existing Iceberg tables through a maintenance pass that stages new properties in separate commits. ([@Leward](https://github.com/Leward), [#5381](https://github.com/redpanda-data/connect/pull/5381))
-- mysql: Added MySQL CDC benchmark suites with output verification to track what data actually reaches the destination, plus separate read and write paths for Kafka comparison. ([@squiidz](https://github.com/squiidz), [#5371](https://github.com/redpanda-data/connect/pull/5371))
-- postgres_cdc: Added comprehensive fuzz testing for PostgreSQL CDC's WAL position confirmation to validate that restarts lose no unacknowledged rows and positions never go backward. ([@Leward](https://github.com/Leward), [#5400](https://github.com/redpanda-data/connect/pull/5400))
-
+- 
 ### Fixed
 
 - beanstalkd: Fixed beanstalkd input to reject invalid job body sizes instead of crashing, and improved job ack handling to match replies with commands. ([@squiidz](https://github.com/squiidz), [#5401](https://github.com/redpanda-data/connect/pull/5401))
-- general: Updated Jeffail/checkpoint dependency to v1.1.1 to fix a lost wake-up in Capped.Track that could cause inputs with capped checkpointers to hang on shutdown. ([@Leward](https://github.com/Leward), [#5394](https://github.com/redpanda-data/connect/pull/5394))
 - javascript: Fixed null argument parsing to return an error instead of panicking. ([@squiidz](https://github.com/squiidz), [#5399](https://github.com/redpanda-data/connect/pull/5399))
 - kafka: Fixed checkpointer registration of unordered reader batches to register them in flush order instead of read order. ([@squiidz](https://github.com/squiidz), [#5390](https://github.com/redpanda-data/connect/pull/5390))
 - oracledb_cdc: Improved golden file testing for Oracle CDC schema types to properly validate timestamp conversions and ensure all published columns are present in the schema. ([@josephwoodward](https://github.com/josephwoodward), [#5047](https://github.com/redpanda-data/connect/pull/5047))
