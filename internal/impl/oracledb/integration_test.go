@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -500,6 +501,27 @@ oracledb_cdc:
 	}
 }
 
+// midtxnIDs returns the ID column of each row in batch.
+func midtxnIDs(batch service.MessageBatch) ([]int, error) {
+	ids := make([]int, 0, len(batch))
+	for _, msg := range batch {
+		v, err := msg.AsStructured()
+		if err != nil {
+			return nil, err
+		}
+		row, ok := v.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("unexpected message type %T", v)
+		}
+		id, err := strconv.Atoi(fmt.Sprint(row["ID"]))
+		if err != nil {
+			return nil, fmt.Errorf("parsing ID: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
 // TestIntegrationOracleDBCDCResumesInsideTransaction regression-tests CON-835.
 // A restart after only part of a multi-row transaction was acked must still
 // deliver the remaining rows of that transaction.
@@ -524,18 +546,31 @@ oracledb_cdc:
   batching:
     count: 5`
 
-	// Run 1 acks the first batch and blocks on the second until the simulated
-	// crash, so only part of the transaction is acked.
-	t.Log("Launching run 1 (first batch acked, second never acked)...")
+	// Run 1 acks the batch with ids 1 to 5 and holds the batch with ids 6 to 10
+	// until the simulated crash, so only part of the transaction is acked. The
+	// consumer can be called from several goroutines at once, so it picks the
+	// batch to hold by its ids, not by the order the batches arrive in.
+	t.Log("Launching run 1 (ids 1 to 5 acked, ids 6 to 10 never acked)...")
 	secondBatch := make(chan struct{}, 1)
+	// firstBatchSCN is the checkpoint_scn of the last row of the acked batch:
+	// the checkpoint its ack saves.
+	var firstBatchSCN atomic.Uint64
 	var logs oracledbtest.SyncBuffer
 	run1Builder := service.NewStreamBuilder()
 	require.NoError(t, run1Builder.AddInputYAML(cfg))
 	run1Builder.SetLogger(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logs), &slog.HandlerOptions{Level: slog.LevelInfo})))
-	var run1Batches int
-	require.NoError(t, run1Builder.AddBatchConsumerFunc(func(ctx context.Context, _ service.MessageBatch) error {
-		run1Batches++
-		if run1Batches == 1 {
+	require.NoError(t, run1Builder.AddBatchConsumerFunc(func(ctx context.Context, batch service.MessageBatch) error {
+		ids, err := midtxnIDs(batch)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(ids, func(id int) bool { return id > 5 }) {
+			raw, _ := batch[len(batch)-1].MetaGet("checkpoint_scn")
+			scn, err := replication.ParseSCN(raw)
+			if err != nil {
+				return err
+			}
+			firstBatchSCN.Store(uint64(scn))
 			return nil
 		}
 		select {
@@ -572,13 +607,23 @@ oracledb_cdc:
 	case <-time.After(2 * time.Minute):
 		t.Fatal("second batch of the transaction never reached the run-1 output")
 	}
-	// The first batch's ack must have been persisted before the crash.
+	// The ack of ids 1 to 5 must be saved before the crash. The input also saves
+	// the mined position while the table is quiet, so a saved row alone proves
+	// nothing: wait for the checkpoint that this ack writes.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		var checkpoints int
-		if !assert.NoError(c, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+db.CheckpointTable()).Scan(&checkpoints)) {
+		want := replication.SCN(firstBatchSCN.Load())
+		if !assert.True(c, want.IsValid(), "the batch with ids 1 to 5 has not been acked yet") {
 			return
 		}
-		assert.Positive(c, checkpoints)
+		var raw []byte
+		if !assert.NoError(c, db.QueryRowContext(t.Context(), "SELECT cache_val FROM "+db.CheckpointTable()).Scan(&raw)) {
+			return
+		}
+		saved, err := replication.SCNFromBytes(raw)
+		if !assert.NoError(c, err) {
+			return
+		}
+		assert.GreaterOrEqual(c, saved, want, "the ack of ids 1 to 5 has not been saved yet")
 	}, 30*time.Second, 500*time.Millisecond)
 
 	crash()
@@ -591,21 +636,17 @@ oracledb_cdc:
 	t.Log("Launching run 2 to resume from the checkpoint...")
 	var (
 		mu        sync.Mutex
-		delivered = map[string]bool{}
+		delivered = map[int]bool{}
 	)
 	run2 := oracledbtest.StartPipeline(t, cfg, func(_ context.Context, batch service.MessageBatch) error {
+		ids, err := midtxnIDs(batch)
+		if err != nil {
+			return err
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		for _, msg := range batch {
-			v, err := msg.AsStructured()
-			if err != nil {
-				return err
-			}
-			row, ok := v.(map[string]any)
-			if !ok {
-				return fmt.Errorf("unexpected message type %T", v)
-			}
-			delivered[fmt.Sprint(row["ID"])] = true
+		for _, id := range ids {
+			delivered[id] = true
 		}
 		return nil
 	})
@@ -614,7 +655,7 @@ oracledb_cdc:
 		mu.Lock()
 		defer mu.Unlock()
 		for id := 6; id <= 10; id++ {
-			assert.True(c, delivered[strconv.Itoa(id)], "row %d missing", id)
+			assert.True(c, delivered[id], "row %d missing", id)
 		}
 	}, 90*time.Second, 500*time.Millisecond, "rows of the transaction that were not acked before the restart must be delivered again")
 
