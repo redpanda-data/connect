@@ -108,7 +108,7 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	} else {
 		run.Pipeline = catalog.BenchSourcePipeline(s.Pipeline)
 	}
-	unverified, retried, short := false, false, false
+	unverified, retried, short, unreported := false, false, false, false
 	var mostWritten float64
 	for _, p := range r.Points {
 		rp := catalog.RunPoint{
@@ -135,6 +135,8 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 				retried = true
 			case anomalyWorkloadShort:
 				short = true
+			case anomalyWorkloadUnreported:
+				unreported = true
 			}
 		}
 		mostWritten = max(mostWritten, p.AchievedWorkloadRatePerSec)
@@ -148,6 +150,9 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	}
 	if retried {
 		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatSinkRetried)
+	}
+	if unreported {
+		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatWorkloadUnreported)
 	}
 	// A writer that fell short offered less than write_rate_per_sec:
 	// publish the most it wrote at any point, not a rate never written.

@@ -110,6 +110,18 @@ func TestCatalogEntryE2EWorkloadShort(t *testing.T) {
 	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
 }
 
+// A point whose writer's rate lines never arrived was judged against the
+// full write rate: the entry must say so.
+func TestCatalogEntryE2EWorkloadUnreported(t *testing.T) {
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	r := e2eCapacityResult(t, s.Name, Anomaly{Kind: anomalyWorkloadUnreported, Note: "x"})
+	e, err := catalogEntryFromResult(s, r, catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.Contains(t, e.Caveats, catalog.CaveatWorkloadUnreported)
+	require.NotEmpty(t, catalog.KnownCaveats[catalog.CaveatWorkloadUnreported])
+	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
+}
+
 // stalledResult is a run whose CDC writer wrote nothing at every point.
 func stalledResult(t *testing.T, name string) *Result {
 	t.Helper()
