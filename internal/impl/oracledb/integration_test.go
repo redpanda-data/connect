@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -414,6 +415,15 @@ oracledb_cdc:
 	require.NoError(t, stream.StopWithin(time.Second*10))
 }
 
+// distinctCount returns the number of distinct message bodies in msgs.
+func distinctCount(msgs []string) int {
+	seen := make(map[string]struct{}, len(msgs))
+	for _, m := range msgs {
+		seen[m] = struct{}{}
+	}
+	return len(seen)
+}
+
 func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()
@@ -422,6 +432,9 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".foo", "CREATE TABLE "+db.Schema+".foo (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)"))
 
+	// Delivery is at-least-once, so a restart may deliver rows again; count
+	// distinct rows to prove nothing is lost. The batching period flushes a
+	// batch that those extra rows leave short of the count.
 	var batch oracledbtest.Batch
 
 	cfg := `
@@ -435,7 +448,8 @@ oracledb_cdc:
     backoff_interval: 1s
   include: ["` + db.Schema + `.FOO"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 	t.Log("Launching component to stream initial data...")
 	{
@@ -451,8 +465,9 @@ oracledb_cdc:
 		require.NoError(t, err)
 
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 1000 records...", got)
+			msgs := batch.Clone()
+			got := distinctCount(msgs)
+			t.Logf("Found %d of 1000 distinct records (%d delivered)...", got, len(msgs))
 
 			return got == 1000
 		}, time.Minute*2, time.Millisecond*500)
@@ -475,14 +490,179 @@ oracledb_cdc:
 		streamResume := oracledbtest.StartPipeline(t, cfg, batch.Consumer(t))
 
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 2000 records...", got)
+			msgs := batch.Clone()
+			got := distinctCount(msgs)
+			t.Logf("Found %d of 2000 distinct records (%d delivered)...", got, len(msgs))
 
 			return got == 2000
 		}, time.Minute*2, time.Millisecond*500)
 
 		require.NoError(t, streamResume.StopWithin(time.Second*10))
 	}
+}
+
+// midtxnIDs returns the ID column of each row in batch.
+func midtxnIDs(batch service.MessageBatch) ([]int, error) {
+	ids := make([]int, 0, len(batch))
+	for _, msg := range batch {
+		v, err := msg.AsStructured()
+		if err != nil {
+			return nil, err
+		}
+		row, ok := v.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("unexpected message type %T", v)
+		}
+		id, err := strconv.Atoi(fmt.Sprint(row["ID"]))
+		if err != nil {
+			return nil, fmt.Errorf("parsing ID: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// TestIntegrationOracleDBCDCResumesInsideTransaction regression-tests CON-835.
+// A restart after only part of a multi-row transaction was acked must still
+// deliver the remaining rows of that transaction.
+func TestIntegrationOracleDBCDCResumesInsideTransaction(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".midtxn", "CREATE TABLE "+db.Schema+".midtxn (id NUMBER PRIMARY KEY)"))
+
+	// No batching period: a 10-row transaction is exactly two batches of 5.
+	cfg := `
+oracledb_cdc:
+  connection_string: ` + connStr + `
+  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  snapshot_mode: none
+  logminer:
+    scn_window_size: 20000
+    min_scn_window_size: 0
+    backoff_interval: 1s
+  include: ["` + db.Schema + `.MIDTXN"]
+  batching:
+    count: 5`
+
+	// Run 1 acks the batch with ids 1 to 5 and holds the batch with ids 6 to 10
+	// until the simulated crash, so only part of the transaction is acked. The
+	// consumer can be called from several goroutines at once, so it picks the
+	// batch to hold by its ids, not by the order the batches arrive in.
+	t.Log("Launching run 1 (ids 1 to 5 acked, ids 6 to 10 never acked)...")
+	secondBatch := make(chan struct{}, 1)
+	// firstBatchSCN is the checkpoint_scn of the last row of the acked batch:
+	// the checkpoint its ack saves.
+	var firstBatchSCN atomic.Uint64
+	var logs oracledbtest.SyncBuffer
+	run1Builder := service.NewStreamBuilder()
+	require.NoError(t, run1Builder.AddInputYAML(cfg))
+	run1Builder.SetLogger(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logs), &slog.HandlerOptions{Level: slog.LevelInfo})))
+	require.NoError(t, run1Builder.AddBatchConsumerFunc(func(ctx context.Context, batch service.MessageBatch) error {
+		ids, err := midtxnIDs(batch)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(ids, func(id int) bool { return id > 5 }) {
+			raw, _ := batch[len(batch)-1].MetaGet("checkpoint_scn")
+			scn, err := replication.ParseSCN(raw)
+			if err != nil {
+				return err
+			}
+			firstBatchSCN.Store(uint64(scn))
+			return nil
+		}
+		select {
+		case secondBatch <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	run1, err := run1Builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(run1.Resources())
+
+	run1Ctx, crash := context.WithCancel(t.Context())
+	defer crash()
+	run1Done := make(chan struct{})
+	go func() {
+		defer close(run1Done)
+		_ = run1.Run(run1Ctx)
+	}()
+	oracledbtest.WaitForStreaming(t, &logs)
+
+	_, err = db.Exec(`
+	BEGIN
+		FOR i IN 1..10 LOOP
+			INSERT INTO ` + db.Schema + `.midtxn (id) VALUES (i);
+		END LOOP;
+		COMMIT;
+	END;`)
+	require.NoError(t, err)
+
+	select {
+	case <-secondBatch:
+	case <-time.After(2 * time.Minute):
+		t.Fatal("second batch of the transaction never reached the run-1 output")
+	}
+	// The ack of ids 1 to 5 must be saved before the crash. The input also saves
+	// the mined position while the table is quiet, so a saved row alone proves
+	// nothing: wait for the checkpoint that this ack writes.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		want := replication.SCN(firstBatchSCN.Load())
+		if !assert.True(c, want.IsValid(), "the batch with ids 1 to 5 has not been acked yet") {
+			return
+		}
+		var raw []byte
+		if !assert.NoError(c, db.QueryRowContext(t.Context(), "SELECT cache_val FROM "+db.CheckpointTable()).Scan(&raw)) {
+			return
+		}
+		saved, err := replication.SCNFromBytes(raw)
+		if !assert.NoError(c, err) {
+			return
+		}
+		assert.GreaterOrEqual(c, saved, want, "the ack of ids 1 to 5 has not been saved yet")
+	}, 30*time.Second, 500*time.Millisecond)
+
+	crash()
+	select {
+	case <-run1Done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("run 1 did not stop after the simulated crash")
+	}
+
+	t.Log("Launching run 2 to resume from the checkpoint...")
+	var (
+		mu        sync.Mutex
+		delivered = map[int]bool{}
+	)
+	run2 := oracledbtest.StartPipeline(t, cfg, func(_ context.Context, batch service.MessageBatch) error {
+		ids, err := midtxnIDs(batch)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range ids {
+			delivered[id] = true
+		}
+		return nil
+	})
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		mu.Lock()
+		defer mu.Unlock()
+		for id := 6; id <= 10; id++ {
+			assert.True(c, delivered[id], "row %d missing", id)
+		}
+	}, 90*time.Second, 500*time.Millisecond, "rows of the transaction that were not acked before the restart must be delivered again")
+
+	require.NoError(t, run2.StopWithin(30*time.Second))
+	mu.Lock()
+	t.Logf("run 2 delivered ids: %v", delivered)
+	mu.Unlock()
 }
 
 // TestIntegrationOracleDBCDCIdleCheckpoint regression-tests CON-583. The monitored table

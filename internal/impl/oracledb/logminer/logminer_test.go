@@ -1873,3 +1873,95 @@ func TestLOBWriteLengthMismatchIsLogged(t *testing.T) {
 		})
 	}
 }
+
+func TestRowCheckpointSCN(t *testing.T) {
+	const (
+		start  = uint64(900)
+		commit = uint64(1000)
+	)
+	tests := []struct {
+		name         string
+		lowWatermark uint64
+		last         bool
+		want         uint64
+	}{
+		{name: "last row, no other open txn", lowWatermark: math.MaxUint64, last: true, want: commit},
+		{name: "non-last row, no other open txn", lowWatermark: math.MaxUint64, last: false, want: start - 1},
+		{name: "last row, other txn started before commit", lowWatermark: 950, last: true, want: 949},
+		{name: "non-last row, other txn started after this txn start", lowWatermark: 950, last: false, want: start - 1},
+		{name: "non-last row, other txn started before this txn start", lowWatermark: 850, last: false, want: 849},
+		{name: "last row, low watermark above commit", lowWatermark: commit + 50, last: true, want: commit},
+		{name: "non-last row, low watermark above commit", lowWatermark: commit + 50, last: false, want: start - 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, rowCheckpointSCN(commit, start, test.lowWatermark, test.last))
+		})
+	}
+}
+
+// TestCommitCheckpointPerRow regression-tests CON-835: every published row but
+// the last carries a checkpoint below the transaction's start SCN.
+func TestCommitCheckpointPerRow(t *testing.T) {
+	const (
+		txStart  = uint64(900)
+		txCommit = uint64(1000)
+	)
+	insert := func() *sqlredo.DMLEvent {
+		return &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Schema: "TESTDB", Table: "T", Data: map[string]any{"ID": "1"}}
+	}
+
+	tests := []struct {
+		name   string
+		bStart uint64 // 0 means no other open transaction
+		extra  []*sqlredo.DMLEvent
+		lob    bool
+		want   []replication.SCN
+	}{
+		{name: "no other open txn", want: []replication.SCN{899, 899, 1000}},
+		{name: "other txn starts after this txn", bStart: 950, want: []replication.SCN{899, 899, 949}},
+		{name: "other txn starts before this txn", bStart: 850, want: []replication.SCN{849, 849, 849}},
+		{
+			name: "last buffered event is a suppressed LOB-only update",
+			lob:  true,
+			extra: []*sqlredo.DMLEvent{{
+				Operation: sqlredo.OpUpdate, Schema: "TESTDB", Table: "T",
+				Data: map[string]any{"DESC": "x"},
+			}},
+			want: []replication.SCN{899, 899, 1000},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+			pub := &publisherStub{}
+			lm := newLogMiner(pub, cache)
+			if test.lob {
+				lm.lobColTypes = map[string]string{"TESTDB.T.DESC": "CLOB"}
+			}
+
+			require.NoError(t, cache.StartTransaction(t.Context(), "txA", txStart))
+			for range 3 {
+				require.NoError(t, cache.AddEvent(t.Context(), "txA", txStart, insert()))
+			}
+			for _, ev := range test.extra {
+				require.NoError(t, cache.AddEvent(t.Context(), "txA", txStart, ev))
+			}
+			if test.bStart != 0 {
+				require.NoError(t, cache.StartTransaction(t.Context(), "txB", test.bStart))
+				require.NoError(t, cache.AddEvent(t.Context(), "txB", test.bStart, insert()))
+			}
+
+			require.NoError(t, lm.processRedoEvent(t.Context(), &sqlredo.RedoEvent{
+				SCN: txCommit, Operation: sqlredo.OpCommit, TransactionID: "txA",
+			}))
+
+			var got []replication.SCN
+			for _, m := range pub.messages {
+				got = append(got, m.CheckpointSCN)
+			}
+			assert.Equal(t, test.want, got,
+				"a restart after acking an early row must re-mine the transaction, so only the last row may checkpoint at or past its start")
+		})
+	}
+}
