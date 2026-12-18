@@ -1055,6 +1055,7 @@ mysql_cdc:
 // too few for an UNSIGNED column, and MySQL pads a ZEROFILL value with zeros
 // in query results but not in the binlog.
 func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
+	integration.CheckSkip(t)
 	for _, version := range []string{"8.0", "8.4"} {
 		t.Run(version, func(t *testing.T) {
 			dsn, db := setupTestWithMySQLVersion(t, version)
