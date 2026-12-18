@@ -18,9 +18,14 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/beanstalkd/go-beanstalk"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -212,4 +217,58 @@ func TestBeanstalkdOutputConnectKeepsLiveConnection(t *testing.T) {
 	// Another writer asking for a connection must not replace the live one.
 	require.NoError(t, w.Connect(t.Context()))
 	require.NoError(t, w.Write(t.Context(), service.NewMessage([]byte("second"))))
+}
+
+func TestBeanstalkdInputStaleAckKeepsNewConnection(t *testing.T) {
+	conf, err := beanstalkdInputConfig().ParseYAML("address: "+restartingBeanstalkd(t,
+		[]string{"RESERVED 1 5\r\nfirst\r\n"},
+		[]string{"RESERVED 2 6\r\nsecond\r\n"},
+	), nil)
+	require.NoError(t, err)
+
+	rdr, err := newBeanstalkdReaderFromConfig(conf, service.MockResources().Logger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rdr.Close(context.Background()) })
+	require.NoError(t, rdr.Connect(t.Context()))
+
+	_, ack, err := rdr.Read(t.Context())
+	require.NoError(t, err)
+
+	// The server goes away and the reader gets a new connection.
+	_, _, err = rdr.Read(t.Context())
+	require.ErrorIs(t, err, service.ErrNotConnected)
+	require.NoError(t, rdr.Connect(t.Context()))
+
+	// The ack of the job reserved on the old connection fails, and must leave
+	// the new connection alone.
+	require.Error(t, ack(t.Context(), nil))
+
+	msg, _, err := rdr.Read(t.Context())
+	require.NoError(t, err)
+	body, err := msg.AsBytes()
+	require.NoError(t, err)
+	assert.Equal(t, "second", string(body))
+}
+
+func TestIsConnectionError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "connection reset", err: beanstalk.ConnError{Op: "reserve", Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}, want: true},
+		{name: "broken pipe", err: beanstalk.ConnError{Op: "put", Err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}}, want: true},
+		{name: "closed", err: net.ErrClosed, want: true},
+		{name: "wrapped unexpected EOF", err: fmt.Errorf("reading reply: %w", io.ErrUnexpectedEOF), want: true},
+		{name: "EOF", err: beanstalk.ConnError{Op: "reserve", Err: io.EOF}, want: true},
+		{name: "timed out reply", err: beanstalk.ConnError{Op: "reserve", Err: beanstalk.ErrTimeout}},
+		{name: "job too big", err: beanstalk.ConnError{Op: "put", Err: beanstalk.ErrJobTooBig}},
+		{name: "invalid reply", err: errInvalidReply},
+		{name: "nil"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, isConnectionError(test.err))
+		})
+	}
 }

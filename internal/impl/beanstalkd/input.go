@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/beanstalkd/go-beanstalk"
@@ -45,8 +44,7 @@ func init() {
 }
 
 type beanstalkdReader struct {
-	connection *beanstalk.Conn
-	connMut    sync.Mutex
+	connection connHolder
 
 	address string
 	log     *service.Logger
@@ -76,56 +74,27 @@ func (bs *beanstalkdReader) Connect(ctx context.Context) error {
 		return err
 	}
 
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	if bs.connection != nil {
-		// Replaced after an invalid server reply, see Read. Acks still pending
-		// on the old connection fail, and the server makes their jobs ready
-		// again once it sees the connection close.
-		_ = bs.connection.Close()
-	}
-	bs.connection = beanstalk.NewConn(newReplyGuardConn(conn))
+	// A connection still set here is replaced after an invalid server reply,
+	// see Read. Acks still pending on the old connection fail, and the server
+	// makes their jobs ready again once it sees the connection close.
+	bs.connection.set(beanstalk.NewConn(newReplyGuardConn(conn)))
 	return nil
 }
 
-// dropConnection closes conn and, when it is still the current connection,
-// clears it so that the next Read asks for a new one. The server makes the
+// dropConnection closes and clears conn when it is still the current
+// connection, so that the next Read asks for a new one. The server makes the
 // jobs conn had reserved ready again once it sees the connection close.
 func (bs *beanstalkdReader) dropConnection(conn *beanstalk.Conn, err error) {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	if bs.connection != conn {
-		return
+	if bs.connection.drop(conn) {
+		bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
 	}
-	bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
-	_ = conn.Close()
-	bs.connection = nil
-}
-
-func (bs *beanstalkdReader) disconnect() error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	if bs.connection != nil {
-		conn := bs.connection
-		bs.connection = nil
-		if err := conn.Close(); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.AckFunc, error) {
 	// Connect can replace the connection while acks are in flight, so take it
 	// once and keep using it: a job can only be deleted or released on the
 	// connection that reserved it.
-	bs.connMut.Lock()
-	conn := bs.connection
-	bs.connMut.Unlock()
+	conn := bs.connection.get()
 
 	if conn == nil {
 		return nil, nil, service.ErrNotConnected
@@ -164,7 +133,6 @@ func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.Ack
 	}, nil
 }
 
-func (bs *beanstalkdReader) Close(context.Context) (err error) {
-	err = bs.disconnect()
-	return
+func (bs *beanstalkdReader) Close(context.Context) error {
+	return bs.connection.close()
 }
