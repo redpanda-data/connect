@@ -1,0 +1,63 @@
+An inserted row gets an inline CLOB and it is trimmed.
+
+Values are blocks of 250 characters (see the README). Out-of-row values are 2100 characters.
+record: securefile.keyonly securefile.allcols basicfile_inrow.allcols
+lob-disabled: securefile.keyonly securefile.allcols basicfile_inrow.allcols
+Version 23.26.1.0.0
+Version 23.26.1.0.0
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, tag varchar2(32), clobcol clob) lob (clobcol) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+{{block_functions}}
+/
+-- steps.sql --
+insert into {{table}} (id, tag, clobcol) values (10, 't', empty_clob())
+/
+update {{table}} set clobcol = {{schema}}.blkv(5, 30) where id = 10
+/
+declare l clob;
+begin
+  select clobcol into l from {{table}} where id = 10 for update;
+  dbms_lob.trim(l, 10);
+end;
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('10','t',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffff' where \"ID\" = '10';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_trim","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"\n  dbms_lob.trim(loc_c, 10);\nEND;\n\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('10','t',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffff' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' and \"TAG\" = 't' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_trim","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"\n  dbms_lob.trim(loc_c, 10);\nEND;\n\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.basicfile_inrow.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('10','t',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffff' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' and \"TAG\" = 't' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_trim","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"\n  dbms_lob.trim(loc_c, 10);\nEND;\n\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"ffffffffff","ID":"10","TAG":"t"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"ffffffffff","ID":"10","TAG":"t"}}
+-- messages.basicfile_inrow.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"ffffffffff","ID":"10","TAG":"t"}}
+-- nolob.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"10","TAG":"t"}}
+-- nolob.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"10","TAG":"t"}}
+-- nolob.basicfile_inrow.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"10","TAG":"t"}}
+-- want.json --
+{
+  "10": "ffffffffff"
+}

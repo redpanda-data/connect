@@ -1,0 +1,50 @@
+An inline CLOB is rewritten and then the TAG of the row is updated.
+
+Migrated from the key-only supplemental logging tests: TestIntegrationOracleDBCDCLOBKeyOnlySupplementalLogging,
+TestLOBValuesKeyOnlySupplementalLogging and TestTxnRowsKeyOnlySupplementalLogging. Under key-only
+logging the WHERE clauses of one row name different columns in one transaction: the key alone, or the key
+and the columns the UPDATE changes. The row must stay one row: the INSERT carries the last LOB value and
+only the TAG UPDATE follows.
+record: securefile.keyonly securefile.allcols
+Version 23.26.1.0.0
+Version 23.26.1.0.0
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free
+Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, tag varchar2(32), clobcol clob) lob (clobcol) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+{{block_functions}}
+/
+-- steps.sql --
+insert into {{table}} (id, tag, clobcol) values (1, 'a', 'ins1')
+/
+update {{table}} set clobcol = 'upd1' where id = 1
+/
+update {{table}} set tag = 'b' where id = 1
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('1','a',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ins1' where \"ID\" = '1' and \"TAG\" = 'a';"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'upd1' where \"ID\" = '1';"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"TAG\" = 'b' where \"ID\" = '1' and \"TAG\" = 'a';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('1','a',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ins1' where \"ID\" = '1' and \"TAG\" = 'a';"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'upd1' where \"ID\" = '1' and \"TAG\" = 'a';"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"TAG\" = 'b' where \"ID\" = '1' and \"TAG\" = 'a';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"upd1","ID":"1","TAG":"a"}}
+{"op":"update","data":{"ID":"1","TAG":"b"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"upd1","ID":"1","TAG":"a"}}
+{"op":"update","data":{"ID":"1","TAG":"b"}}
+-- ops.keyonly.json --
+{"1": ["insert", "update"]}
+-- want.json --
+{"1": "upd1"}

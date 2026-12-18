@@ -1,0 +1,57 @@
+The TAG changes between a write and a WRITEAPPEND. The row is inserted in the transaction.
+
+Values are blocks of 250 characters (see the README). Out-of-row values are 2100 characters.
+record: securefile.keyonly securefile.allcols
+Version 23.26.1.0.0
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free
+Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, tag varchar2(32), clobcol clob) lob (clobcol) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+{{block_functions}}
+/
+-- steps.sql --
+insert into {{table}} (id, tag, clobcol) values (10, 't', {{schema}}.blk(0, 2100))
+/
+update {{table}} set tag = 't2' where id = 10
+/
+declare l clob;
+begin
+  select clobcol into l from {{table}} where id = 10 for update;
+  dbms_lob.writeappend(l, 32, {{schema}}.blkv(6, 32));
+end;
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('10','t',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' and \"TAG\" = 't' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeee'; \n  dbms_lob.write(loc_c, 1022, 1, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii'; \n  dbms_lob.write(loc_c, 1022, 1023, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii'; \n  dbms_lob.write(loc_c, 56, 2045, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"TAG\" = 't2' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'gggggggggggggggggggggggggggggggg'; \n  dbms_lob.write(loc_c, 32, 2101, buf_c);\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000007.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\") values ('10','t',EMPTY_CLOB());"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' and \"TAG\" = 't' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeee'; \n  dbms_lob.write(loc_c, 1022, 1, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii'; \n  dbms_lob.write(loc_c, 1022, 1023, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii'; \n  dbms_lob.write(loc_c, 56, 2045, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"TAG\" = 't2' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '10' and \"TAG\" = 't2' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'gggggggggggggggggggggggggggggggg'; \n  dbms_lob.write(loc_c, 32, 2101, buf_c);\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000007.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"250x'a' + 250x'b' + 250x'c' + 250x'd' + 250x'e' + 250x'f' + 250x'g' + 250x'h' + 100x'i' + 32x'g'","ID":"10","TAG":"t"}}
+{"op":"update","data":{"ID":"10","TAG":"t2"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"250x'a' + 250x'b' + 250x'c' + 250x'd' + 250x'e' + 250x'f' + 250x'g' + 250x'h' + 100x'i' + 32x'g'","ID":"10","TAG":"t"}}
+{"op":"update","data":{"ID":"10","TAG":"t2"}}
+-- want.json --
+{
+  "10": "250x'a' + 250x'b' + 250x'c' + 250x'd' + 250x'e' + 250x'f' + 250x'g' + 250x'h' + 100x'i' + 32x'g'"
+}

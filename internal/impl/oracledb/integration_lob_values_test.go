@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
-	"github.com/redpanda-data/benthos/v4/public/service/integration"
 
 	oracledbtest "github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
@@ -129,21 +128,19 @@ type lvScenario struct {
 	txns [][]lvStep
 }
 
+// lvScenarios are the scenarios that run through the live pipeline. Most of the
+// LOB scenarios are recorded in logminer/testdata/lob_scenarios and replayed
+// there without a database; what stays here cannot be recorded in files of
+// reasonable size, or needs the connector's batcher:
+//   - the scenarios with ten rows that differ in which of n1..n4 are NULL,
+//   - five scenarios that rewrite large values four or more times, whose redo
+//     is too large for a file, and
+//   - the BLOB scenario of lvBlobScenarios.
 func lvScenarios() []lvScenario {
-	var (
-		big30   = *lvClob("p30", 20000)
-		big32   = *lvClob("p32", 30000)
-		big33   = *lvClob("p33", 20000)
-		big35   = *lvClob("p35", 20000)
-		big36   = *lvClob("p36", 20000)
-		big37   = *lvClob("p37", 20000)
-		small31 = *lvClob("p31", 300)
-		patch   = lvPatch(`DBMS_LOB.WRITE(l, 2, 1, 'XX');`)
-		trim100 = lvPatch(`DBMS_LOB.TRIM(l, 100);`)
-	)
 	var (
 		nullTrims = lvNullRows(110)
 		nullDrops = lvNullRows(120)
+		trim100   = lvPatch(`DBMS_LOB.TRIM(l, 100);`)
 	)
 	for _, ins := range slices.Clone(nullTrims) {
 		nullTrims = append(nullTrims,
@@ -156,155 +153,12 @@ func lvScenarios() []lvScenario {
 		lvStep{id: 129, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
 	)
 	return append([]lvScenario{
-		// Same txn: rewrite to a longer LOB.
-		{"control insert large then update longer", [][]lvStep{{{insert: true, id: 2, clob: lvClob("c2a", 9000)}, {insert: false, id: 2, clob: lvClob("c2b", 30000)}}}},
-		// Two txns: a committed row is rewritten, alone in its txn, to a value of the same length.
-		{"committed row update large then large", [][]lvStep{
-			{{insert: true, id: 60, clob: lvClob("c60a", 5000)}},
-			{{insert: false, id: 60, clob: lvClob("c60b", 5000)}},
-		}},
-		// Same txn: small inline value then large out-of-row value.
-		{"insert small then update large", [][]lvStep{{{insert: true, id: 10, clob: lvClob("s10a", 437)}, {insert: false, id: 10, clob: lvClob("s10b", 22591)}}}},
-		// Same txn: NULL then large.
-		{"insert null then update large", [][]lvStep{{{insert: true, id: 11, clob: nil}, {insert: false, id: 11, clob: lvClob("s11b", 3990)}}}},
-		// Same txn: large then SHORTER large.
-		{"insert large then update shorter large", [][]lvStep{{{insert: true, id: 12, clob: lvClob("s12a", 39845)}, {insert: false, id: 12, clob: lvClob("s12b", 3998)}}}},
 		// Interleaved updates of two rows' LOBs in one transaction.
 		{"two rows interleaved updates", [][]lvStep{{
 			{insert: true, id: 16, clob: lvClob("s16a", 12000)},
 			{insert: true, id: 17, clob: lvClob("s17a", 15000)},
 			{insert: false, id: 16, clob: lvClob("s16b", 5000)},
 			{insert: false, id: 17, clob: lvClob("s17b", 6000)},
-		}}},
-		// Transactions that insert a new row B and rewrite the CLOB of a committed row A:
-		// B large.
-		{"txn inserts large B and rewrites committed A", [][]lvStep{
-			{{insert: true, id: 20, clob: lvClob("a20", 20000)}},
-			{{insert: true, id: 21, clob: lvClob("b21", 25000)}, {insert: false, id: 20, clob: lvClob("a20n", 30000)}},
-		}},
-		// B NULL.
-		{"txn inserts null B and rewrites committed A", [][]lvStep{
-			{{insert: true, id: 22, clob: lvClob("a22", 20000)}},
-			{{insert: true, id: 23, clob: nil}, {insert: false, id: 22, clob: lvClob("a22n", 30000)}},
-		}},
-		// B small inline.
-		{"txn inserts small B and rewrites committed A", [][]lvStep{
-			{{insert: true, id: 24, clob: lvClob("a24", 20000)}},
-			{{insert: true, id: 25, clob: lvClob("b25", 500)}, {insert: false, id: 24, clob: lvClob("a24n", 30000)}},
-		}},
-		// Rewrite the CLOBs of two committed rows, no insert.
-		{"txn rewrites two committed rows", [][]lvStep{
-			{{insert: true, id: 26, clob: lvClob("a26", 20000)}, {insert: true, id: 27, clob: lvClob("a27", 21000)}},
-			{{insert: false, id: 26, clob: lvClob("a26n", 30000)}, {insert: false, id: 27, clob: lvClob("a27n", 32000)}},
-		}},
-		// Update a non-LOB column of B and rewrite the CLOB of a different committed row A.
-		{"txn updates tag of B and rewrites committed A", [][]lvStep{
-			{{insert: true, id: 28, clob: lvClob("a28", 20000)}, {insert: true, id: 29, clob: lvClob("b29", 22000)}},
-			{{insert: false, id: 29, tagOnly: true}, {insert: false, id: 28, clob: lvClob("a28n", 30000)}},
-		}},
-
-		// A patch at offset 1 of a value written earlier in the transaction
-		// replaces its first two characters and keeps the rest.
-		{"insert large then patch at offset 1", [][]lvStep{{{insert: true, id: 30, clob: &big30}, {id: 30, sql: patch, clob: new("XX" + big30[2:])}}}},
-		{"insert small then patch at offset 1", [][]lvStep{{{insert: true, id: 31, clob: &small31}, {id: 31, sql: patch, clob: new("XX" + small31[2:])}}}},
-		{"committed row update large then patch at offset 1", [][]lvStep{
-			{{insert: true, id: 32, clob: lvClob("p32a", 9000)}},
-			{{insert: false, id: 32, clob: &big32}, {id: 32, sql: patch, clob: new("XX" + big32[2:])}},
-		}},
-		// A write at a later offset or past the end keeps the earlier value.
-		{"insert large then patch at offset 11", [][]lvStep{{{insert: true, id: 33, clob: &big33}, {id: 33, sql: lvPatch(`DBMS_LOB.WRITE(l, 2, 11, 'XX');`), clob: new(big33[:10] + "XX" + big33[12:])}}}},
-		{"insert large then writeappend", [][]lvStep{{{insert: true, id: 34, clob: lvClob("p34", 20000)}, {id: 34, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p34", 20000) + "ZZZZZ")}}}},
-		// A later inline, NULL or empty value, or a trim, replaces an earlier
-		// out-of-row value.
-		{"insert large then update small", [][]lvStep{{{insert: true, id: 35, clob: &big35}, {insert: false, id: 35, clob: lvClob("p35b", 300)}}}},
-		{"committed row update large then small", [][]lvStep{
-			{{insert: true, id: 36, clob: lvClob("p36a", 9000)}},
-			{{insert: false, id: 36, clob: &big36}, {insert: false, id: 36, clob: lvClob("p36b", 300)}},
-		}},
-		{"committed row update large then null", [][]lvStep{
-			{{insert: true, id: 37, clob: lvClob("p37a", 9000)}},
-			{{insert: false, id: 37, clob: &big37}, {insert: false, id: 37, clob: nil}},
-		}},
-		// A shorter large value over a large one. Oracle writes the chunks in no
-		// fixed order, so the first is often not the one at offset 1.
-		{"insert large then update half as long", [][]lvStep{{{insert: true, id: 43, clob: lvClob("p43a", 12000)}, {insert: false, id: 43, clob: lvClob("p43b", 6000)}}}},
-		// EMPTY_CLOB() leaves a CLOB of length 0, so the expected value is ""
-		// and not NULL.
-		{"control insert empty_clob", [][]lvStep{{{id: 38, sql: `INSERT INTO $T (id, tag, clobcol) VALUES (:1, 't', EMPTY_CLOB())`, clob: new("")}}}},
-		{"insert large then update empty_clob", [][]lvStep{{{insert: true, id: 39, clob: lvClob("p39", 20000)}, {id: 39, sql: `UPDATE $T SET clobcol = EMPTY_CLOB() WHERE id = :1`, clob: new("")}}}},
-		{"insert large then trim", [][]lvStep{{{insert: true, id: 40, clob: lvClob("p40", 20000)}, lvTrim(40, lvClob("p40", 20000), 100)}}},
-		// Large to NULL, and large to small to large.
-		{"insert large then update null", [][]lvStep{{{insert: true, id: 41, clob: lvClob("p41", 20000)}, {insert: false, id: 41, clob: nil}}}},
-		{"insert large then small then large", [][]lvStep{{
-			{insert: true, id: 42, clob: lvClob("p42a", 20000)},
-			{insert: false, id: 42, clob: lvClob("p42b", 300)},
-			{insert: false, id: 42, clob: lvClob("p42c", 9000)},
-		}}},
-
-		// The CLOB is written out of row, then set inline or to NULL, and another
-		// column of the row is updated. The update of the other column must not
-		// bring the large value back.
-		{"committed row update large then small then tag", [][]lvStep{
-			{{insert: true, id: 50, clob: lvClob("p50a", 9000)}},
-			{{insert: false, id: 50, clob: lvClob("p50b", 20000)}, {insert: false, id: 50, clob: lvClob("p50c", 300)}, {insert: false, id: 50, tagOnly: true}},
-		}},
-		{"committed row update large then tag then small", [][]lvStep{
-			{{insert: true, id: 51, clob: lvClob("p51a", 9000)}},
-			{{insert: false, id: 51, clob: lvClob("p51b", 20000)}, {insert: false, id: 51, tagOnly: true}, {insert: false, id: 51, clob: lvClob("p51c", 300)}},
-		}},
-		{"insert large then small then tag", [][]lvStep{{
-			{insert: true, id: 52, clob: lvClob("p52a", 20000)}, {insert: false, id: 52, clob: lvClob("p52b", 300)}, {insert: false, id: 52, tagOnly: true},
-		}}},
-		{"committed row update large then null then tag", [][]lvStep{
-			{{insert: true, id: 53, clob: lvClob("p53a", 9000)}},
-			{{insert: false, id: 53, clob: lvClob("p53b", 20000)}, {insert: false, id: 53, clob: nil}, {insert: false, id: 53, tagOnly: true}},
-		}},
-
-		// A large value, then NULL, then a shorter large value. The new value is a
-		// new LOB, so no LOB_TRIM follows it and the tail of the first must not remain.
-		{"committed row update large then null then shorter large", [][]lvStep{
-			{{insert: true, id: 70, clob: lvClob("p70a", 9000)}},
-			{{insert: false, id: 70, clob: lvClob("p70b", 15000)}, {insert: false, id: 70, clob: nil}, {insert: false, id: 70, clob: lvClob("p70c", 7000)}},
-		}},
-		{"insert large then null then shorter large", [][]lvStep{{
-			{insert: true, id: 71, clob: lvClob("p71a", 15000)}, {insert: false, id: 71, clob: nil}, {insert: false, id: 71, clob: lvClob("p71b", 7000)},
-		}}},
-
-		// A change of TAG between two operations on the LOB. The locator of the
-		// later operation carries the new TAG, and must still reach the same row.
-		{"insert large then tag then trim", [][]lvStep{{
-			{insert: true, id: 72, clob: lvClob("p72", 20000)},
-			{insert: false, id: 72, tagOnly: true},
-			lvTrim(72, lvClob("p72", 20000), 100),
-		}}},
-		{"committed row large then tag then trim", [][]lvStep{
-			{{insert: true, id: 73, clob: lvClob("p73a", 9000)}},
-			{
-				{insert: false, id: 73, clob: lvClob("p73b", 20000)},
-				{insert: false, id: 73, tagOnly: true},
-				lvTrim(73, lvClob("p73b", 20000), 100),
-			},
-		}},
-		{"insert large then tag then writeappend", [][]lvStep{{
-			{insert: true, id: 74, clob: lvClob("p74", 20000)},
-			{insert: false, id: 74, tagOnly: true},
-			{id: 74, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p74", 20000) + "ZZZZZ")},
-		}}},
-		{"insert large then tag then update shorter", [][]lvStep{{
-			{insert: true, id: 75, clob: lvClob("p75a", 20000)}, {insert: false, id: 75, tagOnly: true}, {insert: false, id: 75, clob: lvClob("p75b", 6000)},
-		}}},
-
-		// The redo after a tag change is keyed by the new TAG: a NULL update, an
-		// EMPTY_CLOB() update and a new locator. The shorter value is the last
-		// one written and no later update may deliver an empty CLOB.
-		{"insert large then tag then null then shorter large", [][]lvStep{{
-			{insert: true, id: 76, clob: lvClob("p76a", 20000)}, {insert: false, id: 76, tagOnly: true}, {insert: false, id: 76, clob: nil}, {insert: false, id: 76, clob: lvClob("p76b", 7000)},
-		}}},
-		// One UPDATE sets a small CLOB and changes the TAG, then a large value follows.
-		{"insert large then small with tag then large", [][]lvStep{{
-			{insert: true, id: 77, clob: lvClob("p77a", 20000)},
-			{id: 77, sql: `UPDATE $T SET clobcol = '` + *lvClob("p77b", 200) + `', tag = 'm' WHERE id = :1`, clob: lvClob("p77b", 200)},
-			{insert: false, id: 77, clob: lvClob("p77c", 7000)},
 		}}},
 		// The TAG changes away and back between two rewrites. The tag-only sql
 		// steps hold the value the row has at that point.
@@ -318,61 +172,6 @@ func lvScenarios() []lvScenario {
 			{insert: false, id: 78, clob: lvClob("p78d", 9000)},
 		}}},
 
-		// A locator column going to or from NULL. The locator renders a NULL TAG
-		// as "TAG" IS NULL, so the locators before and after the change must
-		// still reach one row.
-		{"insert large null tag then tag then trim", [][]lvStep{{
-			{insert: true, id: 80, tagNull: true, clob: lvClob("p80", 20000)},
-			{id: 80, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p80", 20000)},
-			{id: 80, sql: trim100, clob: new((*lvClob("p80", 20000))[:100])},
-		}}},
-		{"insert large then null tag then writeappend", [][]lvStep{{
-			{insert: true, id: 81, clob: lvClob("p81", 20000)},
-			{id: 81, sql: `UPDATE $T SET tag = NULL WHERE id = :1`, clob: lvClob("p81", 20000)},
-			{id: 81, sql: lvPatch(`DBMS_LOB.WRITEAPPEND(l, 5, 'ZZZZZ');`), clob: new(*lvClob("p81", 20000) + "ZZZZZ")},
-		}}},
-		{"committed null tag row large then tag then trim", [][]lvStep{
-			{{insert: true, id: 82, tagNull: true, clob: lvClob("p82a", 9000)}},
-			{
-				{insert: false, id: 82, clob: lvClob("p82b", 20000)},
-				{id: 82, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p82b", 20000)},
-				lvTrim(82, lvClob("p82b", 20000), 5000),
-			},
-		}},
-
-		// DBMS_LOB.TRIM of a value set inline earlier in the transaction: the redo
-		// is a locator and LOB_TRIM with no LOB_WRITE.
-		{"insert large then small then trim", [][]lvStep{{
-			{insert: true, id: 83, clob: lvClob("p83a", 20000)},
-			{insert: false, id: 83, clob: lvClob("p83b", 300)},
-			{id: 83, sql: trim100, clob: new((*lvClob("p83b", 300))[:100])},
-		}}},
-		{"committed row large then small then trim", [][]lvStep{
-			{{insert: true, id: 84, clob: lvClob("p84a", 9000)}},
-			{
-				{insert: false, id: 84, clob: lvClob("p84b", 20000)},
-				{insert: false, id: 84, clob: lvClob("p84c", 300)},
-				{id: 84, sql: trim100, clob: new((*lvClob("p84c", 300))[:100])},
-			},
-		}},
-
-		// Inline LOB-only UPDATEs under an intermediate TAG, with the TAG changed
-		// away and back. The last inline value is the one the row holds.
-		{"insert small then tag then small then tag back then small", [][]lvStep{{
-			{insert: true, id: 85, tag: "i", clob: lvClob("p85a", 300)},
-			{id: 85, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p85a", 300)},
-			{insert: false, id: 85, clob: lvClob("p85b", 200)},
-			{id: 85, sql: `UPDATE $T SET tag = 'i' WHERE id = :1`, clob: lvClob("p85b", 200)},
-			{insert: false, id: 85, clob: lvClob("p85c", 100)},
-		}}},
-		{"insert small then tag then empty_clob then tag back then small", [][]lvStep{{
-			{insert: true, id: 86, tag: "i", clob: lvClob("p86a", 300)},
-			{id: 86, sql: `UPDATE $T SET tag = 'a' WHERE id = :1`, clob: lvClob("p86a", 300)},
-			{id: 86, sql: `UPDATE $T SET clobcol = EMPTY_CLOB() WHERE id = :1`, clob: new("")},
-			{id: 86, sql: `UPDATE $T SET tag = 'i' WHERE id = :1`, clob: new("")},
-			{insert: false, id: 86, clob: lvClob("p86b", 100)},
-		}}},
-
 		// One transaction inserts ten rows with a 20000 character CLOB and a
 		// different pattern of NULLs over n1..n4. Each pattern gives the locator
 		// a different set of key columns.
@@ -383,65 +182,6 @@ func lvScenarios() []lvScenario {
 		// The same, then the last two rows are deleted.
 		{"txn inserts ten rows with different null patterns then deletes two", [][]lvStep{nullDrops}},
 
-		// A committed row is rewritten large, NULL, then shorter large, and its
-		// TAG is updated last. The shorter value is a new LOB, with no LOB_TRIM.
-		{"committed row large then null then shorter large then tag", [][]lvStep{
-			{{insert: true, id: 140, clob: lvClob("p140a", 9000)}},
-			{
-				{insert: false, id: 140, clob: lvClob("p140b", 15000)},
-				{insert: false, id: 140, clob: nil},
-				{insert: false, id: 140, clob: lvClob("p140c", 7000)},
-				{insert: false, id: 140, tagOnly: true},
-			},
-		}},
-		// A committed row is rewritten large, then inline, then trimmed before
-		// and after a TAG change. The trims apply to the inline value.
-		{"committed row large then small then trim then tag then trim", [][]lvStep{
-			{{insert: true, id: 141, clob: lvClob("p141a", 9000)}},
-			{
-				{insert: false, id: 141, clob: lvClob("p141b", 20000)},
-				{insert: false, id: 141, clob: lvClob("p141c", 300)},
-				{id: 141, sql: trim100, clob: new((*lvClob("p141c", 300))[:100])},
-				{insert: false, id: 141, tagOnly: true},
-				lvTrim(141, lvClob("p141c", 300), 50),
-			},
-		}},
-		// A row is inserted large, deleted and inserted again under the same id
-		// with a shorter value. The deleted row's tail must not reach the new row.
-		{"insert large then delete then insert shorter", [][]lvStep{{
-			{insert: true, id: 142, clob: lvClob("p142a", 20000)},
-			{id: 142, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
-			{insert: true, id: 142, clob: lvClob("p142b", 7000)},
-		}}},
-		// A key moves away and is reused in the same transaction: A's id is
-		// updated and B is inserted under A's old id. Each row must keep its own
-		// value: A's must not be lost and B must not inherit A's tail.
-		{"insert large A, move its key, insert large B under the old key", [][]lvStep{{
-			{insert: true, id: 150, clob: lvClob("p150a", 20000)},
-			{id: 150, moveTo: 151},
-			{insert: true, id: 150, clob: lvClob("p150b", 15000)},
-		}}},
-		{"insert large A, move its key, insert small B under the old key", [][]lvStep{{
-			{insert: true, id: 152, clob: lvClob("p152a", 20000)},
-			{id: 152, moveTo: 153},
-			{insert: true, id: 152, clob: lvClob("p152b", 50)},
-		}}},
-		{"committed A rewritten large, key moved, large B under the old key", [][]lvStep{
-			{{insert: true, id: 154, clob: lvClob("p154a", 9000)}},
-			{
-				{insert: false, id: 154, clob: lvClob("p154c", 20000)},
-				{id: 154, moveTo: 155},
-				{insert: true, id: 154, clob: lvClob("p154b", 15000)},
-			},
-		}},
-		{"committed A rewritten large, key moved, small B under the old key", [][]lvStep{
-			{{insert: true, id: 156, clob: lvClob("p156a", 9000)}},
-			{
-				{insert: false, id: 156, clob: lvClob("p156c", 20000)},
-				{id: 156, moveTo: 157},
-				{insert: true, id: 156, clob: lvClob("p156b", 50)},
-			},
-		}},
 		// The key is reused twice: A moves away, B takes the key and moves away,
 		// C takes it.
 		{"key reused twice in one transaction", [][]lvStep{{
@@ -451,7 +191,7 @@ func lvScenarios() []lvScenario {
 			{id: 158, moveTo: 160},
 			{insert: true, id: 158, clob: lvClob("p158c", 12000)},
 		}}},
-	}, append(lvRekeyScenarios(), lvRandomFindings()...)...)
+	}, lvRekeyScenarios()...)
 }
 
 // lvTrim is a step that trims the CLOB of the row now at id to n characters.
@@ -460,105 +200,26 @@ func lvTrim(id int64, full *string, n int) lvStep {
 	return lvStep{id: id, sql: lvPatch(fmt.Sprintf(`DBMS_LOB.TRIM(l, %d);`, n)), clob: new((*full)[:n])}
 }
 
-// lvRekeyScenarios move rows onto keys other rows left, or reuse a key, in one
-// transaction, then rewrite or trim the rows to different lengths. A and B hold
-// large CLOBs and, when trimmed, are cut to 300 and 200. A scenario uses the ids
-// x and x+1 (of A and B) and x+2 (where A moves to, or the temporary id of a
-// swap).
+// lvRekeyScenarios move rows onto keys other rows left, in one transaction,
+// then rewrite or trim the rows to different lengths. The other scenarios of
+// this kind are recorded in logminer/testdata/lob_scenarios.
 func lvRekeyScenarios() []lvScenario {
-	var out []lvScenario
-	suffixOf := func(trim bool) string {
-		if trim {
-			return " then both trimmed to different lengths"
-		}
-		return " without trims"
-	}
-	for _, trim := range []bool{true, false} {
-		// trims appends the trims of A and B, at idA and idB, when wanted.
-		trims := func(txn []lvStep, idA, idB int64, a, b *string) []lvStep {
-			if !trim {
-				return txn
-			}
-			return append(txn, lvTrim(idA, a, 300), lvTrim(idB, b, 200))
-		}
-		// A ends at x+2, B at x.
-		x := int64(173)
-		if trim {
-			x = 170
-		}
-		a, b := lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
-		out = append(out, lvScenario{"inserted A moved, B updated onto A's old id" + suffixOf(trim), [][]lvStep{trims([]lvStep{
-			{insert: true, id: x, clob: a},
-			{insert: true, id: x + 1, clob: b},
-			{id: x, moveTo: x + 2},
-			{id: x + 1, moveTo: x},
-		}, x+2, x, a, b)}})
-
-		// A ends at x+1, B at x.
-		x = 179
-		if trim {
-			x = 176
-		}
-		a, b = lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
-		out = append(out, lvScenario{"primary keys of inserted rows swapped" + suffixOf(trim), [][]lvStep{trims([]lvStep{
-			{insert: true, id: x, clob: a},
-			{insert: true, id: x + 1, clob: b},
-			{id: x, moveTo: x + 2},
-			{id: x + 1, moveTo: x},
-			{id: x + 2, moveTo: x + 1},
-		}, x+1, x, a, b)}})
-	}
-
-	// B's value must not reach A when A returns to its key.
-	a, b := lvClob("rk182a", 20000), lvClob("rk182b", 15000)
-	out = append(out, lvScenario{"inserted A moved, B inserted under its id and deleted, A moved back and trimmed", [][]lvStep{{
-		{insert: true, id: 182, clob: a},
-		{id: 182, moveTo: 183},
-		{insert: true, id: 182, clob: b},
-		{id: 182, sql: `DELETE FROM $T WHERE id = :1`, deleted: true},
-		{id: 183, moveTo: 182},
-		lvTrim(182, a, 100),
-	}}})
-
-	// Committed rows, each rewritten large in the transaction that moves the keys.
-	for _, swap := range []bool{false, true} {
-		for _, trim := range []bool{true, false} {
-			x := map[[2]bool]int64{{false, true}: 184, {true, true}: 187, {false, false}: 190, {true, false}: 193}[[2]bool{swap, trim}]
-			a0, b0 := lvClob(fmt.Sprintf("rk%da0", x), 9000), lvClob(fmt.Sprintf("rk%db0", x), 9000)
-			a, b := lvClob(fmt.Sprintf("rk%da", x), 20000), lvClob(fmt.Sprintf("rk%db", x), 15000)
-			txn := []lvStep{{id: x, clob: a}, {id: x + 1, clob: b}, {id: x, moveTo: x + 2}, {id: x + 1, moveTo: x}}
-			name, endA := "committed A and B rewritten, A moved, B updated onto A's old id", x+2
-			if swap {
-				txn = append(txn, lvStep{id: x + 2, moveTo: x + 1})
-				name, endA = "committed A and B rewritten, primary keys swapped", x+1
-			}
-			if trim {
-				txn = append(txn, lvTrim(endA, a, 300), lvTrim(x, b, 200))
-			}
-			out = append(out, lvScenario{name + suffixOf(trim), [][]lvStep{
-				{{insert: true, id: x, clob: a0}, {insert: true, id: x + 1, clob: b0}},
-				txn,
-			}})
-		}
-	}
-
 	// Inserted rows moved and reused, then rewritten shorter or trimmed.
 	var (
 		a200, b200 = lvClob("rv200a", 20000), lvClob("rv200b", 15000)
 		b200n      = lvClob("rv200c", 7000)
 		a220, b220 = lvClob("rv220a", 20000), lvClob("rv220b", 15000)
 		c220       = lvClob("rv220c", 12000)
-		a230, b230 = lvClob("rv230a", 20000), lvClob("rv230b", 15000)
 	)
-	out = append(out,
-		lvScenario{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
+	return []lvScenario{
+		{"inserted A moved, B updated onto A's old id and rewritten shorter", [][]lvStep{{
 			{insert: true, id: 200, clob: a200},
 			{insert: true, id: 201, clob: b200},
 			{id: 200, moveTo: 202},
 			{id: 201, moveTo: 200},
 			{insert: false, id: 200, clob: b200n},
 		}}},
-		lvScenario{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
+		{"primary keys of three inserted rows rotated then trimmed", [][]lvStep{{
 			{insert: true, id: 220, clob: a220},
 			{insert: true, id: 221, clob: b220},
 			{insert: true, id: 222, clob: c220},
@@ -570,17 +231,7 @@ func lvRekeyScenarios() []lvScenario {
 			lvTrim(222, b220, 200),
 			lvTrim(220, c220, 300),
 		}}},
-		lvScenario{"inserted A moved away, B inserted under its id and moved on, A moved back then trimmed", [][]lvStep{{
-			{insert: true, id: 230, clob: a230},
-			{id: 230, moveTo: 231},
-			{insert: true, id: 230, clob: b230},
-			{id: 230, moveTo: 232},
-			{id: 231, moveTo: 230},
-			lvTrim(230, a230, 100),
-			lvTrim(232, b230, 200),
-		}}},
-	)
-	return out
+	}
 }
 
 type lvEvent struct {
@@ -701,23 +352,15 @@ type lvBlobScenario struct {
 	txn  []lvBlobStep
 }
 
+// lvBlobScenarios are the BLOB scenarios that run through the live pipeline.
+// The others are recorded in logminer/testdata/lob_scenarios.
 func lvBlobScenarios() []lvBlobScenario {
 	var (
-		big1 = lvBlob(1, 20000)
-		big3 = lvBlob(3, 20000)
 		big4 = lvBlob(4, 20000)
-		big5 = lvBlob(5, 20000)
-		big6 = lvBlob(6, 20000)
-		big7 = lvBlob(7, 20000)
 		loc  = `DECLARE l BLOB; BEGIN SELECT blobcol INTO l FROM $T WHERE id = :1 FOR UPDATE; `
 	)
 	return []lvBlobScenario{
-		{"insert large then update shorter", []lvBlobStep{{insert: true, id: 1, blob: big1}, {id: 1, blob: lvBlob(2, 5000)}}},
-		{"insert large then trim", []lvBlobStep{{insert: true, id: 3, blob: big3}, {id: 3, sql: loc + `DBMS_LOB.TRIM(l, 100); END;`, blob: big3[:100]}}},
 		{"insert large then patch at offset 1", []lvBlobStep{{insert: true, id: 4, blob: big4}, {id: 4, sql: loc + `DBMS_LOB.WRITE(l, 2, 1, HEXTORAW('FFFE')); END;`, blob: append([]byte{0xff, 0xfe}, big4[2:]...)}}},
-		{"insert large then writeappend", []lvBlobStep{{insert: true, id: 5, blob: big5}, {id: 5, sql: loc + `DBMS_LOB.WRITEAPPEND(l, 3, HEXTORAW('0A0B0C')); END;`, blob: append(bytes.Clone(big5), 0x0a, 0x0b, 0x0c)}}},
-		{"insert large then update empty_blob", []lvBlobStep{{insert: true, id: 6, blob: big6}, {id: 6, sql: `UPDATE $T SET blobcol = EMPTY_BLOB() WHERE id = :1`, blob: []byte{}}}},
-		{"insert large then update null", []lvBlobStep{{insert: true, id: 7, blob: big7}, {id: 7, blob: nil}}},
 	}
 }
 
@@ -1271,103 +914,4 @@ func lvLogScenario(t *testing.T, sc lvScenario, events map[int64][]lvEvent, want
 func lvOwner(s string) string {
 	o, _, _ := strings.Cut(s[:min(len(s), 24)], "|")
 	return o
-}
-
-// TestIntegrationOracleDBCDCLOBKeyOnlySupplementalLogging checks that a row
-// that a transaction changes more than once, under key-only supplemental
-// logging, is delivered by one INSERT that carries the last LOB value. With
-// key-only logging, the WHERE clauses of one row name different columns in one
-// transaction: the key alone, or the key and the columns the UPDATE changes.
-func TestIntegrationOracleDBCDCLOBKeyOnlySupplementalLogging(t *testing.T) {
-	integration.CheckSkip(t)
-	t.Parallel()
-
-	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
-	ctx := t.Context()
-	full := db.Schema + ".LOBKEYONLY"
-	t.Logf("Given: CLOB table %s with key-only supplemental logging and a running LOB-enabled pipeline", full)
-	db.MustExecContext(ctx, "CREATE TABLE "+full+" (id NUMBER PRIMARY KEY, tag VARCHAR2(32), clobcol CLOB)")
-	db.MustExecContext(ctx, "ALTER TABLE "+full+" ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS")
-
-	type event struct {
-		op   string
-		clob *string
-	}
-	var (
-		mu     sync.Mutex
-		events = map[int64][]event{}
-	)
-	lvStartPipeline(t, connStr, db, lvVariant{table: "LOBKEYONLY"}, full, func(_ context.Context, mb service.MessageBatch) error {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, msg := range mb {
-			b, err := msg.AsBytes()
-			if !assert.NoError(t, err) {
-				continue
-			}
-			var row map[string]any
-			if !assert.NoError(t, json.Unmarshal(b, &row)) {
-				continue
-			}
-			var id int64
-			var clob *string
-			for k, val := range row {
-				switch strings.ToUpper(k) {
-				case "ID":
-					id = lvID(val)
-				case "CLOBCOL":
-					if s, ok := val.(string); ok {
-						clob = &s
-					}
-				}
-			}
-			op, _ := msg.MetaGet("operation")
-			events[id] = append(events[id], event{op, clob})
-		}
-		return nil
-	})
-
-	t.Log("When: a row's CLOB is rewritten and its TAG updated, inline (id 1) and out of row (id 2)")
-	for _, stmts := range [][]string{
-		{
-			"INSERT INTO " + full + " VALUES (1, 'a', 'ins1')",
-			"UPDATE " + full + " SET clobcol = 'upd1' WHERE id = 1",
-			"UPDATE " + full + " SET tag = 'b' WHERE id = 1",
-		},
-		{
-			"INSERT INTO " + full + " VALUES (2, 'a', rpad(to_clob('q'), 10000, 'q'))",
-			"UPDATE " + full + " SET clobcol = rpad(to_clob('r'), 12000, 'r') WHERE id = 2",
-			"UPDATE " + full + " SET tag = 'b' WHERE id = 2",
-		},
-	} {
-		tx, err := db.BeginTx(ctx, nil)
-		require.NoError(t, err)
-		for _, stmt := range stmts {
-			_, err = tx.ExecContext(ctx, stmt)
-			require.NoError(t, err, stmt)
-		}
-		require.NoError(t, tx.Commit())
-	}
-
-	t.Log("Then: each INSERT carries the last value, followed by the TAG UPDATE only")
-	want := map[int64]string{1: "upd1", 2: strings.Repeat("r", 12000)}
-	assert.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(events[1]) >= 2 && len(events[2]) >= 2
-	}, 2*time.Minute, 200*time.Millisecond)
-	time.Sleep(2 * time.Second) // let any extra event of the rows arrive
-
-	mu.Lock()
-	defer mu.Unlock()
-	for id, value := range want {
-		var ops []string
-		for _, e := range events[id] {
-			ops = append(ops, e.op)
-		}
-		assert.Equal(t, []string{"insert", "update"}, ops, "id %d", id)
-		if len(events[id]) > 0 && assert.NotNil(t, events[id][0].clob, "id %d: INSERT without a CLOB", id) {
-			assert.Empty(t, lvDiff(&value, events[id][0].clob), "id %d: CLOB of the INSERT", id)
-		}
-	}
 }

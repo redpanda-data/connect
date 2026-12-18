@@ -1,0 +1,44 @@
+A write at offset 31 of a committed 30 character CLOB.
+
+Values are blocks of 250 characters (see the README). Out-of-row values are 2100 characters.
+record: securefile.keyonly securefile.allcols basicfile_inrow.allcols
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free
+Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, tag varchar2(32), clobcol clob) lob (clobcol) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+{{block_functions}}
+/
+insert into {{table}} (id, tag, clobcol) values (10, 't', {{schema}}.blkv(5, 30))
+/
+-- steps.sql --
+declare l clob;
+begin
+  select clobcol into l from {{table}} where id = 10 for update;
+  dbms_lob.write(l, 32, 31, {{schema}}.blkv(6, 32));
+end;
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffffgggggggggggggggggggggggggggggggg' where \"ID\" = '10';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffffgggggggggggggggggggggggggggggggg' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.basicfile_inrow.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'ffffffffffffffffffffffffffffffgggggggggggggggggggggggggggggggg' where \"ID\" = '10' and \"TAG\" = 't';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"update","data":{"CLOBCOL":"30x'f' + 32x'g'","ID":"10"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"update","data":{"CLOBCOL":"30x'f' + 32x'g'","ID":"10","TAG":"t"}}
+-- messages.basicfile_inrow.allcols.jsonl --
+{"op":"update","data":{"CLOBCOL":"30x'f' + 32x'g'","ID":"10","TAG":"t"}}
+-- want.json --
+{
+  "10": "30x'f' + 32x'g'"
+}
