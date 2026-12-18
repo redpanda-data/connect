@@ -128,6 +128,10 @@ func runNotify(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// maxA2AReply is how much of an A2A reply sendA2A reads to look for a
+// JSON-RPC error.
+const maxA2AReply = 64 << 10
+
 func newID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -174,9 +178,15 @@ func sendA2A(ctx context.Context, endpoint, clientID, clientSecret, text string,
 		return fmt.Errorf("sending completion message: %w", err)
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxA2AReply+1))
 	if res.StatusCode/100 != 2 {
 		return fmt.Errorf("completion message: A2A endpoint answered %s", res.Status)
+	}
+	// A blocking reply can carry the whole task (history, artifacts). A
+	// JSON-RPC error is small, so a 2xx reply too big to read in full is a
+	// result: the message was sent.
+	if len(raw) > maxA2AReply {
+		return nil
 	}
 	var rpc struct {
 		Error *struct {

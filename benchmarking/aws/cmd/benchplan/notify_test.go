@@ -132,6 +132,16 @@ func TestNotifySkipsWithWarningWhenUnconfigured(t *testing.T) {
 	}
 }
 
+// A blocking reply can carry the whole task, past what notify reads: a 2xx
+// too big to read in full was sent, not a failure.
+func TestNotifyAcceptsALargeBlockingReply(t *testing.T) {
+	f := startNotifyFakes(t)
+	f.a2aReply = `{"jsonrpc":"2.0","id":"1","result":{"kind":"task","id":"t1","history":["` + strings.Repeat("x", 200<<10) + `"]}}`
+	var so, se bytes.Buffer
+	require.Equal(t, 0, run(startedArgs, &so, &se), se.String())
+	require.Contains(t, so.String(), "started message sent")
+}
+
 func TestNotifyFailsOnA2AError(t *testing.T) {
 	for name, set := range map[string]func(*a2aFake){
 		"http 500":       func(f *a2aFake) { f.a2aStatus = http.StatusInternalServerError },
