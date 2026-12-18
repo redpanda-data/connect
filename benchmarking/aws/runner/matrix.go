@@ -500,6 +500,7 @@ func (m *MatrixRunner) Run(
 				WorkloadRatePerSec:         m.WorkloadRatePerSec,
 				AchievedWorkloadRatePerSec: achievedRate,
 				AchievedReported:           achievedOK,
+				WorkloadRan:                workloadScript != "",
 			})
 			anomalies = append(anomalies, extra...)
 		}

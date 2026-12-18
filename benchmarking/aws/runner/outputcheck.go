@@ -45,6 +45,12 @@ const (
 	// point was offered less than the scenario says. A caveat; the point is
 	// then judged workload_bound against the rate actually written.
 	anomalyWorkloadShort = "workload_short"
+	// anomalyWorkloadUnreported: the point ran a CDC writer, which always
+	// prints its rate, but no rate line arrived (lost on the way through
+	// SSM, or the format drifted from workloadRateRe). The point is judged
+	// against the full write rate, so its workload_bound is unchecked. A
+	// caveat.
+	anomalyWorkloadUnreported = "workload_unreported"
 )
 
 // sinkErrorFailShare is the share of sent batches output_error may reach
@@ -202,6 +208,9 @@ type e2ePoint struct {
 	// reported none, so a writer stalled at 0 still counts as short.
 	AchievedWorkloadRatePerSec float64
 	AchievedReported           bool
+	// WorkloadRan is true when the point ran a CDC writer, so a rate
+	// report was expected.
+	WorkloadRan bool
 }
 
 // e2ePointAnomalies returns an e2e point's point-level anomalies and
@@ -247,6 +256,10 @@ func e2ePointAnomalies(p e2ePoint) (out []Anomaly, fail bool) {
 			": neither a sink count nor Connect's output_sent could check what the sink received"})
 	}
 	offered := p.WorkloadRatePerSec
+	if offered > 0 && p.WorkloadRan && !p.AchievedReported {
+		out = append(out, Anomaly{Kind: anomalyWorkloadUnreported, Note: anomalyWorkloadUnreported +
+			": the CDC writer reported no rate, so this point is judged against the full write rate it was asked for"})
+	}
 	if offered > 0 && p.AchievedReported && p.AchievedWorkloadRatePerSec < workloadBoundFraction*offered {
 		out = append(out, Anomaly{Kind: anomalyWorkloadShort, Note: fmt.Sprintf(
 			"%s: the CDC writer reached %.0f rows/s of the %.0f asked for; the point was offered less than the scenario says",
