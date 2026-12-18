@@ -178,6 +178,9 @@ type SweepPoint struct {
 	// Zero and nil for every other scenario.
 	ProducerRateMsgPerSec float64
 	ConsumerLagEnd        *int64
+	// AchievedWorkloadRatePerSec is the CDC writer's median reported rate
+	// over the window; 0 when it reported none or there is no writer.
+	AchievedWorkloadRatePerSec float64
 }
 
 // Run executes the full sweep. resetScript runs on the runner host between
@@ -253,9 +256,16 @@ func (m *MatrixRunner) Run(
 		benchCtx, cancelBench := context.WithCancel(ctx)
 		workloadCtx, cancelWorkload := context.WithCancel(ctx)
 		workloadDone := make(chan error, 1)
+		// achieved collects the CDC writer's own rate lines for this point.
+		var achieved workloadRates
 		if workloadScript != "" {
+			logLoad := streamingOnLine(stdout, "load")
+			onLoad := func(line string) {
+				logLoad(line)
+				achieved.observe(line)
+			}
 			go func() {
-				werr := m.SSM.Run(workloadCtx, m.LoadGenInstance, workloadScript, streamingOnLine(stdout, "load"))
+				werr := m.SSM.Run(workloadCtx, m.LoadGenInstance, workloadScript, onLoad)
 				workloadDone <- werr
 				if werr != nil && !errors.Is(werr, context.Canceled) {
 					cancelBench()
@@ -477,16 +487,20 @@ func (m *MatrixRunner) Run(
 				anomalies = append(anomalies, a)
 			}
 		}
+		achievedRate, achievedOK := achieved.median(warmup)
 		var e2eFail bool
 		if m.E2E {
 			var extra []Anomaly
 			extra, e2eFail = e2ePointAnomalies(e2ePoint{
-				Samples:            len(samples),
-				Counters:           parseOutputCounters(promRaw),
-				SinkCounted:        sinkCounted,
-				SinkDrop:           m.SinkDrop,
-				MedianMsgPerSec:    summary.MedianMsgPerSec,
-				WorkloadRatePerSec: m.WorkloadRatePerSec,
+				Samples:                    len(samples),
+				Counters:                   parseOutputCounters(promRaw),
+				SinkCounted:                sinkCounted,
+				SinkDrop:                   m.SinkDrop,
+				MedianMsgPerSec:            summary.MedianMsgPerSec,
+				WorkloadRatePerSec:         m.WorkloadRatePerSec,
+				AchievedWorkloadRatePerSec: achievedRate,
+				AchievedReported:           achievedOK,
+				WorkloadRan:                workloadScript != "",
 			})
 			anomalies = append(anomalies, extra...)
 		}
@@ -525,6 +539,8 @@ func (m *MatrixRunner) Run(
 
 			ProducerRateMsgPerSec: producerRate,
 			ConsumerLagEnd:        lagEnd,
+
+			AchievedWorkloadRatePerSec: achievedRate,
 		})
 		if probeFail {
 			return out, fmt.Errorf("%w: %s at %d vCPU: the source topic gained no records during the window", errPointFailed, anomalyProducerUnreachable, n)

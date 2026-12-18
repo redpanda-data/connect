@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -119,6 +120,26 @@ type InfraSpec struct {
 	// be 4000000000 (one vCPU's CUs of memory per catalog/sizing.json), and
 	// GOMEMLIMIT becomes 90% of the cap.
 	MemoryPerVCPUBytes int64 `yaml:"memory_per_vcpu_bytes,omitempty"`
+	// LoadGen sizes the load generator host, which runs the CDC writer.
+	LoadGen LoadGenSpec `yaml:"load_gen,omitempty"`
+}
+
+// LoadGenSpec sizes the load generator. An empty InstanceType keeps the
+// shared stack's default (c8g.large).
+type LoadGenSpec struct {
+	InstanceType string `yaml:"instance_type,omitempty"`
+}
+
+// validateLoadGen checks the load generator size: the host boots the arm64
+// AMI and the seeders are built for GOARCH=arm64, so it must be Graviton.
+func validateLoadGen(l LoadGenSpec) error {
+	if l.InstanceType == "" {
+		return nil
+	}
+	if !strings.HasPrefix(l.InstanceType, "c8g.") || vcpuForInstanceType(l.InstanceType) == 0 {
+		return fmt.Errorf("infra.load_gen.instance_type %q must be a Graviton c8g type", l.InstanceType)
+	}
+	return nil
 }
 
 type RunnerSpec struct {
@@ -487,6 +508,9 @@ func (s *Scenario) Validate() error {
 		}
 	}
 
+	if err := validateLoadGen(s.Infra.LoadGen); err != nil {
+		return err
+	}
 	maxCPU := s.Matrix.CPUPoints[len(s.Matrix.CPUPoints)-1]
 	vCPU := vcpuForInstanceType(s.Infra.Runner.InstanceType)
 	if vCPU == 0 {

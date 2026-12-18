@@ -640,6 +640,8 @@ func runBench(opts benchOpts) (errOut error) {
 
 			ProducerRateMsgPerSec: p.ProducerRateMsgPerSec,
 			ConsumerLagEnd:        p.ConsumerLagEnd,
+
+			AchievedWorkloadRatePerSec: p.AchievedWorkloadRatePerSec,
 		})
 	}
 	resultsDir := filepath.Join(opts.repoRoot, "benchmarking/aws/results")
@@ -1435,12 +1437,16 @@ var sinkSecretKinds = []string{"snowflake", "bigquery"}
 // host role that cannot read them.
 func sharedStackVars(s *Scenario, region, sessionID string) map[string]string {
 	secrets := s.Direction == DirectionE2E && s.Sink != nil && slices.Contains(sinkSecretKinds, s.Sink.Kind)
-	return map[string]string{
+	vars := map[string]string{
 		"region":               region,
 		"runner_instance_type": s.Infra.Runner.InstanceType,
 		"bench_session_id":     sessionID,
 		"sink_secrets_enabled": strconv.FormatBool(secrets),
 	}
+	if it := s.Infra.LoadGen.InstanceType; it != "" {
+		vars["load_gen_instance_type"] = it
+	}
+	return vars
 }
 
 // validateBinaryFlags checks --binary mappings against the scenario's
