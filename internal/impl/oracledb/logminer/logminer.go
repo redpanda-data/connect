@@ -742,11 +742,15 @@ func capBelowOpenTxn(scn, lowWatermark uint64) uint64 {
 	return scn
 }
 
-// rowCheckpointSCN returns the checkpoint_scn of one published row. A batch
-// can end inside a transaction, so every row but the last stays below the
-// transaction's startSCN and a restart mines the whole transaction again.
+// rowCheckpointSCN returns the checkpoint_scn of one published row. It stays
+// below commitSCN, because redo of other transactions can follow the COMMIT
+// at the same SCN and a restart mines only SCN > checkpoint. Such a restart
+// also reads this transaction's own rows at commitSCN again and delivers them
+// a second time, without its earlier rows. A batch can end inside a
+// transaction, so every row but the last also stays below startSCN and a
+// restart mines the whole transaction again.
 func rowCheckpointSCN(commitSCN, startSCN, lowWatermark uint64, last bool) uint64 {
-	scn := capBelowOpenTxn(commitSCN, lowWatermark)
+	scn := capBelowOpenTxn(commitSCN, min(commitSCN, lowWatermark))
 	if !last {
 		scn = capBelowOpenTxn(scn, startSCN)
 	}

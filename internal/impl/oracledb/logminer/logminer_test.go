@@ -55,7 +55,7 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1)
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN)
 	})
 
 	// When transaction A commits while transaction B is still open, the checkpoint
@@ -101,8 +101,8 @@ func TestProcessRedoEventWithInMemoryCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 2, "B's commit must publish its events")
 
-		msg = "with no remaining open transactions, CheckpointSCN must equal B's commit SCN"
-		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
+		msg = "with no remaining open transactions, CheckpointSCN must be one below B's commit SCN"
+		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
 	// A transaction that receives OpStart but no DML events holds the
@@ -166,7 +166,7 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 1)
-		assert.Equal(t, replication.SCN(txACommit), pub.messages[0].CheckpointSCN)
+		assert.Equal(t, replication.SCN(txACommit-1), pub.messages[0].CheckpointSCN)
 	})
 
 	// When transaction A commits while transaction B is still open, the checkpoint
@@ -208,8 +208,8 @@ func TestProcessRedoEventWithConnectCacheResource(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, pub.messages, 2, "B's commit must publish its events")
 
-		msg = "with no remaining open transactions, CheckpointSCN must equal B's commit SCN"
-		assert.Equal(t, replication.SCN(txBCommit), pub.messages[1].CheckpointSCN, msg)
+		msg = "with no remaining open transactions, CheckpointSCN must be one below B's commit SCN"
+		assert.Equal(t, replication.SCN(txBCommit-1), pub.messages[1].CheckpointSCN, msg)
 	})
 
 	// A transaction that receives OpStart but no DML events holds the
@@ -830,7 +830,7 @@ func TestLOBOnlyTransactionWithoutStartIsPublished(t *testing.T) {
 	data, ok := pub.messages[0].Data.(map[string]any)
 	require.True(t, ok, "Data should be map[string]any")
 	assert.Equal(t, "hello", data["DOC"])
-	assert.Equal(t, replication.SCN(140), pub.messages[0].CheckpointSCN)
+	assert.Equal(t, replication.SCN(139), pub.messages[0].CheckpointSCN)
 }
 
 func newLogMiner(pub Publisher, cache TransactionCache) *LogMiner {
@@ -1885,12 +1885,13 @@ func TestRowCheckpointSCN(t *testing.T) {
 		last         bool
 		want         uint64
 	}{
-		{name: "last row, no other open txn", lowWatermark: math.MaxUint64, last: true, want: commit},
+		{name: "last row, no other open txn", lowWatermark: math.MaxUint64, last: true, want: commit - 1},
 		{name: "non-last row, no other open txn", lowWatermark: math.MaxUint64, last: false, want: start - 1},
 		{name: "last row, other txn started before commit", lowWatermark: 950, last: true, want: 949},
 		{name: "non-last row, other txn started after this txn start", lowWatermark: 950, last: false, want: start - 1},
 		{name: "non-last row, other txn started before this txn start", lowWatermark: 850, last: false, want: 849},
-		{name: "last row, low watermark above commit", lowWatermark: commit + 50, last: true, want: commit},
+		{name: "last row, low watermark above commit", lowWatermark: commit + 50, last: true, want: commit - 1},
+		{name: "last row, low watermark equals commit", lowWatermark: commit, last: true, want: commit - 1},
 		{name: "non-last row, low watermark above commit", lowWatermark: commit + 50, last: false, want: start - 1},
 	}
 	for _, test := range tests {
@@ -1918,7 +1919,7 @@ func TestCommitCheckpointPerRow(t *testing.T) {
 		lob    bool
 		want   []replication.SCN
 	}{
-		{name: "no other open txn", want: []replication.SCN{899, 899, 1000}},
+		{name: "no other open txn", want: []replication.SCN{899, 899, 999}},
 		{name: "other txn starts after this txn", bStart: 950, want: []replication.SCN{899, 899, 949}},
 		{name: "other txn starts before this txn", bStart: 850, want: []replication.SCN{849, 849, 849}},
 		{
@@ -1928,7 +1929,7 @@ func TestCommitCheckpointPerRow(t *testing.T) {
 				Operation: sqlredo.OpUpdate, Schema: "TESTDB", Table: "T",
 				Data: map[string]any{"DESC": "x"},
 			}},
-			want: []replication.SCN{899, 899, 1000},
+			want: []replication.SCN{899, 899, 999},
 		},
 	}
 	for _, test := range tests {
@@ -1962,6 +1963,120 @@ func TestCommitCheckpointPerRow(t *testing.T) {
 			}
 			assert.Equal(t, test.want, got,
 				"a restart after acking an early row must re-mine the transaction, so only the last row may checkpoint at or past its start")
+		})
+	}
+}
+
+type crashEvent struct {
+	op      string
+	scn     uint64
+	txn, id string
+}
+
+func (e crashEvent) redo() *sqlredo.RedoEvent {
+	ev := &sqlredo.RedoEvent{SCN: e.scn, TransactionID: sqlredo.TransactionID(e.txn)}
+	switch e.op {
+	case "start":
+		ev.Operation = sqlredo.OpStart
+	case "commit":
+		ev.Operation = sqlredo.OpCommit
+	case "insert":
+		ev.Operation = sqlredo.OpInsert
+		ev.SchemaName = sql.NullString{String: "S", Valid: true}
+		ev.TableName = sql.NullString{String: "T", Valid: true}
+		ev.SQLRedo = sql.NullString{String: fmt.Sprintf(`insert into "S"."T" ("ID") values ('%s')`, e.id), Valid: true}
+		ev.RSID = sql.NullString{String: e.id, Valid: true}
+	}
+	return ev
+}
+
+// mine runs events through a fresh LogMiner and returns each published row's
+// RSID (the event id) and checkpoint SCN.
+func mine(t *testing.T, events []crashEvent) (ids []string, cps []uint64) {
+	t.Helper()
+	pub := &publisherStub{}
+	lm := newLogMiner(pub, NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default())))
+	for _, e := range events {
+		require.NoError(t, lm.processRedoEvent(t.Context(), e.redo()))
+	}
+	for _, m := range pub.messages {
+		ids = append(ids, m.RSID)
+		cps = append(cps, uint64(m.CheckpointSCN))
+	}
+	return ids, cps
+}
+
+// lostAfterRestart simulates a crash after every ack position: the persisted
+// checkpoint is that row's SCN and the restart mines only SCN > checkpoint.
+// It returns a description of every row that is then never delivered.
+func lostAfterRestart(t *testing.T, events []crashEvent) []string {
+	t.Helper()
+	ids, cps := mine(t, events)
+	var lost []string
+	for k := range ids {
+		var rest []crashEvent
+		for _, e := range events {
+			if e.scn > cps[k] {
+				rest = append(rest, e)
+			}
+		}
+		again, _ := mine(t, rest)
+		seen := map[string]bool{}
+		for _, id := range ids[:k+1] {
+			seen[id] = true
+		}
+		for _, id := range again {
+			seen[id] = true
+		}
+		for _, id := range ids[k+1:] {
+			if !seen[id] {
+				lost = append(lost, fmt.Sprintf("ack of rows 0..%d persists SCN %d, then row %s is lost", k, cps[k], id))
+			}
+		}
+	}
+	return lost
+}
+
+// TestNoRowLostAfterRestart regression-tests CON-835 and CON-836: a crash
+// after any acked row must not lose a row on restart, which mines only SCN >
+// the persisted checkpoint.
+func TestNoRowLostAfterRestart(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []crashEvent
+	}{
+		{"another transaction's redo at the commit SCN", []crashEvent{
+			{"start", 10, "A", ""},
+			{"insert", 11, "A", "a1"},
+			{"commit", 20, "A", ""},
+			{"start", 20, "B", ""},
+			{"insert", 20, "B", "b1"},
+			{"commit", 30, "B", ""},
+		}},
+		{"another transaction entirely at the commit SCN", []crashEvent{
+			{"start", 10, "A", ""},
+			{"insert", 11, "A", "a1"},
+			{"commit", 20, "A", ""},
+			{"start", 20, "B", ""},
+			{"insert", 20, "B", "b1"},
+			{"commit", 20, "B", ""},
+		}},
+		{"batch ends inside a transaction", []crashEvent{
+			{"start", 10, "A", ""}, {"insert", 11, "A", "a1"}, {"insert", 12, "A", "a2"}, {"commit", 20, "A", ""},
+		}},
+		{"interleaved transactions", []crashEvent{
+			{"start", 10, "A", ""},
+			{"insert", 11, "A", "a1"},
+			{"start", 12, "B", ""},
+			{"insert", 13, "B", "b1"},
+			{"commit", 20, "A", ""},
+			{"insert", 21, "B", "b2"},
+			{"commit", 30, "B", ""},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Empty(t, lostAfterRestart(t, test.events))
 		})
 	}
 }
