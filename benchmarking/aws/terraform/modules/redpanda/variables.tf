@@ -49,3 +49,9 @@ variable "allowed_client_sgs" {
   description = "Security groups permitted to reach Kafka (9092) and the admin/metrics endpoint (9644)."
   type        = list(string)
 }
+
+variable "redpanda_version" {
+  description = "Redpanda package version the brokers install (dnf redpanda-<version>). Pinned so a new release cannot change results between runs unnoticed; bump it deliberately."
+  type        = string
+  default     = "26.3.2"
+}

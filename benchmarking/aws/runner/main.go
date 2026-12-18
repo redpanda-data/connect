@@ -437,11 +437,15 @@ func runBench(opts benchOpts) (errOut error) {
 	// sharedOuts before any config renders, and removes it before the
 	// terraform destroy defer runs. It runs after the build so the runner
 	// host has had that long to boot; ssmRPK also waits for its rpk install.
+	rpk := ssmRPK{SSM: ssmExec, Instance: sharedOuts["runner_instance_id"]}
+	if err := checkBrokers(ctx, rpk, sharedOuts, opts.region); err != nil {
+		return err
+	}
 	deps := SinkDeps{
 		Region:    opts.region,
 		Outs:      sharedOuts,
 		SessionID: sessionID,
-		RPK:       ssmRPK{SSM: ssmExec, Instance: sharedOuts["runner_instance_id"]},
+		RPK:       rpk,
 	}
 	if s.Direction == DirectionE2E && s.Sink != nil && s.Sink.Kind == "iceberg" {
 		if deps.Glue, err = newGlueClient(ctx, opts.region); err != nil {
