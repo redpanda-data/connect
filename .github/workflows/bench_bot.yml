@@ -27,7 +27,10 @@ name: Bench Bot
 #
 # Repo config (part 2b): var BENCH_BOT_A2A_URL, secrets
 # BENCH_BOT_ADP_CLIENT_ID / BENCH_BOT_ADP_CLIENT_SECRET. While they are
-# unset, the completion message is skipped with a warning.
+# unset, the started and completion messages are skipped with a warning.
+#
+# Messages to the agent: "BENCH STARTED" once the lock is held and the paid
+# run is about to begin (best effort), then "BENCH RESULT" at the end.
 
 on:
   workflow_dispatch:
@@ -209,6 +212,28 @@ jobs:
           role-to-assume: arn:aws:iam::605419575229:role/rpcn-bench-gha-provisioner
           aws-region: us-east-2
           role-duration-seconds: 14400
+
+      # Best effort: a failed or skipped send only warns, and never holds up
+      # the paid run, which already holds the lock. The completion message
+      # still goes out at the end either way.
+      - name: Send the started message
+        if: steps.lock.outputs.acquired == 'true'
+        continue-on-error: true
+        env:
+          PLAN_ID: ${{ inputs.plan_id }}
+          BENCH_BOT_A2A_URL: ${{ vars.BENCH_BOT_A2A_URL }}
+          BENCH_BOT_ADP_CLIENT_ID: ${{ secrets.BENCH_BOT_ADP_CLIENT_ID }}
+          BENCH_BOT_ADP_CLIENT_SECRET: ${{ secrets.BENCH_BOT_ADP_CLIENT_SECRET }}
+        shell: bash
+        run: |
+          set +e
+          "$RUNNER_TEMP/benchplan" notify --started --plan "$PLAN_ID" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 5 ]; then
+            echo "::warning::The started message was not sent (exit $rc); the bench runs anyway."
+          fi
+          exit 0
 
       - name: Run the bench
         id: bench
