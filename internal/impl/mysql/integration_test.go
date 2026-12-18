@@ -1156,6 +1156,94 @@ mysql_cdc:
 			assert.EventuallyWithT(t, func(c *assert.CollectT) {
 				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))
 			}, 30*time.Second, 100*time.Millisecond)
+
+			// The snapshot must look up a DECIMAL column's declared type by
+			// the name its own connection gives. With charset=latin1 that
+			// name is in latin1, and the canal's table definition gives it
+			// in UTF-8, so a lookup there would miss.
+			t.Run("latin1 column name", func(t *testing.T) {
+				db.Exec("CREATE TABLE latin1_decimals (id INT PRIMARY KEY, `Ünï` DECIMAL(3,1) UNSIGNED)")
+				// The NULL rows come first: a failure at the first value
+				// would restart the snapshot and repeat them.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (1, NULL), (2, NULL), (3, 15.0)`)
+
+				builder := service.NewStreamBuilder()
+				require.NoError(t, builder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+				require.NoError(t, builder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s&charset=latin1
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - latin1_decimals
+`, dsn)))
+
+				// got holds, for each message, the id and the value of the
+				// DECIMAL column. The column name is not checked: the
+				// snapshot gives it in latin1 and the stream in UTF-8.
+				type row struct {
+					id  any
+					val any
+				}
+				var got []row
+				var gotMut sync.Mutex
+				require.NoError(t, builder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+					for _, msg := range mb {
+						structured, err := msg.AsStructured()
+						require.NoError(t, err)
+						fields, ok := structured.(map[string]any)
+						require.True(t, ok)
+						require.Len(t, fields, 2)
+						r := row{id: fields["id"]}
+						for k, v := range fields {
+							if k != "id" {
+								r.val = v
+							}
+						}
+						gotMut.Lock()
+						got = append(got, r)
+						gotMut.Unlock()
+					}
+					return nil
+				}))
+
+				stream, err := builder.Build()
+				require.NoError(t, err)
+				license.InjectTestService(stream.Resources())
+				go func() {
+					if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+						t.Error(err)
+					}
+				}()
+				t.Cleanup(func() {
+					require.NoError(t, stream.StopWithin(10*time.Second))
+				})
+
+				check := func(c *assert.CollectT, want []row) {
+					gotMut.Lock()
+					defer gotMut.Unlock()
+					require.Len(c, got, len(want))
+					for i := range got {
+						assert.EqualValues(c, want[i].id, got[i].id)
+						assert.Equal(c, want[i].val, got[i].val)
+					}
+				}
+				want := []row{{1, nil}, {2, nil}, {3, "15.0"}}
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+
+				// A row from the stream shows the snapshot ended.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (4, 99.9)`)
+				want = append(want, row{4, "99.9"})
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+			})
 		})
 	}
 }
