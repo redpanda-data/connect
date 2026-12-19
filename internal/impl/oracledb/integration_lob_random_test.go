@@ -558,24 +558,6 @@ func lvShortID(id int64) string {
 	return strconv.FormatInt(id, 10)
 }
 
-// lvScripted builds a deterministic scenario from a script over the ids
-// base..base+lvBlockSlots-1.
-func lvScripted(name string, base int64, script string) lvScenario {
-	var txns [][]lvOp
-	for part := range strings.SplitSeq(script, "|") {
-		ops, err := lvParseOps(part)
-		if err != nil {
-			panic(fmt.Sprintf("%s: %v", name, err))
-		}
-		txns = append(txns, ops)
-	}
-	sc, err := lvBuild(name, fmt.Sprintf("d%d", base), base, txns...)
-	if err != nil {
-		panic(fmt.Sprintf("%s: %v", name, err))
-	}
-	return sc
-}
-
 func lvLen(s *string) string {
 	if s == nil {
 		return "NULL"
@@ -625,27 +607,4 @@ func lvDescribe(sc lvScenario) string {
 		txns[i] = strings.Join(ops, "; ")
 	}
 	return strings.Join(txns, " | ")
-}
-
-// lvRandomFindings are the shapes that the random scenarios once got wrong,
-// reduced to the shortest script that fails. Slots are ids base..base+7.
-func lvRandomFindings() []lvScenario {
-	return []lvScenario{
-		// gA: a committed row moves away, another is inserted under its key and
-		// moves on, the first returns and is rewritten small (inline).
-		lvScripted("finding gA: returning row rewritten small, inserted row's CLOB lost", 300,
-			"ins 3 L17207 | mv 3->6; ins 3 L11984; mv 3->0; mv 6->3; rw 3 L50"),
-		// gB: two rows are inserted under a committed row's key and move on, then
-		// the committed row moves onto the key and is rewritten small.
-		lvScripted("finding gB: rows inserted under a key all get the value of the row that moves onto it", 310,
-			"ins 6 L50 | ins 5 L11524; mv 5->7; ins 5 L9291; mv 5->0; mv 6->5; rw 5 L50"),
-		// gC: a committed row is rewritten small and moves away, and a row is
-		// inserted under its old key.
-		lvScripted("finding gC: committed row rewritten small then moved, insert under its key", 320,
-			"ins 5 L9301 | rw 5 L50; mv 5->4; ins 5 L19572"),
-		// gD: a large row moves away, a small (inline) row is inserted under its
-		// key and moves on, the large row returns and is trimmed.
-		lvScripted("finding gD: small inserted row delivered empty after a trim of the row that returns", 330,
-			"ins 5 L14874; mv 5->6; ins 5 L50; mv 5->2; mv 6->5; trim 5 87"),
-	}
 }
