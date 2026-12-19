@@ -1685,7 +1685,7 @@ func TestMaxTransactionAgeCheckpoint(t *testing.T) {
 				stamped(startEv(200, "1.1.2"), 9*time.Minute), stamped(ckptInsert(201, "1.1.2", "x"), 9*time.Minute),
 				stamped(commitEv(300, "1.1.2"), 10*time.Minute))
 			require.Len(t, m.pub.messages, 1)
-			assert.EqualValues(t, 300, m.pub.messages[0].CheckpointSCN, "it is not held at the START of the discarded transaction (100)")
+			assert.EqualValues(t, 299, m.pub.messages[0].CheckpointSCN, "commit SCN - 1; it is not held at the START of the discarded transaction (100)")
 		})
 	})
 }
