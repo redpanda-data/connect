@@ -31,9 +31,10 @@ import (
 const (
 	// brokerHealthTimeout is how long the runner waits for the cluster before
 	// giving up, rpk calls included: one deadline covers the whole wait, so a
-	// call that hangs (rpkScript waits up to 10 minutes for the rpk binary) is
-	// cancelled at it too. A normal boot takes 2-3 minutes after the apply
-	// returns, and the runner has been building Connect in the meantime.
+	// call that hangs is cancelled at it too. It starts only once waitForRPK
+	// has seen rpk on the runner host, which can take minutes after boot
+	// (a --binary run skips the Connect build that would otherwise cover it).
+	// A normal broker boot takes 2-3 minutes after the apply returns.
 	brokerHealthTimeout = 5 * time.Minute
 	// brokerHealthPoll is the pause between rpk cluster info calls.
 	brokerHealthPoll = 10 * time.Second
@@ -69,7 +70,7 @@ func countClusterBrokers(lines []string) int {
 func waitForBrokers(ctx context.Context, rpk RPKRunner, brokers string, want int, timeout time.Duration, sleep func(context.Context, time.Duration) error) error {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	last := "no rpk cluster info call finished (rpk may still be installing on the runner)"
+	last := "no rpk cluster info call finished before the deadline"
 	got, checks := 0, 0
 	for {
 		out, err := rpk.RunRPK(dctx, brokers, "cluster", "info")
@@ -99,6 +100,24 @@ func waitForBrokers(ctx context.Context, rpk RPKRunner, brokers string, want int
 		}
 	}
 	return fmt.Errorf("redpanda cluster not healthy after %s (%d checks): %d of %d brokers registered; last rpk cluster info: %s", timeout, checks, got, want, last)
+}
+
+// waitForRPK waits for the rpk binary on the runner host, with no deadline of
+// its own: rpkScript already waits up to 10 minutes for it and then gives up.
+// It runs before the broker clock starts, so a runner whose cloud-init is
+// still installing rpk is neither charged to the brokers nor blamed on them.
+func waitForRPK(ctx context.Context, rpk RPKRunner, brokers string) error {
+	out, err := rpk.RunRPK(ctx, brokers, "version")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if rpkMissing(out) {
+		return fmt.Errorf("runner host check: rpk is not installed on the runner host: %s", strings.TrimSpace(strings.Join(out, "\n")))
+	}
+	if err != nil {
+		return fmt.Errorf("runner host check: rpk version failed: %v: %s", err, strings.TrimSpace(strings.Join(out, "\n")))
+	}
+	return nil
 }
 
 // rpkMissing reports whether rpkScript gave up waiting for the rpk binary.
@@ -183,6 +202,11 @@ func checkBrokers(ctx context.Context, rpk RPKRunner, outs map[string]string, re
 	want := len(splitList(brokers))
 	if want == 0 {
 		return nil
+	}
+	// A runner without rpk is the runner's fault: fail without the broker
+	// boot logs, which would point the reader at the brokers.
+	if err := waitForRPK(ctx, rpk, brokers); err != nil {
+		return err
 	}
 	err := waitForBrokers(ctx, rpk, brokers, want, brokerHealthTimeout, sleepCtx)
 	if err == nil {

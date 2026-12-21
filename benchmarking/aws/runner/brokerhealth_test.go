@@ -116,6 +116,42 @@ func TestWaitForBrokersStopsWhenRPKIsMissing(t *testing.T) {
 	require.Len(t, rpk.calls, 1)
 }
 
+func TestWaitForRPKReady(t *testing.T) {
+	rpk := &scriptedRPK{replies: []rpkReply{{out: "rpk version: v26.3.2"}}}
+	require.NoError(t, waitForRPK(t.Context(), rpk, "a:9092"))
+	require.Equal(t, [][]string{{"version"}}, rpk.calls)
+}
+
+func TestWaitForRPKBlamesTheRunnerWhenRPKIsMissing(t *testing.T) {
+	rpk := &scriptedRPK{replies: []rpkReply{{out: rpkMissingLine + " /usr/local/bin/rpk", err: errors.New("ssm command ended with status Failed")}}}
+	err := waitForRPK(t.Context(), rpk, "a:9092")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "runner host check: rpk is not installed")
+}
+
+func TestWaitForRPKReportsOtherFailures(t *testing.T) {
+	rpk := &scriptedRPK{replies: []rpkReply{{out: "boom", err: errors.New("exit status 2")}}}
+	err := waitForRPK(t.Context(), rpk, "a:9092")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "rpk version failed")
+}
+
+// TestWaitForRPKHasNoDeadlineOfItsOwn checks the rpk wait runs on the
+// caller's context, so rpkScript's own 10 minute wait is not cut short.
+func TestWaitForRPKHasNoDeadlineOfItsOwn(t *testing.T) {
+	var sawDeadline bool
+	rpk := rpkFunc(func(ctx context.Context) ([]string, error) {
+		_, sawDeadline = ctx.Deadline()
+		return []string{"rpk version: v26.3.2"}, nil
+	})
+	require.NoError(t, waitForRPK(t.Context(), rpk, "a:9092"))
+	require.False(t, sawDeadline)
+}
+
+type rpkFunc func(context.Context) ([]string, error)
+
+func (f rpkFunc) RunRPK(ctx context.Context, _ string, _ ...string) ([]string, error) { return f(ctx) }
+
 func TestRPKScriptReportsAMissingBinary(t *testing.T) {
 	require.Contains(t, rpkScript, `echo "`+rpkMissingLine)
 	require.Contains(t, rpkScript, "exit 127")
