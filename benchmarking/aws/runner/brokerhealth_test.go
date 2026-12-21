@@ -63,10 +63,14 @@ func (s *scriptedRPK) RunRPK(_ context.Context, _ string, args ...string) ([]str
 
 func noSleep(context.Context, time.Duration) error { return nil }
 
+// shortSleep stands in for the poll pause: a millisecond, ending early when
+// ctx does.
+func shortSleep(ctx context.Context, _ time.Duration) error { return sleepCtx(ctx, time.Millisecond) }
+
 func TestWaitForBrokersHealthyAfterRetries(t *testing.T) {
 	refused := rpkReply{out: "dial tcp 10.42.0.10:9092: connect: connection refused", err: errors.New("exit status 1")}
 	rpk := &scriptedRPK{replies: []rpkReply{refused, refused, {out: clusterInfoThree}}}
-	err := waitForBrokers(t.Context(), rpk, "10.42.0.10:9092,10.42.1.10:9092,10.42.0.11:9092", 3, 10, noSleep)
+	err := waitForBrokers(t.Context(), rpk, "10.42.0.10:9092,10.42.1.10:9092,10.42.0.11:9092", 3, time.Minute, noSleep)
 	require.NoError(t, err)
 	require.Len(t, rpk.calls, 3)
 	require.Equal(t, []string{"cluster", "info"}, rpk.calls[0])
@@ -75,18 +79,53 @@ func TestWaitForBrokersHealthyAfterRetries(t *testing.T) {
 func TestWaitForBrokersGivesUpWithTheLastOutput(t *testing.T) {
 	two := strings.Replace(clusterInfoThree, "2     10.42.0.11  9092\n", "", 1)
 	rpk := &scriptedRPK{replies: []rpkReply{{out: two}}}
-	err := waitForBrokers(t.Context(), rpk, "a:9092,b:9092,c:9092", 3, 4, noSleep)
+	err := waitForBrokers(t.Context(), rpk, "a:9092,b:9092,c:9092", 3, 50*time.Millisecond, shortSleep)
 	require.Error(t, err)
+	require.Contains(t, err.Error(), "after 50ms")
 	require.Contains(t, err.Error(), "2 of 3 brokers")
 	require.Contains(t, err.Error(), "10.42.1.10")
-	require.Len(t, rpk.calls, 4)
+	require.Greater(t, len(rpk.calls), 1)
+}
+
+// hangingRPK blocks every call until its context ends, as an rpkScript call
+// does while it waits for an rpk binary that never arrives.
+type hangingRPK struct{ calls int }
+
+func (h *hangingRPK) RunRPK(ctx context.Context, _ string, _ ...string) ([]string, error) {
+	h.calls++
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestWaitForBrokersDeadlineCoversAHangingCall(t *testing.T) {
+	rpk := &hangingRPK{}
+	start := time.Now()
+	err := waitForBrokers(t.Context(), rpk, "a:9092", 1, 50*time.Millisecond, shortSleep)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, err.Error(), "no rpk cluster info call finished")
+	require.Equal(t, 1, rpk.calls)
+}
+
+func TestWaitForBrokersStopsWhenRPKIsMissing(t *testing.T) {
+	rpk := &scriptedRPK{replies: []rpkReply{{out: rpkMissingLine + " /usr/local/bin/rpk", err: errors.New("ssm command ended with status Failed")}}}
+	err := waitForBrokers(t.Context(), rpk, "a:9092", 1, time.Minute, noSleep)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "rpk is not installed on the runner host")
+	require.Len(t, rpk.calls, 1)
+}
+
+func TestRPKScriptReportsAMissingBinary(t *testing.T) {
+	require.Contains(t, rpkScript, `echo "`+rpkMissingLine)
+	require.Contains(t, rpkScript, "exit 127")
 }
 
 func TestWaitForBrokersStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	rpk := &scriptedRPK{replies: []rpkReply{{out: "connection refused", err: errors.New("exit 1")}}}
-	err := waitForBrokers(ctx, rpk, "a:9092", 1, 10, func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+	err := waitForBrokers(ctx, rpk, "a:9092", 1, time.Minute, func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
 	require.ErrorIs(t, err, context.Canceled)
 }
 

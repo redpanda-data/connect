@@ -29,11 +29,14 @@ import (
 // connections, and the run used to fail later with a bare "connection
 // refused" (2026-12-18: one broker's mkfs.xfs hit "Device or resource busy").
 const (
-	// brokerHealthAttempts × brokerHealthPoll is how long the runner waits for
-	// the cluster before giving up. A normal boot takes 2-3 minutes after the
-	// apply returns, and the runner has been building Connect in the meantime.
-	brokerHealthAttempts = 30
-	brokerHealthPoll     = 10 * time.Second
+	// brokerHealthTimeout is how long the runner waits for the cluster before
+	// giving up, rpk calls included: one deadline covers the whole wait, so a
+	// call that hangs (rpkScript waits up to 10 minutes for the rpk binary) is
+	// cancelled at it too. A normal boot takes 2-3 minutes after the apply
+	// returns, and the runner has been building Connect in the meantime.
+	brokerHealthTimeout = 5 * time.Minute
+	// brokerHealthPoll is the pause between rpk cluster info calls.
+	brokerHealthPoll = 10 * time.Second
 	// bootLogTail is how many cloud-init lines printBrokerBootLogs keeps per
 	// broker: enough to show the step that failed.
 	bootLogTail = 40
@@ -59,13 +62,27 @@ func countClusterBrokers(lines []string) int {
 	return n
 }
 
-// waitForBrokers polls rpk cluster info until it lists want brokers, trying
-// attempts times with sleep between tries.
-func waitForBrokers(ctx context.Context, rpk RPKRunner, brokers string, want, attempts int, sleep func(context.Context, time.Duration) error) error {
-	var last string
-	got := 0
-	for i := range attempts {
-		out, err := rpk.RunRPK(ctx, brokers, "cluster", "info")
+// waitForBrokers polls rpk cluster info until it lists want brokers, with
+// sleep between tries, for at most timeout in all. The deadline also cancels
+// a call that is still running. It stops at once if the runner has no rpk:
+// waiting cannot fix that.
+func waitForBrokers(ctx context.Context, rpk RPKRunner, brokers string, want int, timeout time.Duration, sleep func(context.Context, time.Duration) error) error {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	last := "no rpk cluster info call finished (rpk may still be installing on the runner)"
+	got, checks := 0, 0
+	for {
+		out, err := rpk.RunRPK(dctx, brokers, "cluster", "info")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if dctx.Err() != nil {
+			break // the deadline cut this call short: keep the last full answer
+		}
+		checks++
+		if rpkMissing(out) {
+			return fmt.Errorf("redpanda cluster check: rpk is not installed on the runner host: %s", strings.TrimSpace(strings.Join(out, "\n")))
+		}
 		got = countClusterBrokers(out)
 		if err == nil && got >= want {
 			return nil
@@ -74,14 +91,24 @@ func waitForBrokers(ctx context.Context, rpk RPKRunner, brokers string, want, at
 		if err != nil {
 			last = fmt.Sprintf("%v: %s", err, last)
 		}
-		if i == attempts-1 {
+		if err := sleep(dctx, brokerHealthPoll); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			break
 		}
-		if err := sleep(ctx, brokerHealthPoll); err != nil {
-			return err
+	}
+	return fmt.Errorf("redpanda cluster not healthy after %s (%d checks): %d of %d brokers registered; last rpk cluster info: %s", timeout, checks, got, want, last)
+}
+
+// rpkMissing reports whether rpkScript gave up waiting for the rpk binary.
+func rpkMissing(out []string) bool {
+	for _, l := range out {
+		if strings.HasPrefix(l, rpkMissingLine) {
+			return true
 		}
 	}
-	return fmt.Errorf("redpanda cluster not healthy after %d checks: %d of %d brokers registered; last rpk cluster info: %s", attempts, got, want, last)
+	return false
 }
 
 // ConsoleOutputGetter reads an instance's serial console. EC2 keeps it for a
@@ -157,7 +184,7 @@ func checkBrokers(ctx context.Context, rpk RPKRunner, outs map[string]string, re
 	if want == 0 {
 		return nil
 	}
-	err := waitForBrokers(ctx, rpk, brokers, want, brokerHealthAttempts, sleepCtx)
+	err := waitForBrokers(ctx, rpk, brokers, want, brokerHealthTimeout, sleepCtx)
 	if err == nil {
 		fmt.Printf("redpanda cluster healthy: %d of %d brokers\n", want, want)
 		return nil
