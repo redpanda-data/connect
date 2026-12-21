@@ -8,14 +8,26 @@ runcmd:
   - |
     set -euo pipefail
     # Format and mount the NVMe instance store (im4gn family exposes 1× /dev/nvme1n1).
-    mkfs.xfs -f /dev/nvme1n1
+    # Something early in boot can still hold the device open: on 2026-12-18 one
+    # broker in three failed with "mkfs.xfs: cannot open /dev/nvme1n1: Device
+    # or resource busy" 6 s into boot, so the cluster never formed. Let udev
+    # finish, then retry for up to a minute before giving up.
+    udevadm settle --timeout=60 || true
+    for attempt in $(seq 1 12); do
+      if mkfs.xfs -f /dev/nvme1n1; then break; fi
+      if [ "$attempt" -eq 12 ]; then echo "mkfs.xfs failed 12 times" >&2; exit 1; fi
+      echo "mkfs.xfs attempt $attempt failed; retrying in 5s" >&2
+      sleep 5
+    done
     mkdir -p /var/lib/redpanda/data
     mount /dev/nvme1n1 /var/lib/redpanda/data
     echo "/dev/nvme1n1 /var/lib/redpanda/data xfs defaults,noatime 0 0" >> /etc/fstab
 
     # Install Redpanda from the linux.pkg.redpanda.com package repository.
     curl --retry 5 --retry-delay 3 --retry-all-errors -sSL https://linux.pkg.redpanda.com/setup-redpanda.rpm.sh | bash
-    dnf install -y redpanda
+    # Pinned (var.redpanda_version), so a new release cannot change results
+    # between runs unnoticed.
+    dnf install -y redpanda-${redpanda_version}
 
     # Ensure the redpanda user owns the data dir.
     chown -R redpanda:redpanda /var/lib/redpanda/data
