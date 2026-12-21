@@ -53,8 +53,7 @@ func TestSCNLagParts(t *testing.T) {
 	}
 }
 
-// newLagMiner builds a miner over the fake database whose metrics are
-// readable through the returned recorder.
+// newLagMiner builds a miner over the fake database, with a metrics recorder.
 func newLagMiner(t *testing.T, cfg *Config) (*LogMiner, *sql.Conn, *fakeConn, *servicetest.MetricsRecorder) {
 	t.Helper()
 	res, rec := servicetest.NewMetricsResources(t, service.NewEnvironment(), nil)
