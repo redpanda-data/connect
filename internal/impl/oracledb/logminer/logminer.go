@@ -2107,21 +2107,21 @@ const (
 // scnLagParts splits the lag behind the server's CURRENT_SCN in two. written
 // is the redo the log writer has written that the connector has not read yet
 // (readSCN to the mining tip). unwritten is the redo the connector must not
-// mine yet (the mining tip to CURRENT_SCN). They sum to dbSCN - readSCN when
+// mine yet (the mining tip to CURRENT_SCN). A part is 0 when its start is not
+// behind its end, so they sum to dbSCN - readSCN when
 // readSCN <= tipSCN <= dbSCN.
+//
+// The values are as of the cycle's position read: written is 0 when the cycle
+// read up to the tip, and stays positive while the reader is behind or
+// deferring a small window (min_scn_window_size).
 func scnLagParts(readSCN, tipSCN, dbSCN uint64) (written, unwritten int64) {
-	return scnLag(readSCN, tipSCN), scnLag(tipSCN, dbSCN)
-}
-
-// scnLag returns how many SCNs from trails to, or 0 when from is not behind.
-// Measured at the cycle's position read, so it is 0 when the cycle read up to
-// the target and stays positive while the reader is behind or deferring a
-// small window (min_scn_window_size).
-func scnLag(from, to uint64) int64 {
-	if to <= from {
-		return 0
+	if tipSCN > readSCN {
+		written = int64(tipSCN - readSCN)
 	}
-	return int64(to - from)
+	if dbSCN > tipSCN {
+		unwritten = int64(dbSCN - tipSCN)
+	}
+	return written, unwritten
 }
 
 func deferMiningCycle(currentSCN, dbCurrentSCN uint64, minWindowSize int) bool {

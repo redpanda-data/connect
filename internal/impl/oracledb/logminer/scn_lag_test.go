@@ -24,27 +24,6 @@ import (
 
 const scnLagGauge = "oracledb_cdc_scn_lag"
 
-func TestSCNLag(t *testing.T) {
-	tests := []struct {
-		name    string
-		readSCN uint64
-		dbSCN   uint64
-		want    int64
-	}{
-		{name: "reader behind", readSCN: 1000, dbSCN: 1500, want: 500},
-		{name: "reader at the database SCN", readSCN: 1000, dbSCN: 1000, want: 0},
-		{name: "reader ahead is not negative", readSCN: 1500, dbSCN: 1000, want: 0},
-		{name: "reader one behind", readSCN: 999, dbSCN: 1000, want: 1},
-		{name: "database SCN of zero", readSCN: 1000, dbSCN: 0, want: 0},
-		{name: "large values", readSCN: 9_000_000_000_000_000, dbSCN: 9_000_000_000_123_456, want: 123_456},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, scnLag(test.readSCN, test.dbSCN))
-		})
-	}
-}
-
 func TestSCNLagParts(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -58,6 +37,8 @@ func TestSCNLagParts(t *testing.T) {
 		{name: "capped tip", readSCN: 1000, tipSCN: 1400, dbSCN: 1500, wantWritten: 400, wantUnwritten: 100},
 		{name: "reader at the tip", readSCN: 1400, tipSCN: 1400, dbSCN: 1500, wantWritten: 0, wantUnwritten: 100},
 		{name: "fully caught up", readSCN: 1500, tipSCN: 1500, dbSCN: 1500, wantWritten: 0, wantUnwritten: 0},
+		{name: "reader ahead of the tip is not negative", readSCN: 1500, tipSCN: 1400, dbSCN: 1500, wantWritten: 0, wantUnwritten: 100},
+		{name: "large values", readSCN: 9_000_000_000_000_000, tipSCN: 9_000_000_000_100_000, dbSCN: 9_000_000_000_123_456, wantWritten: 100_000, wantUnwritten: 23_456},
 		{name: "tip of zero", readSCN: 1000, tipSCN: 0, dbSCN: 1500, wantWritten: 0, wantUnwritten: 1500},
 	}
 	for _, test := range tests {
