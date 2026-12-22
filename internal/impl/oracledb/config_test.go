@@ -544,6 +544,53 @@ logminer: {}
 	})
 }
 
+func TestExtendSocketTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		connStr  string
+		timeouts int
+		want     string
+	}{
+		{
+			name:     "no timeout so far",
+			connStr:  "oracle://u:p@h:1521/svc?TIMEOUT=300",
+			timeouts: 0,
+			want:     "oracle://u:p@h:1521/svc?TIMEOUT=300",
+		},
+		{
+			name:     "doubles for each timeout",
+			connStr:  "oracle://u:p@h:1521/svc?PREFETCH_ROWS=500&TIMEOUT=300",
+			timeouts: 3,
+			want:     "oracle://u:p@h:1521/svc?PREFETCH_ROWS=500&TIMEOUT=2400",
+		},
+		{
+			name:     "timeout set in connection_string",
+			connStr:  "oracle://u:p@h:1521/svc?read+timeout=60",
+			timeouts: 1,
+			want:     "oracle://u:p@h:1521/svc?read+timeout=120",
+		},
+		{
+			name:     "timeout disabled",
+			connStr:  "oracle://u:p@h:1521/svc?TIMEOUT=0",
+			timeouts: 2,
+			want:     "oracle://u:p@h:1521/svc?TIMEOUT=0",
+		},
+		{
+			name:     "escaped password and wallet",
+			connStr:  "oracle://c%23%23u:p%40%2F%3F@h:1521/svc?SSL=true&TIMEOUT=10&WALLET=%2Fa+b",
+			timeouts: 1,
+			want:     "oracle://c%23%23u:p%40%2F%3F@h:1521/svc?SSL=true&TIMEOUT=20&WALLET=%2Fa+b",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := extendSocketTimeout(tt.connStr, tt.timeouts)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestSocketTimeoutConfigLinting(t *testing.T) {
 	const minimalOracleCDCYAML = `
 oracledb_cdc:

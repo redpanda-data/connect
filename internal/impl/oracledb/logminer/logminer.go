@@ -524,6 +524,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 
 	// Query and process redoEvents from V$LOGMNR_CONTENTS
 	// The session is already active, just query it
+	atCommit := lm.deferral.pending // the query can set it for the next window
 	lastSCN, err := lm.queryLogMinerContents(ctx, conn, sessionStart, queryEnd, len(logFiles), processEvent)
 	stopSCN := lm.deferral.stopSCN
 	if stopSCN != 0 {
@@ -541,6 +542,9 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			}
 			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, queryEnd, lm.currentSCN)
 			return false, nil
+		}
+		if atCommit && IsSocketTimeout(err) {
+			err = fmt.Errorf("%w: %w", ErrReadAtCommitTimeout, err)
 		}
 		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, queryEnd, err)
 	}

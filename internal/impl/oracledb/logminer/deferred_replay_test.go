@@ -9,7 +9,10 @@
 package logminer
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -248,6 +251,44 @@ func TestReadAtCommitFails(t *testing.T) {
 				assert.Equal(t, []any{"A", "B", "C", "w"}, r.ids())
 				assert.Equal(t, o.ideal(t, 1900, rows...), deliveredOf(r.pub))
 				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestReadAtCommitTimesOut covers a read at COMMIT that takes longer than the
+// socket timeout. The same read runs again after a reconnect, so the caller
+// must be able to tell it from a database that does not respond, and allow
+// more time. A timeout of any other window is not reported that way.
+func TestReadAtCommitTimesOut(t *testing.T) {
+	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	tests := []struct {
+		name string
+		tip  uint64 // the first query up to this SCN times out
+		want bool
+	}{
+		{"window before the COMMIT", 1800, false},
+		{"read at COMMIT", 1900, true},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.script(rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(1850, xidT))...)
+				for tip := uint64(1100); tip < test.tip; tip += 100 {
+					r.mineTo(tip)
+				}
+				r.onQuery = func(call int) {
+					if !test.want || r.fc.contentCalls[call-1].args[0].(int64) == 1009 {
+						r.fail(call, 0, timeout)
+					}
+				}
+				err := r.cycle(test.tip)
+				for i := 0; i < 5 && err == nil; i++ {
+					err = r.cycle(test.tip)
+				}
+				require.True(t, IsSocketTimeout(err), "got %v", err)
+				assert.Equal(t, test.want, errors.Is(err, ErrReadAtCommitTimeout))
 			})
 		}
 	}
