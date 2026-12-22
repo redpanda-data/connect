@@ -1,8 +1,8 @@
 {
   "stacks": {
-    "postgres": {"usd": 2.5, "minutes": 25},
-    "mysql": {"usd": 2.0, "minutes": 25},
-    "none": {"usd": 1.0, "minutes": 20}
+    "postgres": {"usd": 12.0, "minutes": 90},
+    "mysql": {"usd": 8.0, "minutes": 80},
+    "none": {"usd": 8.0, "minutes": 80}
   },
   "sinks": {
     "snowflake": {"usd_per_xsmall_sweep": 1.0, "size_multiplier": {"XSMALL": 1, "SMALL": 2, "MEDIUM": 4, "LARGE": 8, "XLARGE": 16}},
