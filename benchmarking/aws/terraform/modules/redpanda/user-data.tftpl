@@ -25,7 +25,11 @@ runcmd:
     mkdir -p /var/lib/redpanda/data
     mount "$stores" /var/lib/redpanda/data
     # By UUID: the device name can change on the next boot for the same reason.
-    echo "UUID=$(blkid -s UUID -o value "$stores") /var/lib/redpanda/data xfs defaults,noatime 0 0" >> /etc/fstab
+    # -p probes the device rather than blkid's cache, which can be stale right
+    # after mkfs; an empty UUID would leave a mount that fails the next boot.
+    uuid=$(blkid -p -s UUID -o value "$stores")
+    if [ -z "$uuid" ]; then echo "no UUID for $stores after mkfs" >&2; exit 1; fi
+    echo "UUID=$uuid /var/lib/redpanda/data xfs defaults,noatime 0 0" >> /etc/fstab
 
     # Install Redpanda from the linux.pkg.redpanda.com package repository.
     curl --retry 5 --retry-delay 3 --retry-all-errors -sSL https://linux.pkg.redpanda.com/setup-redpanda.rpm.sh | bash
