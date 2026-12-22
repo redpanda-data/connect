@@ -444,19 +444,16 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 
 	var (
-		// queryFrom is the exclusive lower bound of the contents query.
-		// sessionStart is where the LogMiner session starts.
+		// queryFrom is the query's exclusive lower bound, sessionStart the
+		// session's STARTSCN.
 		queryFrom    = lm.currentSCN
 		sessionStart = lm.currentSCN
 		processEvent = lm.processRedoEvent
 	)
-	// LogMiner stamps a row whose LOB redo is written later with its original
-	// SCN when the session includes that record, and with the later SCN
-	// otherwise. Starting one past the position keeps a record at the
-	// position, already withheld by the previous window, out of the session
-	// so the row comes back above the position instead of being dropped by
-	// the query's SCN > position bound. STARTSCN must not pass ENDSCN, and
-	// redo_volume can end a window at or below the position.
+	// Start one past the position. A row withheld at the position would
+	// otherwise come back with its original SCN and be dropped by the query;
+	// started past it, LogMiner returns the row at a later SCN. redo_volume
+	// can end a window at the position, where STARTSCN must not pass ENDSCN.
 	if lm.currentSCN < queryEnd {
 		sessionStart = lm.currentSCN + 1
 	}
@@ -487,8 +484,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		}
 	}
 
-	// Select files for the range from the position, a superset of the one
-	// from the session start, so log file reuse across windows is unchanged.
+	// Select files from the position, as before, so file reuse is unchanged.
 	if logFiles == nil {
 		if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, queryFrom, queryEnd); err != nil {
 			return false, fmt.Errorf("collecting redo logs for logminer: %w", err)

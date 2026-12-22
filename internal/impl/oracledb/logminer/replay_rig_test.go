@@ -113,6 +113,9 @@ type scriptRow struct {
 	// gone makes the row disappear: it is not served from this contents query
 	// on (1 based). 0 serves it always.
 	gone int
+	// lobAt, when set, models a row whose LOB redo completes at this SCN: see
+	// lobCompleteAt.
+	lobAt uint64
 	// hasRS makes the row carry rs (RS_ID) and ssn (SSN); otherwise both are NULL.
 	hasRS bool
 	rs    string
@@ -183,6 +186,16 @@ func (r scriptRow) withheldUntil(call int) scriptRow {
 	return r
 }
 
+// lobCompleteAt models how LogMiner treats a row whose LOB redo is written
+// later, at SCN r. The row is not returned by a session whose ENDSCN is
+// below r. Past that it is stamped with its own SCN if the session's STARTSCN
+// is at or below it, else with r. Unlike withheldUntil, the rig reads the
+// STARTSCN and ENDSCN that miningCycle passes to START_LOGMNR.
+func (r scriptRow) lobCompleteAt(scn uint64) scriptRow {
+	r.lobAt = scn
+	return r
+}
+
 // withRS gives the row an RS_ID and an SSN.
 func (r scriptRow) withRS(rs string, ssn int64) scriptRow {
 	r.hasRS, r.rs, r.ssn = true, rs, ssn
@@ -199,10 +212,13 @@ func (r scriptRow) vanishingFrom(call int) scriptRow {
 // queryCall is what the scripted LogMiner saw and served for one contents
 // query.
 type queryCall struct {
-	lo, hi    uint64
-	filtered  bool
-	processed uint64
-	served    []scriptRow
+	lo, hi uint64
+	// sessionStart and sessionEnd are the STARTSCN and ENDSCN of the session
+	// the query ran in, 0 if no session was started.
+	sessionStart, sessionEnd uint64
+	filtered                 bool
+	processed                uint64
+	served                   []scriptRow
 }
 
 func (q queryCall) servedSCNs() []uint64 {
@@ -301,9 +317,28 @@ func (r *cycleRig) serve() driver.Rows {
 		r.onQuery(n)
 	}
 
+	// The last START_LOGMNR call is the session of this query.
+	for _, c := range slices.Backward(r.fc.execCalls) {
+		if strings.Contains(c.query, "START_LOGMNR") {
+			q.sessionStart, q.sessionEnd = uint64(c.args[0].(int64)), uint64(c.args[1].(int64))
+			break
+		}
+	}
+
 	var out [][]driver.Value
 	for _, row := range r.rows {
-		if row.scn <= q.lo || row.scn > q.hi || row.hide > n || (row.gone != 0 && n >= row.gone) {
+		if row.hide > n || (row.gone != 0 && n >= row.gone) {
+			continue
+		}
+		if row.lobAt != 0 && q.sessionEnd != 0 {
+			if q.sessionEnd < row.lobAt {
+				continue
+			}
+			if q.sessionStart > row.scn {
+				row.scn = row.lobAt
+			}
+		}
+		if row.scn <= q.lo || row.scn > q.hi {
 			continue
 		}
 		if q.filtered && row.scn <= q.processed && !inSet[row.xid] {

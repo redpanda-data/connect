@@ -151,8 +151,8 @@ func TestLogFileQueriesOfReplayWindow(t *testing.T) {
 				lm, fc, run := strategy.new(t)
 				lm.currentSCN = start
 				fc.scnSeq = []uint64{s1}
-				// wantLo is where the log files are collected from. A window
-				// without a replay starts its session one past the position.
+				// Files are collected from wantLo. Without a replay the session
+				// starts one past it.
 				wantLo, wantStart := start, start+1
 				if replayed {
 					require.NoError(t, lm.txnCache.StartTransaction(t.Context(), "1.2.3", wantFirst+1))
