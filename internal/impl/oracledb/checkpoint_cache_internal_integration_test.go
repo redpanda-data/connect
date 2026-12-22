@@ -23,7 +23,12 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
+
+// legacyProcGauge is the gauge that is 1 while a cache writes with the
+// deprecated stored procedure.
+const legacyProcGauge = "oracledb_cdc_checkpoint_legacy_procedure"
 
 // TestIntegrationCheckpointCacheNameIsAView makes sure that the cache fails at start up when the configured table name
 // belongs to an object that is not a table. CREATE TABLE fails with ORA-00955, the same error as when another pipeline
@@ -98,8 +103,8 @@ func TestIntegrationCheckpointCacheTablesInSameSchema(t *testing.T) {
 	tableB := db.Schema + ".CDC_CHECKPOINT_B"
 
 	t.Log("Given two checkpoint caches with two tables in one schema")
-	cacheA := newTestCheckpointCache(t, connStr, tableA, "pipeline_a")
-	cacheB := newTestCheckpointCache(t, connStr, tableB, "pipeline_b")
+	cacheA, recA := newTestCheckpointCache(t, connStr, tableA, "pipeline_a")
+	cacheB, recB := newTestCheckpointCache(t, connStr, tableB, "pipeline_b")
 
 	t.Log("When each cache writes its checkpoint")
 	require.NoError(t, cacheA.Set(t.Context(), "pipeline_a", scnBytes(1), nil))
@@ -108,6 +113,10 @@ func TestIntegrationCheckpointCacheTablesInSameSchema(t *testing.T) {
 	t.Log("Then each checkpoint is in the table of its own cache only")
 	assert.Equal(t, map[string][]byte{"pipeline_a": scnBytes(1)}, cacheRows(t, db, tableA))
 	assert.Equal(t, map[string][]byte{"pipeline_b": scnBytes(2)}, cacheRows(t, db, tableB))
+
+	t.Log("And neither cache reports the deprecated procedure")
+	assertGauge(t, recA, legacyProcGauge, 0)
+	assertGauge(t, recB, legacyProcGauge, 0)
 }
 
 // TestIntegrationCheckpointCacheProcedureFallback makes sure that a user without
@@ -133,11 +142,14 @@ func TestIntegrationCheckpointCacheProcedureFallback(t *testing.T) {
 		"GRANT EXECUTE ON "+db.Schema+".CDC_CHECKPOINT_CACHE_UPDATE TO "+user)
 
 	t.Log("When the user writes a checkpoint")
-	cache := newTestCheckpointCache(t, userConnStr, table, "fallback")
+	cache, rec := newTestCheckpointCache(t, userConnStr, table, "fallback")
 	require.NoError(t, cache.Set(t.Context(), "fallback", scnBytes(12345), nil))
 
 	t.Log("Then the procedure writes it to the table")
 	assert.Equal(t, map[string][]byte{"fallback": scnBytes(12345)}, cacheRows(t, db, table))
+
+	t.Log("And the cache reports the deprecated procedure")
+	assertGauge(t, rec, legacyProcGauge, 1)
 }
 
 // TestIntegrationCheckpointCacheProcedureOfOtherTable makes sure that a user
@@ -172,20 +184,60 @@ func TestIntegrationCheckpointCacheProcedureOfOtherTable(t *testing.T) {
 		require.NoError(t, cache.Close(context.Background()))
 	}
 
-	t.Log("Then the cache fails to start, with the grant that the user needs")
+	t.Log("Then the cache fails to start, because the procedure writes to the first table")
+	require.ErrorContains(t, err, "the procedure writes to "+tableA)
 	require.ErrorContains(t, err, "GRANT SELECT, INSERT, UPDATE ON "+tableB)
 	assert.Empty(t, cacheRows(t, db, tableA))
 }
 
-// newTestCheckpointCache returns a checkpoint cache for table and closes it when
-// the test ends. Call it after CreateUserWithGrants, so that the cache closes
-// its connections before the user is dropped.
-func newTestCheckpointCache(t *testing.T, connStr, table, key string) *checkpointCache {
+// TestIntegrationCheckpointCacheNoProcedure makes sure that a user without
+// INSERT on the checkpoint table, and without the procedure, fails to start
+// with the grant to run. Older versions created the procedure in this case.
+func TestIntegrationCheckpointCacheNoProcedure(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+	table := db.Schema + ".CDC_CHECKPOINT_NOPROC"
+	user := db.Schema + "_N"
+
+	t.Log("Given a checkpoint table and no procedure")
+	db.MustExecContext(t.Context(), `CREATE TABLE `+table+` (cache_key VARCHAR2(128) NOT NULL PRIMARY KEY, cache_val RAW(8))`)
+
+	t.Log("And a user with SELECT and UPDATE on the table, so no INSERT")
+	userConnStr := db.CreateUserWithGrants(t, connStr, user, "GRANT SELECT, UPDATE ON "+table+" TO "+user)
+
+	t.Log("When the user starts a cache on the table")
+	cache, err := newCheckpointCache(t.Context(), userConnStr, table, "oracledb_cdc", service.MockResources().Metrics(), service.MockResources().Logger())
+	if cache != nil {
+		require.NoError(t, cache.Close(context.Background()))
+	}
+
+	t.Log("Then the cache fails to start, with the grant that the user needs")
+	require.ErrorContains(t, err, "the procedure does not exist")
+	require.ErrorContains(t, err, "GRANT SELECT, INSERT, UPDATE ON "+table)
+}
+
+// newTestCheckpointCache returns a checkpoint cache for table, and the recorder
+// of its metrics. The cache closes when the test ends. Call it after
+// CreateUserWithGrants, so that the cache closes its connections before the
+// user is dropped.
+func newTestCheckpointCache(t *testing.T, connStr, table, key string) (*checkpointCache, *servicetest.MetricsRecorder) {
 	t.Helper()
-	cache, err := newCheckpointCache(t.Context(), connStr, table, key, service.MockResources().Metrics(), service.MockResources().Logger())
+	res, rec := servicetest.NewMetricsResources(t, service.NewEmptyEnvironment(), nil)
+	cache, err := newCheckpointCache(t.Context(), connStr, table, key, res.Metrics(), res.Logger())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, cache.Close(context.Background())) })
-	return cache
+	return cache, rec
+}
+
+// assertGauge asserts that the gauge with this name was set, and that its last
+// value is want.
+func assertGauge(t *testing.T, rec *servicetest.MetricsRecorder, name string, want int64) {
+	t.Helper()
+	got, ok := rec.Gauge(name)
+	require.True(t, ok, "gauge %s was never set", name)
+	assert.Equal(t, want, got, "gauge %s", name)
 }
 
 // cacheRows returns the rows of the checkpoint table, by cache key.
