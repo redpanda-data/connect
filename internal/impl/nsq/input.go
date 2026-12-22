@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,6 +26,7 @@ import (
 	"github.com/nsqio/go-nsq"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 const (
@@ -73,7 +74,7 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 				Description("The maximum number of pending messages to consume at any given time.").
 				Default(100),
 			service.NewIntField(niFieldMaxAttempts).
-				Description("The maximum number of attempts to successfully consume a messages.").
+				Description("The maximum number of attempts to successfully consume a messages.").Version("4.11.0").
 				Default(5),
 		)
 }
@@ -88,7 +89,10 @@ type nsqReader struct {
 	consumer *nsq.Consumer
 	cMut     sync.Mutex
 
-	unAckMsgs []*nsq.Message
+	// unAckMsgs holds each message that Read returned and that is not acked
+	// yet; Close requeues them.
+	unAckMut  sync.Mutex
+	unAckMsgs map[*nsq.Message]struct{}
 
 	tlsConf         *tls.Config
 	addresses       []string
@@ -109,6 +113,7 @@ func newNSQReaderFromParsed(conf *service.ParsedConfig, mgr *service.Resources) 
 	n = &nsqReader{
 		log:              mgr.Logger(),
 		internalMessages: make(chan *nsq.Message),
+		unAckMsgs:        map[*nsq.Message]struct{}{},
 		interruptChan:    make(chan struct{}),
 	}
 
@@ -183,6 +188,7 @@ func (n *nsqReader) ConnectionTest(_ context.Context) service.ConnectionTestResu
 		return service.ConnectionTestFailed(err).AsList()
 	}
 	if err = consumer.ConnectToNSQLookupds(n.lookupAddresses); err != nil {
+		err = redact.Error(err, redact.Conns(n.lookupAddresses...))
 		return service.ConnectionTestFailed(err).AsList()
 	}
 
@@ -230,6 +236,7 @@ func (n *nsqReader) Connect(context.Context) (err error) {
 		return
 	}
 	if err = consumer.ConnectToNSQLookupds(n.lookupAddresses); err != nil {
+		err = redact.Error(err, redact.Conns(n.lookupAddresses...))
 		consumer.Stop()
 		return
 	}
@@ -257,11 +264,13 @@ func (n *nsqReader) read(ctx context.Context) (*nsq.Message, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-n.interruptChan:
-		for _, m := range n.unAckMsgs {
+		n.unAckMut.Lock()
+		for m := range n.unAckMsgs {
 			m.Requeue(-1)
 			m.Finish()
 		}
-		n.unAckMsgs = nil
+		clear(n.unAckMsgs)
+		n.unAckMut.Unlock()
 		_ = n.disconnect()
 		return nil, service.ErrEndOfInput
 	}
@@ -272,7 +281,9 @@ func (n *nsqReader) Read(ctx context.Context) (*service.Message, service.AckFunc
 	if err != nil {
 		return nil, nil, err
 	}
-	n.unAckMsgs = append(n.unAckMsgs, msg)
+	n.unAckMut.Lock()
+	n.unAckMsgs[msg] = struct{}{}
+	n.unAckMut.Unlock()
 
 	part := service.NewMessage(msg.Body)
 	part.MetaSetMut("nsq_attempts", strconv.Itoa(int(msg.Attempts)))
@@ -281,6 +292,9 @@ func (n *nsqReader) Read(ctx context.Context) (*service.Message, service.AckFunc
 	part.MetaSetMut("nsq_nsqd_address", msg.NSQDAddress)
 
 	return part, func(_ context.Context, res error) error {
+		n.unAckMut.Lock()
+		delete(n.unAckMsgs, msg)
+		n.unAckMut.Unlock()
 		if res != nil {
 			msg.Requeue(-1)
 		}

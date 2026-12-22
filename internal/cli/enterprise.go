@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed as a Redpanda Enterprise file under the Redpanda Community
 // License (the "License"); you may not use this file except in compliance with
@@ -22,9 +22,11 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/common-go/authz"
 
+	"github.com/redpanda-data/connect/v4/internal/docslinks"
 	"github.com/redpanda-data/connect/v4/internal/gateway"
 	"github.com/redpanda-data/connect/v4/internal/impl/kafka/enterprise"
 	"github.com/redpanda-data/connect/v4/internal/license"
+	"github.com/redpanda-data/connect/v4/internal/pipelinestatus"
 	"github.com/redpanda-data/connect/v4/internal/rpcplugin"
 	"github.com/redpanda-data/connect/v4/internal/telemetry"
 )
@@ -35,13 +37,15 @@ const connectorListPath = "/etc/redpanda/connector_list.yaml"
 // all of the enterprise functionality of Redpanda Connect. This has been
 // abstracted into a separate package so that multiple distributions (classic
 // versus cloud) can reference the same code.
-func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.ConfigSchema, opts ...service.CLIOptFunc) {
-	instanceID := xid.New().String()
+func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.ConfigSchema, extraOpts ...service.CLIOptFunc) {
+	var (
+		fbLogger *service.Logger
 
-	rpMgr := enterprise.NewGlobalRedpandaManager(instanceID)
-
-	rpLogger := rpMgr.SlogHandler()
-	var fbLogger *service.Logger
+		instanceID = xid.New().String()
+		rpMgr      = enterprise.NewGlobalRedpandaManager(instanceID)
+		rpLogger   = rpMgr.SlogHandler()
+		statusEP   = pipelinestatus.New()
+	)
 
 	cListApplied, err := ApplyConnectorsList(connectorListPath, schema)
 	if err != nil {
@@ -60,6 +64,7 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 		disableTelemetry        bool
 		telemetryDeploymentType string
 		telemetryTenantID       string
+		telemetryPipelineID     string
 		authzResourceName       string
 		authzPolicyFile         string
 		authzPolicyEndpoint     string
@@ -73,7 +78,8 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 		flags = append(flags, chrootFlag, chrootPassthroughFlag)
 	}
 
-	opts = append(opts,
+	// The docs links come first so that extraOpts can override them.
+	opts := append(docslinks.CLIOpts(schema),
 		service.CLIOptSetVersion(version, dateBuilt),
 		service.CLIOptSetBinaryName(binaryName),
 		service.CLIOptSetProductName("Redpanda Connect"),
@@ -93,7 +99,6 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 			"/etc/benthos/config.yaml",
 			"/etc/benthos.yaml",
 		),
-		service.CLIOptSetDocumentationURL("https://docs.redpanda.com/redpanda-connect"),
 		service.CLIOptSetMainSchemaFrom(func() *service.ConfigSchema {
 			return schema
 		}),
@@ -105,10 +110,15 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 			}
 			rpMgr.SetFallbackLogger(l)
 		}),
-		service.CLIOptAddTeeLogger(slog.New(rpLogger)),
+		service.CLIOptAddTeeLogger(slog.New(pipelinestatus.NewFanoutHandler(rpLogger, statusEP.LogHandler()))),
+		service.CLIOptAddTeeMetrics(statusEP.MetricsTee()),
 		service.CLIOptOnConfigParse(func(pConf *service.ParsedConfig) error {
 			// Kick off license service, it's important we do this before chroot and telemetry
 			license.RegisterService(pConf.Resources(), licenseConfig)
+
+			if statusEP.Enabled() {
+				pConf.Resources().RegisterEndpoint(pipelinestatus.Path, pipelinestatus.Description, statusEP.Handler())
+			}
 
 			// Now we've parsed config, ensure preconfigured topic logger level matches logger.level
 			cfg := pConf.Namespace("logger")
@@ -158,12 +168,19 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 
 			// Kick off telemetry exporter
 			if !disableTelemetry {
-				telemetry.ActivateExporter(instanceID, version, telemetryDeploymentType, telemetryTenantID, fbLogger, schema, pConf)
+				telemetry.ActivateExporter(telemetry.Identity{
+					InstanceID:     instanceID,
+					Version:        version,
+					DeploymentType: telemetryDeploymentType,
+					TenantID:       telemetryTenantID,
+					PipelineID:     telemetryPipelineID,
+				}, fbLogger, schema, pConf)
 			}
 			return rpMgr.InitFromParsedConfig(pConf.Namespace("redpanda"))
 		}),
 		service.CLIOptOnStreamStart(func(s *service.RunningStreamSummary) error {
 			rpMgr.SetStreamSummary(s)
+			statusEP.SetSummary(s)
 			return nil
 		}),
 
@@ -184,10 +201,11 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 						Name:  "telemetry-tenant-id",
 						Usage: "Tags telemetry payloads with an opaque tenant identifier (typically the Redpanda Cloud organization ID for cloud-managed deployments). When unset the field is omitted from the payload.",
 					},
-					&cli.StringSliceFlag{
-						Name:  "rpc-plugins",
-						Usage: "Plugins to load over the RPC interface. This flag should point to manifest files containing the plugin definitions. Globs are also supported.",
+					&cli.BoolFlag{
+						Name:  "status-endpoint",
+						Usage: "Serve a /status endpoint with the pipeline's connection status, consumption progress, and recent error logs",
 					},
+					rpcPluginsFlag,
 				},
 				redpandaFlags(),
 			),
@@ -199,13 +217,13 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 				disableTelemetry = c.Bool("disable-telemetry")
 				telemetryDeploymentType = c.String("telemetry-deployment-type")
 				telemetryTenantID = c.String("telemetry-tenant-id")
+				statusEP.SetEnabled(c.Bool("status-endpoint"))
 
 				if secretLookupFn, err = parseSecretsFlag(slog.New(rpLogger), c); err != nil {
 					return err
 				}
 
-				rpcPlugins := c.StringSlice("rpc-plugins")
-				err := rpcplugin.DiscoverAndRegisterPlugins(service.OSFS(), schema.Environment(), rpcPlugins)
+				err := rpcplugin.DiscoverAndRegisterPlugins(service.OSFS(), schema.Environment(), rpcPluginPaths(c))
 				if err != nil {
 					return err
 				}
@@ -215,6 +233,7 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 				if err != nil {
 					return err
 				}
+				telemetryPipelineID = pipelineID
 
 				// Parse and resolve cloud auth flags
 				if authzResourceName, authzPolicyFile, authzPolicyEndpoint, err = parseCloudAuthFlags(c.Context, c, secretLookupFn); err != nil {
@@ -242,7 +261,7 @@ func InitEnterpriseCLI(binaryName, version, dateBuilt string, schema *service.Co
 		service.CLIOptAddCommand(pluginInit()),
 	)
 
-	exitCode, err := service.RunCLIToCode(context.Background(), opts...)
+	exitCode, err := service.RunCLIToCode(context.Background(), append(opts, extraOpts...)...)
 	if err != nil {
 		slog.New(rpMgr.SlogHandler()).With("status", exitCode, "error", err).Error("Pipeline exited with non-zero status")
 		if fbLogger != nil {

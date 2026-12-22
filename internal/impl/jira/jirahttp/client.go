@@ -1,16 +1,10 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
 // client.go implements low-level interactions with the Jira REST API.
 // It defines the base API path, provides a helper for making authenticated Jira API requests
@@ -30,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // jiraAPIBasePath is the base path for Jira Rest API
@@ -53,18 +48,18 @@ func (j *Client) CallAPI(ctx context.Context, u *url.URL) ([]byte, error) {
 // by httpclient.NewClient in production). This method sets Jira-specific headers and performs the
 // X-Seraph-LoginReason auth header check.
 func (j *Client) callJiraApi(ctx context.Context, u *url.URL) ([]byte, error) {
-	j.log.Debugf("API call: %s", u.String())
+	j.log.Debugf("API call: %s", redact.URL(u))
 
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("creating request: %w", redact.Error(err, redact.Conns(u.String())))
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Redpanda-Connect")
 
 	resp, err := j.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", redact.Error(err, redact.Conns(u.String())))
 	}
 	defer resp.Body.Close()
 
@@ -143,7 +138,7 @@ func (j *Client) GetAllCustomFields(ctx context.Context, fieldsToSearch []string
 
 // Function to get a single page of custom fields using startAt strategy as the maximum number of custom fields to be retrieved is capped at 50.
 func (j *Client) getCustomFieldsPage(ctx context.Context, startAt int) (*CustomFieldSearchResponse, error) {
-	apiUrl, err := url.Parse(j.baseURL + jiraAPIBasePath + "/field/search")
+	apiUrl, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/field/search")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %w", err)
 	}

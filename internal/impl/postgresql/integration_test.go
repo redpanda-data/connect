@@ -14,14 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/go-faker/faker/v4"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,28 +31,14 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
 
 	"github.com/redpanda-data/connect/v4/internal/asyncroutine"
+	"github.com/redpanda-data/connect/v4/internal/impl/postgresql/pgtest"
 	"github.com/redpanda-data/connect/v4/internal/license"
 
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-type FakeFlightRecord struct {
-	RealAddress faker.RealAddress `faker:"real_address"`
-	CreatedAt   int64             `fake:"unix_time"`
-}
-
-func GetFakeFlightRecord() FakeFlightRecord {
-	flightRecord := FakeFlightRecord{}
-	err := faker.FakeData(&flightRecord)
-	if err != nil {
-		panic(err)
-	}
-
-	return flightRecord
-}
-
-func ResourceWithPostgreSQLVersion(t *testing.T, version string) (string, *sql.DB, error) {
+func ResourceWithPostgreSQLVersion(t *testing.T, version string) (string, *pgtest.TestDB, error) {
 	ctr, err := testcontainers.Run(t.Context(), "postgres:"+version,
 		testcontainers.WithExposedPorts("5432/tcp"),
 		testcontainers.WithEnv(map[string]string{
@@ -149,6 +134,12 @@ func ResourceWithPostgreSQLVersion(t *testing.T, version string) (string, *sql.D
 
 		// flights_non_streamed is a control table with data that should not be streamed or queried by snapshot streaming
 		_, err = db.Exec("CREATE TABLE IF NOT EXISTS flights_non_streamed (id serial PRIMARY KEY, name VARCHAR(50), created_at TIMESTAMP);")
+		if err != nil {
+			return false
+		}
+
+		// The incremental snapshot takes its tables from this table.
+		_, err = db.Exec("CREATE TABLE IF NOT EXISTS rpcn_signal (id serial PRIMARY KEY, type VARCHAR(32), data TEXT);")
 
 		return err == nil
 	}, 2*time.Minute, time.Second, "could not connect to postgres")
@@ -158,18 +149,20 @@ func ResourceWithPostgreSQLVersion(t *testing.T, version string) (string, *sql.D
 		}
 	})
 
-	return databaseURL, db, nil
+	testDB := &pgtest.TestDB{DB: db}
+	return databaseURL, testDB, nil
 }
 
 func TestIntegrationPostgresNoTxnMarkers(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
 	require.NoError(t, err)
 
 	for i := range 10 {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 	}
@@ -218,7 +211,7 @@ pg_stream:
 	}, time.Second*25, time.Millisecond*100)
 
 	for i := 10; i < 20; i++ {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO flights_non_streamed (name, created_at) VALUES ($1, $2);`, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
@@ -261,7 +254,7 @@ pg_stream:
 
 	time.Sleep(time.Second * 5)
 	for i := 20; i < 30; i++ {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 	}
@@ -275,6 +268,454 @@ pg_stream:
 	require.NoError(t, streamOut.StopWithin(time.Second*10))
 }
 
+// TestIntegrationPostgresUnmarshalableRowRoutedWithError verifies that a row
+// whose value cannot be marshalled to JSON (float8 NaN: the decoder passes it
+// through as a float64, which encoding/json rejects) is published with its
+// error set - inspectable and routable by error-handling components - while
+// the stream keeps moving. The original bug silently dropped the row and
+// checkpointed past it; the interim fix stalled the stream (restart loop,
+// with the stalled slot blocking WAL retention). See CON-504.
+func TestIntegrationPostgresUnmarshalableRowRoutedWithError(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	_, err = db.Exec("CREATE TABLE IF NOT EXISTS nan_floats (id serial PRIMARY KEY, value DOUBLE PRECISION);")
+	require.NoError(t, err)
+
+	template := fmt.Sprintf(`
+pg_stream:
+    dsn: %s
+    slot_name: test_slot_marshal_failure
+    stream_snapshot: false
+    schema: public
+    tables:
+       - nan_floats
+`, databaseURL)
+
+	type receivedMsg struct {
+		body    string
+		errored bool
+		errText string
+	}
+	var (
+		receivedMu sync.Mutex
+		received   []receivedMsg
+	)
+	builder := service.NewStreamBuilder()
+	require.NoError(t, builder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, builder.AddInputYAML(template))
+	require.NoError(t, builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
+		b, err := m.AsBytes()
+		if err != nil {
+			return err
+		}
+		rm := receivedMsg{body: string(b)}
+		if mErr := m.GetError(); mErr != nil {
+			rm.errored = true
+			rm.errText = mErr.Error()
+		}
+		receivedMu.Lock()
+		received = append(received, rm)
+		receivedMu.Unlock()
+		return nil
+	}))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+	go func() { _ = stream.Run(t.Context()) }()
+
+	// Streaming-only mode only sees rows inserted after the replication slot
+	// exists: poll for the slot instead of sleeping, which is flaky on loaded
+	// runners.
+	require.Eventually(t, func() bool {
+		var one int
+		return db.QueryRow("SELECT 1 FROM pg_replication_slots WHERE slot_name = 'test_slot_marshal_failure'").Scan(&one) == nil
+	}, 30*time.Second, 250*time.Millisecond, "replication slot was never created")
+
+	// Sentinel row proves the stream is live before the poison row arrives.
+	_, err = db.Exec("INSERT INTO nan_floats (value) VALUES (1.5);")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 1
+	}, 30*time.Second, 100*time.Millisecond, "sentinel row was never streamed - stream not live")
+
+	// Poison row (unmarshalable), then a normal row behind it.
+	_, err = db.Exec("INSERT INTO nan_floats (value) VALUES ('NaN'::double precision);")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO nan_floats (value) VALUES (2.5);")
+	require.NoError(t, err)
+
+	// The core guarantee: every row is delivered in order - the unmarshalable
+	// one flagged with its error, the rows after it unaffected. (The original
+	// bug dropped the NaN row silently; the interim fix stalled the stream.)
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 3
+	}, 30*time.Second, 100*time.Millisecond, "all three rows must be delivered, the unmarshalable one included")
+
+	receivedMu.Lock()
+	got := append([]receivedMsg(nil), received...)
+	receivedMu.Unlock()
+	require.Contains(t, got[0].body, "1.5")
+	require.False(t, got[0].errored, "a normal row must not carry an error")
+	require.True(t, got[1].errored, "the unmarshalable row must be published with its error set")
+	require.Contains(t, got[1].errText, "nan_floats", "the error must name the table")
+	require.Contains(t, got[1].body, "NaN", "the fallback payload must render the row for inspection")
+	require.Contains(t, got[2].body, "2.5")
+	require.False(t, got[2].errored)
+
+	require.NoError(t, stream.StopWithin(30*time.Second))
+}
+
+// TestIntegrationPostgresInfiniteTimestamps verifies that the PostgreSQL
+// special values infinity and -infinity in date, timestamp and timestamptz
+// columns reach the output as null on both the snapshot and the streaming
+// path, and in the before metadata of an update. The snapshot used to fail the
+// scan and restart in a loop. See CON-588.
+func TestIntegrationPostgresInfiniteTimestamps(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	db.MustExec(t, "CREATE TABLE validity (id int PRIMARY KEY, valid_to timestamptz, valid_on date, valid_ts timestamp);")
+	db.MustExec(t, "INSERT INTO validity VALUES (1, now(), now()::date, now()::timestamp);")
+	db.MustExec(t, "INSERT INTO validity VALUES (2, 'infinity', '-infinity', 'infinity');")
+
+	template := fmt.Sprintf(`
+pg_stream:
+    dsn: %s
+    slot_name: test_slot_infinite_timestamps
+    stream_snapshot: true
+    schema: public
+    tables:
+       - validity
+`, databaseURL)
+
+	var (
+		receivedMu sync.Mutex
+		received   []map[string]any
+		// befores holds the before metadata of each row in received, nil
+		// when the row has none.
+		befores []any
+	)
+	builder := service.NewStreamBuilder()
+	require.NoError(t, builder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, builder.AddInputYAML(template))
+	require.NoError(t, builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
+		b, err := m.AsBytes()
+		if err != nil {
+			return err
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			return err
+		}
+		before, _ := m.MetaGetMut("before")
+		receivedMu.Lock()
+		received = append(received, row)
+		befores = append(befores, before)
+		receivedMu.Unlock()
+		return nil
+	}))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+	go func() {
+		if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 2
+	}, 30*time.Second, 100*time.Millisecond, "the snapshot must deliver both rows, the infinite one included")
+
+	// Streamed after the snapshot, so this row goes through the pgoutput decoder.
+	db.MustExec(t, "INSERT INTO validity VALUES (3, '-infinity', 'infinity', '-infinity');")
+
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 3
+	}, 30*time.Second, 100*time.Millisecond, "the streamed row was never delivered")
+
+	receivedMu.Lock()
+	got := append([]map[string]any(nil), received...)
+	receivedMu.Unlock()
+
+	require.Equal(t, float64(1), got[0]["id"])
+	require.NotNil(t, got[0]["valid_to"], "a finite snapshot value must still be delivered")
+
+	require.Equal(t, float64(2), got[1]["id"])
+	require.Contains(t, got[1], "valid_to", "snapshot timestamptz")
+	require.Nil(t, got[1]["valid_to"], "snapshot timestamptz")
+	require.Contains(t, got[1], "valid_on", "snapshot date")
+	require.Nil(t, got[1]["valid_on"], "snapshot date")
+	require.Contains(t, got[1], "valid_ts", "snapshot timestamp")
+	require.Nil(t, got[1]["valid_ts"], "snapshot timestamp")
+
+	require.Equal(t, float64(3), got[2]["id"])
+	require.Contains(t, got[2], "valid_to", "streamed timestamptz")
+	require.Nil(t, got[2]["valid_to"], "streamed timestamptz")
+	require.Contains(t, got[2], "valid_on", "streamed date")
+	require.Nil(t, got[2]["valid_on"], "streamed date")
+	require.Contains(t, got[2], "valid_ts", "streamed timestamp")
+	require.Nil(t, got[2]["valid_ts"], "streamed timestamp")
+
+	// With REPLICA IDENTITY FULL the update carries the old row, infinite
+	// values included, as before metadata. It must hold null like the payload.
+	db.MustExec(t, "ALTER TABLE validity REPLICA IDENTITY FULL;")
+	db.MustExec(t, "UPDATE validity SET valid_to = now(), valid_on = now()::date, valid_ts = now()::timestamp WHERE id = 3;")
+
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 4
+	}, 30*time.Second, 100*time.Millisecond, "the update was never delivered")
+
+	receivedMu.Lock()
+	updated, updatedBefore := received[3], befores[3]
+	receivedMu.Unlock()
+
+	require.Equal(t, float64(3), updated["id"])
+	require.NotNil(t, updated["valid_to"], "the updated row holds finite values")
+	before, ok := updatedBefore.(map[string]any)
+	require.True(t, ok, "the update must carry before metadata, got %T", updatedBefore)
+	for _, col := range []string{"valid_to", "valid_on", "valid_ts"} {
+		require.Contains(t, before, col, "before %s", col)
+		require.Nil(t, before[col], "before %s", col)
+	}
+
+	require.NoError(t, stream.StopWithin(30*time.Second))
+}
+
+// TestIntegrationPostgresInfinitePrimaryKeySnapshot verifies that the initial
+// and the incremental snapshot read every row of a table whose primary key
+// holds infinite dates or timestamps. Both page on the primary key and pass
+// the last key back as a query argument (the incremental snapshot also passes
+// the max key, which is infinity here), so the decoders must keep the exact
+// infinite value: a nil key after the -infinity row would end the scan there.
+func TestIntegrationPostgresInfinitePrimaryKeySnapshot(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	for _, keyType := range []string{"date", "timestamp", "timestamptz"} {
+		for _, incremental := range []bool{false, true} {
+			mode := "initial"
+			if incremental {
+				mode = "incremental"
+			}
+			t.Run(keyType+"/"+mode, func(t *testing.T) {
+				table := fmt.Sprintf("validity_pk_%s_%s", keyType, mode)
+				slot := "test_slot_" + table
+				db.MustExec(t, fmt.Sprintf("CREATE TABLE %s (valid_from %s PRIMARY KEY, name text);", table, keyType))
+				db.MustExec(t, fmt.Sprintf("INSERT INTO %s VALUES ('-infinity', 'first'), ('2026-01-02', 'middle'), ('infinity', 'last');", table))
+
+				snapshotYAML := `
+    stream_snapshot: true
+    snapshot_batch_size: 1`
+				if incremental {
+					snapshotYAML = `
+    stream_snapshot: false
+    signal_table_name: rpcn_signal
+    incremental_snapshot:
+        enabled: true
+        chunk_size: 1
+        checkpoint_cache: snap_cache`
+				}
+				template := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: %s
+    schema: public
+    tables:
+       - %s%s
+`, databaseURL, slot, table, snapshotYAML)
+
+				var (
+					receivedMu sync.Mutex
+					names      []string
+				)
+				stop := runIncSnapshotStream(t, incSnapshotStream{
+					inputYAML: template,
+					consume: func(_ context.Context, batch service.MessageBatch) error {
+						receivedMu.Lock()
+						defer receivedMu.Unlock()
+						for _, m := range batch {
+							if tbl, _ := m.MetaGet("table"); tbl != table {
+								continue
+							}
+							if op, _ := m.MetaGet("operation"); op != "read" {
+								continue
+							}
+							data, err := m.AsStructured()
+							if err != nil {
+								return err
+							}
+							names = append(names, data.(map[string]any)["name"].(string))
+						}
+						return nil
+					},
+				})
+				if incremental {
+					signalIncrementalSnapshot(t, db, slot, table)
+				}
+
+				require.Eventually(t, func() bool {
+					receivedMu.Lock()
+					defer receivedMu.Unlock()
+					return len(names) >= 3
+				}, time.Minute, 100*time.Millisecond, "the snapshot must read past the infinite keys")
+
+				receivedMu.Lock()
+				require.ElementsMatch(t, []string{"first", "middle", "last"}, names)
+				receivedMu.Unlock()
+				stop()
+			})
+		}
+	}
+}
+
+// TestIntegrationPostgresTextRangesAndIntervals verifies that intervals and
+// ranges, their arrays, and the multiranges reach the output as PostgreSQL text,
+// the same on the snapshot and on the streaming path. Each type gets a row with
+// infinite or unbounded values and a row with finite values. The interval
+// infinity needs PostgreSQL 17, and the multiranges need PostgreSQL 14. The
+// stream used to fail to decode the interval infinity, and it emitted pgx
+// structs (with an infinite bound as the number 1) for the other types.
+func TestIntegrationPostgresTextRangesAndIntervals(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "17")
+	require.NoError(t, err)
+
+	// infinite and finite are SQL literals. The expected values are the text
+	// that PostgreSQL gives back, which can differ from the literal.
+	columns := []struct {
+		name, typ                        string
+		infinite, finite                 string
+		expectedInfinite, expectedFinite string
+	}{
+		{"span", "interval", `'infinity'`, `'1 day 02:03:04'`, `infinity`, `1 day 02:03:04`},
+		{"spans", "interval[]", `'{"1 day",-infinity}'`, `'{"1 day","2 hours"}'`, `{"1 day",-infinity}`, `{"1 day",02:00:00}`},
+		{"active", "daterange", `'[2026-01-02,infinity)'`, `'[2026-01-02,2026-02-03)'`, `[2026-01-02,infinity)`, `[2026-01-02,2026-02-03)`},
+		{"actives", "daterange[]", `'{"[2026-01-02,infinity)"}'`, `'{"[2026-01-02,2026-02-03)"}'`, `{"[2026-01-02,infinity)"}`, `{"[2026-01-02,2026-02-03)"}`},
+		{"during", "tstzrange", `'["2026-01-02 03:04:05+00",infinity)'`, `'["2026-01-02 03:04:05+00","2026-02-03 00:00:00+00")'`, `["2026-01-02 03:04:05+00",infinity)`, `["2026-01-02 03:04:05+00","2026-02-03 00:00:00+00")`},
+		{"durings", "tstzmultirange", `'{["2026-01-02 03:04:05+00",infinity)}'`, `'{["2026-01-02 03:04:05+00","2026-02-03 00:00:00+00")}'`, `{["2026-01-02 03:04:05+00",infinity)}`, `{["2026-01-02 03:04:05+00","2026-02-03 00:00:00+00")}`},
+		{"periods", "tsrange[]", `'{"[\"2026-01-02 03:04:05\",infinity)"}'`, `'{"[\"2026-01-02 03:04:05\",\"2026-02-03 00:00:00\")"}'`, `{"[\"2026-01-02 03:04:05\",infinity)"}`, `{"[\"2026-01-02 03:04:05\",\"2026-02-03 00:00:00\")"}`},
+		{"windows", "tsmultirange", `'{["2026-01-02 03:04:05",infinity)}'`, `'{["2026-01-02 03:04:05","2026-02-03 00:00:00")}'`, `{["2026-01-02 03:04:05",infinity)}`, `{["2026-01-02 03:04:05","2026-02-03 00:00:00")}`},
+		{"counts", "int4range", `'[1,)'`, `'[1,10]'`, `[1,)`, `[1,11)`},
+		{"counts_list", "int4range[]", `'{"[1,)"}'`, `'{"[1,10]"}'`, `{"[1,)"}`, `{"[1,11)"}`},
+		{"totals", "nummultirange", `'{[1.5,)}'`, `'{[1.5,2.5)}'`, `{[1.5,)}`, `{[1.5,2.5)}`},
+		{"big_counts", "int8range", `'(,100]'`, `'[1,100)'`, `(,101)`, `[1,100)`},
+		// Bit strings have no infinity, so the two rows just hold different
+		// values. The stream used to emit them as pgtype.Bits structs.
+		{"flags", "bit(8)", `B'01010101'`, `B'11110000'`, `01010101`, `11110000`},
+		{"mask", "varbit(8)", `B'0101'`, `B'1'`, `0101`, `1`},
+		{"flags_list", "bit(8)[]", `'{01010101,11110000}'`, `'{00000001}'`, `{01010101,11110000}`, `{00000001}`},
+		{"masks", "varbit(8)[]", `'{0101,1}'`, `'{11111111}'`, `{0101,1}`, `{11111111}`},
+	}
+
+	var defs, infinite, finite []string
+	expected := map[bool]map[string]any{true: {}, false: {}}
+	for _, c := range columns {
+		defs = append(defs, c.name+" "+c.typ)
+		infinite = append(infinite, c.infinite)
+		finite = append(finite, c.finite)
+		expected[true][c.name] = c.expectedInfinite
+		expected[false][c.name] = c.expectedFinite
+	}
+	db.MustExec(t, "CREATE TABLE validity_spans (id int PRIMARY KEY, "+strings.Join(defs, ", ")+");")
+	insert := func(id int, values []string) {
+		db.MustExec(t, fmt.Sprintf("INSERT INTO validity_spans VALUES (%d, %s);", id, strings.Join(values, ", ")))
+	}
+	insert(1, infinite)
+	insert(2, finite)
+
+	template := fmt.Sprintf(`
+pg_stream:
+    dsn: %s
+    slot_name: test_slot_text_spans
+    stream_snapshot: true
+    schema: public
+    tables:
+       - validity_spans
+`, databaseURL)
+
+	var (
+		receivedMu sync.Mutex
+		received   []map[string]any
+	)
+	builder := service.NewStreamBuilder()
+	require.NoError(t, builder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, builder.AddInputYAML(template))
+	require.NoError(t, builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
+		b, err := m.AsBytes()
+		if err != nil {
+			return err
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			return err
+		}
+		receivedMu.Lock()
+		received = append(received, row)
+		receivedMu.Unlock()
+		return nil
+	}))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+	go func() {
+		if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 2
+	}, 30*time.Second, 100*time.Millisecond, "the snapshot rows were never delivered")
+
+	// Streamed after the snapshot, so these rows go through the pgoutput decoder.
+	insert(3, infinite)
+	insert(4, finite)
+
+	require.Eventually(t, func() bool {
+		receivedMu.Lock()
+		defer receivedMu.Unlock()
+		return len(received) == 4
+	}, 30*time.Second, 100*time.Millisecond, "the streamed rows were never delivered")
+
+	receivedMu.Lock()
+	got := append([]map[string]any(nil), received...)
+	receivedMu.Unlock()
+
+	byID := map[int]map[string]any{}
+	for _, row := range got {
+		id, ok := row["id"].(float64)
+		require.True(t, ok, "row without a numeric id: %v", row)
+		delete(row, "id")
+		byID[int(id)] = row
+	}
+	for id, name := range map[int]string{1: "snapshot infinite", 2: "snapshot finite", 3: "stream infinite", 4: "stream finite"} {
+		assert.Equal(t, expected[id%2 == 1], byID[id], name)
+	}
+
+	require.NoError(t, stream.StopWithin(30*time.Second))
+}
+
 // TestIntegrationPostgresSnapshotAckBarrier verifies that a crash during the
 // snapshot->stream handoff (after snapshot rows are emitted but before they are
 // acknowledged) does not lose data: because the replication slot is only
@@ -282,12 +723,13 @@ pg_stream:
 // restart. See CON-489.
 func TestIntegrationPostgresSnapshotAckBarrier(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
 	const rowCount = 5
 	for i := range rowCount {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 	}
@@ -482,11 +924,12 @@ pg_stream:
 
 func TestIntegrationPostgresIncludeTxnMarkers(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
 	for range 10000 {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 	}
@@ -526,8 +969,9 @@ pg_stream:
 	license.InjectTestService(streamOut.Resources())
 
 	go func() {
-		err = streamOut.Run(t.Context())
-		require.NoError(t, err)
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			assert.NoError(t, err)
+		}
 	}()
 
 	assert.Eventually(t, func() bool {
@@ -537,7 +981,7 @@ pg_stream:
 	}, time.Second*25, time.Millisecond*100)
 
 	for range 10 {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 		_, err = db.Exec("INSERT INTO flights_non_streamed (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
@@ -582,7 +1026,7 @@ pg_stream:
 
 	time.Sleep(time.Second * 5)
 	for range 10 {
-		f := GetFakeFlightRecord()
+		f := pgtest.GetFakeFlightRecord()
 		_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 		require.NoError(t, err)
 	}
@@ -598,6 +1042,7 @@ pg_stream:
 
 func TestIntegrationPgCDCForPgOutputStreamComplexTypesPlugin(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
@@ -659,8 +1104,9 @@ pg_stream:
 	license.InjectTestService(streamOut.Resources())
 
 	go func() {
-		err = streamOut.Run(t.Context())
-		require.NoError(t, err)
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			assert.NoError(t, err)
+		}
 	}()
 
 	require.Eventually(t, func() bool {
@@ -694,8 +1140,9 @@ pg_stream:
 
 func TestIntegrationMultiplePostgresVersions(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	// running tests in the look to test different PostgreSQL versions
-	for _, version := range []string{"17", "16", "15", "14", "13", "12"} {
+	for _, version := range []string{"19", "18", "17", "16", "15", "14"} {
 		v := version
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
@@ -704,7 +1151,7 @@ func TestIntegrationMultiplePostgresVersions(t *testing.T) {
 			require.NoError(t, err)
 
 			for range 1000 {
-				f := GetFakeFlightRecord()
+				f := pgtest.GetFakeFlightRecord()
 				_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 				require.NoError(t, err)
 			}
@@ -757,7 +1204,7 @@ pg_stream:
 			}, time.Minute, time.Millisecond*100)
 
 			for range 1000 {
-				f := GetFakeFlightRecord()
+				f := pgtest.GetFakeFlightRecord()
 				_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 				require.NoError(t, err)
 				_, err = db.Exec("INSERT INTO flights_non_streamed (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
@@ -802,7 +1249,7 @@ pg_stream:
 
 			time.Sleep(time.Second * 5)
 			for range 1000 {
-				f := GetFakeFlightRecord()
+				f := pgtest.GetFakeFlightRecord()
 				_, err = db.Exec("INSERT INTO flights (name, created_at) VALUES ($1, $2);", f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
 				require.NoError(t, err)
 			}
@@ -830,6 +1277,7 @@ pg_stream:
 
 func TestIntegrationTOASTValues(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	for _, replicaIdentity := range []string{"FULL", "DEFAULT", "ALT_UNCHANGED_TOAST"} {
 		t.Run(replicaIdentity, func(t *testing.T) {
@@ -934,6 +1382,7 @@ pg_stream:
 
 func TestIntegrationSnapshotConsistency(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
@@ -1001,8 +1450,9 @@ read_until:
 	license.InjectTestService(streamOut.Resources())
 	streamStopped := make(chan any, 1)
 	go func() {
-		err = streamOut.Run(t.Context())
-		require.NoError(t, err)
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			assert.NoError(t, err)
+		}
 		streamStopped <- nil
 	}()
 	// Let the writer write a little more
@@ -1044,17 +1494,17 @@ read_until:
 
 func TestIntegrationSnapshotParallel(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
-	// Pre-insert rows into both tables so both pipelines have snapshot data.
-	const numRows = 100
-	for range numRows {
-		_, err = db.Exec("INSERT INTO seq DEFAULT VALUES")
-		require.NoError(t, err)
-		_, err = db.Exec(`INSERT INTO flights (name, created_at) VALUES ('test', NOW())`)
-		require.NoError(t, err)
-	}
+	// Pre-insert rows into both tables so both pipelines have snapshot data. The tables
+	// span dozens of pages, so each is split into chunks that its workers page through at
+	// the same time.
+	const numRows = 10_000
+	db.MustExec(t, "INSERT INTO seq SELECT FROM generate_series(1, $1)", numRows)
+	db.MustExec(t, `INSERT INTO flights (name, created_at) SELECT 'test', NOW() FROM generate_series(1, $1)`, numRows)
+	db.MustExec(t, "VACUUM ANALYZE seq, flights") // run this to ensure consistent runs
 
 	buildPipeline := func(slotName string) (*service.Stream, *[]int64, *sync.Mutex) {
 		// max_parallel_snapshot_tables: 2 exercises the parallel errgroup scan path within
@@ -1146,6 +1596,7 @@ read_until:
 
 func TestIntegrationPostgresMetadata(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
@@ -1288,103 +1739,82 @@ postgres_cdc:
 	require.NoError(t, streamOut.StopWithin(time.Second*10))
 }
 
-func TestIntegrationHeartbeat(t *testing.T) {
+// TestIntegrationHeartbeatAdvancesSlotOnQuietTables makes sure that heartbeats move the slot forward when the
+// subscribed tables are quiet and other tables write to the WAL. Without heartbeats the slot gets no messages to
+// acknowledge, so confirmed_flush_lsn does not move and Postgres keeps all the WAL.
+func TestIntegrationHeartbeatAdvancesSlotOnQuietTables(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
-	require.NoError(t, err)
-
-	template := fmt.Sprintf(`
+	const (
+		heartbeatSlot   = "test_slot_heartbeat"
+		noHeartbeatSlot = "test_slot_no_heartbeat"
+	)
+	inputYAML := func(slotName, heartbeatInterval string) string {
+		return fmt.Sprintf(`
 postgres_cdc:
     dsn: %s
-    slot_name: test_slot_native_decoder
+    slot_name: %s
     schema: public
-    heartbeat_interval: 1s
-    pg_standby_timeout: 1s
+    heartbeat_interval: %s
+    pg_standby_timeout: 200ms
     tables:
       - seq
-`, databaseURL)
-
-	writer := asyncroutine.NewPeriodic(time.Millisecond, func() {
-		_, err := db.Exec("INSERT INTO seq DEFAULT VALUES")
-		require.NoError(t, err)
-	})
-	writer.Start()
-	t.Cleanup(writer.Stop)
-
-	streamOutBuilder := service.NewStreamBuilder()
-	require.NoError(t, streamOutBuilder.SetLoggerYAML(`level: DEBUG`))
-	require.NoError(t, streamOutBuilder.AddInputYAML(template))
-	recvCount := &atomic.Int64{}
-	require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(context.Context, service.MessageBatch) error {
-		recvCount.Add(1)
-		return nil
-	}))
-	streamOut, err := streamOutBuilder.Build()
-	require.NoError(t, err)
-	license.InjectTestService(streamOut.Resources())
-	go func() {
-		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
-			t.Error(err)
-		}
-	}()
-
-	// Wait for replication slot to be created
-	t.Log("Waiting for replication slot to be created")
-	require.Eventually(t, func() bool {
-		rows, err := db.Query("SELECT slot_name FROM pg_replication_slots WHERE slot_name = 'test_slot_native_decoder'")
-		if err != nil {
-			t.Logf("Error querying replication slots: %v", err)
-			return false
-		}
-		defer rows.Close()
-		require.NoError(t, rows.Err())
-
-		exists := rows.Next()
-		if exists {
-			t.Log("Replication slot 'test_slot_native_decoder' has been created")
-		}
-		return exists
-	}, 10*time.Second, 500*time.Millisecond, "replication slot was not created in time")
-
-	getRestartLSN := func() string {
-		rows, err := db.Query("SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'test_slot_native_decoder'")
-		require.NoError(t, err)
-		defer rows.Close()
-
-		for rows.Next() {
-			var lsn string
-			require.NoError(t, rows.Scan(&lsn))
-			return lsn
-		}
-		require.NoError(t, rows.Err())
-		require.FailNow(t, "unable to get replication slot position")
-		return ""
+`, databaseURL, slotName, heartbeatInterval)
 	}
+	heartbeatMsgs, _ := startTestStream(t, inputYAML(heartbeatSlot, "200ms"))
+	noHeartbeatMsgs, _ := startTestStream(t, inputYAML(noHeartbeatSlot, "0s"))
 
-	// Make sure the LSN advances even when no messages are being emitted (via heartbeat)
-	startLSN := getRestartLSN()
-	t.Logf("Initial confirmed_flush_lsn: %s", startLSN)
 	require.Eventually(t, func() bool {
-		currentLSN := getRestartLSN()
-		t.Logf("Current confirmed_flush_lsn: %s, start: %s", currentLSN, startLSN)
-		return currentLSN > startLSN
-	}, 10*time.Second, 500*time.Millisecond, "LSN did not advance within timeout")
+		var count int
+		// A logical slot shows in pg_replication_slots while its creation waits for running transactions, and its
+		// confirmed_flush_lsn stays NULL until then. Postgres then sets it to the consistent point. If targetLSN is
+		// captured before that point, the slot without heartbeats seems to pass targetLSN.
+		err := db.QueryRow("SELECT count(*) FROM pg_replication_slots WHERE slot_name IN ($1, $2) AND confirmed_flush_lsn IS NOT NULL", heartbeatSlot, noHeartbeatSlot).Scan(&count)
+		return err == nil && count == 2
+	}, 30*time.Second, 50*time.Millisecond, "replication slots were not ready to stream in time")
 
-	t.Log("LSN successfully advanced, stopping stream")
-	require.NoError(t, streamOut.StopWithin(time.Second*10))
+	// Write only to a table that the inputs do not subscribe to.
+	for range 5 {
+		_, err := db.Exec("INSERT INTO flights_non_streamed (name, created_at) VALUES ('quiet', now())")
+		require.NoError(t, err)
+	}
+	var targetLSN string
+	require.NoError(t, db.QueryRow("SELECT pg_current_wal_lsn()::text").Scan(&targetLSN))
+
+	require.Eventually(t, func() bool { return slotDistanceFrom(t, db, heartbeatSlot, targetLSN) > 0 }, 10*time.Second, 50*time.Millisecond,
+		"confirmed_flush_lsn of the heartbeat slot did not pass %s", targetLSN)
+	// The slot without heartbeats must not move: today the input acks only messages it receives.
+	// If this fails because the input now acks keepalives, heartbeats may no longer be needed. Update this test.
+	assert.LessOrEqual(t, slotDistanceFrom(t, db, noHeartbeatSlot, targetLSN), int64(0), "confirmed_flush_lsn of the slot without heartbeats passed %s", targetLSN)
+	assert.Zero(t, heartbeatMsgs.Len(), "input with heartbeats emitted messages, but the subscribed table is quiet")
+	assert.Zero(t, noHeartbeatMsgs.Len(), "input without heartbeats emitted messages, but the subscribed table is quiet")
+}
+
+// slotDistanceFrom returns how far the confirmed_flush_lsn of the slot is
+// past lsn, in bytes: negative before it, zero at it.
+func slotDistanceFrom(t *testing.T, db *pgtest.TestDB, slotName, lsn string) int64 {
+	t.Helper()
+	var distance int64
+	query := "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $2) FROM pg_replication_slots WHERE slot_name = $1"
+	err := db.QueryRow(query, slotName, lsn).Scan(&distance)
+	assert.NoError(t, err)
+	return distance
 }
 
 func TestIntegrationPostgresCDCSchemaMetadata(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
-	// Create a table that exercises every distinct type mapping in pgTypeNameToCommonType,
-	// plus INET as a representative unknown type whose schema falls back to ANY.
-	_, err = db.Exec(`CREATE TABLE schema_test_table (
+	t.Run("every column type maps to its common type", func(t *testing.T) {
+		// Create a table that exercises every distinct type mapping in pgTypeNameToCommonType,
+		// plus INET as a representative unknown type whose schema falls back to ANY.
+		_, err = db.Exec(`CREATE TABLE schema_test_table (
 		id              SERIAL PRIMARY KEY,
 		col_bool        BOOLEAN,
 		col_smallint    SMALLINT,
@@ -1407,10 +1837,10 @@ func TestIntegrationPostgresCDCSchemaMetadata(t *testing.T) {
 		col_uuid        UUID,
 		col_inet        INET
 	)`)
-	require.NoError(t, err)
+		require.NoError(t, err)
 
-	// Insert two rows before starting the stream so they arrive as snapshot reads.
-	_, err = db.Exec(`INSERT INTO schema_test_table
+		// Insert two rows before starting the stream so they arrive as snapshot reads.
+		_, err = db.Exec(`INSERT INTO schema_test_table
 		(col_bool, col_smallint, col_int, col_bigint, col_float4, col_float8,
 		 col_numeric, col_text, col_varchar, col_char, col_bytea, col_date,
 		 col_time, col_timetz, col_timestamp, col_timestamptz, col_json, col_jsonb,
@@ -1424,24 +1854,13 @@ func TestIntegrationPostgresCDCSchemaMetadata(t *testing.T) {
 		 '\x576f726c64', '2024-06-01', '20:00:00', '20:00:00+00',
 		 '2024-06-01 20:00:00', '2024-06-01 20:00:00+00',
 		 '{"k":2}', '{"k":2}', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22', '10.0.0.2')`)
-	require.NoError(t, err)
+		require.NoError(t, err)
 
-	type collectedMsg struct {
-		operation string
-		table     string
-		lsn       string
-		hasSchema bool
-		schema    map[string]any
-	}
+		collector := &pgtest.SchemaMetadataCollector{}
 
-	var (
-		mu       sync.Mutex
-		messages []collectedMsg
-	)
-
-	sb := service.NewStreamBuilder()
-	require.NoError(t, sb.SetLoggerYAML(`level: WARN`))
-	require.NoError(t, sb.AddInputYAML(fmt.Sprintf(`
+		sb := service.NewStreamBuilder()
+		require.NoError(t, sb.SetLoggerYAML(`level: WARN`))
+		require.NoError(t, sb.AddInputYAML(fmt.Sprintf(`
 postgres_cdc:
     dsn: %s
     slot_name: schema_test_slot
@@ -1452,52 +1871,30 @@ postgres_cdc:
       - schema_test_table
 `, databaseURL)))
 
-	require.NoError(t, sb.AddBatchConsumerFunc(func(_ context.Context, batch service.MessageBatch) error {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, msg := range batch {
-			cm := collectedMsg{}
-			cm.operation, _ = msg.MetaGet("operation")
-			cm.table, _ = msg.MetaGet("table")
-			cm.lsn, _ = msg.MetaGet("lsn")
-			_ = msg.MetaWalkMut(func(key string, value any) error {
-				if key == "schema" {
-					if m, ok := value.(map[string]any); ok {
-						cm.hasSchema = true
-						cm.schema = m
-					}
-				}
-				return nil
-			})
-			messages = append(messages, cm)
-		}
-		return nil
-	}))
+		require.NoError(t, sb.AddBatchConsumerFunc(collector.Consume))
 
-	streamOut, err := sb.Build()
-	require.NoError(t, err)
-	license.InjectTestService(streamOut.Resources())
+		streamOut, err := sb.Build()
+		require.NoError(t, err)
+		license.InjectTestService(streamOut.Resources())
 
-	go func() {
-		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
-			t.Error(err)
-		}
-	}()
-	t.Cleanup(func() {
-		require.NoError(t, streamOut.StopWithin(10*time.Second))
-	})
+		go func() {
+			if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}()
+		t.Cleanup(func() {
+			require.NoError(t, streamOut.StopWithin(10*time.Second))
+		})
 
-	// --- Phase 1: snapshot + CDC schema check ---
+		// --- Phase 1: snapshot + CDC schema check ---
 
-	// Wait for 2 snapshot rows.
-	assert.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(messages) >= 2
-	}, 30*time.Second, 100*time.Millisecond)
+		// Wait for 2 snapshot rows.
+		assert.Eventually(t, func() bool {
+			return len(collector.Snapshot()) >= 2
+		}, 30*time.Second, 100*time.Millisecond)
 
-	// Insert 2 CDC rows.
-	_, err = db.Exec(`INSERT INTO schema_test_table
+		// Insert 2 CDC rows.
+		_, err = db.Exec(`INSERT INTO schema_test_table
 		(col_bool, col_smallint, col_int, col_bigint, col_float4, col_float8,
 		 col_numeric, col_text, col_varchar, col_char, col_bytea, col_date,
 		 col_time, col_timetz, col_timestamp, col_timestamptz, col_json, col_jsonb,
@@ -1511,85 +1908,80 @@ postgres_cdc:
 		 '\x426172', '2024-12-01', '15:00:00', '15:00:00+00',
 		 '2024-12-01 15:00:00', '2024-12-01 15:00:00+00',
 		 '{"k":4}', '{"k":4}', 'd0eebc99-9c0b-4ef8-bb6d-6bb9bd380a44', '10.0.0.4')`)
-	require.NoError(t, err)
+		require.NoError(t, err)
 
-	// Wait for all 4 messages.
-	assert.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(messages) >= 4
-	}, 30*time.Second, 100*time.Millisecond)
+		// Wait for all 4 messages.
+		assert.Eventually(t, func() bool {
+			return len(collector.Snapshot()) >= 4
+		}, 30*time.Second, 100*time.Millisecond)
 
-	mu.Lock()
-	phase1 := make([]collectedMsg, 4)
-	copy(phase1, messages)
-	mu.Unlock()
+		phase1 := collector.Snapshot()[:4]
 
-	// verifySchemaAllCols checks all 21 columns against their expected schema types.
-	verifySchemaAllCols := func(t *testing.T, schema map[string]any) {
-		t.Helper()
-		require.NotNil(t, schema)
-		assert.Equal(t, "schema_test_table", schema["name"])
-		assert.Equal(t, "OBJECT", schema["type"])
+		// verifySchemaAllCols checks all 21 columns against their expected schema types.
+		verifySchemaAllCols := func(t *testing.T, schema map[string]any) {
+			t.Helper()
+			require.NotNil(t, schema)
+			assert.Equal(t, "schema_test_table", schema["name"])
+			assert.Equal(t, "OBJECT", schema["type"])
 
-		rawChildren, ok := schema["children"]
-		require.True(t, ok, "schema must have a children key")
-		children, ok := rawChildren.([]any)
-		require.True(t, ok, "children must be []any")
-		assert.Len(t, children, 21)
+			rawChildren, ok := schema["children"]
+			require.True(t, ok, "schema must have a children key")
+			children, ok := rawChildren.([]any)
+			require.True(t, ok, "children must be []any")
+			assert.Len(t, children, 21)
 
-		byName := make(map[string]string, len(children))
-		for _, c := range children {
-			child := c.(map[string]any)
-			byName[child["name"].(string)] = child["type"].(string)
+			byName := make(map[string]string, len(children))
+			for _, c := range children {
+				child := c.(map[string]any)
+				byName[child["name"].(string)] = child["type"].(string)
+			}
+			assert.Equal(t, "INT32", byName["id"])
+			assert.Equal(t, "BOOLEAN", byName["col_bool"], "BOOLEAN column")
+			assert.Equal(t, "INT32", byName["col_smallint"], "SMALLINT column")
+			assert.Equal(t, "INT32", byName["col_int"], "INTEGER column")
+			assert.Equal(t, "INT64", byName["col_bigint"], "BIGINT column")
+			assert.Equal(t, "FLOAT32", byName["col_float4"], "REAL column")
+			assert.Equal(t, "FLOAT64", byName["col_float8"], "DOUBLE PRECISION column")
+			assert.Equal(t, "DECIMAL", byName["col_numeric"], "NUMERIC column")
+			assert.Equal(t, "STRING", byName["col_text"], "TEXT column")
+			assert.Equal(t, "STRING", byName["col_varchar"], "VARCHAR column")
+			assert.Equal(t, "STRING", byName["col_char"], "CHAR column")
+			assert.Equal(t, "BYTE_ARRAY", byName["col_bytea"], "BYTEA column")
+			assert.Equal(t, "TIMESTAMP", byName["col_date"], "DATE column")
+			assert.Equal(t, "STRING", byName["col_time"], "TIME column")
+			assert.Equal(t, "STRING", byName["col_timetz"], "TIMETZ column")
+			assert.Equal(t, "TIMESTAMP", byName["col_timestamp"], "TIMESTAMP column")
+			assert.Equal(t, "TIMESTAMP", byName["col_timestamptz"], "TIMESTAMPTZ column")
+			assert.Equal(t, "ANY", byName["col_json"], "JSON column")
+			assert.Equal(t, "ANY", byName["col_jsonb"], "JSONB column")
+			assert.Equal(t, "STRING", byName["col_uuid"], "UUID column")
+			assert.Equal(t, "ANY", byName["col_inet"], "INET (unknown type) column")
 		}
-		assert.Equal(t, "INT32", byName["id"])
-		assert.Equal(t, "BOOLEAN", byName["col_bool"], "BOOLEAN column")
-		assert.Equal(t, "INT32", byName["col_smallint"], "SMALLINT column")
-		assert.Equal(t, "INT32", byName["col_int"], "INTEGER column")
-		assert.Equal(t, "INT64", byName["col_bigint"], "BIGINT column")
-		assert.Equal(t, "FLOAT32", byName["col_float4"], "REAL column")
-		assert.Equal(t, "FLOAT64", byName["col_float8"], "DOUBLE PRECISION column")
-		assert.Equal(t, "DECIMAL", byName["col_numeric"], "NUMERIC column")
-		assert.Equal(t, "STRING", byName["col_text"], "TEXT column")
-		assert.Equal(t, "STRING", byName["col_varchar"], "VARCHAR column")
-		assert.Equal(t, "STRING", byName["col_char"], "CHAR column")
-		assert.Equal(t, "BYTE_ARRAY", byName["col_bytea"], "BYTEA column")
-		assert.Equal(t, "TIMESTAMP", byName["col_date"], "DATE column")
-		assert.Equal(t, "STRING", byName["col_time"], "TIME column")
-		assert.Equal(t, "STRING", byName["col_timetz"], "TIMETZ column")
-		assert.Equal(t, "TIMESTAMP", byName["col_timestamp"], "TIMESTAMP column")
-		assert.Equal(t, "TIMESTAMP", byName["col_timestamptz"], "TIMESTAMPTZ column")
-		assert.Equal(t, "ANY", byName["col_json"], "JSON column")
-		assert.Equal(t, "ANY", byName["col_jsonb"], "JSONB column")
-		assert.Equal(t, "STRING", byName["col_uuid"], "UUID column")
-		assert.Equal(t, "ANY", byName["col_inet"], "INET (unknown type) column")
-	}
 
-	// Snapshot messages: operation=read, no lsn, schema present.
-	for i, cm := range phase1[:2] {
-		assert.Equal(t, "read", cm.operation, "snapshot msg %d: wrong operation", i)
-		assert.Equal(t, "schema_test_table", cm.table)
-		assert.Empty(t, cm.lsn, "snapshot msg %d: should have no lsn", i)
-		assert.True(t, cm.hasSchema, "snapshot msg %d: missing schema metadata", i)
-		verifySchemaAllCols(t, cm.schema)
-	}
+		// Snapshot messages: operation=read, no lsn, schema present.
+		for i, cm := range phase1[:2] {
+			assert.Equal(t, "read", cm.Operation, "snapshot msg %d: wrong operation", i)
+			assert.Equal(t, "schema_test_table", cm.Table)
+			assert.Empty(t, cm.LSN, "snapshot msg %d: should have no lsn", i)
+			assert.True(t, cm.HasSchema, "snapshot msg %d: missing schema metadata", i)
+			verifySchemaAllCols(t, cm.Schema)
+		}
 
-	// CDC messages: operation=insert, lsn set, schema present.
-	for i, cm := range phase1[2:] {
-		assert.Equal(t, "insert", cm.operation, "cdc msg %d: wrong operation", i)
-		assert.Equal(t, "schema_test_table", cm.table)
-		assert.NotEmpty(t, cm.lsn, "cdc msg %d: should have an lsn", i)
-		assert.True(t, cm.hasSchema, "cdc msg %d: missing schema metadata", i)
-		verifySchemaAllCols(t, cm.schema)
-	}
+		// CDC messages: operation=insert, lsn set, schema present.
+		for i, cm := range phase1[2:] {
+			assert.Equal(t, "insert", cm.Operation, "cdc msg %d: wrong operation", i)
+			assert.Equal(t, "schema_test_table", cm.Table)
+			assert.NotEmpty(t, cm.LSN, "cdc msg %d: should have an lsn", i)
+			assert.True(t, cm.HasSchema, "cdc msg %d: missing schema metadata", i)
+			verifySchemaAllCols(t, cm.Schema)
+		}
 
-	// --- Phase 2: DDL change invalidates the schema cache ---
+		// --- Phase 2: DDL change invalidates the schema cache ---
 
-	_, err = db.Exec(`ALTER TABLE schema_test_table ADD COLUMN extra TEXT`)
-	require.NoError(t, err)
+		_, err = db.Exec(`ALTER TABLE schema_test_table ADD COLUMN extra TEXT`)
+		require.NoError(t, err)
 
-	_, err = db.Exec(`INSERT INTO schema_test_table
+		_, err = db.Exec(`INSERT INTO schema_test_table
 		(col_bool, col_smallint, col_int, col_bigint, col_float4, col_float8,
 		 col_numeric, col_text, col_varchar, col_char, col_bytea, col_date,
 		 col_time, col_timetz, col_timestamp, col_timestamptz, col_json, col_jsonb,
@@ -1600,31 +1992,597 @@ postgres_cdc:
 		 '2025-01-01 08:00:00', '2025-01-01 08:00:00+00',
 		 '{"k":5}', '{"k":5}', 'e0eebc99-9c0b-4ef8-bb6d-6bb9bd380a55', '10.0.0.5',
 		 'bonus')`)
+		require.NoError(t, err)
+
+		assert.Eventually(t, func() bool {
+			return len(collector.Snapshot()) >= 5
+		}, 30*time.Second, 100*time.Millisecond)
+
+		fifth := collector.Snapshot()[4]
+
+		assert.Equal(t, "insert", fifth.Operation)
+		assert.NotEmpty(t, fifth.LSN)
+		assert.True(t, fifth.HasSchema, "post-ALTER CDC message must have schema metadata")
+
+		rawChildren, ok := fifth.Schema["children"]
+		require.True(t, ok, "post-ALTER schema must have children")
+		children := rawChildren.([]any)
+		assert.Len(t, children, 22, "post-ALTER schema should reflect the new column")
+
+		byName := make(map[string]string, len(children))
+		for _, c := range children {
+			child := c.(map[string]any)
+			byName[child["name"].(string)] = child["type"].(string)
+		}
+		assert.Equal(t, "STRING", byName["extra"], "new 'extra' column should have type STRING")
+	})
+
+	// The snapshot paths build the schema with columnTypesToSchema over
+	// sql.ColumnType, the stream with relationMessageToSchema over the
+	// pgoutput relation, so a backfilled row is worth comparing against a
+	// streamed one rather than merely checking the metadata is present.
+	t.Run("incremental snapshot rows carry the same schema as streamed rows", func(t *testing.T) {
+		const numPreExisting = 5
+		for range numPreExisting {
+			_, err := db.Exec(`INSERT INTO flights (name, created_at) VALUES ('pre', NOW())`)
+			require.NoError(t, err)
+		}
+
+		builder := service.NewStreamBuilder()
+		require.NoError(t, builder.AddInputYAML(fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: test_slot_inc_schema_meta
+    schema: public
+    heartbeat_interval: 500ms
+    tables:
+      - flights
+    signal_table_name: rpcn_signal
+    incremental_snapshot:
+        enabled: true
+        chunk_size: 2
+        checkpoint_cache: snap_cache
+`, databaseURL)))
+		require.NoError(t, builder.AddCacheYAML(`
+label: snap_cache
+memory: {}`))
+
+		collector := &pgtest.SchemaMetadataCollector{}
+		require.NoError(t, builder.AddBatchConsumerFunc(collector.Consume))
+
+		// The signal row streams like any other insert, and its schema is
+		// the signal table's, not the one under test.
+		flightRows := func() []pgtest.CollectedMsg {
+			var out []pgtest.CollectedMsg
+			for _, m := range collector.Snapshot() {
+				if m.Table == "flights" {
+					out = append(out, m)
+				}
+			}
+			return out
+		}
+
+		stream, err := builder.Build()
+		require.NoError(t, err)
+		license.InjectTestService(stream.Resources())
+		go func() {
+			if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}()
+		t.Cleanup(func() { _ = stream.StopWithin(10 * time.Second) })
+
+		signalIncrementalSnapshot(t, db, "test_slot_inc_schema_meta", "flights")
+
+		countOps := func() (reads, inserts int) {
+			for _, m := range flightRows() {
+				switch m.Operation {
+				case "read":
+					reads++
+				case "insert":
+					inserts++
+				}
+			}
+			return reads, inserts
+		}
+
+		require.Eventually(t, func() bool {
+			reads, _ := countOps()
+			return reads >= numPreExisting
+		}, 60*time.Second, 100*time.Millisecond, "did not observe the backfilled rows")
+
+		// On the test goroutine, so a failure reports the real cause.
+		_, err = db.Exec(`INSERT INTO flights (name, created_at) VALUES ('live', NOW())`)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			_, inserts := countOps()
+			return inserts >= 1
+		}, 60*time.Second, 100*time.Millisecond, "did not observe the streamed row")
+
+		var readSchema, insertSchema map[string]any
+		for _, m := range flightRows() {
+			require.True(t, m.HasSchema, "a %q message carried no schema metadata", m.Operation)
+			switch m.Operation {
+			case "read":
+				readSchema = m.Schema
+			case "insert":
+				insertSchema = m.Schema
+			}
+		}
+		require.NotNil(t, readSchema, "no backfilled row observed")
+		require.NotNil(t, insertSchema, "no streamed row observed")
+
+		assert.Equal(t, insertSchema, readSchema,
+			"a backfilled row's schema must match a streamed row's for the same table")
+		t.Logf("schema on a backfilled row: %v", readSchema)
+	})
+}
+
+// TestIntegrationPostgresDefaultBatchingIsOneRowPerMessage pins the default
+// shape of the stream: with no batching policy and batch_transactions off,
+// the rows of one transaction arrive downstream one message per batch, as
+// they did before the reader batched per transaction internally. Existing
+// pipelines rely on this, for example a fallback output that isolates one
+// bad row to a dead-letter queue.
+func TestIntegrationPostgresDefaultBatchingIsOneRowPerMessage(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
 	require.NoError(t, err)
 
-	assert.Eventually(t, func() bool {
+	template := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: test_slot_default_batching
+    stream_snapshot: false
+    schema: public
+    tables:
+       - '"FlightsCompositePK"'
+`, databaseURL)
+
+	var (
+		sizesMut sync.Mutex
+		sizes    []int
+	)
+	streamOutBuilder := service.NewStreamBuilder()
+	require.NoError(t, streamOutBuilder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, streamOutBuilder.AddInputYAML(template))
+	require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		sizes = append(sizes, len(mb))
+		return nil
+	}))
+	streamOut, err := streamOutBuilder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(streamOut.Resources())
+	go func() {
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	waitForActiveReplicationSlot(t, db, "test_slot_default_batching")
+
+	const rowCount = 5
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	for i := range rowCount {
+		f := pgtest.GetFakeFlightRecord()
+		_, err = tx.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		assert.Equal(c, []int{1, 1, 1, 1, 1}, sizes, "by default each row of a transaction is its own batch")
+	}, 25*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, streamOut.StopWithin(10*time.Second))
+
+	sizesMut.Lock()
+	defer sizesMut.Unlock()
+	assert.Equal(t, []int{1, 1, 1, 1, 1}, sizes, "no extra batch should arrive after the stream is stopped")
+}
+
+// TestIntegrationPostgresBatchTransactions verifies that with
+// batch_transactions set and no batching policy, rows committed in one
+// transaction arrive downstream as a single output batch (the reader batches
+// per transaction and the input passes that batch straight through).
+func TestIntegrationPostgresBatchTransactions(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	template := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: test_slot_batch_transactions
+    stream_snapshot: false
+    schema: public
+    tables:
+       - '"FlightsCompositePK"'
+    batch_transactions: true
+`, databaseURL)
+
+	var (
+		sizesMut sync.Mutex
+		sizes    []int
+	)
+	streamOutBuilder := service.NewStreamBuilder()
+	require.NoError(t, streamOutBuilder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, streamOutBuilder.AddInputYAML(template))
+	require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		sizes = append(sizes, len(mb))
+		return nil
+	}))
+	streamOut, err := streamOutBuilder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(streamOut.Resources())
+	go func() {
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	waitForActiveReplicationSlot(t, db, "test_slot_batch_transactions")
+
+	const rowCount = 5
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	for i := range rowCount {
+		f := pgtest.GetFakeFlightRecord()
+		_, err = tx.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		assert.Equal(c, []int{rowCount}, sizes, "one transaction should arrive as one batch")
+	}, 25*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, streamOut.StopWithin(10*time.Second))
+
+	sizesMut.Lock()
+	defer sizesMut.Unlock()
+	assert.Equal(t, []int{rowCount}, sizes, "no extra batch should arrive after the stream is stopped")
+}
+
+// TestIntegrationPostgresBatchingCountHonoured verifies that a configured
+// batching.count is honoured exactly even when the reader delivers a whole
+// transaction at once: 9 rows in one transaction with count 3 must arrive as
+// three batches of three.
+func TestIntegrationPostgresBatchingCountHonoured(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	template := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: test_slot_batching_count
+    stream_snapshot: false
+    schema: public
+    tables:
+       - '"FlightsCompositePK"'
+    batching:
+      count: 3
+      period: 1h
+`, databaseURL)
+
+	var (
+		sizesMut sync.Mutex
+		sizes    []int
+	)
+	streamOutBuilder := service.NewStreamBuilder()
+	require.NoError(t, streamOutBuilder.SetLoggerYAML(`level: OFF`))
+	require.NoError(t, streamOutBuilder.AddInputYAML(template))
+	require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		sizes = append(sizes, len(mb))
+		return nil
+	}))
+	streamOut, err := streamOutBuilder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(streamOut.Resources())
+	go func() {
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	waitForActiveReplicationSlot(t, db, "test_slot_batching_count")
+
+	const rowCount = 9
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	for i := range rowCount {
+		f := pgtest.GetFakeFlightRecord()
+		_, err = tx.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		sizesMut.Lock()
+		defer sizesMut.Unlock()
+		assert.Equal(c, []int{3, 3, 3}, sizes, "count 3 must split one 9-row transaction into three batches")
+	}, 25*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, streamOut.StopWithin(10*time.Second))
+
+	sizesMut.Lock()
+	defer sizesMut.Unlock()
+	assert.Equal(t, []int{3, 3, 3}, sizes, "no extra batch should arrive after the stream is stopped")
+}
+
+// TestIntegrationPostgresLargeTransactionSpansBatches covers the reader's row
+// cap under batch_transactions: a single transaction larger than the
+// streaming cap (half the default checkpoint_limit of 1024, i.e. 512 rows)
+// must arrive as several batches with no rows lost, and a restart on the same
+// slot after everything was acked must not replay any of them.
+func TestIntegrationPostgresLargeTransactionSpansBatches(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	template := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: test_slot_large_txn
+    stream_snapshot: false
+    schema: public
+    tables:
+       - '"FlightsCompositePK"'
+    batch_transactions: true
+`, databaseURL)
+
+	var (
+		mut   sync.Mutex
+		sizes []int
+		seqs  = map[int64]int{}
+	)
+	record := func(mb service.MessageBatch) error {
+		mut.Lock()
+		defer mut.Unlock()
+		sizes = append(sizes, len(mb))
+		for _, m := range mb {
+			var row struct {
+				Seq int64 `json:"Seq"`
+			}
+			b, err := m.AsBytes()
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(b, &row); err != nil {
+				return err
+			}
+			seqs[row.Seq]++
+		}
+		return nil
+	}
+
+	build := func() *service.Stream {
+		sb := service.NewStreamBuilder()
+		require.NoError(t, sb.SetLoggerYAML(`level: OFF`))
+		require.NoError(t, sb.AddInputYAML(template))
+		require.NoError(t, sb.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error { return record(mb) }))
+		s, err := sb.Build()
+		require.NoError(t, err)
+		license.InjectTestService(s.Resources())
+		return s
+	}
+
+	run1 := build()
+	go func() {
+		if err := run1.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	waitForActiveReplicationSlot(t, db, "test_slot_large_txn")
+
+	const rowCount = 1500
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	for i := range rowCount {
+		f := pgtest.GetFakeFlightRecord()
+		_, err = tx.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		mut.Lock()
+		defer mut.Unlock()
+		assert.Equal(c, []int{512, 512, 476}, sizes, "a 1500-row transaction must split at the 512-row cap derived from the default checkpoint_limit")
+		assert.Len(c, seqs, rowCount)
+	}, 60*time.Second, 200*time.Millisecond)
+	require.NoError(t, run1.StopWithin(10*time.Second))
+
+	// Restart on the same slot: nothing already acked may be replayed, and
+	// new rows must still arrive.
+	mut.Lock()
+	sizes = nil
+	mut.Unlock()
+	run2 := build()
+	go func() {
+		if err := run2.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	// The slot already exists from the first run; wait for the second run
+	// to be streaming from it.
+	waitForActiveReplicationSlot(t, db, "test_slot_large_txn")
+
+	for i := rowCount; i < rowCount+3; i++ {
+		f := pgtest.GetFakeFlightRecord()
+		_, err = db.Exec(`INSERT INTO "FlightsCompositePK" ("Seq", "Name", "CreatedAt") VALUES ($1, $2, $3);`, i, f.RealAddress.City, time.Unix(f.CreatedAt, 0).Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		mut.Lock()
+		defer mut.Unlock()
+		assert.Equal(c, []int{1, 1, 1}, sizes, "only the three new single-row transactions may arrive after restart")
+	}, 30*time.Second, 200*time.Millisecond)
+	require.NoError(t, run2.StopWithin(10*time.Second))
+
+	mut.Lock()
+	defer mut.Unlock()
+	require.Len(t, seqs, rowCount+3)
+	for seq, n := range seqs {
+		require.Equal(t, 1, n, "seq %d delivered %d times", seq, n)
+	}
+}
+
+// TestIntegrationPostgresRestartAfterTOASTRowKeepsTheTransaction: one
+// transaction writes a row with a large TOAST value and then a small row. A
+// checkpoint limit of 2 puts each row in its own batch. Only the first batch
+// is acknowledged, and the input then restarts on the same slot. The small
+// row must come again after the restart.
+//
+// Postgres restarts decoding at the confirmed position and skips each
+// transaction whose commit record starts below it. So the position confirmed
+// for the TOAST row must stay below the commit, although the decoded row is
+// much larger than its WAL record.
+func TestIntegrationPostgresRestartAfterTOASTRowKeepsTheTransaction(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	databaseURL, db, err := ResourceWithPostgreSQLVersion(t, "16")
+	require.NoError(t, err)
+
+	const (
+		slot   = "test_slot_toast_restart"
+		none   = 0 // no row has this id, so holding it back holds back nothing
+		toast  = 1 // acknowledged before the restart
+		small  = 2 // in the same transaction, not acknowledged
+		marker = 3 // a later transaction, to know the restart caught up
+	)
+	db.MustExec(t, `CREATE TABLE toast_restart (id int PRIMARY KEY, payload text)`)
+	db.MustExec(t, `ALTER TABLE toast_restart ALTER COLUMN payload SET STORAGE EXTERNAL`)
+
+	inputYAML := fmt.Sprintf(`
+postgres_cdc:
+    dsn: %s
+    slot_name: %s
+    stream_snapshot: false
+    schema: public
+    tables:
+      - toast_restart
+    checkpoint_limit: 2
+    pg_standby_timeout: 200ms
+    heartbeat_interval: 0s
+`, databaseURL, slot)
+
+	var (
+		mu       sync.Mutex
+		ids      []int
+		toastLSN string // the WAL position of the TOAST row, from the first run
+	)
+	delivered := func() []int {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(messages) >= 5
-	}, 30*time.Second, 100*time.Millisecond)
-
-	mu.Lock()
-	fifth := messages[4]
-	mu.Unlock()
-
-	assert.Equal(t, "insert", fifth.operation)
-	assert.NotEmpty(t, fifth.lsn)
-	assert.True(t, fifth.hasSchema, "post-ALTER CDC message must have schema metadata")
-
-	rawChildren, ok := fifth.schema["children"]
-	require.True(t, ok, "post-ALTER schema must have children")
-	children := rawChildren.([]any)
-	assert.Len(t, children, 22, "post-ALTER schema should reflect the new column")
-
-	byName := make(map[string]string, len(children))
-	for _, c := range children {
-		child := c.(map[string]any)
-		byName[child["name"].(string)] = child["type"].(string)
+		return append([]int(nil), ids...)
 	}
-	assert.Equal(t, "STRING", byName["extra"], "new 'extra' column should have type STRING")
+	stopping := make(chan struct{})
+	consume := func(holdBack int) func(context.Context, service.MessageBatch) error {
+		return func(ctx context.Context, mb service.MessageBatch) error {
+			for _, m := range mb {
+				id, err := toastRestartRowID(m)
+				if err != nil {
+					return err
+				}
+				if id == holdBack {
+					select {
+					case <-stopping:
+					case <-ctx.Done():
+					}
+					return errors.New("held back by the test")
+				}
+				mu.Lock()
+				ids = append(ids, id)
+				if id == toast && toastLSN == "" {
+					toastLSN, _ = m.MetaGet("lsn")
+				}
+				mu.Unlock()
+			}
+			return nil
+		}
+	}
+	run := func(consume func(context.Context, service.MessageBatch) error) (stop func()) {
+		return runIncSnapshotStream(t, incSnapshotStream{inputYAML: inputYAML, consume: consume, logs: pgtest.NewTestLogCapture()})
+	}
+
+	stopFirst := run(consume(small))
+	waitForActiveReplicationSlot(t, db, slot)
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO toast_restart VALUES ($1, repeat('x', 20000))`, toast)
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO toast_restart VALUES ($1, 'small')`, small)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	require.Eventually(t, func() bool { return slices.Equal(delivered(), []int{toast}) }, 30*time.Second, 50*time.Millisecond,
+		"the TOAST row did not arrive")
+	mu.Lock()
+	rowLSN := toastLSN
+	mu.Unlock()
+	require.Eventually(t, func() bool { return slotDistanceFrom(t, db, slot, rowLSN) >= 0 }, 30*time.Second, 50*time.Millisecond,
+		"the acknowledgement of the TOAST row did not reach the slot")
+	close(stopping)
+	stopFirst()
+
+	// A wrong confirmed position can be past all WAL written so far, and a
+	// restart then skips the marker too. A switch to a new WAL segment puts
+	// the marker after it, so the test ends with an assertion, not a timeout.
+	db.MustExec(t, `SELECT pg_switch_wal()`)
+
+	stopSecond := run(consume(none))
+	db.MustExec(t, `INSERT INTO toast_restart VALUES ($1, 'marker')`, marker)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Contains(c, delivered(), marker)
+	}, 30*time.Second, 50*time.Millisecond, "the restarted input did not catch up")
+	stopSecond()
+
+	assert.Contains(t, delivered(), small, "the restart skipped the rest of the transaction")
+}
+
+// toastRestartRowID reads the id column of a toast_restart row.
+func toastRestartRowID(m *service.Message) (int, error) {
+	b, err := m.AsBytes()
+	if err != nil {
+		return 0, err
+	}
+	var row struct {
+		ID int `json:"id"`
+	}
+	err = json.Unmarshal(b, &row)
+	return row.ID, err
+}
+
+// waitForActiveReplicationSlot blocks until slot exists and a walsender is
+// streaming from it, so a row written afterwards is decoded. A fixed sleep is
+// flaky on loaded runners: the slot is created on a goroutine after the
+// stream starts, and a transaction committed before that is never seen.
+func waitForActiveReplicationSlot(t *testing.T, db interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, slot string,
+) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var active bool
+		return db.QueryRow("SELECT active FROM pg_replication_slots WHERE slot_name = $1", slot).Scan(&active) == nil && active
+	}, 30*time.Second, 250*time.Millisecond, "replication slot %s never became active", slot)
 }

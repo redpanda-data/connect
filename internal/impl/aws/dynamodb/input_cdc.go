@@ -23,16 +23,20 @@ import (
 
 	"github.com/Jeffail/shutdown"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
+	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithytime "github.com/aws/smithy-go/time"
 	"github.com/cenkalti/backoff/v4"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	baws "github.com/redpanda-data/connect/v4/internal/impl/aws"
 	"github.com/redpanda-data/connect/v4/internal/impl/aws/config"
+	incsnapshot "github.com/redpanda-data/connect/v4/internal/impl/aws/dynamodb/incrementalsnapshot"
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 type asyncMessage struct {
@@ -48,6 +52,13 @@ const (
 	defaultAPICallTimeout          = 30 * time.Second // Timeout for AWS API calls
 	shardRefreshInterval           = 30 * time.Second // Interval for refreshing shard list
 	shardCleanupInterval           = 5 * time.Minute  // Interval for cleaning up exhausted shards
+	// shardRefreshCycleBudget bounds one shard-discovery refresh cycle. Each
+	// AWS call inside the cycle carries its own defaultAPICallTimeout, so the
+	// cycle budget must be a multiple of it - otherwise a single hung call
+	// consumes the whole cycle and a large shard backlog converges one
+	// truncated pass at a time (INC-2974). Progress made inside an expired
+	// budget is still committed; the next tick continues where it stopped.
+	shardRefreshCycleBudget = 4 * defaultAPICallTimeout
 
 	// Metrics
 	metricShardsTracked           = "dynamodb_cdc_shards_tracked"
@@ -59,6 +70,10 @@ const (
 	metricCheckpointFailures      = "dynamodb_cdc_checkpoint_failures"
 	metricSnapshotSegmentDuration = "dynamodb_cdc_snapshot_segment_duration"
 	metricFailoverSkipped         = "dynamodb_cdc_failover_skipped"
+	metricSnapshotWindowDropped   = "dynamodb_cdc_snapshot_window_dropped_items"
+	metricSnapshotWindowHeld      = "dynamodb_cdc_snapshot_window_held_items"
+	metricSnapshotWindowWait      = "dynamodb_cdc_snapshot_window_wait"
+	metricBackfillTablesPending   = "dynamodb_cdc_snapshot_backfill_tables_pending"
 
 	// Config field names.
 	dciFieldTables                 = "tables"
@@ -74,6 +89,8 @@ const (
 	dciFieldStartFrom              = "start_from"
 	dciFieldCheckpointLimit        = "checkpoint_limit"
 	dciFieldMaxTrackedShards       = "max_tracked_shards"
+	dciFieldCheckpointRetryInitial = "checkpoint_retry_initial_interval"
+	dciFieldCheckpointRetryMax     = "checkpoint_retry_max_interval"
 	dciFieldThrottleBackoff        = "throttle_backoff"
 	dciFieldSnapshotMode           = "snapshot_mode"
 	dciFieldSnapshotSegments       = "snapshot_segments"
@@ -81,6 +98,11 @@ const (
 	dciFieldSnapshotThrottle       = "snapshot_throttle"
 	dciFieldSnapshotDedupe         = "snapshot_deduplicate"
 	dciFieldSnapshotBufferSize     = "snapshot_buffer_size"
+	dciFieldIncrementalSnapshot    = "incremental_snapshot"
+	dciFieldIncSnapshotEnabled     = "enabled"
+	dciFieldIncSnapshotMargin      = "watermark_margin"
+	dciFieldIncSnapshotIdleGrace   = "idle_shard_grace"
+	dciFieldSignalTable            = "signal_table_name"
 
 	// Snapshot states.
 	snapshotStateNotStarted int32 = 0
@@ -92,12 +114,96 @@ const (
 	snapshotModeNone   = "none"
 	snapshotModeOnly   = "snapshot_only"
 	snapshotModeAndCDC = "snapshot_and_cdc"
+	// snapshotModeIncremental backfills through a page window released as the
+	// stream catches up, interleaved with live CDC. It is not a snapshot_mode
+	// value: incremental_snapshot.enabled selects it.
+	snapshotModeIncremental = "incremental"
 
 	// Table discovery modes.
 	discoveryModeSingle      = "single"
 	discoveryModeTag         = "tag"
 	discoveryModeIncludelist = "includelist"
 )
+
+// signalTableDescription documents the signal_table_name field.
+const signalTableDescription = `A DynamoDB table used to send control signals to the input. Leave empty (the default)
+to disable control signals. When set, the table must exist and have a
+stream enabled with view type ` + "`NEW_IMAGE`" + ` or ` + "`NEW_AND_OLD_IMAGES`" + `, otherwise the input fails to
+connect. It must not also appear in ` + "`" + dciFieldTables + "`" + `, which is rejected at startup. Tag discovery
+never treats it as a source table, even when its tags match. The signal table is always streamed
+alongside the source tables. So the input runs in multi-table mode whenever it is set, and
+` + "`" + dciFieldSnapshotMode + "`" + ` must then be ` + "`none`" + `.
+
+Each signal is an item with these attributes:
+
+- **id**: the table's partition key, of any scalar type. It identifies the signal in logs. Each
+  signal must use a new id, for example a UUID or a timestamp
+- **type**: a string (` + "`S`" + `), the signal type (see supported signals below)
+- **data**: a string (` + "`S`" + `) holding a JSON object with the signal parameters
+
+Only inserted items are signals. Modified and removed items are streamed but not acted on.
+Writing a signal with an id already in the table overwrites that item and has no effect (the
+input logs a warning). Write each signal with a new id.
+
+Signals are read from the signal table's stream like any other change. With
+` + "`" + dciFieldStartFrom + ": trim_horizon`" + ` (the default) and no checkpoint state yet, the first start reads
+the stream's retained records, which cover the last 24 hours. So ` + "`snapshot-execute`" + ` items written
+in that time are executed on that first start.
+
+Signal records are emitted downstream as regular messages, with the ` + "`dynamodb_table`" + ` metadata
+field set to the signal table. To exclude them from downstream processing, filter on that field
+with a ` + "`mapping`" + ` processor:
+
+` + "```yaml" + `
+pipeline:
+  processors:
+    - mapping: |
+        root = if meta("dynamodb_table") == "rpcn_signals" { deleted() } else { this }
+` + "```" + `
+
+**Supported signals**
+
+**` + "`log`" + `**: recognized and logged when received. The ` + "`data`" + ` attribute must contain a JSON
+object with a ` + "`message`" + ` key, whose value is written to the input's log output.
+
+**` + "`snapshot-execute`" + `**: backfills the named tables incrementally, alongside streaming. Requires
+` + "`" + dciFieldIncrementalSnapshot + "." + dciFieldIncSnapshotEnabled + ": true`" + `. Without it, the signal is logged with a warning and
+ignored. The ` + "`data`" + ` attribute must contain a JSON object with a ` + "`tables`" + ` key listing table names,
+for example ` + "`{\"tables\": [\"orders\", \"customers\"]}`" + `. Every named table must be one this input
+streams, with a stream view of ` + "`NEW_IMAGE`" + ` or ` + "`NEW_AND_OLD_IMAGES`" + `. If any table fails these
+checks, the whole request is rejected and logged, and nothing is queued.
+
+With ` + "`" + dciFieldIncrementalSnapshot + "." + dciFieldIncSnapshotEnabled + ": true`" + ` and ` + "`signal_table_name`" + ` set, tables are backfilled only on
+request. At startup, and for tables found by discovery, a table is queued only when one of these
+is true:
+
+- It has a backfill in progress.
+- It has a request recorded that has not completed.
+- It has a completed backfill whose stream checkpoint is stale (the stream has trimmed changes
+  the backfill no longer covers). That backfill is reset and run again.
+
+Every other table waits for a signal.
+
+Each table joins the back of the backfill queue. A table already queued is not queued twice. A
+table being backfilled finishes its current backfill and is not queued again, and the input logs a
+warning. To read that table again, send the signal again once its backfill completes. A table
+whose backfill has completed is read again from the start, so to snapshot a table again, send
+another signal that names it.
+
+A table's snapshot rows (` + "`snapshot#complete`" + `, ` + "`snapshot#segment#N`" + ` and ` + "`snapshot#requested`" + `)
+are in that table's partition of the checkpoint table. The partition's hash key is the table's
+stream ARN, or the source table name when ` + "`" + dciFieldGlobalTable + "`" + ` is set. It is prefixed with
+` + "`<namespace>#`" + ` when ` + "`" + dciFieldCheckpointNamespace + "`" + ` is set.
+
+Send a signal with the AWS CLI, generating a new id for each one:
+
+` + "```sh" + `
+aws dynamodb put-item --table-name rpcn_signals --item '{
+  "id":   {"S": "'"$(uuidgen)"'"},
+  "type": {"S": "snapshot-execute"},
+  "data": {"S": "{\"tables\": [\"orders\"]}"}
+}'
+` + "```"
 
 func dynamoDBCDCInputConfig() *service.ConfigSpec {
 	return service.NewConfigSpec().
@@ -116,94 +222,131 @@ DynamoDB Streams capture item-level changes in DynamoDB tables. This input suppo
 - Optional initial snapshot of existing table data
 - Multi-table streaming with auto-discovery by tags or explicit table lists
 
-### Table Discovery Modes
+== Table discovery modes
 
 This input supports three table discovery modes:
 
-- `+"`single`"+` (default) - Stream from a single table specified in the `+"`tables`"+` field
-- `+"`tag`"+` - Auto-discover and stream from multiple tables based on DynamoDB table tags. Use `+"`table_tag_filter`"+` to filter tables (e.g. `+"`key:value`"+`)
-- `+"`includelist`"+` - Stream from an explicit list of tables specified in the `+"`tables`"+` field
+- `+"`single`"+` (default) - Stream from the tables specified in the `+"`tables`"+` field
+- `+"`tag`"+` - Auto-discover and stream from multiple tables based on DynamoDB table tags. Use `+"`table_tag_filter`"+` to filter tables (for example, `+"`key:value`"+`)
+- `+"`includelist`"+` - Stream from an explicit list of tables specified in the `+"`tables`"+` field. This mode is kept for backward compatibility. Use `+"`single`"+` instead.
 
-When using `+"`tag`"+` or `+"`includelist`"+` mode, the connector will stream from all matching tables simultaneously. Each table maintains its own checkpoint state. Use `+"`table_discovery_interval`"+` to periodically rescan for new tables (useful for dynamically tagged tables).
+When the input streams from more than one table, it reads from all matching tables simultaneously. Each table maintains its own checkpoint state. In `+"`tag`"+` or `+"`includelist`"+` mode, use `+"`table_discovery_interval`"+` to periodically rescan for new tables (useful for dynamically tagged tables).
 
-### Prerequisites
+In `+"`tag`"+` mode, the input calls `+"`dynamodb:ListTables`"+`, then `+"`dynamodb:DescribeTable`"+` and `+"`dynamodb:ListTagsOfResource`"+` on every table it lists. Grant those two actions on every table in the region, not only on the tables that match the filter. A table the input cannot describe or read tags from is skipped with a warning.
 
-The source DynamoDB table(s) must have streams enabled. You can enable streams with one of these view types:
+== Prerequisites
+
+The source DynamoDB table(s) must have https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html[DynamoDB Streams^] enabled. You can enable streams with one of these view types:
 
 - `+"`KEYS_ONLY`"+` - Only the key attributes of the modified item
 - `+"`NEW_IMAGE`"+` - The entire item as it appears after the modification
 - `+"`OLD_IMAGE`"+` - The entire item as it appeared before the modification
 - `+"`NEW_AND_OLD_IMAGES`"+` - Both the new and old item images
 
-### Snapshots
+== Snapshots
 
-When `+"`snapshot_mode`"+` is set to `+"`snapshot_only`"+` or `+"`snapshot_and_cdc`"+`, the input will first scan the entire table before (or instead of) streaming changes. This is useful for:
+When `+"`snapshot_mode`"+` is set to `+"`snapshot_only`"+` or `+"`snapshot_and_cdc`"+`, or `+"`incremental_snapshot.enabled`"+` is `+"`true`"+`, the input scans the entire table instead of, before, or while streaming changes. This is useful for:
 
 - Building a replica or cache with all existing data
 - Syncing historical data to a data warehouse
 - Populating a search index with existing records
 
+The `+"`snapshot_only`"+` and `+"`snapshot_and_cdc`"+` modes are supported only when streaming from a single table. With `+"`table_discovery_mode: tag`"+`, either mode fails at startup, even when the filter matches only one table. An `+"`includelist`"+` with exactly one table supports them, unless `+"`signal_table_name`"+` is set. A signal table makes the input multi-table, so both modes then fail at startup. The incremental snapshot also works in multi-table mode, including with `+"`signal_table_name`"+` set.
+
 WARNING: Snapshots use the DynamoDB Scan API which consumes read capacity units (RCUs). For large tables, this can be expensive and take considerable time. Use `+"`snapshot_segments`"+` and `+"`snapshot_throttle`"+` to control RCU consumption.
 
-NOTE: Snapshots use eventually consistent reads and do not provide point-in-time consistency. Records modified during the snapshot may appear in both the snapshot and CDC stream (with different values). Use `+"`snapshot_deduplicate`"+` to minimize duplicates.
+NOTE: In `+"`snapshot_only`"+` and `+"`snapshot_and_cdc`"+` modes, snapshots use eventually consistent reads and do not provide point-in-time consistency. Records modified during the snapshot may appear in both the snapshot and CDC stream (with different values). Use `+"`snapshot_deduplicate`"+` to minimize duplicates.
 
-### Checkpointing
+When `+"`incremental_snapshot.enabled`"+` is `+"`true`"+`, each table is backfilled page by page while it streams, in single- or multi-table mode. In multi-table mode, this includes tables found by periodic discovery. When `+"`signal_table_name`"+` is set, a table is instead backfilled when a `+"`snapshot-execute`"+` signal names it, apart from the exceptions listed under `+"`signal_table_name`"+`. A snapshot item is dropped when a stream record for its key arrives while its page is held. So no snapshot item leaves the input after a newer change to the same key. Once the stream catches up, the last event the input emits for each key matches that key's current state in the table. This ordering holds at the input. Output stages with `+"`max_in_flight`"+` above 1 can still reorder messages. Incremental mode requires a stream view of `+"`NEW_IMAGE`"+` or `+"`NEW_AND_OLD_IMAGES`"+`, uses strongly consistent Scans (twice the RCU), and backfills each table once unless a signal asks for it again. Each page waits a few seconds for the stream to catch up before it is released, so for large tables raise `+"`snapshot_segments`"+` and `+"`snapshot_batch_size`"+` (for example to 10 and 1000). A backfill that fails is retried in the background from its acknowledged progress, while the table keeps streaming. In multi-table mode, a backfill that fails to start is retried the same way, and the other queued tables are backfilled meanwhile. In single-table mode, a backfill that fails the connection is retried with its own backoff. Retries wait 30 seconds at first and double up to 10 minutes between attempts. A failure that only a permission or configuration change can fix (AWS returns `+"`AccessDeniedException`"+`, `+"`UnrecognizedClientException`"+` or `+"`ValidationException`"+`, or the checkpoint table is missing) waits 10 minutes from the first attempt. In multi-table mode, a table deleted before its backfill completes is dropped from the queue, and the input logs an error. The input does not retry it until it restarts.
 
-Checkpoints are stored in a separate DynamoDB table (configured via `+"`checkpoint_table`"+`). This table is created automatically if it does not exist. On restart, the input resumes from the last checkpointed position for each shard. Snapshot progress is also checkpointed, allowing resumption mid-snapshot after failures.
+== Checkpointing
 
-Multiple independent pipelines can share a single checkpoint table by giving each one a distinct `+"`checkpoint_namespace`"+` (for example one namespace per developer or environment). Namespaces isolate checkpoints from each other: a pipeline only sees checkpoints written under its own namespace, so changing (or removing) the namespace causes the pipeline to restart from `+"`start_from`"+`. Note that namespaces do not coordinate consumers — two pipelines sharing the *same* namespace will still overwrite each other's checkpoints.
+Checkpoints are stored in a separate DynamoDB table (configured with `+"`checkpoint_table`"+`). This table is created automatically if it does not exist. On restart, the input resumes from the last checkpointed position for each shard. Snapshot progress is also checkpointed, allowing resumption mid-snapshot after failures. The principal needs `+"`dynamodb:UpdateItem`"+` on the checkpoint table, in addition to the read and write permissions it already uses. With `+"`incremental_snapshot.enabled: true`"+`, or when `+"`signal_table_name`"+` is set, it also needs `+"`dynamodb:DeleteItem`"+` on the checkpoint table, because resetting snapshot progress and clearing a handled snapshot request both delete rows.
 
-### Alternative
+Without a namespace, checkpoints are keyed only by stream and shard (or by source table and shard when `+"`global_table`"+` is enabled). Multiple pipelines that read the same stream and share one `+"`checkpoint_table`"+` without a namespace overwrite each other's positions, which causes skipped or duplicated events.
+
+Multiple independent pipelines can share a single checkpoint table by giving each one a distinct `+"`checkpoint_namespace`"+` (for example one namespace per developer or environment). Namespaces isolate checkpoints from each other: a pipeline only sees checkpoints written under its own namespace, so changing (or removing) the namespace causes the pipeline to restart from `+"`start_from`"+`. Namespaces do not coordinate consumers: two pipelines sharing the _same_ namespace still overwrite each other's checkpoints.
+
+The namespace is prefixed to the checkpoint key. When a pipeline restarts under a namespace that has no checkpoints yet, it starts from `+"`start_from`"+`. With `+"`start_from: trim_horizon`"+`, this replays all records still available in the stream's 24-hour retention window. Switching back to a previously used namespace resumes from that namespace's last checkpoints.
+
+=== Ordering across shard splits
+
+DynamoDB Streams splits shards over time. The input reads a child shard only after its parent shard is read to the end, so the changes to an item keep their order. In these cases the input reads a child shard without waiting, and an older change to an item can arrive after a newer one:
+
+- The first start with `+"`start_from: latest`"+`. Every shard starts at its latest position.
+- A parent shard that the input cannot open for several refresh cycles. A warning is logged.
+- A parent shard that the stream reports as not found.
+
+=== Downtime longer than the stream retention
+
+DynamoDB Streams keeps records for 24 hours. If the pipeline stops for longer, a stored checkpoint can point at records that are gone, and the changes between the checkpoint and the oldest kept record are lost. A warning is logged.
+
+- With `+"`snapshot_mode: none`"+`, the shard resumes from `+"`TRIM_HORIZON`"+`.
+- With `+"`snapshot_mode: snapshot_and_cdc`"+` and a completed snapshot, the input runs the full snapshot again, so every item gets its current state. The CDC readers also resume from `+"`TRIM_HORIZON`"+`, so expect duplicates. The intermediate changes are still lost.
+- With `+"`incremental_snapshot.enabled: true`"+` and a completed backfill, the input resets the backfill and runs it again while the table streams. The CDC readers also resume from `+"`TRIM_HORIZON`"+`. The intermediate changes are still lost.
+
+== Alternative
 
 For better performance and longer retention (up to 1 year vs 24 hours), consider using Kinesis Data Streams for DynamoDB with the `+"`aws_kinesis`"+` input instead.
 
-### Metadata
+== Message format
+
+Each change event is a JSON object with the fields `+"`tableName`"+`, `+"`eventID`"+`, `+"`eventName`"+` (`+"`INSERT`"+`, `+"`MODIFY`"+`, or `+"`REMOVE`"+`), `+"`eventVersion`"+`, `+"`eventSource`"+`, and `+"`awsRegion`"+`, plus a `+"`dynamodb`"+` object. The `+"`dynamodb`"+` object contains `+"`keys`"+`, `+"`newImage`"+`, and `+"`oldImage`"+` when the stream view type provides them, along with `+"`sequenceNumber`"+`, `+"`streamViewType`"+`, and `+"`sizeBytes`"+`. Snapshot records have an `+"`eventName`"+` of `+"`READ`"+`, carry the whole item in `+"`dynamodb.newImage`"+`, and carry its primary key in `+"`dynamodb.keys`"+`, as stream events do.
+
+Attribute values are converted from DynamoDB's typed format, such as `+"`{\"S\": \"value\"}`"+`, to plain values, such as `+"`\"value\"`"+`. Number attributes stay strings, so convert them in a mapping if you need numeric values.
+
+== Metadata
 
 This input adds the following metadata fields to each message:
 
-- `+"`dynamodb_shard_id`"+` - The shard ID from which the record was read (empty for snapshot records)
-- `+"`dynamodb_sequence_number`"+` - The sequence number of the record in the stream (empty for snapshot records)
-- `+"`dynamodb_approximate_creation_time`"+` - RFC3339 approximate creation time of the stream record (empty for snapshot records)
-- `+"`dynamodb_event_name`"+` - The type of change: INSERT, MODIFY, REMOVE, or READ (for snapshot records)
+- `+"`dynamodb_shard_id`"+` - The shard ID from which the record was read (not set on snapshot records)
+- `+"`dynamodb_sequence_number`"+` - The sequence number of the record in the stream (not set on snapshot records)
+- `+"`dynamodb_approximate_creation_time`"+` - RFC3339 approximate creation time of the stream record (not set on snapshot records)
+- `+"`dynamodb_event_name`"+` - The type of change: `+"`INSERT`"+`, `+"`MODIFY`"+`, `+"`REMOVE`"+`, or `+"`READ`"+` (for snapshot records)
 - `+"`dynamodb_table`"+` - The name of the DynamoDB table
+- `+"`dynamodb_snapshot_segment`"+` - The scan segment that read the record (set only on snapshot records)
 
-### Metrics
+== Metrics
 
 This input emits the following metrics:
 
 - `+"`dynamodb_cdc_shards_tracked`"+` - Total number of shards being tracked (gauge)
 - `+"`dynamodb_cdc_shards_active`"+` - Number of shards currently being read from (gauge)
-- `+"`dynamodb_cdc_snapshot_state`"+` - Snapshot state: 0=not_started, 1=in_progress, 2=complete (gauge)
+- `+"`dynamodb_cdc_snapshot_state`"+` - Snapshot state: 0=`+"`not_started`"+`, 1=`+"`in_progress`"+`, 2=`+"`complete`"+`, 3=`+"`failed`"+` (gauge). In multi-table mode, it covers the incremental snapshot queue: `+"`in_progress`"+` while a table is backfilled, `+"`failed`"+` while a failed table waits to retry, and `+"`complete`"+` otherwise.
 - `+"`dynamodb_cdc_snapshot_records_read`"+` - Total records read during snapshot (counter)
 - `+"`dynamodb_cdc_snapshot_segments_active`"+` - Number of active snapshot scan segments (gauge)
 - `+"`dynamodb_cdc_snapshot_buffer_overflow`"+` - Incremented when the deduplication buffer exceeds its size limit, disabling dedup (counter)
 - `+"`dynamodb_cdc_snapshot_segment_duration`"+` - Time taken by each snapshot scan segment to complete (timer)
 - `+"`dynamodb_cdc_checkpoint_failures`"+` - Number of failed checkpoint writes to the checkpoint table (counter)
 - `+"`dynamodb_cdc_failover_skipped`"+` - Records skipped during global-table failover replay because they predate the resumed cutoff (counter)
+- `+"`dynamodb_cdc_snapshot_window_held_items`"+` - Snapshot items held in the incremental snapshot window, waiting for the streams to catch up (gauge)
+- `+"`dynamodb_cdc_snapshot_window_dropped_items`"+` - Snapshot items dropped by the incremental snapshot window because a stream record for the same key arrived while the page was read or held (counter)
+- `+"`dynamodb_cdc_snapshot_window_wait`"+` - Time from reading an incremental snapshot page to releasing it (timer)
+- `+"`dynamodb_cdc_snapshot_backfill_tables_pending`"+` - Tables queued for an incremental backfill that has not started yet (gauge)
 
-### Global Table Checkpoints (multi-region failover)
+== Global table checkpoints (multi-region failover)
 
-In active/active or active/passive multi-region deployments, set `+"`global_table: true`"+` and list the other regions in `+"`global_table_replicas`"+` so the auto-created checkpoint table is provisioned as a DynamoDB Global Table (v2). Checkpoints then replicate across regions: a failed-over pipeline resumes near the last committed position instead of replaying the whole stream. Because each region's stream has its own sequence numbers, cross-region resume is time-based (at-least-once, replaying from the trim horizon up to the last replicated record time); same-region restarts still resume exactly. If the checkpoint table already exists, enabling `+"`global_table`"+` reconciles it towards the desired configuration: any missing replica regions are added via `+"`UpdateTable`"+`. The existing table must have been created in global mode (it must use a `+"`TableId`"+` hash key); pointing `+"`global_table`"+` at a pre-existing non-global checkpoint table fails fast with a clear error rather than mutating it.
+In active/active or active/passive multi-region deployments, set `+"`global_table: true`"+` and list the other regions in `+"`global_table_replicas`"+` so the auto-created checkpoint table is provisioned as a DynamoDB Global Table (v2). Checkpoints then replicate across regions: a failed-over pipeline resumes near the last committed position instead of replaying the whole stream. Because each region's stream has its own sequence numbers, cross-region resume is time-based (at-least-once, replaying from the trim horizon up to the last replicated record time). Same-region restarts still resume exactly. If the checkpoint table already exists, enabling `+"`global_table`"+` reconciles it towards the desired configuration: any missing replica regions are added by calling `+"`UpdateTable`"+`. The existing table must have been created in global mode (it must use a `+"`TableId`"+` hash key). Pointing `+"`global_table`"+` at a pre-existing non-global checkpoint table fails fast with a clear error rather than mutating it.
 
 When `+"`global_table`"+` is enabled the principal additionally needs `+"`dynamodb:CreateTable`"+`, `+"`dynamodb:UpdateTable`"+`, `+"`dynamodb:DescribeTable`"+`, `+"`dynamodb:DescribeLimits`"+`, `+"`iam:CreateServiceLinkedRole`"+`, and create/describe permissions in each replica region.
 `).
 		Fields(
 			service.NewStringListField(dciFieldTables).
-				Description("List of table names to stream from. For single table mode, provide one table. For multi-table mode, provide multiple tables.").
+				Description("List of table names to stream from. For single table mode, provide one table. For multi-table mode, provide multiple tables.").Version("4.83.0").
 				ShortDescription("Table names to stream from. Provide one for single-table mode, or several for multi-table.").
 				Default([]any{}),
 			service.NewStringEnumField(dciFieldTableDiscoveryMode, "single", "tag", "includelist").
-				Description("Table discovery mode. `single`: stream from tables specified in `tables` list. `tag`: auto-discover tables by tags (ignores `tables` field). `includelist`: stream from tables in `tables` list (alias for `single`, kept for compatibility).").
+				Description("`single`: Streams from tables specified in the `tables` list. `tag`: Auto-discovers tables by tags (ignores the `tables` field). `includelist`: Streams from tables in the `tables` list. Use `single` instead; `includelist` is kept for backward compatibility.").Version("4.83.0").
 				ShortDescription("How tables are discovered: single, tag, or includelist.").
 				Default("single").
 				Advanced(),
 			service.NewStringField(dciFieldTableTagFilter).
-				Description("Multi-tag filter: 'key1:v1,v2;key2:v3,v4'. Matches tables with (key1=v1 OR key1=v2) AND (key2=v3 OR key2=v4). Required when `table_discovery_mode` is `tag`.").
+				Description("Multi-tag filter in the format `key1:v1,v2;key2:v3,v4`. Matches tables where (key1=v1 OR key1=v2) AND (key2=v3 OR key2=v4). Required when `table_discovery_mode` is `tag`.").Version("4.83.0").
 				ShortDescription("Multi-tag filter such as key1:v1,v2;key2:v3. Required when table_discovery_mode is tag.").
 				Default("").
 				Advanced(),
 			service.NewDurationField(dciFieldTableDiscoveryInterval).
-				Description("Interval for rescanning and discovering new tables when using `tag` or `includelist` mode. Set to 0 to disable periodic rescanning.").
+				Description("Interval for rescanning and discovering new tables when using `tag` or `includelist` mode. Set to 0 to disable periodic rescanning.").Version("4.83.0").
 				ShortDescription("How often to rescan for new tables in tag or includelist mode. Set to 0 to disable.").
 				Default("5m").
 				Advanced(),
@@ -211,30 +354,33 @@ When `+"`global_table`"+` is enabled the principal additionally needs `+"`dynamo
 				Description("DynamoDB table name for storing checkpoints. Will be created if it doesn't exist.").
 				Default("redpanda_dynamodb_checkpoints"),
 			service.NewStringField(dciFieldCheckpointNamespace).
-				Description("An optional namespace for checkpoints, allowing multiple independent pipelines (for example one per developer or environment) to share a single checkpoint table without overwriting each other's positions. Checkpoints written under one namespace are invisible to pipelines using a different namespace (or none), so changing this value causes the pipeline to restart from `start_from`. Must not contain `#`.").
+				Description("Isolates this pipeline's checkpoints within a shared `checkpoint_table` by prefixing the namespace to the checkpoint key. Use this so that multiple pipelines reading the same stream can share one checkpoint table without overwriting each other's positions, for example per-developer or per-environment test pipelines. Leave empty (the default) to keep the original checkpoint keys unchanged. A namespace isolates readers but does not coordinate them: pipelines that share the same namespace still collide. Changing or removing the namespace changes the checkpoint key. If no checkpoints exist yet under the new key, the pipeline starts from `start_from`. Switching back to a previously used namespace resumes from that namespace's last checkpoints. The value cannot contain a `#` character.").Version("4.101.0").
 				ShortDescription("Namespace for checkpoints, letting independent pipelines share one checkpoint table without overwriting each other.").
 				Default(""),
 			service.NewBoolField(dciFieldGlobalTable).
-				Description("Provision the checkpoint table as a DynamoDB Global Table (v2) so checkpoints replicate across regions. Requires `global_table_replicas`. When the table is auto-created it is created as a global table; when it already exists, its replicas are reconciled (missing regions are added via `UpdateTable`). The existing table must have been created in global mode (`TableId` hash key) — enabling this against a pre-existing non-global checkpoint table fails fast with a clear error.").
+				Description("Provision the checkpoint table as a DynamoDB Global Table (v2) so checkpoints replicate across regions. Requires `global_table_replicas`. When the table is auto-created it is created as a global table; when it already exists, its replicas are reconciled (missing regions are added by calling `UpdateTable`). The existing table must have been created in global mode (`TableId` hash key). Enabling this against a pre-existing non-global checkpoint table fails fast with a clear error.").
 				ShortDescription("Provision the checkpoint table as a DynamoDB Global Table so checkpoints replicate across regions. Requires global_table_replicas.").
 				Default(false).
-				Advanced(),
+				Advanced().
+				Version("4.99.0"),
 			service.NewStringListField(dciFieldGlobalTableReplicas).
 				Description("Regions other than this pipeline's own region to replicate the checkpoint table to. The pipeline's own region is always included. Required when `global_table` is true. Applied both when the checkpoint table is created and, for an existing global table, when reconciling replicas (missing regions are added; this list is not used to remove regions).").
 				ShortDescription("Additional regions to replicate the checkpoint table to. This pipeline's own region is always included.").
 				Default([]any{}).
-				Advanced(),
+				Advanced().
+				Version("4.99.0"),
 			service.NewIntField(dciFieldBatchSize).
 				Description("Maximum number of records to read per shard in a single request. Valid range: 1-1000.").
 				Default(defaultDynamoDBBatchSize).
+				LintRule(`root = if this < 1 || this > 1000 { ["batch_size must be between 1 and 1000"] }`).
 				Advanced(),
 			service.NewDurationField(dciFieldPollInterval).
 				Description("Time to wait between polling attempts when no records are available.").
 				Default(defaultDynamoDBPollInterval).
 				Advanced(),
 			service.NewStringEnumField(dciFieldStartFrom, "trim_horizon", "latest").
-				Description("Where to start reading when no checkpoint exists. `trim_horizon` starts from the oldest available record, `latest` starts from new records.").
-				ShortDescription("Where to start when no checkpoint exists: trim_horizon for the oldest record, or latest.").
+				Description("Where to start reading on a genuinely fresh pipeline (no checkpoint state exists yet under this `checkpoint_namespace` for the stream). `trim_horizon` starts from the oldest available record, `latest` starts from new records.\n\n`latest` is honoured only on that first discovery: once any checkpoint state exists, shards discovered later - rotation children found by the periodic refresh, and any checkpoint-less shard after a restart - always start at `trim_horizon` so their backlog is never skipped. In practice a restart under `latest` therefore replays from each shard's oldest retained record rather than only new records; at-least-once delivery takes precedence over the configured start position.").
+				ShortDescription("Where a fresh pipeline starts: trim_horizon for the oldest record, or latest. After any checkpoint state exists, new shards always start at trim_horizon.").
 				Default("trim_horizon"),
 			service.NewIntField(dciFieldCheckpointLimit).
 				Description("Maximum number of unacknowledged messages before forcing a checkpoint update. Lower values provide better recovery guarantees but increase write overhead.").
@@ -242,44 +388,85 @@ When `+"`global_table`"+` is enabled the principal additionally needs `+"`dynamo
 				Default(1000).
 				Advanced(),
 			service.NewIntField(dciFieldMaxTrackedShards).
-				Description("Maximum number of shards to track simultaneously. Prevents memory issues with extremely large tables.").
+				Description("Maximum number of shards holding acknowledgement state at once. A shard is normally forgotten once it has been read to the end, its last batch has been acknowledged and its final checkpoint is written. This limit therefore bounds the shards being read concurrently, not the shards seen over the pipeline's lifetime. Past this limit acknowledgements return an error.").
 				Default(10000).
 				Advanced(),
+			service.NewDurationField(dciFieldCheckpointRetryInitial).
+				Description("Time to wait before retrying a failed checkpoint write. The wait doubles after each consecutive failure, up to `checkpoint_retry_max_interval`, and resets once every failed write has landed. Shards whose writes succeed keep being checkpointed while a failed shard waits.").
+				ShortDescription("Time to wait before retrying a failed checkpoint write, doubling on each consecutive failure.").
+				Default("1s").
+				LintRule(`root = if this.parse_duration().catch(0) <= 0 { ["checkpoint_retry_initial_interval must be greater than 0"] }`).
+				Advanced().
+				Version("4.119.0"),
+			service.NewDurationField(dciFieldCheckpointRetryMax).
+				Description("Maximum time to wait between retries of a failed checkpoint write. While the checkpoint table keeps failing, acknowledged positions and closed shards' completion markers stay unpersisted for up to this long between attempts.").
+				ShortDescription("Maximum time to wait between retries of a failed checkpoint write.").
+				Default("30s").
+				LintRule(`root = if this.parse_duration().catch(0) <= 0 { ["checkpoint_retry_max_interval must be greater than 0"] }`).
+				Advanced().
+				Version("4.119.0"),
+			service.NewAutoRetryNacksToggleField().Version("4.106.0"),
 			service.NewDurationField(dciFieldThrottleBackoff).
 				Description("Time to wait when applying backpressure due to too many in-flight messages.").
 				Default(defaultDynamoDBThrottleBackoff).
 				Advanced(),
 			service.NewStringEnumField(dciFieldSnapshotMode, "none", "snapshot_only", "snapshot_and_cdc").
-				Description("Snapshot behavior. `none`: CDC only (default). `snapshot_only`: one-time table scan, no streaming. `snapshot_and_cdc`: scan entire table then stream changes.").
+				Description("`none`: Streams CDC events only (default). `snapshot_only`: Performs a one-time full table scan with no ongoing streaming. `snapshot_and_cdc`: Scans the entire table, then streams changes. `snapshot_only` and `snapshot_and_cdc` require a single table. They fail at startup with `table_discovery_mode: tag`, with more than one table in `tables`, or with `signal_table_name` set. To backfill while streaming, leave this at `none` and set `incremental_snapshot.enabled: true`.").Version("4.82.0").
 				ShortDescription("Snapshot behaviour: none for CDC only, snapshot_only, or snapshot_and_cdc.").
 				Default("none"),
 			service.NewIntField(dciFieldSnapshotSegments).
-				Description("Number of parallel scan segments (1-10). Higher parallelism scans faster but consumes more RCUs. Start with 1 for safety.").
+				Description("Number of parallel scan segments (1-10). Higher parallelism scans faster but consumes more Read Capacity Units (RCUs). A lower value is safer to start with. A snapshot that resumes from stored progress keeps the segment count it started with. A changed value applies to the next snapshot.").Version("4.82.0").
 				ShortDescription("Number of parallel scan segments, from 1 to 10. Higher parallelism scans faster but uses more RCUs.").
 				Default(1).
 				LintRule(`root = if this < 1 || this > 10 { ["snapshot_segments must be between 1 and 10"] }`).
 				Advanced(),
 			service.NewIntField(dciFieldSnapshotBatchSize).
-				Description("Records per scan request during snapshot. Maximum 1000. Lower values provide better backpressure control but require more API calls.").
+				Description("Records per scan request during snapshot. Maximum 1000. Lower values provide better backpressure control but require more API calls.").Version("4.82.0").
 				ShortDescription("Records per scan request during snapshot, up to 1000.").
 				Default(100).
 				LintRule(`root = if this < 1 || this > 1000 { ["snapshot_batch_size must be between 1 and 1000"] }`).
 				Advanced(),
 			service.NewDurationField(dciFieldSnapshotThrottle).
-				Description("Minimum time between scan requests per segment. Use this to limit RCU consumption during snapshot.").
+				Description("Minimum time between scan requests per segment. Use this to limit Read Capacity Unit (RCU) consumption during snapshot.").Version("4.82.0").
 				Default("100ms").
-				LintRule(`root = if this <= 0 { ["snapshot_throttle must be greater than 0"] }`).
+				LintRule(`root = if this.parse_duration().catch(0) <= 0 { ["snapshot_throttle must be greater than 0"] }`).
 				Advanced(),
 			service.NewBoolField(dciFieldSnapshotDedupe).
-				Description("Deduplicate records that appear in both snapshot and CDC stream. Requires buffering CDC events during snapshot. If buffer is exceeded, deduplication is disabled to prevent data loss.").
-				ShortDescription("Deduplicate records appearing in both the snapshot and the CDC stream, which requires buffering CDC events.").
+				Description("Deduplicate records that appear in both snapshot and CDC stream. During the snapshot, the input buffers the keys of the scanned items. It skips CDC events for those keys that are stamped more than 1 minute before the snapshot start. If the buffer is exceeded, deduplication is disabled to prevent data loss. If the host clock is more than 1 minute ahead of the AWS clock, the input can skip CDC events for writes made immediately after the snapshot start. Those writes are lost. Writes made in the minute before the snapshot start can appear as duplicates. It has no effect with `incremental_snapshot.enabled: true`.").Version("4.82.0").
+				ShortDescription("Deduplicate records appearing in both the snapshot and the CDC stream, which requires buffering the keys of scanned items.").
 				Default(true).
 				Advanced(),
 			service.NewIntField(dciFieldSnapshotBufferSize).
-				Description("Maximum CDC events to buffer for deduplication (approximately 100 bytes per entry). If exceeded, deduplication is disabled and duplicates may be emitted.").
-				ShortDescription("Maximum CDC events buffered for deduplication. Deduplication is disabled if exceeded.").
+				Description("Maximum scanned item keys to buffer for deduplication (approximately 100 bytes per entry). If exceeded, deduplication is disabled and duplicates may be emitted. It has no effect with `incremental_snapshot.enabled: true`.").Version("4.82.0").
+				ShortDescription("Maximum scanned item keys buffered for deduplication. Deduplication is disabled if exceeded.").
 				Default(100000).
 				Advanced(),
+			service.NewObjectField(dciFieldIncrementalSnapshot,
+				service.NewBoolField(dciFieldIncSnapshotEnabled).
+					Description("Backfills each table while streaming, in single- or multi-table mode (in multi-table mode, tables found by discovery are backfilled too). It never emits a snapshot item after a newer change to the same key. With `signal_table_name` set, a table is backfilled only when a `snapshot-execute` signal names it, apart from the exceptions listed under `signal_table_name`. It requires a stream view of `NEW_IMAGE` or `NEW_AND_OLD_IMAGES`, and reads with strongly consistent Scans (twice the RCU of the other modes). It backfills a table once, even if that table was previously only streamed. A `snapshot-execute` signal backfills a completed table again. Each page waits a few seconds for the stream to catch up, so for large tables raise `snapshot_segments` and `snapshot_batch_size` (for example to 10 and 1000). It also needs `dynamodb:DeleteItem` on the checkpoint table, because a stale-checkpoint reset and a repeat signal delete snapshot progress rows. It needs `snapshot_mode: none`: the other modes read the same items, and the input fails to start if both are set.").
+					ShortDescription("Backfill each table while streaming, in single- or multi-table mode.").
+					Default(false),
+				service.NewDurationField(dciFieldIncSnapshotMargin).
+					Description("Extra time a snapshot page is held after every shard has streamed past the time of its Scan. The margin covers clock skew between this host and AWS, plus stream publication delay. For an idle shard, the input treats the start of its last empty poll, minus this margin, as the point the shard has streamed to. A page can therefore wait up to twice the margin before release. This only affects the order in which snapshot items leave the input relative to older stream events. It does not affect the correctness of the final value emitted for each key.").
+					ShortDescription("Extra hold time per snapshot page for clock skew and stream delay.").
+					Default("2s").
+					LintRule(`root = if this.parse_duration().catch(-1) < 0 { ["watermark_margin must not be negative"] }`),
+				service.NewDurationField(dciFieldIncSnapshotIdleGrace).
+					Description("How long a stream shard that has never returned a record must keep returning empty reads before it is treated as caught up. Until then it holds back every snapshot page of its table. It also bounds how long a listed shard that has no reader yet (for example one that is still failing to start) holds back pages. This only affects the order in which snapshot items leave the input relative to older stream events. It does not affect the correctness of the final value emitted for each key.").
+					ShortDescription("How long a shard with no records holds back snapshot pages.").
+					Default("1m").
+					LintRule(`root = if this.parse_duration().catch(0) <= 0 { ["idle_shard_grace must be greater than 0"] }`),
+			).
+				Description("Backfills each table while it streams, the same way as `incremental_snapshot` in `postgres_cdc` and `mongodb_cdc`. Turn it on with `enabled`. The other fields tune it and have no effect while it is off. The page size, segment count and throttle come from `snapshot_batch_size`, `snapshot_segments` and `snapshot_throttle`.").
+				ShortDescription("Backfill tables while streaming, and its tuning.").
+				Version("4.120.0").
+				Advanced(),
+			service.NewStringField(dciFieldSignalTable).
+				Description(signalTableDescription).Version("4.120.0").
+				ShortDescription("A DynamoDB table whose stream carries control signals, such as snapshot-execute requests.").
+				Example("rpcn_signals").
+				Default("").
+				Optional(),
 		).
 		Fields(config.SessionFields()...).
 		Example(
@@ -341,6 +528,19 @@ input:
 `,
 		).
 		Example(
+			"Share a checkpoint table across pipelines",
+			"Give each pipeline that reads the same stream its own `checkpoint_namespace` so that they can share one checkpoint table without overwriting each other's positions. A second pipeline uses the same configuration with a different namespace, such as `dev-bob`.",
+			`
+input:
+  aws_dynamodb_cdc:
+    tables: [orders]
+    checkpoint_table: shared_dynamodb_checkpoints
+    checkpoint_namespace: dev-alice
+    start_from: trim_horizon
+    region: us-east-1
+`,
+		).
+		Example(
 			"Stream from multiple specific tables",
 			"Stream from an explicit list of tables simultaneously.",
 			`
@@ -360,7 +560,14 @@ func init() {
 	err := service.RegisterBatchInput(
 		"aws_dynamodb_cdc", dynamoDBCDCInputConfig(),
 		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
-			return newDynamoDBCDCInputFromConfig(conf, mgr)
+			in, err := newDynamoDBCDCInputFromConfig(conf, mgr)
+			if err != nil {
+				return nil, err
+			}
+			// With the toggle on (default) transient downstream failures are
+			// replayed in-process; with it off a nack pins the shard's
+			// checkpoint frontier and redelivery happens on restart.
+			return service.AutoRetryNacksBatchedToggled(conf, in)
 		})
 	if err != nil {
 		panic(err)
@@ -374,6 +581,11 @@ type snapshotConfig struct {
 	throttle   time.Duration
 	dedupe     bool
 	bufferSize int
+	// watermarkMargin is the incremental window's extra hold time.
+	watermarkMargin time.Duration
+	// idleShardGrace is how long a never-productive shard may return empty
+	// reads before it is treated as caught up.
+	idleShardGrace time.Duration
 }
 
 type dynamoDBCDCConfig struct {
@@ -391,8 +603,11 @@ type dynamoDBCDCConfig struct {
 	startFrom              string
 	checkpointLimit        int
 	maxTrackedShards       int
+	checkpointRetryInitial time.Duration
+	checkpointRetryMax     time.Duration
 	throttleBackoff        time.Duration
 	snapshot               snapshotConfig
+	signalTable            string
 }
 
 type tableStream struct {
@@ -402,10 +617,43 @@ type tableStream struct {
 	checkpointer  *Checkpointer
 	recordBatcher *RecordBatcher
 
-	mu             sync.RWMutex // Level 2 lock - never hold when acquiring dynamoDBCDCInput.mu
-	shardReaders   map[string]*dynamoDBShardReader
-	snapshot       *snapshotState
-	shardRefreshCh chan struct{} // Signal coordinator to refresh shards immediately
+	mu           sync.RWMutex // Level 2 lock - never hold when acquiring dynamoDBCDCInput.mu
+	shardReaders map[string]*dynamoDBShardReader
+	// completedShards records shards whose reader reached the end of the
+	// closed shard (NextShardIterator == nil). DescribeStream keeps listing
+	// closed shards for the stream's 24h retention window, so without this
+	// set a shard pruned from shardReaders by the cleanup ticker would be
+	// rediscovered as new and read again from its checkpoint (or
+	// TRIM_HORIZON) on every refresh after cleanup. Entries are dropped once
+	// the shard is no longer listed. Guarded by the same lock as
+	// shardReaders (ts.mu).
+	completedShards map[string]struct{}
+	snapshot        *snapshotState
+	incremental     *incsnapshot.State // nil unless the incremental snapshot is enabled
+	shardRefreshCh  chan struct{}      // Signal coordinator to refresh shards immediately
+	// parentFailures tracks shards discovery fails to prepare across refresh
+	// cycles, so an unreadable parent cannot hold its children back forever.
+	parentFailures parentPrepareFailures
+	// streamSpec is the table's stream specification at initialization,
+	// checked before an incremental backfill.
+	streamSpec *dynamodbtypes.StreamSpecification
+	// coordinatorDone is closed when the table's coordinator goroutine exits.
+	coordinatorDone chan struct{}
+	// isSignalTable marks the table named by signal_table_name: its reader acts
+	// on control signals before each batch is sent.
+	isSignalTable bool
+
+	// activeShards is the number of running shard readers, published by this
+	// table's coordinator and summed across tables into the shards_active
+	// gauge (see updateActiveShardsMetric).
+	activeShards atomic.Int64
+
+	// honorStartFrom is true only until the first successful shard discovery
+	// of a pipeline with no pre-existing checkpoint state. start_from applies
+	// exclusively to that case: shards that appear later (stream rotation
+	// children) or after a restart with state must start at TRIM_HORIZON, or
+	// their backlog would be silently skipped under start_from: latest.
+	honorStartFrom atomic.Bool
 }
 
 // dynamoDBCDCInput is the main input struct for DynamoDB CDC.
@@ -413,6 +661,20 @@ type tableStream struct {
 // Lock hierarchy: always acquire d.mu before ts.mu to prevent deadlocks.
 // Never hold ts.mu when acquiring d.mu.
 type dynamoDBCDCInput struct {
+	// releaseTick overrides the incremental backfill release interval; tests
+	// only, zero in production.
+	releaseTick time.Duration
+	// backfillRetryBackoff overrides the backoff between retries of a failed
+	// incremental backfill; tests only, nil in production.
+	backfillRetryBackoff func() backoff.BackOff
+	// backfillNeedsChangeWait overrides the wait before retrying a backfill
+	// that failed with an error only a change can fix; tests only, zero in
+	// production.
+	backfillNeedsChangeWait time.Duration
+	// backfillRetries paces multi-table incremental prepare and backfill
+	// retries per table.
+	backfillRetries backfillRetries
+
 	conf          dynamoDBCDCConfig
 	awsConf       aws.Config
 	dynamoClient  *dynamodb.Client
@@ -426,18 +688,66 @@ type dynamoDBCDCInput struct {
 	tableStreams map[string]*tableStream // keyed by table name
 
 	// Legacy fields for backward compatibility with single table mode
-	resolvedTable  string // Actual table name for single-table path; may differ from conf.tables in tag discovery mode
-	streamArn      *string
-	keySchema      []dynamodbtypes.KeySchemaElement // Table's primary key schema for deduplication
-	checkpointer   *Checkpointer
-	recordBatcher  *RecordBatcher
-	shardReaders   map[string]*dynamoDBShardReader
-	snapshot       *snapshotState // nil if snapshot mode is "none"
-	shardRefreshCh chan struct{}  // Signal coordinator to refresh shards immediately
+	resolvedTable string // Actual table name for single-table path; may differ from conf.tables in tag discovery mode
+	streamArn     *string
+	keySchema     []dynamodbtypes.KeySchemaElement // Table's primary key schema for deduplication
+	checkpointer  *Checkpointer
+	recordBatcher *RecordBatcher
+	shardReaders  map[string]*dynamoDBShardReader
+	// completedShards records shards whose reader reached the end of the
+	// closed shard (NextShardIterator == nil). DescribeStream keeps listing
+	// closed shards for the stream's 24h retention window, so without this
+	// set a shard pruned from shardReaders by the cleanup ticker would be
+	// rediscovered as new and read again from its checkpoint (or
+	// TRIM_HORIZON) on every refresh after cleanup. Entries are dropped once
+	// the shard is no longer listed. Guarded by the same lock as
+	// shardReaders (d.mu).
+	completedShards map[string]struct{}
+	snapshot        *snapshotState     // nil if snapshot mode is "none"
+	incremental     *incsnapshot.State // nil unless the incremental snapshot is enabled
+	shardRefreshCh  chan struct{}      // Signal coordinator to refresh shards immediately
+	// parentFailures tracks shards discovery fails to prepare across refresh
+	// cycles, so an unreadable parent cannot hold its children back forever.
+	parentFailures parentPrepareFailures
 
-	pendingAcks       sync.WaitGroup
+	// refreshInterval and cleanupInterval override shardRefreshInterval and
+	// shardCleanupInterval when non-zero (tests drive coordinators with
+	// millisecond intervals).
+	refreshInterval time.Duration
+	cleanupInterval time.Duration
+
 	backgroundWorkers sync.WaitGroup // Tracks background goroutines for proper cleanup
-	closed            atomic.Bool
+
+	// ackMu makes Close wait for the ack functions that are running. Each ack
+	// function holds the read lock while it checks closed and does its work.
+	// Close holds the write lock to set closed. After that, no ack function
+	// runs, and all later acks are dropped without a checkpoint. Close has no
+	// timeout for this wait: the ack context limits a running checkpoint
+	// write, and Benthos waits for its own pending acks before it calls Close.
+	ackMu sync.RWMutex
+	// closed is true after Close starts. The ack functions read it, and drop
+	// the ack when it is true. Guarded by ackMu.
+	closed bool
+
+	// msgSenders tracks single-table producers outside the shard coordinator
+	// (the incremental backfill) that send on msgChan. The coordinator waits
+	// on it before closing msgChan, so a late send cannot hit a closed channel.
+	msgSenders sync.WaitGroup
+	// backfillCancel cancels the single-table incremental backfill; the
+	// shard coordinator calls it before waiting on msgSenders. Set before the
+	// coordinator starts; nil when no backfill runs.
+	backfillCancel context.CancelFunc
+	// backfills orders multi-table incremental backfills; nil unless
+	// the incremental snapshot is enabled in multi-table mode.
+	backfills *incsnapshot.TableQueue
+
+	// honorStartFrom (single-table path; see tableStream.honorStartFrom for
+	// multi-table) is true only until the first successful shard discovery of
+	// a pipeline with no pre-existing checkpoint state. start_from applies
+	// exclusively to that case: shards that appear later (stream rotation
+	// children) or after a restart with state must start at TRIM_HORIZON, or
+	// their backlog would be silently skipped under start_from: latest.
+	honorStartFrom atomic.Bool
 }
 
 type dynamoDBCDCMetrics struct {
@@ -450,6 +760,30 @@ type dynamoDBCDCMetrics struct {
 	snapshotSegmentDuration *service.MetricTimer   // Tracks segment scan duration
 	checkpointFailures      *service.MetricCounter // Counts checkpoint write failures
 	failoverSkipped         *service.MetricCounter // Counts records skipped during global-table failover replay
+	snapshotWindowDropped   *service.MetricCounter // Counts snapshot items a stream touch removed (skipped at Hold or dropped while held)
+	snapshotWindowHeld      *service.MetricGauge   // Live items held in incremental snapshot windows
+	snapshotWindowWait      *service.MetricTimer   // Time from a page's read to its release
+	backfillTablesPending   *service.MetricGauge   // Tables queued whose incremental backfill has not started yet
+}
+
+// newDynamoDBCDCMetrics builds the input's metric set (shared with tests so
+// the field list cannot drift and leave nil gauges behind).
+func newDynamoDBCDCMetrics(m *service.Metrics) dynamoDBCDCMetrics {
+	return dynamoDBCDCMetrics{
+		shardsTracked:           m.NewGauge(metricShardsTracked),
+		shardsActive:            m.NewGauge(metricShardsActive),
+		snapshotState:           m.NewGauge(metricSnapshotState),
+		snapshotRecordsRead:     m.NewCounter(metricSnapshotRecordsRead),
+		snapshotSegmentsActive:  m.NewGauge(metricSnapshotSegmentsActive),
+		snapshotBufferOverflow:  m.NewCounter(metricSnapshotBufferOverflow),
+		snapshotSegmentDuration: m.NewTimer(metricSnapshotSegmentDuration),
+		checkpointFailures:      m.NewCounter(metricCheckpointFailures),
+		failoverSkipped:         m.NewCounter(metricFailoverSkipped),
+		snapshotWindowDropped:   m.NewCounter(metricSnapshotWindowDropped),
+		snapshotWindowHeld:      m.NewGauge(metricSnapshotWindowHeld),
+		snapshotWindowWait:      m.NewTimer(metricSnapshotWindowWait),
+		backfillTablesPending:   m.NewGauge(metricBackfillTablesPending),
+	}
 }
 
 type dynamoDBShardReader struct {
@@ -478,13 +812,34 @@ type snapshotState struct {
 	segmentsTotal int
 }
 
-// snapshotSequenceBuffer tracks sequence numbers seen during snapshot for deduplication.
+// waitAckGate blocks until every batch counted on gate has been acked or
+// nacked, or ctx is cancelled. The gate is per connection attempt: batches a
+// previous attempt left buffered in a replaced msgChan settle (or leak) on
+// their own attempt's gate and can never wedge the current one.
+func waitAckGate(ctx context.Context, gate *sync.WaitGroup) error {
+	drained := make(chan struct{})
+	go func() {
+		// May outlive this call if ctx fires first; bounded by process lifetime.
+		gate.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// snapshotSequenceBuffer tracks the snapshot start time of each item the
+// snapshot emitted. CDC events use it to skip versions of an item that the
+// snapshot already emitted.
 //
 // Architecture: Lock-free sharded hash table design
 //
-// Instead of a single map[string]string with one lock (which would cause severe contention
-// with parallel snapshot segment readers), this uses 32 independent shards, each with its
-// own lock. Keys are distributed across shards using FNV-1a hash.
+// Instead of a single map with one lock (which would cause severe contention
+// with parallel snapshot segment readers), this uses 32 independent shards,
+// each with its own lock. Keys are distributed across shards using FNV-1a hash.
 //
 // Concurrency improvement: 10-30x less lock contention on high-core machines
 //
@@ -506,8 +861,13 @@ type snapshotSequenceBuffer struct {
 // bufferShard is a single shard of the buffer with its own lock.
 // Each shard handles ~1/32 of all keys (on average, due to FNV-1a distribution).
 type bufferShard struct {
-	mu        sync.RWMutex
-	sequences map[string]string // item key -> sequence number seen in snapshot
+	mu sync.RWMutex
+
+	// sequences maps an item key to the snapshot start time. It stores
+	// time.Time, not a formatted string, because the snapshot start is in the
+	// host zone and the stream record time is in UTC. Strings in different
+	// zones do not compare in time order.
+	sequences map[string]time.Time
 }
 
 func newSnapshotSequenceBuffer(maxSize int) *snapshotSequenceBuffer {
@@ -516,7 +876,7 @@ func newSnapshotSequenceBuffer(maxSize int) *snapshotSequenceBuffer {
 	}
 	// Initialize each shard
 	for i := range buf.shards {
-		buf.shards[i].sequences = make(map[string]string, maxSize/numBufferShards)
+		buf.shards[i].sequences = make(map[string]time.Time, maxSize/numBufferShards)
 	}
 	return buf
 }
@@ -548,7 +908,7 @@ func (s *snapshotSequenceBuffer) getShard(key string) *bufferShard {
 	return &s.shards[hash%numBufferShards]
 }
 
-func (s *snapshotSequenceBuffer) RecordSnapshotItem(key, sequenceNum string) {
+func (s *snapshotSequenceBuffer) RecordSnapshotItem(key string, snapshotStart time.Time) {
 	// Quick overflow check without locking
 	if s.overflow.Load() {
 		return
@@ -560,7 +920,7 @@ func (s *snapshotSequenceBuffer) RecordSnapshotItem(key, sequenceNum string) {
 
 	// Check if key already exists (update, not insert)
 	if _, exists := shard.sequences[key]; exists {
-		shard.sequences[key] = sequenceNum
+		shard.sequences[key] = snapshotStart
 		return
 	}
 
@@ -575,10 +935,10 @@ func (s *snapshotSequenceBuffer) RecordSnapshotItem(key, sequenceNum string) {
 		return
 	}
 
-	shard.sequences[key] = sequenceNum
+	shard.sequences[key] = snapshotStart
 }
 
-func (s *snapshotSequenceBuffer) ShouldSkipCDCEvent(key, sequenceNum string) bool {
+func (s *snapshotSequenceBuffer) ShouldSkipCDCEvent(key string, cdcTime time.Time) bool {
 	// If buffer overflowed, we can't deduplicate reliably
 	// Better to emit duplicates than lose data
 	if s.overflow.Load() {
@@ -587,16 +947,17 @@ func (s *snapshotSequenceBuffer) ShouldSkipCDCEvent(key, sequenceNum string) boo
 
 	shard := s.getShard(key)
 	shard.mu.RLock()
-	snapshotSeq, exists := shard.sequences[key]
+	snapshotStart, exists := shard.sequences[key]
 	shard.mu.RUnlock()
 
 	if !exists {
 		return false
 	}
 
-	// Skip if CDC event sequence <= snapshot sequence
-	// This means we already emitted this version in the snapshot
-	return sequenceNum <= snapshotSeq
+	// Skip only if the CDC event happened before the snapshot start, so the snapshot already emitted this version.
+	// ApproximateCreationDateTime is rounded down to the second, but the snapshot start keeps nanoseconds. An event
+	// stamped in the start second can have happened after the start, so we keep it (a possible duplicate, not a loss).
+	return cdcTime.Before(snapshotStart.Truncate(time.Second))
 }
 
 func (s *snapshotSequenceBuffer) IsOverflow() bool {
@@ -671,6 +1032,30 @@ func parseTableTagFilter(filter string) (map[string][]string, error) {
 	return result, nil
 }
 
+// newInputRecordBatcher builds the input's record batcher over cp. The
+// budget scales with the larger of checkpoint_limit and batch_size: readers
+// reserve the full batch_size before every read, so a checkpoint_limit below
+// batch_size must not shrink the budget below what batch-sized reads need -
+// otherwise TryReserve refuses whenever anything is in flight and the whole
+// input serializes to one batch in flight globally. The persister is started
+// separately (RecordBatcher.Run) once the input's workers are running.
+func newInputRecordBatcher(conf dynamoDBCDCConfig, cp *Checkpointer, failures *service.MetricCounter, log *service.Logger) *RecordBatcher {
+	// Built explicitly so a nil *Checkpointer stays a nil interface (tests).
+	var store checkpointer
+	if cp != nil {
+		store = cp
+	}
+	b := NewRecordBatcher(conf.maxTrackedShards, max(conf.checkpointLimit, conf.batchSize), store, failures, log)
+	// Configs built in tests leave these zero; keep the defaults then.
+	if conf.checkpointRetryInitial > 0 {
+		b.retryInitial = conf.checkpointRetryInitial
+	}
+	if conf.checkpointRetryMax > 0 {
+		b.retryMax = conf.checkpointRetryMax
+	}
+	return b
+}
+
 // validateDynamoDBCDCConfig validates the configuration for consistency
 func validateDynamoDBCDCConfig(conf dynamoDBCDCConfig) error {
 	// Validate tag discovery mode requirements
@@ -689,8 +1074,22 @@ func validateDynamoDBCDCConfig(conf dynamoDBCDCConfig) error {
 		return errors.New("global_table requires at least one replica region in global_table_replicas")
 	}
 
+	if conf.signalTable != "" && slices.Contains(conf.tables, conf.signalTable) {
+		return fmt.Errorf("signal_table_name %q must not also appear in tables", conf.signalTable)
+	}
+
 	if strings.Contains(conf.checkpointNamespace, "#") {
 		return errors.New("checkpoint_namespace must not contain '#'")
+	}
+
+	// The GetRecords Limit range; also keeps batch_size at or below the
+	// tracker budget's floor so a reservation can always eventually fit.
+	if conf.batchSize < 1 || conf.batchSize > 1000 {
+		return errors.New("batch_size must be between 1 and 1000")
+	}
+
+	if conf.checkpointRetryMax < conf.checkpointRetryInitial {
+		return fmt.Errorf("checkpoint_retry_max_interval (%v) must not be less than checkpoint_retry_initial_interval (%v)", conf.checkpointRetryMax, conf.checkpointRetryInitial)
 	}
 
 	// Validate snapshot configuration
@@ -706,13 +1105,24 @@ func validateDynamoDBCDCConfig(conf dynamoDBCDCConfig) error {
 		return fmt.Errorf("snapshot_throttle must be greater than 0, got %v", conf.snapshot.throttle)
 	}
 
-	// Snapshot mode is only supported for single-table streaming.
+	// Snapshot modes other than incremental are only supported for
+	// single-table streaming; incremental is multi-table capable.
 	// Tag discovery is always multi-table. Includelist with >1 table is multi-table.
-	// Includelist with exactly 1 table routes to the single-table path at runtime.
+	// Includelist with exactly 1 table routes to the single-table path at
+	// runtime, unless a signal table is set: it is one more stream.
 	isMultiTable := conf.tableDiscoveryMode == discoveryModeTag ||
-		len(conf.tables) > 1
-	if conf.snapshot.mode != snapshotModeNone && isMultiTable {
-		return fmt.Errorf("snapshot_mode %q is not supported with multi-table streaming; use snapshot_mode: none", conf.snapshot.mode)
+		len(conf.tables) > 1 || conf.signalTable != ""
+	if conf.signalTable != "" && conf.snapshot.mode != snapshotModeNone && conf.snapshot.mode != snapshotModeIncremental {
+		return fmt.Errorf("snapshot_mode %q cannot be used with signal_table_name: a signal table makes the input multi-table; use snapshot_mode none, with incremental_snapshot.enabled for a backfill", conf.snapshot.mode)
+	}
+	if conf.snapshot.mode != snapshotModeNone && conf.snapshot.mode != snapshotModeIncremental && isMultiTable {
+		return fmt.Errorf("snapshot_mode %q is not supported with multi-table streaming; use snapshot_mode: none, with incremental_snapshot.enabled for a backfill", conf.snapshot.mode)
+	}
+	if conf.snapshot.watermarkMargin < 0 {
+		return fmt.Errorf("incremental_snapshot.watermark_margin must not be negative, got %v", conf.snapshot.watermarkMargin)
+	}
+	if conf.snapshot.idleShardGrace <= 0 {
+		return fmt.Errorf("incremental_snapshot.idle_shard_grace must be greater than 0, got %v", conf.snapshot.idleShardGrace)
 	}
 
 	return nil
@@ -764,10 +1174,22 @@ func dynamoCDCInputConfigFromParsed(pConf *service.ParsedConfig) (conf dynamoDBC
 	if conf.maxTrackedShards, err = pConf.FieldInt(dciFieldMaxTrackedShards); err != nil {
 		return
 	}
+	if conf.checkpointRetryInitial, err = pConf.FieldDuration(dciFieldCheckpointRetryInitial); err != nil {
+		return
+	}
+	if conf.checkpointRetryMax, err = pConf.FieldDuration(dciFieldCheckpointRetryMax); err != nil {
+		return
+	}
 	if conf.throttleBackoff, err = pConf.FieldDuration(dciFieldThrottleBackoff); err != nil {
 		return
 	}
 	if conf.snapshot.mode, err = pConf.FieldString(dciFieldSnapshotMode); err != nil {
+		return
+	}
+	// Lint rejects it as an enum value, but a config parsed without lint
+	// would otherwise still select the internal mode.
+	if conf.snapshot.mode == snapshotModeIncremental {
+		err = fmt.Errorf("%s: %s is not a valid option, set %s.%s: true instead", dciFieldSnapshotMode, snapshotModeIncremental, dciFieldIncrementalSnapshot, dciFieldIncSnapshotEnabled)
 		return
 	}
 	if conf.snapshot.segments, err = pConf.FieldInt(dciFieldSnapshotSegments); err != nil {
@@ -785,10 +1207,35 @@ func dynamoCDCInputConfigFromParsed(pConf *service.ParsedConfig) (conf dynamoDBC
 	if conf.snapshot.bufferSize, err = pConf.FieldInt(dciFieldSnapshotBufferSize); err != nil {
 		return
 	}
+	if conf.snapshot.watermarkMargin, err = pConf.FieldDuration(dciFieldIncrementalSnapshot, dciFieldIncSnapshotMargin); err != nil {
+		return
+	}
+	if conf.snapshot.idleShardGrace, err = pConf.FieldDuration(dciFieldIncrementalSnapshot, dciFieldIncSnapshotIdleGrace); err != nil {
+		return
+	}
+	if conf.signalTable, err = pConf.FieldString(dciFieldSignalTable); err != nil {
+		return
+	}
+	var incEnabled bool
+	if incEnabled, err = pConf.FieldBool(dciFieldIncrementalSnapshot, dciFieldIncSnapshotEnabled); err != nil {
+		return
+	}
+	if incEnabled {
+		// Both read the same items, so enabling both would deliver them twice.
+		if conf.snapshot.mode != snapshotModeNone {
+			err = fmt.Errorf("%s.%s requires %s: none, got %q: the two are mutually exclusive snapshot modes", dciFieldIncrementalSnapshot, dciFieldIncSnapshotEnabled, dciFieldSnapshotMode, conf.snapshot.mode)
+			return
+		}
+		conf.snapshot.mode = snapshotModeIncremental
+	}
 	return
 }
 
 func newDynamoDBCDCInputFromConfig(pConf *service.ParsedConfig, mgr *service.Resources) (*dynamoDBCDCInput, error) {
+	if err := license.CheckRunningEnterprise(mgr); err != nil {
+		return nil, err
+	}
+
 	conf, err := dynamoCDCInputConfigFromParsed(pConf)
 	if err != nil {
 		return nil, err
@@ -814,26 +1261,23 @@ func newDynamoDBCDCInputFromConfig(pConf *service.ParsedConfig, mgr *service.Res
 		tableStreams: make(map[string]*tableStream),
 		shutSig:      shutdown.NewSignaller(),
 		log:          mgr.Logger(),
-		metrics: dynamoDBCDCMetrics{
-			shardsTracked:           mgr.Metrics().NewGauge(metricShardsTracked),
-			shardsActive:            mgr.Metrics().NewGauge(metricShardsActive),
-			snapshotState:           mgr.Metrics().NewGauge(metricSnapshotState),
-			snapshotRecordsRead:     mgr.Metrics().NewCounter(metricSnapshotRecordsRead),
-			snapshotSegmentsActive:  mgr.Metrics().NewGauge(metricSnapshotSegmentsActive),
-			snapshotBufferOverflow:  mgr.Metrics().NewCounter(metricSnapshotBufferOverflow),
-			snapshotSegmentDuration: mgr.Metrics().NewTimer(metricSnapshotSegmentDuration),
-			checkpointFailures:      mgr.Metrics().NewCounter(metricCheckpointFailures),
-			failoverSkipped:         mgr.Metrics().NewCounter(metricFailoverSkipped),
-		},
+		metrics:      newDynamoDBCDCMetrics(mgr.Metrics()),
 	}
 
 	// Always initialize snapshot state (needed for state tracking and metrics)
 	input.snapshot = &snapshotState{
 		segmentsTotal: conf.snapshot.segments,
 	}
-	// Initialize scanner and buffer only if snapshot mode is enabled
-	if conf.snapshot.mode != snapshotModeNone && conf.snapshot.dedupe {
+	// The dedupe buffer only serves snapshot_and_cdc: snapshot_only never
+	// streams, and incremental orders snapshot items through its window.
+	if conf.snapshot.mode == snapshotModeAndCDC && conf.snapshot.dedupe {
 		input.snapshot.seqBuffer = newSnapshotSequenceBuffer(conf.snapshot.bufferSize)
+	}
+	// Same multi-table test as validation. Multi-table incremental keeps its
+	// state per table stream instead.
+	isMultiTable := conf.tableDiscoveryMode == discoveryModeTag || len(conf.tables) > 1 || conf.signalTable != ""
+	if conf.snapshot.mode == snapshotModeIncremental && !isMultiTable {
+		input.incremental = incsnapshot.NewState(conf.snapshot.watermarkMargin, conf.snapshot.idleShardGrace)
 	}
 
 	return input, nil
@@ -880,6 +1324,11 @@ func (d *dynamoDBCDCInput) discoverTablesByTag(ctx context.Context) ([]string, e
 
 		// Check each table for matching tags
 		for _, tableName := range listOutput.TableNames {
+			// The signal table is streamed as such, never as a source table.
+			if tableName == d.conf.signalTable {
+				continue
+			}
+
 			// Get table ARN first (with timeout)
 			descCtx, descCancel := context.WithTimeout(ctx, defaultAPICallTimeout)
 			descOutput, err := d.dynamoClient.DescribeTable(descCtx, &dynamodb.DescribeTableInput{
@@ -972,12 +1421,21 @@ func (d *dynamoDBCDCInput) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("discovering tables: %w", err)
 	}
+	if d.conf.signalTable != "" {
+		tables = slices.DeleteFunc(slices.Clone(tables), func(t string) bool { return t == d.conf.signalTable })
+	}
 
 	if len(tables) == 0 {
 		return errors.New("no tables found to stream from")
 	}
 
 	d.log.Infof("Discovered %d table(s) to stream: %v", len(tables), tables)
+
+	// The signal table is one more stream, so the input always takes the
+	// multi-table path when one is set.
+	if d.conf.signalTable != "" {
+		return d.connectMultipleTables(ctx, append(tables, d.conf.signalTable))
+	}
 
 	// Use optimized single-table code path when there is exactly one table
 	// This covers both "single" mode and "includelist" mode with one table
@@ -997,8 +1455,7 @@ func (d *dynamoDBCDCInput) connectSingleTable(ctx context.Context, tableName str
 		TableName: &tableName,
 	})
 	if err != nil {
-		var aerr *types.ResourceNotFoundException
-		if errors.As(err, &aerr) {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
 			return fmt.Errorf("table %s does not exist", tableName)
 		}
 		return fmt.Errorf("describing table %s: %w", tableName, err)
@@ -1011,30 +1468,49 @@ func (d *dynamoDBCDCInput) connectSingleTable(ctx context.Context, tableName str
 
 	// Store key schema for snapshot deduplication
 	d.keySchema = descTable.Table.KeySchema
+	if d.conf.snapshot.mode == snapshotModeIncremental {
+		if err := incsnapshot.RequireNewImage(tableName, descTable.Table.StreamSpecification); err != nil {
+			return err
+		}
+	}
 
 	// Initialize checkpointer
 	d.checkpointer, err = NewCheckpointer(ctx, d.dynamoClient, CheckpointerConfig{
-		TableName:       d.conf.checkpointTable,
-		SourceTable:     tableName,
-		StreamArn:       *d.streamArn,
-		Namespace:       d.conf.checkpointNamespace,
-		CheckpointLimit: d.conf.checkpointLimit,
-		GlobalTable:     d.conf.globalTable,
-		Region:          d.awsConf.Region,
-		ReplicaRegions:  d.conf.globalTableReplicas,
+		TableName:            d.conf.checkpointTable,
+		SourceTable:          tableName,
+		StreamArn:            *d.streamArn,
+		Namespace:            d.conf.checkpointNamespace,
+		CheckpointLimit:      d.conf.checkpointLimit,
+		GlobalTable:          d.conf.globalTable,
+		Region:               d.awsConf.Region,
+		ReplicaRegions:       d.conf.globalTableReplicas,
+		ClearSnapshotRequest: d.conf.signalTable != "",
 	}, d.log)
 	if err != nil {
 		return fmt.Errorf("creating checkpointer: %w", err)
 	}
 
-	// Initialize record batcher
-	d.recordBatcher = NewRecordBatcher(d.conf.maxTrackedShards, d.conf.checkpointLimit, d.log)
+	// Initialize record batcher. Its checkpoint persister starts with the
+	// shard coordinator (startSingleTableCoordinator), once this attempt
+	// can no longer fail: Benthos retries a failed Connect, and a worker
+	// started before the checkpoint state probe or shard discovery would
+	// outlive the attempt that started it.
+	d.recordBatcher = newInputRecordBatcher(d.conf, d.checkpointer, d.metrics.checkpointFailures, d.log)
+
+	// start_from only applies to a genuinely fresh pipeline: if any checkpoint
+	// state already exists, shards without checkpoints are rotation children
+	// created while we were down and must be read from TRIM_HORIZON.
+	hasState, err := d.checkpointer.HasAnyState(ctx)
+	if err != nil {
+		return fmt.Errorf("probing checkpoint state: %w", err)
+	}
+	d.honorStartFrom.Store(!hasState)
 
 	d.log.Infof("Connected to DynamoDB stream: %s", *d.streamArn)
 
 	// Handle snapshot mode
 	if d.conf.snapshot.mode != snapshotModeNone {
-		return d.connectWithSnapshot(ctx, tableName)
+		return d.connectWithSnapshot(ctx, tableName, descTable.ResultMetadata)
 	}
 
 	// CDC-only mode (existing behavior)
@@ -1044,8 +1520,13 @@ func (d *dynamoDBCDCInput) connectSingleTable(ctx context.Context, tableName str
 // connectMultipleTables handles streaming from multiple tables simultaneously
 func (d *dynamoDBCDCInput) connectMultipleTables(ctx context.Context, tables []string) error {
 	// Initialize each table stream
+	var signalErr error
 	for _, tableName := range tables {
 		if _, err := d.initializeTableStream(ctx, tableName); err != nil {
+			if tableName == d.conf.signalTable {
+				signalErr = err
+				continue
+			}
 			d.log.Errorf("Failed to initialize table stream for %s: %v", tableName, err)
 			// Continue with other tables rather than failing completely
 			continue
@@ -1054,13 +1535,52 @@ func (d *dynamoDBCDCInput) connectMultipleTables(ctx context.Context, tables []s
 
 	d.mu.RLock()
 	tableCount := len(d.tableStreams)
+	_, signalOK := d.tableStreams[d.conf.signalTable]
 	d.mu.RUnlock()
 
-	if tableCount == 0 {
+	// Signals cannot be sent without the signal table, so its failure is not
+	// tolerated like a source table's.
+	if d.conf.signalTable != "" && !signalOK {
+		if signalErr == nil {
+			signalErr = fmt.Errorf("signal_table_name %s was not initialized", d.conf.signalTable)
+		}
+		return signalErr
+	}
+
+	// A signal table alone has nothing to stream.
+	sourceCount := tableCount
+	if d.conf.signalTable != "" {
+		sourceCount--
+	}
+	if sourceCount == 0 {
 		return errors.New("initializing table streams: none succeeded")
 	}
 
 	d.log.Infof("Successfully initialized %d table stream(s)", tableCount)
+
+	// The queue exists before any coordinator starts: the signal table's
+	// reader may push to it as soon as it runs, and so may a retried prepare.
+	if d.conf.snapshot.mode == snapshotModeIncremental {
+		d.backfills = incsnapshot.NewTableQueue()
+	}
+
+	// Incremental backfills are prepared before any shard is discovered or
+	// any coordinator starts, so a stale-checkpoint reset precedes every
+	// reader checkpoint advance. Only tables that need a backfill are queued.
+	// A failed prepare is retried in the background, outliving this Connect
+	// call (but not the input).
+	var needBackfill []string
+	if d.conf.snapshot.mode == snapshotModeIncremental {
+		d.mu.RLock()
+		streams := maps.Clone(d.tableStreams)
+		d.mu.RUnlock()
+		retryCtx := context.WithoutCancel(ctx)
+		for _, tableName := range slices.Sorted(maps.Keys(streams)) {
+			if d.prepareOrRetryTableBackfill(ctx, retryCtx, tableName, streams[tableName]) {
+				needBackfill = append(needBackfill, tableName)
+			}
+		}
+	}
 
 	// Discover shards synchronously so that shard iterators (especially LATEST)
 	// are positioned before Connect returns. This prevents a race where writes
@@ -1073,12 +1593,24 @@ func (d *dynamoDBCDCInput) connectMultipleTables(ctx context.Context, tables []s
 	}
 	d.mu.RUnlock()
 
+	// Tables are queued by name so the backfill order (and its logs) is
+	// deterministic.
+	for _, tableName := range needBackfill {
+		d.backfills.Push(tableName)
+	}
+
 	// Start coordinators for all tables
 	d.mu.RLock()
 	for tableName, ts := range d.tableStreams {
 		d.startTableCoordinator(tableName, ts)
 	}
 	d.mu.RUnlock()
+
+	// The queue worker starts after every coordinator, so each table's shard
+	// readers are running before its Scan begins.
+	if d.conf.snapshot.mode == snapshotModeIncremental {
+		d.startBackgroundWorker("incremental snapshot queue", d.runBackfillQueue)
+	}
 
 	// Start periodic table discovery if enabled
 	if d.conf.tableDiscoveryInterval > 0 && d.conf.tableDiscoveryMode != discoveryModeSingle {
@@ -1125,23 +1657,42 @@ func (d *dynamoDBCDCInput) initializeTableStream(ctx context.Context, tableName 
 
 	streamArn := *descTable.Table.LatestStreamArn
 
+	// Signals are read from the inserted item, so the stream must carry it.
+	isSignalTable := tableName == d.conf.signalTable
+	if isSignalTable {
+		if err := incsnapshot.RequireSignalStreamView(tableName, descTable.Table.StreamSpecification); err != nil {
+			return false, err
+		}
+	}
+
 	// Initialize checkpointer for this table
 	checkpointer, err := NewCheckpointer(ctx, d.dynamoClient, CheckpointerConfig{
-		TableName:       d.conf.checkpointTable,
-		SourceTable:     tableName,
-		StreamArn:       streamArn,
-		Namespace:       d.conf.checkpointNamespace,
-		CheckpointLimit: d.conf.checkpointLimit,
-		GlobalTable:     d.conf.globalTable,
-		Region:          d.awsConf.Region,
-		ReplicaRegions:  d.conf.globalTableReplicas,
+		TableName:            d.conf.checkpointTable,
+		SourceTable:          tableName,
+		StreamArn:            streamArn,
+		Namespace:            d.conf.checkpointNamespace,
+		CheckpointLimit:      d.conf.checkpointLimit,
+		GlobalTable:          d.conf.globalTable,
+		Region:               d.awsConf.Region,
+		ReplicaRegions:       d.conf.globalTableReplicas,
+		ClearSnapshotRequest: d.conf.signalTable != "",
 	}, d.log)
 	if err != nil {
 		return false, fmt.Errorf("creating checkpointer for table %s: %w", tableName, err)
 	}
 
-	// Initialize record batcher for this table
-	recordBatcher := NewRecordBatcher(d.conf.maxTrackedShards, d.conf.checkpointLimit, d.log)
+	// Initialize record batcher for this table; its persister starts with
+	// the table's coordinator (startTableCoordinator).
+	recordBatcher := newInputRecordBatcher(d.conf, checkpointer, d.metrics.checkpointFailures, d.log)
+
+	// start_from only applies to a genuinely fresh pipeline: if any checkpoint
+	// state already exists for this table, shards without checkpoints are
+	// rotation children created while we were down and must be read from
+	// TRIM_HORIZON.
+	hasState, err := checkpointer.HasAnyState(ctx)
+	if err != nil {
+		return false, fmt.Errorf("probing checkpoint state for table %s: %w", tableName, err)
+	}
 
 	// Re-check under write lock before inserting (another goroutine may have
 	// initialized this table concurrently during periodic discovery).
@@ -1154,7 +1705,9 @@ func (d *dynamoDBCDCInput) initializeTableStream(ctx context.Context, tableName 
 	}
 
 	// Create table stream
-	// Note: snapshot mode is not supported for multi-table streaming (validated at config time)
+	// Only snapshot_mode none, with or without the incremental snapshot,
+	// reaches the multi-table path
+	// (validated at config time).
 	ts := &tableStream{
 		tableName:      tableName,
 		streamArn:      streamArn,
@@ -1163,8 +1716,24 @@ func (d *dynamoDBCDCInput) initializeTableStream(ctx context.Context, tableName 
 		recordBatcher:  recordBatcher,
 		shardReaders:   make(map[string]*dynamoDBShardReader),
 		shardRefreshCh: make(chan struct{}, 1),
+		streamSpec:     descTable.Table.StreamSpecification,
+		// Closed by the goroutine startTableCoordinator launches.
+		coordinatorDone: make(chan struct{}),
+		isSignalTable:   isSignalTable,
 	}
+	// The signal table is never backfilled, so it gets no incremental state.
+	if d.conf.snapshot.mode == snapshotModeIncremental && !isSignalTable {
+		ts.incremental = incsnapshot.NewState(d.conf.snapshot.watermarkMargin, d.conf.snapshot.idleShardGrace)
+	}
+	ts.honorStartFrom.Store(!hasState)
 
+	// Marked prepare-pending as it is published, under the same d.mu hold,
+	// so no signal or queue pop can find the table before its first prepare
+	// (at connect or discovery) has run. That prepare clears the mark. The
+	// mark's mutex is a leaf lock, so taking it under d.mu is safe.
+	if ts.incremental != nil {
+		d.backfillRetries.beginPrepare(tableName)
+	}
 	d.tableStreams[tableName] = ts
 	d.log.Infof("Initialized table stream for %s (stream ARN: %s)", tableName, streamArn)
 
@@ -1191,25 +1760,38 @@ func (d *dynamoDBCDCInput) connectCDCOnly(ctx context.Context) error {
 		return errors.New("initializing shard readers: no active shards available")
 	}
 
-	// Start background goroutine to coordinate shard readers
-	coordinatorCtx, coordinatorCancel := d.shutSig.SoftStopCtx(context.Background())
-	d.backgroundWorkers.Add(1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				d.log.Errorf("Shard coordinator panicked: %v", r)
-			}
-			d.backgroundWorkers.Done()
-		}()
-		defer coordinatorCancel()
-		d.startShardCoordinator(coordinatorCtx)
-	}()
+	// Start the shard coordinator and the checkpoint persister in the background
+	d.startSingleTableCoordinator()
 
 	return nil
 }
 
-// connectWithSnapshot handles snapshot + CDC coordination
-func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName string) error {
+// snapshotDedupeClockSkewMargin is the time that handleSnapshotBatch subtracts
+// from the snapshot start when it records a scanned item for the dedupe. The
+// start comes from the host clock and stream stamps from the AWS clock, so a
+// host clock ahead of AWS can stamp a write after the start as older than the
+// start. A larger margin gives more duplicates, never loss. 1 min is far more
+// than the skew of a host that syncs its clock with NTP.
+const snapshotDedupeClockSkewMargin = time.Minute
+
+// warnIfHostClockAhead logs a warning when the clock skew that the SDK measured
+// on an AWS response puts the host clock more than
+// snapshotDedupeClockSkewMargin ahead of AWS.
+func (d *dynamoDBCDCInput) warnIfHostClockAhead(md smithymiddleware.Metadata) {
+	// The SDK skew is the AWS time minus the host time.
+	if skew, ok := awsmiddleware.GetAttemptSkew(md); ok && -skew > snapshotDedupeClockSkewMargin {
+		d.log.Warnf("The host clock is about %v ahead of AWS, more than the %v that %s allows. The input can skip CDC events for writes made just after the snapshot start. Sync the host clock, or set %s: false to keep these writes as duplicates.",
+			(-skew).Round(time.Second), snapshotDedupeClockSkewMargin, dciFieldSnapshotDedupe, dciFieldSnapshotDedupe)
+	}
+}
+
+// connectWithSnapshot handles snapshot + CDC coordination. descTableMetadata
+// holds the clock skew that the SDK measured on DescribeTable.
+func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName string, descTableMetadata smithymiddleware.Metadata) error {
+	if d.conf.snapshot.mode == snapshotModeIncremental {
+		return d.connectIncrementalSingle(ctx, tableName)
+	}
+
 	// Record snapshot start time BEFORE doing anything else
 	d.snapshot.startTime = time.Now()
 
@@ -1262,6 +1844,10 @@ func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName st
 	// 1. Start CDC readers FIRST (if snapshot_and_cdc mode)
 	//    This ensures we capture ALL changes that happen during snapshot
 	if d.conf.snapshot.mode == snapshotModeAndCDC {
+		if d.conf.snapshot.dedupe {
+			d.warnIfHostClockAhead(descTableMetadata)
+		}
+
 		d.log.Info("Starting CDC readers before snapshot to prevent data loss")
 
 		// Initialize shards
@@ -1269,19 +1855,19 @@ func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName st
 			return fmt.Errorf("initializing shards: %w", err)
 		}
 
-		// Start shard coordinator in background
-		coordinatorCtx, coordinatorCancel := d.shutSig.SoftStopCtx(context.Background())
-		d.backgroundWorkers.Add(1)
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					d.log.Errorf("CDC shard coordinator panicked during snapshot: %v", r)
-				}
-				d.backgroundWorkers.Done()
-			}()
-			defer coordinatorCancel()
-			d.startShardCoordinator(coordinatorCtx)
-		}()
+		// The snapshot's data-loss guarantee depends on CDC readers running
+		// first, so committing zero shards must fail the connection attempt
+		// (per-shard preparation failures are non-fatal inside refreshShards)
+		// rather than silently snapshotting without CDC coverage.
+		d.mu.RLock()
+		activeCount := len(d.shardReaders)
+		d.mu.RUnlock()
+		if activeCount == 0 {
+			return errors.New("initializing shard readers: no active shards available")
+		}
+
+		// Start the shard coordinator and the checkpoint persister in the background
+		d.startSingleTableCoordinator()
 
 		d.log.Info("CDC readers started, will capture changes during snapshot")
 	}
@@ -1290,21 +1876,34 @@ func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName st
 	d.snapshot.state.Store(snapshotStateInProgress)
 	d.metrics.snapshotState.Set(int64(snapshotStateInProgress))
 
-	// Initialize snapshot scanner
+	// Initialize snapshot scanner. Progress persistence is ack-gated: the
+	// tracker below persists a segment's position only once every batch at or
+	// below it has been acknowledged downstream.
+	// The tracker and completion gate are scoped to this connection attempt
+	// and captured by the scanner callbacks below: a previous attempt's
+	// still-live scanner keeps its own pair, so it can neither interleave a
+	// second scan cursor into this attempt's ordered tracker (which would
+	// break TrackBatch's scan-order contract and could persist positions or
+	// Complete=true past un-acked items) nor leave this attempt's gate
+	// permanently un-drainable via batches orphaned in a replaced msgChan.
+	segments := resolveSnapshotSegments(snapshotCheckpoint, d.conf.snapshot.segments, tableName, d.log)
+	ackTracker := newSnapshotAckTracker(d.checkpointer, defaultSnapshotCheckpointBatchInterval, segments, d.log)
+	ackGate := new(sync.WaitGroup)
+	d.mu.RLock()
+	keySchema := d.keySchema
+	d.mu.RUnlock()
 	d.snapshot.scanner = NewSnapshotScanner(SnapshotScannerConfig{
-		Client:             d.dynamoClient,
-		Table:              tableName,
-		Segments:           d.conf.snapshot.segments,
-		BatchSize:          d.conf.snapshot.batchSize,
-		Throttle:           d.conf.snapshot.throttle,
-		Checkpointer:       d.checkpointer,
-		CheckpointInterval: 10, // Checkpoint every 10 batches (10x cost reduction)
-		Logger:             d.log,
+		Client:    d.dynamoClient,
+		Table:     tableName,
+		Segments:  segments,
+		BatchSize: d.conf.snapshot.batchSize,
+		Throttle:  d.conf.snapshot.throttle,
+		Logger:    d.log,
 	})
 
 	// Set batch callback to send snapshot records to msgChan
-	d.snapshot.scanner.SetBatchCallback(func(ctx context.Context, items []map[string]dynamodbtypes.AttributeValue, segment int) error {
-		return d.handleSnapshotBatch(ctx, items, segment, tableName)
+	d.snapshot.scanner.SetBatchCallback(func(ctx context.Context, items []map[string]dynamodbtypes.AttributeValue, segment int, lastKey map[string]dynamodbtypes.AttributeValue) error {
+		return d.handleSnapshotBatch(ctx, items, segment, tableName, keySchema, lastKey, ackTracker, ackGate)
 	})
 
 	// Set progress callback to update metrics
@@ -1312,9 +1911,18 @@ func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName st
 		d.metrics.snapshotSegmentsActive.Set(int64(d.snapshot.scanner.ActiveSegments()))
 	})
 
-	// Set checkpoint failure callback to track failures
-	d.snapshot.scanner.SetCheckpointFailedCallback(func(_ int, _ error) {
-		d.metrics.checkpointFailures.Incr(1)
+	// Seal each segment behind its in-flight batches so Complete=true only
+	// persists after they are all acknowledged. A failed completion WRITE is
+	// non-fatal: aborting the scan over a retryable store error would cancel
+	// every sibling segment and discard their un-persisted acked progress.
+	// The marker is already registered in the tracker either way, and the
+	// write is re-driven by FlushCompleted once the ack gate drains.
+	d.snapshot.scanner.SetSegmentSealedCallback(func(ctx context.Context, segment int) error {
+		if err := ackTracker.SealSegment(ctx, segment); err != nil {
+			d.metrics.checkpointFailures.Incr(1)
+			d.log.Warnf("Failed to persist completion for snapshot segment %d (will retry once all acks drain): %v", segment, err)
+		}
+		return nil
 	})
 
 	// Set segment completion callback to track scan duration
@@ -1350,6 +1958,43 @@ func (d *dynamoDBCDCInput) connectWithSnapshot(ctx context.Context, tableName st
 				d.metrics.snapshotState.Set(int64(snapshotStateFailed))
 				return
 			}
+		}
+
+		// The scan has read everything, but the snapshot is only complete once
+		// every emitted batch has settled downstream: marking it complete any
+		// earlier would let a crash skip un-acked items on restart. Blocks
+		// until acks drain or soft-stop.
+		if err := waitAckGate(scanCtx, ackGate); err == nil {
+			// Every batch has settled; re-drive any completion write that
+			// failed transiently at seal time (nothing else can retry it -
+			// the seal is each segment's last settle event). Failure here is
+			// non-fatal: the global complete marker below is the durable
+			// fact once written, and a restart before it merely re-scans
+			// from the last durable per-segment position (duplicates, never
+			// loss).
+			if flushErr := ackTracker.FlushCompleted(scanCtx); flushErr != nil {
+				d.metrics.checkpointFailures.Incr(1)
+				d.log.Warnf("Failed to re-drive snapshot completion writes for table %s: %v", tableName, flushErr)
+			}
+		} else {
+			if errors.Is(err, context.Canceled) {
+				// Graceful shutdown mid-snapshot: nothing is wrong, the
+				// un-acked items simply resume from acknowledged progress on
+				// the next run. Info rather than warn - a clean stop is normal
+				// operation - but visible, since the snapshot will resume and
+				// redeliver on the next run (matching oracledb/mssqlserver's
+				// interrupted-handoff logging).
+				d.log.Infof("Snapshot for table %s interrupted by shutdown; it will resume from acknowledged progress on the next run", tableName)
+				return
+			}
+			wrappedErr := fmt.Errorf("snapshot completion gate for table %s: %w", tableName, err)
+			d.log.Errorf("%v (the snapshot will resume from acknowledged progress on restart)", wrappedErr)
+			d.snapshot.errOnce.Do(func() {
+				d.snapshot.err = wrappedErr
+			})
+			d.snapshot.state.Store(snapshotStateFailed)
+			d.metrics.snapshotState.Set(int64(snapshotStateFailed))
+			return
 		}
 
 		// Snapshot complete
@@ -1413,10 +2058,16 @@ func describeStreamAllShards(ctx context.Context, client describeStreamPager, st
 		startID *string
 	)
 	for page := range maxDescribeStreamPages {
-		out, err := client.DescribeStream(ctx, &dynamodbstreams.DescribeStreamInput{
+		// Bound each page like every other AWS call in a discovery cycle:
+		// the SDK's default HTTP client has no overall response timeout, and
+		// an unbounded hang here would otherwise consume the caller's whole
+		// cycle budget before a single shard could be prepared.
+		pageCtx, cancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+		out, err := client.DescribeStream(pageCtx, &dynamodbstreams.DescribeStreamInput{
 			StreamArn:             streamArn,
 			ExclusiveStartShardId: startID,
 		})
+		cancel()
 		if err != nil {
 			return nil, err
 		}
@@ -1447,8 +2098,14 @@ func describeStreamAllShards(ctx context.Context, client describeStreamPager, st
 // Returns true if any checkpoint is stale (stream data no longer available).
 // This happens when the connector was down >24 hours (DynamoDB Streams retention limit).
 func (d *dynamoDBCDCInput) isCDCCheckpointStale(ctx context.Context) (bool, error) {
+	return d.isCDCCheckpointStaleFor(ctx, d.checkpointer, d.streamArn)
+}
+
+// isCDCCheckpointStaleFor is isCDCCheckpointStale for any table's checkpointer
+// and stream.
+func (d *dynamoDBCDCInput) isCDCCheckpointStaleFor(ctx context.Context, cp *Checkpointer, streamArn *string) (bool, error) {
 	// Get current shards from the stream (paginated; see describeStreamAllShards).
-	shards, err := describeStreamAllShards(ctx, d.streamsClient, d.streamArn)
+	shards, err := describeStreamAllShards(ctx, d.streamsClient, streamArn)
 	if err != nil {
 		return false, fmt.Errorf("describing stream: %w", err)
 	}
@@ -1469,7 +2126,7 @@ func (d *dynamoDBCDCInput) isCDCCheckpointStale(ctx context.Context) (bool, erro
 		// sequence number against this region's stream. Doing so previously
 		// errored and was misread as a stale checkpoint, forcing a needless full
 		// re-snapshot on the first restart after failover.
-		decision, err := d.checkpointer.ResolveResume(ctx, shardID)
+		decision, err := cp.ResolveResume(ctx, shardID)
 		if err != nil {
 			return false, fmt.Errorf("resolving resume for shard %s: %w", shardID, err)
 		}
@@ -1483,17 +2140,23 @@ func (d *dynamoDBCDCInput) isCDCCheckpointStale(ctx context.Context) (bool, erro
 		}
 
 		// Try to get a shard iterator using the checkpointed sequence number.
-		// If this fails, the sequence is too old and data has expired.
+		// Only TrimmedDataAccessException means the sequence is older than the
+		// trim horizon and data has expired. Any other failure (throttling, a
+		// network error) says nothing about staleness and is returned, so a
+		// transient probe error never restarts a snapshot from scratch.
 		_, err = d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-			StreamArn:         d.streamArn,
+			StreamArn:         streamArn,
 			ShardId:           shard.ShardId,
 			ShardIteratorType: types.ShardIteratorTypeAfterSequenceNumber,
 			SequenceNumber:    &decision.SequenceNumber,
 		})
-		if err != nil {
+		if isTrimmedDataAccessError(err) {
 			d.log.Warnf("Shard %s checkpoint is stale: %v", shardID, err)
 			d.log.Warn("CDC checkpoint is stale - data may have been lost during downtime")
 			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("probing checkpoint of shard %s: %w", shardID, err)
 		}
 	}
 
@@ -1508,93 +2171,362 @@ func cdcCheckpointProbeNeeded(mode resumeMode) bool {
 	return mode == resumeExact
 }
 
+// preparedShard is a discovered shard resolved to a start position with its
+// iterator acquired, ready to be committed as a shard reader.
+type preparedShard struct {
+	shardID  string
+	iterator *string
+	cutoff   time.Time
+	// completed is set when the checkpoint store already marks the shard as
+	// read to the end (resumeCompleted): no iterator is acquired and the
+	// caller records the shard as completed instead of registering a reader.
+	completed bool
+	// trimmed reports that the checkpoint was beyond the stream's retention
+	// and the iterator fell back to TRIM_HORIZON.
+	trimmed bool
+}
+
+// prepareShardReader resolves where a shard should start (global-table
+// aware) and acquires its iterator. Each AWS call carries its own timeout so
+// one hung call cannot stall an entire discovery cycle. tableSuffix is
+// appended to log lines on the multi-table path (e.g. " (table foo)").
+func (d *dynamoDBCDCInput) prepareShardReader(ctx context.Context, cp *Checkpointer, streamArn *string, shardID, tableSuffix string, honorStartFrom bool) (preparedShard, error) {
+	resolveCtx, cancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+	decision, err := cp.ResolveResume(resolveCtx, shardID)
+	cancel()
+	if err != nil {
+		return preparedShard{}, fmt.Errorf("resolving resume for shard %s: %w", shardID, err)
+	}
+
+	var (
+		iteratorType   types.ShardIteratorType
+		sequenceNumber *string
+		cutoff         time.Time
+		trimmed        bool
+	)
+	switch decision.Mode {
+	case resumeCompleted:
+		d.log.Debugf("Shard %s%s was read to the end by an earlier run, skipping", shardID, tableSuffix)
+		return preparedShard{shardID: shardID, completed: true}, nil
+	case resumeExact:
+		iteratorType = types.ShardIteratorTypeAfterSequenceNumber
+		seq := decision.SequenceNumber
+		sequenceNumber = &seq
+		d.log.Infof("Resuming shard %s%s from checkpoint: %s", shardID, tableSuffix, seq)
+	case resumeFailover:
+		iteratorType = types.ShardIteratorTypeTrimHorizon
+		cutoff = decision.Cutoff
+		d.log.Infof("Failover resume for shard %s%s from trim horizon, skipping records at/before %s", shardID, tableSuffix, cutoff.Format(time.RFC3339))
+	default:
+		iteratorType = initialIteratorType(d.conf.startFrom, honorStartFrom)
+		d.log.Infof("Starting shard %s%s from %s", shardID, tableSuffix, iteratorType)
+	}
+
+	iter, err := d.acquireShardIterator(ctx, streamArn, shardID, iteratorType, sequenceNumber)
+	if err != nil && iteratorType == types.ShardIteratorTypeAfterSequenceNumber && isTrimmedDataAccessError(err) {
+		// The checkpoint points at records the stream has already trimmed
+		// (the pipeline was down beyond the 24h retention window). Retrying
+		// the same position fails forever, which would leave the shard, and
+		// every child shard held back behind it, unread until it ages out of
+		// the listing. Everything still retained is newer than the
+		// checkpoint, so read it from TRIM_HORIZON, as a running reader does
+		// when GetRecords hits trimmed data.
+		d.log.Warnf("Checkpoint for shard %s%s points at trimmed stream data, records between it and the trim horizon were lost; resuming from TRIM_HORIZON", shardID, tableSuffix)
+		trimmed = true
+		iter, err = d.acquireShardIterator(ctx, streamArn, shardID, types.ShardIteratorTypeTrimHorizon, nil)
+	}
+	if err != nil {
+		return preparedShard{}, fmt.Errorf("getting iterator for shard %s: %w", shardID, err)
+	}
+
+	return preparedShard{shardID: shardID, iterator: iter.ShardIterator, cutoff: cutoff, trimmed: trimmed}, nil
+}
+
+// acquireShardIterator calls GetShardIterator under its own timeout.
+func (d *dynamoDBCDCInput) acquireShardIterator(ctx context.Context, streamArn *string, shardID string, iteratorType types.ShardIteratorType, sequenceNumber *string) (*dynamodbstreams.GetShardIteratorOutput, error) {
+	iterCtx, cancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+	defer cancel()
+	return d.streamsClient.GetShardIterator(iterCtx, &dynamodbstreams.GetShardIteratorInput{
+		StreamArn:         streamArn,
+		ShardId:           &shardID,
+		ShardIteratorType: iteratorType,
+		SequenceNumber:    sequenceNumber,
+	})
+}
+
+// shardStatus is what shard discovery knows about a shard: known means it has
+// a registered reader or was already read to the end; completed means the
+// latter.
+type shardStatus struct {
+	known     bool
+	completed bool
+}
+
+// parentReleaseAfterFailures is how many consecutive refresh cycles a listed
+// parent shard may fail to prepare before its children are read anyway.
+const parentReleaseAfterFailures = 5
+
+// childWaitWarnAfterCycles is how many consecutive refresh cycles a child
+// shard may be held back behind its parent before a warning is logged (and
+// logged again every as many cycles while it keeps waiting). A parent that
+// prepares but whose reader keeps failing is never released, so without the
+// warning its children could go unread for up to 24h with no signal.
+const childWaitWarnAfterCycles = 20
+
+// parentPrepareFailures remembers, across refresh cycles, the listed shards
+// that discovery failed to prepare. A child is normally held back until its
+// parent is read to the end, but a parent that can never be prepared would
+// then stall its whole lineage until it ages out of the listing (up to 24h).
+// A parent whose GetShardIterator reports ResourceNotFoundException is gone
+// and releases its children right away; a parent failing for any other
+// reason releases them after parentReleaseAfterFailures consecutive cycles.
+// Neither persists a completion marker: the parent is still retried and read
+// if it becomes readable. It also counts how long each child has been held
+// back, so a child stuck behind a parent that prepares but never finishes is
+// reported (see childWaitWarnAfterCycles). The zero value is ready to use.
+type parentPrepareFailures struct {
+	mu       sync.Mutex
+	failures map[string]int      // consecutive failed prepares per shard
+	gone     map[string]struct{} // shards GetShardIterator reported not found
+	released map[string]struct{} // shards whose children were released (logged once)
+	waits    map[string]int      // consecutive cycles a child shard was held back
+}
+
+// recordFailure counts a failed prepare of shardID.
+func (p *parentPrepareFailures) recordFailure(shardID string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if isStreamsResourceNotFoundError(err) {
+		if p.gone == nil {
+			p.gone = map[string]struct{}{}
+		}
+		p.gone[shardID] = struct{}{}
+	}
+	if p.failures == nil {
+		p.failures = map[string]int{}
+	}
+	p.failures[shardID]++
+	delete(p.waits, shardID)
+}
+
+// recordSuccess clears shardID's failure history once it prepares.
+func (p *parentPrepareFailures) recordSuccess(shardID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.failures, shardID)
+	delete(p.gone, shardID)
+	delete(p.released, shardID)
+	delete(p.waits, shardID)
+}
+
+// recordWait counts another refresh cycle in which childID was held back
+// behind its parent and returns the number of consecutive such cycles.
+func (p *parentPrepareFailures) recordWait(childID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waits == nil {
+		p.waits = map[string]int{}
+	}
+	p.waits[childID]++
+	return p.waits[childID]
+}
+
+// release reports whether the children of parentID may be read although
+// parentID is listed and not read to the end. firstRelease is true the first
+// time a parent is released for repeated failures, so the caller warns once.
+func (p *parentPrepareFailures) release(parentID string) (release, firstRelease bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, gone := p.gone[parentID]; gone {
+		return true, false
+	}
+	if p.failures[parentID] < parentReleaseAfterFailures {
+		return false, false
+	}
+	if _, logged := p.released[parentID]; logged {
+		return true, false
+	}
+	if p.released == nil {
+		p.released = map[string]struct{}{}
+	}
+	p.released[parentID] = struct{}{}
+	return true, true
+}
+
+// prune forgets shards that are no longer listed.
+func (p *parentPrepareFailures) prune(listed map[string]struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for shardID := range p.failures {
+		if _, ok := listed[shardID]; !ok {
+			delete(p.failures, shardID)
+			delete(p.gone, shardID)
+			delete(p.released, shardID)
+		}
+	}
+	for shardID := range p.waits {
+		if _, ok := listed[shardID]; !ok {
+			delete(p.waits, shardID)
+		}
+	}
+}
+
+// prepareNewShards resolves and acquires iterators for every discovered shard
+// not already known (per status). A shard that fails to prepare is skipped,
+// counted, and retried on a later cycle rather than aborting the batch, and
+// the loop stops early once ctx's budget is exhausted so the shards prepared
+// so far can still be committed by the caller: an all-or-nothing cycle can
+// never converge on a large shard backlog, because a single error each pass
+// discards every prepared shard and the next pass starts over from zero
+// (INC-2974). Truncation and per-shard failures are logged here, not returned
+// - the caller commits whatever came back.
+//
+// A child shard is held back while its parent is still listed and not read
+// to the end: reading both concurrently would deliver an item's newer
+// updates (child) before its older ones (parent backlog). An unlisted parent
+// has aged out of the stream and counts as done. Shards the checkpoint store
+// marks completed come back with completed set, which also releases their
+// children within the same cycle. A parent whose checkpoint has been trimmed
+// is resumed from TRIM_HORIZON by prepareShardReader rather than failing every
+// cycle, so it cannot hold its descendants back indefinitely; a parent that
+// fails to prepare for another reason is handled by parents (see
+// parentPrepareFailures).
+//
+// The ordering does not apply while start_from: latest is still honored (the
+// first discovery of a fresh pipeline): every shard then starts at LATEST, so
+// a parent has no backlog for its child to overtake, and deferring the child
+// would start it at TRIM_HORIZON on a later cycle once honorStartFrom is
+// cleared, replaying records the user asked to skip.
+func (d *dynamoDBCDCInput) prepareNewShards(ctx context.Context, cp *Checkpointer, streamArn *string, shards []types.Shard, status func(string) shardStatus, parents *parentPrepareFailures, tableSuffix string, honorStartFrom bool) []preparedShard {
+	var (
+		prepared     []preparedShard
+		failedShards int
+		firstErr     error
+	)
+
+	listed := make(map[string]struct{}, len(shards))
+	for _, shard := range shards {
+		listed[*shard.ShardId] = struct{}{}
+	}
+	parents.prune(listed)
+	completedNow := map[string]struct{}{}
+	orderLineage := initialIteratorType(d.conf.startFrom, honorStartFrom) != types.ShardIteratorTypeLatest
+	parentDone := func(shard types.Shard) bool {
+		parentID := aws.ToString(shard.ParentShardId)
+		if parentID == "" || !orderLineage {
+			return true
+		}
+		if _, isListed := listed[parentID]; !isListed {
+			return true
+		}
+		if _, done := completedNow[parentID]; done {
+			return true
+		}
+		if status(parentID).completed {
+			return true
+		}
+		release, firstRelease := parents.release(parentID)
+		if firstRelease {
+			d.log.Warnf("Parent shard %s%s failed to prepare on %d consecutive refresh cycles; reading its child shards without waiting for it, so their changes may be delivered before older changes still in the parent", parentID, tableSuffix, parentReleaseAfterFailures)
+		}
+		return release
+	}
+
+	var pending []types.Shard
+	for _, shard := range shards {
+		if !status(*shard.ShardId).known {
+			pending = append(pending, shard)
+		}
+	}
+
+	// Each pass prepares every pending shard whose parent is done; a parent
+	// resolved as completed in one pass releases its children in the next.
+	for progress := true; progress && len(pending) > 0; {
+		progress = false
+		var deferred []types.Shard
+		for _, shard := range pending {
+			if ctx.Err() != nil {
+				d.log.Infof("Shard discovery budget expired after preparing %d shards%s; the remaining shards will be discovered on the next refresh cycle", len(prepared), tableSuffix)
+				return d.logPrepareFailures(prepared, failedShards, len(shards), tableSuffix, firstErr)
+			}
+			if !parentDone(shard) {
+				deferred = append(deferred, shard)
+				continue
+			}
+			progress = true
+
+			shardID := *shard.ShardId
+			p, err := d.prepareShardReader(ctx, cp, streamArn, shardID, tableSuffix, honorStartFrom)
+			if err != nil {
+				parents.recordFailure(shardID, err)
+				failedShards++
+				if firstErr == nil {
+					firstErr = err
+				}
+				d.log.Debugf("Failed to prepare shard %s%s, will retry on the next refresh cycle: %v", shardID, tableSuffix, err)
+				continue
+			}
+			parents.recordSuccess(shardID)
+			if p.completed {
+				completedNow[shardID] = struct{}{}
+			}
+			prepared = append(prepared, p)
+		}
+		pending = deferred
+	}
+	if len(pending) > 0 {
+		d.log.Debugf("Holding back %d child shards%s until their parent shards are read to the end", len(pending), tableSuffix)
+		for _, shard := range pending {
+			if cycles := parents.recordWait(*shard.ShardId); cycles%childWaitWarnAfterCycles == 0 {
+				d.log.Warnf("Child shard %s%s has waited %d refresh cycles for parent shard %s to be read to the end; its changes are not delivered until the parent finishes or ages out of the stream (up to 24h), check the logs for errors reading the parent", *shard.ShardId, tableSuffix, cycles, aws.ToString(shard.ParentShardId))
+			}
+		}
+	}
+
+	return d.logPrepareFailures(prepared, failedShards, len(shards), tableSuffix, firstErr)
+}
+
+func (d *dynamoDBCDCInput) logPrepareFailures(prepared []preparedShard, failedShards, discovered int, tableSuffix string, firstErr error) []preparedShard {
+	if failedShards > 0 {
+		d.log.Warnf("Failed to prepare %d of %d discovered shards this refresh cycle%s; they will be retried on the next cycle (first error: %v)",
+			failedShards, discovered, tableSuffix, firstErr)
+	}
+	return prepared
+}
+
 func (d *dynamoDBCDCInput) refreshShards(ctx context.Context) error {
 	shards, err := describeStreamAllShards(ctx, d.streamsClient, d.streamArn)
 	if err != nil {
 		return err
 	}
 
-	// Collect new shards to add without holding locks during I/O operations
-	type shardToAdd struct {
-		shardID  string
-		iterator *string
-		cutoff   time.Time
-	}
-	var newShards []shardToAdd
+	d.mu.Lock()
+	pruned := pruneCompletedShards(d.completedShards, shards)
+	d.mu.Unlock()
+	forgetShards(d.recordBatcher, pruned)
 
-	for _, shard := range shards {
-		shardID := *shard.ShardId
-
-		// Check if shard already exists (minimize lock hold time)
+	newShards := d.prepareNewShards(ctx, d.checkpointer, d.streamArn, shards, func(shardID string) shardStatus {
 		d.mu.RLock()
-		_, exists := d.shardReaders[shardID]
-		d.mu.RUnlock()
-
-		if exists {
-			continue
-		}
-
-		// Decide how to resume this shard (global-table aware).
-		decision, err := d.checkpointer.ResolveResume(ctx, shardID)
-		if err != nil {
-			return fmt.Errorf("resolving resume for shard %s: %w", shardID, err)
-		}
-
-		var (
-			iteratorType   types.ShardIteratorType
-			sequenceNumber *string
-			cutoff         time.Time
-		)
-
-		switch decision.Mode {
-		case resumeExact:
-			iteratorType = types.ShardIteratorTypeAfterSequenceNumber
-			seq := decision.SequenceNumber
-			sequenceNumber = &seq
-			d.log.Infof("Resuming shard %s from checkpoint: %s", shardID, seq)
-		case resumeFailover:
-			iteratorType = types.ShardIteratorTypeTrimHorizon
-			cutoff = decision.Cutoff
-			d.log.Infof("Failover resume for shard %s from trim horizon, skipping records at/before %s", shardID, cutoff.Format(time.RFC3339))
-		default:
-			if d.conf.startFrom == "latest" {
-				iteratorType = types.ShardIteratorTypeLatest
-			} else {
-				iteratorType = types.ShardIteratorTypeTrimHorizon
-			}
-			d.log.Infof("Starting shard %s from %s", shardID, d.conf.startFrom)
-		}
-
-		// Get shard iterator (I/O operation - do not hold lock)
-		iter, err := d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-			StreamArn:         d.streamArn,
-			ShardId:           shard.ShardId,
-			ShardIteratorType: iteratorType,
-			SequenceNumber:    sequenceNumber,
-		})
-		if err != nil {
-			return fmt.Errorf("getting iterator for shard %s: %w", shardID, err)
-		}
-
-		newShards = append(newShards, shardToAdd{
-			shardID:  shardID,
-			iterator: iter.ShardIterator,
-			cutoff:   cutoff,
-		})
-	}
+		defer d.mu.RUnlock()
+		return lookupShard(d.shardReaders, d.completedShards, shardID)
+	}, &d.parentFailures, "", d.honorStartFrom.Load())
 
 	// Add all new shard readers in a single critical section
 	if len(newShards) > 0 {
 		d.mu.Lock()
 		for _, s := range newShards {
 			// Double-check shard wasn't added by another goroutine
-			if _, exists := d.shardReaders[s.shardID]; !exists {
-				d.shardReaders[s.shardID] = &dynamoDBShardReader{
-					shardID:        s.shardID,
-					iterator:       s.iterator,
-					exhausted:      false,
-					failoverCutoff: s.cutoff,
-				}
+			if lookupShard(d.shardReaders, d.completedShards, s.shardID).known {
+				continue
+			}
+			if s.completed {
+				markShardCompleted(d.shardReaders, &d.completedShards, s.shardID)
+				continue
+			}
+			d.shardReaders[s.shardID] = &dynamoDBShardReader{
+				shardID:        s.shardID,
+				iterator:       s.iterator,
+				failoverCutoff: s.cutoff,
 			}
 		}
 		totalShards := len(d.shardReaders)
@@ -1602,9 +2534,177 @@ func (d *dynamoDBCDCInput) refreshShards(ctx context.Context) error {
 
 		d.log.Infof("Tracking %d shards", totalShards)
 		d.metrics.shardsTracked.Set(int64(totalShards))
+
+		// The first discovery to commit shards has positioned the fresh
+		// pipeline; anything discovered from here on (including retries of
+		// shards that failed to prepare above) starts at TRIM_HORIZON -
+		// at-least-once delivery takes precedence over start_from: latest. A
+		// cycle that committed nothing keeps the flag so start_from still
+		// applies once discovery first succeeds.
+		d.honorStartFrom.Store(false)
+	}
+
+	if inc := d.incremental; inc != nil {
+		d.mu.RLock()
+		for id := range d.shardReaders {
+			inc.Register(id)
+		}
+		// A shard the checkpoint store already marks completed gets no
+		// reader but is still listed: count it as exhausted, or the tracker
+		// would never settle.
+		for id := range d.completedShards {
+			inc.Exhausted(id)
+		}
+		d.mu.RUnlock()
+		described := make([]string, 0, len(shards))
+		for _, s := range shards {
+			described = append(described, aws.ToString(s.ShardId))
+		}
+		inc.RefreshDone(described)
 	}
 
 	return nil
+}
+
+// lookupShard reports what shard discovery knows about shardID: whether it
+// has a registered reader or was already read to the end of the closed shard
+// (known), and whether it is the latter (completed). The caller holds the
+// lock guarding both maps.
+func lookupShard(readers map[string]*dynamoDBShardReader, completed map[string]struct{}, shardID string) shardStatus {
+	if _, exists := completed[shardID]; exists {
+		return shardStatus{known: true, completed: true}
+	}
+	_, exists := readers[shardID]
+	return shardStatus{known: exists}
+}
+
+// pruneCompletedShards forgets completed shards that DescribeStream no longer
+// lists (aged out of the stream's retention window), bounding the set to the
+// closed shards still in retention, and returns the forgotten shard IDs. The
+// caller holds the lock guarding the set.
+func pruneCompletedShards(completed map[string]struct{}, listed []types.Shard) []string {
+	if len(completed) == 0 {
+		return nil
+	}
+	stillListed := make(map[string]struct{}, len(listed))
+	for _, shard := range listed {
+		stillListed[aws.ToString(shard.ShardId)] = struct{}{}
+	}
+	var pruned []string
+	for shardID := range completed {
+		if _, exists := stillListed[shardID]; !exists {
+			delete(completed, shardID)
+			pruned = append(pruned, shardID)
+		}
+	}
+	return pruned
+}
+
+// forgetShards drops the batcher's tracker state for completed shards that
+// aged out of the stream. Normally that state is already gone once the
+// shard's last batch settled and the persister wrote its final position
+// (RecordBatcher.CloseShard); this catches entries whose final write kept
+// failing. The shard can no longer be read, so its unpersisted frontier is
+// worthless and is dropped too.
+func forgetShards(batcher *RecordBatcher, shardIDs []string) {
+	for _, shardID := range shardIDs {
+		batcher.forgetShard(shardID, false)
+	}
+}
+
+// markShardCompleted flags a reader that has read its closed shard to the end
+// as exhausted (so the cleanup ticker prunes it) and records the shard in
+// completed (allocated on first use) so later discovery cycles do not
+// re-register it. The caller holds the lock guarding both.
+func markShardCompleted(readers map[string]*dynamoDBShardReader, completed *map[string]struct{}, shardID string) {
+	if reader, exists := readers[shardID]; exists {
+		reader.exhausted = true
+	}
+	if *completed == nil {
+		*completed = make(map[string]struct{})
+	}
+	(*completed)[shardID] = struct{}{}
+}
+
+// shardRefreshInterval is how often coordinators re-list the stream's shards.
+func (d *dynamoDBCDCInput) shardRefreshInterval() time.Duration {
+	if d.refreshInterval > 0 {
+		return d.refreshInterval
+	}
+	return shardRefreshInterval
+}
+
+// shardCleanupInterval is how often coordinators prune exhausted readers.
+func (d *dynamoDBCDCInput) shardCleanupInterval() time.Duration {
+	if d.cleanupInterval > 0 {
+		return d.cleanupInterval
+	}
+	return shardCleanupInterval
+}
+
+// shardReaderState is a coordinator's point-in-time view of one registered
+// reader, copied under the lock guarding the readers map: exhausted is
+// written by the reader goroutine, so the coordinator must not read it from
+// the shared struct unlocked.
+type shardReaderState struct {
+	reader    *dynamoDBShardReader
+	exhausted bool
+}
+
+// snapshotShardReaders copies the registered readers' state. The caller
+// holds the lock guarding readers.
+func snapshotShardReaders(readers map[string]*dynamoDBShardReader) map[string]shardReaderState {
+	out := make(map[string]shardReaderState, len(readers))
+	for shardID, reader := range readers {
+		out[shardID] = shardReaderState{reader: reader, exhausted: reader.exhausted}
+	}
+	return out
+}
+
+// syncShardReaders reconciles a coordinator's running reader goroutines with
+// the registered readers: it starts one (via start) for every non-exhausted
+// reader without a goroutine, and stops goroutines whose reader was removed.
+// startedFor records which reader each goroutine was started for, so a reader
+// that gave up (removing itself) and was then re-registered by discovery gets
+// a fresh goroutine instead of being mistaken for the old one.
+func syncShardReaders(
+	ctx context.Context,
+	readers map[string]shardReaderState,
+	activeShards map[string]context.CancelFunc,
+	startedFor map[string]*dynamoDBShardReader,
+	start func(shardCtx context.Context, shardID string),
+) {
+	for shardID, cancelFn := range activeShards {
+		if state, exists := readers[shardID]; !exists || startedFor[shardID] != state.reader {
+			cancelFn()
+			delete(activeShards, shardID)
+		}
+	}
+	for shardID := range startedFor {
+		if _, running := activeShards[shardID]; !running {
+			delete(startedFor, shardID)
+		}
+	}
+	for shardID, state := range readers {
+		if _, running := activeShards[shardID]; running || state.exhausted {
+			continue
+		}
+		shardCtx, shardCancel := context.WithCancel(ctx)
+		activeShards[shardID] = shardCancel
+		startedFor[shardID] = state.reader
+		start(shardCtx, shardID)
+	}
+}
+
+// countActiveShards counts running readers that have not finished.
+func countActiveShards(readers map[string]shardReaderState, activeShards map[string]context.CancelFunc) int64 {
+	var n int64
+	for shardID := range activeShards {
+		if state, exists := readers[shardID]; exists && !state.exhausted {
+			n++
+		}
+	}
+	return n
 }
 
 // startShardCoordinator spawns goroutines for each shard and manages shard refresh.
@@ -1612,61 +2712,57 @@ func (d *dynamoDBCDCInput) startShardCoordinator(ctx context.Context) {
 	var shardWg sync.WaitGroup
 	activeShards := make(map[string]context.CancelFunc)
 	defer func() {
+		// Cancel the incremental backfill first: once the readers stop its
+		// held page can never release, so waiting on it would hang shutdown.
+		if d.backfillCancel != nil {
+			d.backfillCancel()
+		}
 		// Cancel all active shard readers, wait for them to finish, then close channel
 		for _, cancelFn := range activeShards {
 			cancelFn()
 		}
 		shardWg.Wait()
+		d.msgSenders.Wait()
 		close(d.msgChan)
 		d.shutSig.TriggerHasStopped()
 	}()
 
-	refreshTicker := time.NewTicker(shardRefreshInterval)
+	refreshTicker := time.NewTicker(d.shardRefreshInterval())
 	defer refreshTicker.Stop()
 
-	cleanupTicker := time.NewTicker(shardCleanupInterval)
+	cleanupTicker := time.NewTicker(d.shardCleanupInterval())
 	defer cleanupTicker.Stop()
 
+	startedFor := map[string]*dynamoDBShardReader{}
 	for {
 		// Get current shard readers
 		d.mu.RLock()
-		currentReaders := make(map[string]*dynamoDBShardReader)
-		maps.Copy(currentReaders, d.shardReaders)
+		currentReaders := snapshotShardReaders(d.shardReaders)
 		d.mu.RUnlock()
 
 		// Start new shard readers for any new shards
-		for shardID, reader := range currentReaders {
-			if _, exists := activeShards[shardID]; !exists && !reader.exhausted {
-				shardCtx, shardCancel := context.WithCancel(ctx)
-				activeShards[shardID] = shardCancel
-				shardWg.Go(func() {
-					d.startShardReader(shardCtx, shardID)
-				})
-			}
-		}
+		syncShardReaders(ctx, currentReaders, activeShards, startedFor, func(shardCtx context.Context, shardID string) {
+			shardWg.Go(func() {
+				d.startShardReader(shardCtx, shardID)
+			})
+		})
 
 		// Update active shards metric (acquire lock once instead of per-shard)
-		activeCount := 0
-		for shardID := range activeShards {
-			if reader, exists := currentReaders[shardID]; exists && !reader.exhausted {
-				activeCount++
-			}
-		}
-		d.metrics.shardsActive.Set(int64(activeCount))
+		d.metrics.shardsActive.Set(countActiveShards(currentReaders, activeShards))
 
 		select {
 		case <-ctx.Done():
 			return
 		case <-d.shardRefreshCh:
 			// Immediate refresh triggered by a shard reader (e.g. TrimmedDataAccessException)
-			refreshCtx, refreshCancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+			refreshCtx, refreshCancel := context.WithTimeout(ctx, shardRefreshCycleBudget)
 			if err := d.refreshShards(refreshCtx); err != nil && !errors.Is(err, context.Canceled) {
 				d.log.Warnf("Failed to refresh shards: %v", err)
 			}
 			refreshCancel()
 		case <-refreshTicker.C:
 			// Refresh shards periodically to discover new shards
-			refreshCtx, refreshCancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+			refreshCtx, refreshCancel := context.WithTimeout(ctx, shardRefreshCycleBudget)
 			if err := d.refreshShards(refreshCtx); err != nil && !errors.Is(err, context.Canceled) {
 				d.log.Warnf("Failed to refresh shards: %v", err)
 			}
@@ -1715,9 +2811,59 @@ func (d *dynamoDBCDCInput) periodicTableDiscovery(ctx context.Context) {
 				d.mu.RUnlock()
 
 				if exists && ts != nil {
-					d.startTableCoordinator(tableName, ts)
+					d.startDiscoveredTable(ctx, tableName, ts)
 				}
 			}
+		}
+	}
+}
+
+// startDiscoveredTable starts streaming a table found by periodic discovery.
+// In incremental mode its backfill is prepared before its coordinator
+// starts, as at connect, and the table is queued only if it needs one.
+func (d *dynamoDBCDCInput) startDiscoveredTable(ctx context.Context, tableName string, ts *tableStream) {
+	needBackfill := d.backfills != nil && d.prepareOrRetryTableBackfill(ctx, ctx, tableName, ts)
+	d.startTableCoordinator(tableName, ts)
+	if needBackfill {
+		d.backfills.Push(tableName)
+	}
+}
+
+// newShardInitBackoff returns the backoff between retries of a table
+// coordinator's first shard refresh, capped at the shard refresh interval.
+func (d *dynamoDBCDCInput) newShardInitBackoff() backoff.BackOff {
+	maxWait := d.shardRefreshInterval()
+	eb := backoff.NewExponentialBackOff()
+	eb.InitialInterval = min(time.Second, maxWait)
+	eb.MaxInterval = maxWait
+	eb.MaxElapsedTime = 0 // Never give up
+	return eb
+}
+
+// initTableShards runs a table coordinator's first shard refresh, retrying
+// with boff until it succeeds or ctx ends: giving up would leave the table
+// unread until restart (and, in incremental mode, its backfill holding every
+// page). It reports false only when ctx ended.
+func (d *dynamoDBCDCInput) initTableShards(ctx context.Context, tableName string, ts *tableStream, boff backoff.BackOff) bool {
+	for {
+		err := d.refreshTableShards(ctx, tableName, ts)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		wait := boff.NextBackOff()
+		if wait == backoff.Stop {
+			wait = d.shardRefreshInterval()
+		}
+		d.log.Errorf("Failed to initialize shards for table %s, retrying in %s: %v", tableName, wait, err)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
 		}
 	}
 }
@@ -1732,11 +2878,8 @@ func (d *dynamoDBCDCInput) startTableStreamCoordinator(ctx context.Context, tabl
 	hasShards := len(ts.shardReaders) > 0
 	ts.mu.RUnlock()
 
-	if !hasShards {
-		if err := d.refreshTableShards(ctx, tableName, ts); err != nil {
-			d.log.Errorf("Failed to initialize shards for table %s: %v", tableName, err)
-			return
-		}
+	if !hasShards && !d.initTableShards(ctx, tableName, ts, d.newShardInitBackoff()) {
+		return
 	}
 
 	// Track running shard readers for this table
@@ -1753,51 +2896,48 @@ func (d *dynamoDBCDCInput) startTableStreamCoordinator(ctx context.Context, tabl
 		readerWg.Wait()
 	}()
 
-	refreshTicker := time.NewTicker(shardRefreshInterval)
+	refreshTicker := time.NewTicker(d.shardRefreshInterval())
 	defer refreshTicker.Stop()
 
-	cleanupTicker := time.NewTicker(shardCleanupInterval)
+	cleanupTicker := time.NewTicker(d.shardCleanupInterval())
 	defer cleanupTicker.Stop()
 
+	startedFor := map[string]*dynamoDBShardReader{}
+	defer func() {
+		// A stopped table no longer contributes to the shards_active gauge.
+		ts.activeShards.Store(0)
+		d.updateActiveShardsMetric()
+	}()
 	for {
 		// Start new shard readers for any new shards
 		ts.mu.RLock()
-		for shardID, reader := range ts.shardReaders {
-			if _, exists := activeShards[shardID]; !exists && !reader.exhausted {
-				shardCtx, shardCancel := context.WithCancel(ctx)
-				activeShards[shardID] = shardCancel
-				readerWg.Go(func() {
-					d.startTableShardReader(shardCtx, tableName, ts, shardID)
-				})
-			}
-		}
+		currentReaders := snapshotShardReaders(ts.shardReaders)
 		ts.mu.RUnlock()
+		syncShardReaders(ctx, currentReaders, activeShards, startedFor, func(shardCtx context.Context, shardID string) {
+			readerWg.Go(func() {
+				d.startTableShardReader(shardCtx, tableName, ts, shardID)
+			})
+		})
 
-		// Update active shards metric
-		activeCount := 0
-		ts.mu.RLock()
-		for shardID := range activeShards {
-			reader, exists := ts.shardReaders[shardID]
-			if exists && !reader.exhausted {
-				activeCount++
-			}
-		}
-		ts.mu.RUnlock()
-		d.metrics.shardsActive.Set(int64(activeCount))
+		// Update active shards metric: each table publishes its own count and
+		// the gauge reports the sum across tables, so one table's coordinator
+		// cannot overwrite another's.
+		ts.activeShards.Store(countActiveShards(currentReaders, activeShards))
+		d.updateActiveShardsMetric()
 
 		select {
 		case <-ctx.Done():
 			return
 		case <-ts.shardRefreshCh:
 			// Immediate refresh triggered by a shard reader (e.g. TrimmedDataAccessException)
-			refreshCtx, refreshCancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+			refreshCtx, refreshCancel := context.WithTimeout(ctx, shardRefreshCycleBudget)
 			if err := d.refreshTableShards(refreshCtx, tableName, ts); err != nil && !errors.Is(err, context.Canceled) {
 				d.log.Warnf("Failed to refresh shards for table %s: %v", tableName, err)
 			}
 			refreshCancel()
 		case <-refreshTicker.C:
 			// Refresh shards periodically to discover new shards
-			refreshCtx, refreshCancel := context.WithTimeout(ctx, defaultAPICallTimeout)
+			refreshCtx, refreshCancel := context.WithTimeout(ctx, shardRefreshCycleBudget)
 			if err := d.refreshTableShards(refreshCtx, tableName, ts); err != nil && !errors.Is(err, context.Canceled) {
 				d.log.Warnf("Failed to refresh shards for table %s: %v", tableName, err)
 			}
@@ -1816,85 +2956,40 @@ func (d *dynamoDBCDCInput) refreshTableShards(ctx context.Context, tableName str
 		return err
 	}
 
-	// Collect new shards to add
-	type shardToAdd struct {
-		shardID  string
-		iterator *string
-		cutoff   time.Time
-	}
-	var newShards []shardToAdd
+	ts.mu.Lock()
+	pruned := pruneCompletedShards(ts.completedShards, shards)
+	ts.mu.Unlock()
+	forgetShards(ts.recordBatcher, pruned)
 
-	for _, shard := range shards {
-		shardID := *shard.ShardId
-
-		// Check if shard already exists
+	newShards := d.prepareNewShards(ctx, ts.checkpointer, &ts.streamArn, shards, func(shardID string) shardStatus {
 		ts.mu.RLock()
-		_, exists := ts.shardReaders[shardID]
-		ts.mu.RUnlock()
-		if exists {
-			continue
-		}
-
-		// Decide how to resume this shard (global-table aware).
-		decision, err := ts.checkpointer.ResolveResume(ctx, shardID)
-		if err != nil {
-			return fmt.Errorf("resolving resume for shard %s: %w", shardID, err)
-		}
-
-		var (
-			iteratorType   types.ShardIteratorType
-			sequenceNumber *string
-			cutoff         time.Time
-		)
-
-		switch decision.Mode {
-		case resumeExact:
-			iteratorType = types.ShardIteratorTypeAfterSequenceNumber
-			seq := decision.SequenceNumber
-			sequenceNumber = &seq
-			d.log.Infof("Resuming shard %s (table %s) from checkpoint: %s", shardID, tableName, seq)
-		case resumeFailover:
-			iteratorType = types.ShardIteratorTypeTrimHorizon
-			cutoff = decision.Cutoff
-			d.log.Infof("Failover resume for shard %s (table %s) from trim horizon, skipping records at/before %s", shardID, tableName, cutoff.Format(time.RFC3339))
-		default:
-			if d.conf.startFrom == "latest" {
-				iteratorType = types.ShardIteratorTypeLatest
-			} else {
-				iteratorType = types.ShardIteratorTypeTrimHorizon
-			}
-			d.log.Infof("Starting shard %s (table %s) from %s", shardID, tableName, d.conf.startFrom)
-		}
-
-		// Get shard iterator
-		iter, err := d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-			StreamArn:         &ts.streamArn,
-			ShardId:           shard.ShardId,
-			ShardIteratorType: iteratorType,
-			SequenceNumber:    sequenceNumber,
-		})
-		if err != nil {
-			return fmt.Errorf("getting iterator for shard %s: %w", shardID, err)
-		}
-
-		newShards = append(newShards, shardToAdd{
-			shardID:  shardID,
-			iterator: iter.ShardIterator,
-			cutoff:   cutoff,
-		})
-	}
+		defer ts.mu.RUnlock()
+		return lookupShard(ts.shardReaders, ts.completedShards, shardID)
+	}, &ts.parentFailures, " (table "+tableName+")", ts.honorStartFrom.Load())
 
 	// Add all new shard readers
 	if len(newShards) > 0 {
+		// A reader that falls back to TRIM_HORIZON checkpoints past the
+		// trimmed gap, after which a pending prepare's probe no longer sees
+		// the stale checkpoint: record it first so the prepare still resets.
+		for _, s := range newShards {
+			if s.trimmed {
+				d.backfillRetries.markTrimmed(tableName)
+			}
+		}
 		ts.mu.Lock()
 		for _, s := range newShards {
-			if _, exists := ts.shardReaders[s.shardID]; !exists {
-				ts.shardReaders[s.shardID] = &dynamoDBShardReader{
-					shardID:        s.shardID,
-					iterator:       s.iterator,
-					exhausted:      false,
-					failoverCutoff: s.cutoff,
-				}
+			if lookupShard(ts.shardReaders, ts.completedShards, s.shardID).known {
+				continue
+			}
+			if s.completed {
+				markShardCompleted(ts.shardReaders, &ts.completedShards, s.shardID)
+				continue
+			}
+			ts.shardReaders[s.shardID] = &dynamoDBShardReader{
+				shardID:        s.shardID,
+				iterator:       s.iterator,
+				failoverCutoff: s.cutoff,
 			}
 		}
 		shardCount := len(ts.shardReaders)
@@ -1902,29 +2997,61 @@ func (d *dynamoDBCDCInput) refreshTableShards(ctx context.Context, tableName str
 
 		d.log.Infof("Table %s: tracking %d shards", tableName, shardCount)
 		d.updateTotalShardsMetric()
+
+		// The first discovery to commit shards has positioned the fresh
+		// pipeline; anything discovered from here on (including retries of
+		// shards that failed to prepare above) starts at TRIM_HORIZON -
+		// at-least-once delivery takes precedence over start_from: latest. A
+		// cycle that committed nothing keeps the flag so start_from still
+		// applies once discovery first succeeds.
+		ts.honorStartFrom.Store(false)
+	}
+
+	if inc := ts.incremental; inc != nil {
+		ts.mu.RLock()
+		for id := range ts.shardReaders {
+			inc.Register(id)
+		}
+		// A shard the checkpoint store already marks completed gets no
+		// reader but is still listed: count it as exhausted, or the tracker
+		// would never settle.
+		for id := range ts.completedShards {
+			inc.Exhausted(id)
+		}
+		ts.mu.RUnlock()
+		described := make([]string, 0, len(shards))
+		for _, s := range shards {
+			described = append(described, aws.ToString(s.ShardId))
+		}
+		inc.RefreshDone(described)
 	}
 
 	return nil
 }
 
-func (ts *tableStream) getShardIterator(shardID string) *string {
+func (ts *tableStream) getShardIterator(shardID string) (iterator *string, closed bool) {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
-	reader, exists := ts.shardReaders[shardID]
-	if !exists || reader.exhausted || reader.iterator == nil {
-		return nil
-	}
-	return reader.iterator
+	return readerIterator(ts.shardReaders, shardID)
 }
 
-func (d *dynamoDBCDCInput) getShardIterator(shardID string) *string {
+func (d *dynamoDBCDCInput) getShardIterator(shardID string) (iterator *string, closed bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	reader, exists := d.shardReaders[shardID]
-	if !exists || reader.exhausted || reader.iterator == nil {
-		return nil
+	return readerIterator(d.shardReaders, shardID)
+}
+
+// readerIterator returns the iterator of shardID's reader, nil when the reader
+// is gone or exhausted. closed reports a registered, non-exhausted reader
+// holding a nil iterator: GetShardIterator returns no iterator for a closed
+// shard with nothing left to read, so the shard is at its end and must be
+// completed rather than abandoned. The caller holds the lock guarding readers.
+func readerIterator(readers map[string]*dynamoDBShardReader, shardID string) (iterator *string, closed bool) {
+	reader, exists := readers[shardID]
+	if !exists || reader.exhausted {
+		return nil, false
 	}
-	return reader.iterator
+	return reader.iterator, reader.iterator == nil
 }
 
 // lastRecordSequenceNumber returns the sequence number of the final record in a
@@ -1943,20 +3070,35 @@ func lastRecordSequenceNumber(records []types.Record) string {
 	return ""
 }
 
+// initialIteratorType decides where a shard with no checkpoint state starts.
+// start_from is honored only while honorStartFrom is true — the first shard
+// discovery of a pipeline with no prior checkpoint state. Shards discovered
+// on later refresh cycles (or after a restart with existing state) are stream
+// rotation children: starting them at LATEST would silently skip their
+// backlog.
+func initialIteratorType(startFrom string, honorStartFrom bool) types.ShardIteratorType {
+	if startFrom == "latest" && honorStartFrom {
+		return types.ShardIteratorTypeLatest
+	}
+	return types.ShardIteratorTypeTrimHorizon
+}
+
 // resolveResumeIterator decides which iterator type and sequence number to use
 // when re-acquiring an iterator after the previous one expired. It prefers the
 // last sequence number actually read from the shard (resuming exactly where a
 // healthy iterator would be, so no records are skipped or re-read beyond the
 // pipeline's normal at-least-once guarantee), then the persisted checkpoint,
-// and finally the configured start position when nothing has been read yet.
-func resolveResumeIterator(lastSeq, checkpoint, startFrom string) (types.ShardIteratorType, *string) {
+// and otherwise the trim horizon. LATEST is never used here: the shard was
+// already positioned when its previous iterator was acquired, so re-acquiring
+// LATEST would silently skip everything published since — including the whole
+// backlog of a TRIM_HORIZON-positioned rotation child that expired before its
+// first read.
+func resolveResumeIterator(lastSeq, checkpoint string) (types.ShardIteratorType, *string) {
 	switch {
 	case lastSeq != "":
 		return types.ShardIteratorTypeAfterSequenceNumber, &lastSeq
 	case checkpoint != "":
 		return types.ShardIteratorTypeAfterSequenceNumber, &checkpoint
-	case startFrom == "latest":
-		return types.ShardIteratorTypeLatest, nil
 	default:
 		return types.ShardIteratorTypeTrimHorizon, nil
 	}
@@ -1978,14 +3120,9 @@ func (d *dynamoDBCDCInput) refreshExpiredIterator(ctx context.Context, cp *Check
 		}
 	}
 
-	iteratorType, sequenceNumber := resolveResumeIterator(lastSeq, checkpoint, d.conf.startFrom)
+	iteratorType, sequenceNumber := resolveResumeIterator(lastSeq, checkpoint)
 
-	iter, err := d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-		StreamArn:         &streamArn,
-		ShardId:           &shardID,
-		ShardIteratorType: iteratorType,
-		SequenceNumber:    sequenceNumber,
-	})
+	iter, err := d.acquireShardIterator(ctx, &streamArn, shardID, iteratorType, sequenceNumber)
 	if err != nil {
 		return nil, fmt.Errorf("getting refreshed iterator for shard %s: %w", shardID, err)
 	}
@@ -2017,6 +3154,8 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 	d.log.Debugf("Starting reader for shard %s (table %s)", shardID, tableName)
 	defer d.log.Debugf("Stopped reader for shard %s (table %s)", shardID, tableName)
 
+	inc := ts.incremental
+
 	idleTimer := time.NewTimer(d.conf.pollInterval)
 	idleTimer.Stop()
 	defer idleTimer.Stop()
@@ -2038,8 +3177,12 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 		default:
 		}
 
-		// Apply backpressure if too many messages are in flight
-		for ts.recordBatcher.ShouldThrottle() {
+		// Reserve tracker budget for this read BEFORE issuing it (see
+		// startShardReader): bounds the reader fleet to the global budget and
+		// parks a never-settling shard at its own cap without starving the
+		// rest.
+		reserve := d.conf.batchSize
+		for !ts.recordBatcher.TryReserve(shardID, reserve) {
 			d.log.Debugf("Throttling shard %s (table %s) due to too many in-flight messages", shardID, tableName)
 			throttleTimer.Reset(d.conf.throttleBackoff)
 			select {
@@ -2050,17 +3193,23 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 		}
 
 		// Get current reader state
-		iterator := ts.getShardIterator(shardID)
+		iterator, closed := ts.getShardIterator(shardID)
 		if iterator == nil {
+			ts.recordBatcher.Release(shardID, reserve)
+			if closed {
+				d.completeTableShard(tableName, ts, shardID)
+			}
 			return
 		}
 
 		// Read records from the shard
+		pollStart := time.Now()
 		getRecords, err := d.streamsClient.GetRecords(ctx, &dynamodbstreams.GetRecordsInput{
 			ShardIterator: iterator,
 			Limit:         aws.Int32(int32(d.conf.batchSize)),
 		})
 		if err != nil {
+			ts.recordBatcher.Release(shardID, reserve)
 			if isThrottlingError(err) {
 				wait := boff.NextBackOff()
 				d.log.Debugf("Throttled on shard %s (table %s), backing off for %v", shardID, tableName, wait)
@@ -2071,11 +3220,7 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 			}
 			if isTrimmedDataAccessError(err) {
 				d.log.Warnf("Shard %s (table %s) trimmed, attempting iterator refresh", shardID, tableName)
-				iterRes, iterErr := d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-					StreamArn:         &ts.streamArn,
-					ShardId:           &shardID,
-					ShardIteratorType: types.ShardIteratorTypeTrimHorizon,
-				})
+				iterRes, iterErr := d.acquireShardIterator(ctx, &ts.streamArn, shardID, types.ShardIteratorTypeTrimHorizon, nil)
 				if iterErr == nil {
 					ts.mu.Lock()
 					if reader, ok := ts.shardReaders[shardID]; ok {
@@ -2084,17 +3229,19 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 					ts.mu.Unlock()
 					continue
 				}
-				// Iterator refresh failed — shard is truly gone, mark exhausted and signal coordinator
-				d.log.Warnf("Shard %s (table %s) iterator refresh failed, marking exhausted: %v", shardID, tableName, iterErr)
-				ts.mu.Lock()
-				if reader, ok := ts.shardReaders[shardID]; ok {
-					reader.exhausted = true
+				if isIteratorThrottlingError(iterErr) {
+					wait := boff.NextBackOff()
+					d.log.Debugf("Throttled refreshing trimmed iterator on shard %s (table %s), backing off for %v", shardID, tableName, wait)
+					if err := smithytime.SleepWithContext(ctx, wait); err != nil {
+						return
+					}
+					continue
 				}
-				ts.mu.Unlock()
-				select {
-				case ts.shardRefreshCh <- struct{}{}:
-				default:
-				}
+				// Iterator refresh failed: drop the reader and let discovery
+				// re-register the shard from its checkpoint if it is still
+				// listed (a gone shard is not).
+				d.log.Warnf("Shard %s (table %s) iterator refresh failed, handing it back to shard discovery: %v", shardID, tableName, iterErr)
+				ts.releaseShardReader(shardID)
 				return
 			}
 			if isExpiredIteratorError(err) {
@@ -2108,6 +3255,14 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 
 				newIter, refreshErr := d.refreshExpiredIterator(ctx, ts.checkpointer, ts.streamArn, shardID, lastSeq)
 				if refreshErr != nil {
+					// The stream or shard no longer exists, so the refresh can
+					// never succeed: hand the shard back to discovery, mirroring
+					// the trimmed-data refresh-failure branch above.
+					if isStreamsResourceNotFoundError(refreshErr) {
+						d.log.Warnf("Shard %s (table %s) no longer exists, handing it back to shard discovery: %v", shardID, tableName, refreshErr)
+						ts.releaseShardReader(shardID)
+						return
+					}
 					// Refreshing can fail transiently (e.g. throttling or a
 					// network blip). Wait poll_interval and let the loop retry
 					// the refresh rather than spinning, until it succeeds or the
@@ -2142,16 +3297,14 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 		// Success - reset backoff
 		boff.Reset()
 
-		// Update iterator
+		// Update iterator. A nil NextShardIterator means the shard is closed
+		// and this page is its last: its records are still delivered below
+		// before the shard is marked completed.
+		shardClosed := false
 		ts.mu.Lock()
 		if reader, ok := ts.shardReaders[shardID]; ok {
 			reader.iterator = getRecords.NextShardIterator
-			if reader.iterator == nil {
-				reader.exhausted = true
-				d.log.Infof("Shard %s (table %s) exhausted", shardID, tableName)
-				ts.mu.Unlock()
-				return
-			}
+			shardClosed = reader.iterator == nil
 			if seq := lastRecordSequenceNumber(getRecords.Records); seq != "" {
 				reader.lastSequenceNumber = seq
 			}
@@ -2159,7 +3312,13 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 		ts.mu.Unlock()
 
 		if len(getRecords.Records) == 0 {
+			ts.recordBatcher.Release(shardID, reserve)
+			if shardClosed {
+				d.completeTableShard(tableName, ts, shardID)
+				return
+			}
 			// No records available: wait before polling again
+			inc.ObserveIdle(shardID, pollStart)
 			idleTimer.Reset(d.conf.pollInterval)
 			select {
 			case <-ctx.Done():
@@ -2174,55 +3333,125 @@ func (d *dynamoDBCDCInput) startTableShardReader(ctx context.Context, tableName 
 		if ts.snapshot != nil {
 			dedupeBuffer = ts.snapshot.seqBuffer
 		}
-		batch := convertTableRecordsToBatch(getRecords.Records, tableName, shardID, dedupeBuffer, ts.getShardCutoff(shardID), d.metrics.failoverSkipped)
+		failoverCutoff := ts.getShardCutoff(shardID)
+		batch := convertTableRecordsToBatch(getRecords.Records, tableName, shardID, dedupeBuffer, failoverCutoff, d.metrics.failoverSkipped)
 		if len(batch) == 0 {
+			ts.recordBatcher.Release(shardID, reserve)
+			if shardClosed {
+				d.completeTableShard(tableName, ts, shardID)
+				return
+			}
 			continue
 		}
 
-		// Track messages in batcher
-		batch = ts.recordBatcher.AddMessages(batch, shardID)
+		// Track messages in batcher (consumes len(batch) of the reservation;
+		// return the surplus from records filtered out during conversion).
+		// Settlement goes through the returned handle: wrappers between this
+		// input and the pipeline (auto_replay_nacks) rewrite the batch
+		// slice's message pointers, so the batch itself cannot identify the
+		// tracked state afterwards.
+		tb := ts.recordBatcher.AddMessages(batch, shardID)
+		ts.recordBatcher.Release(shardID, reserve-len(batch))
 
-		// Track pending ack
-		d.pendingAcks.Add(1)
-
-		// Create ack function
-		checkpointer := ts.checkpointer
+		// Create ack function. Settling never touches the checkpoint store:
+		// the batcher's persister writes the shard's progress on its own.
 		recordBatcher := ts.recordBatcher
-		ackFunc := func(ackCtx context.Context, err error) error {
-			defer d.pendingAcks.Done()
+		batchLen := len(batch)
+		ackFunc := func(_ context.Context, err error) error {
+			d.ackMu.RLock()
+			defer d.ackMu.RUnlock()
 
-			if d.closed.Load() {
+			if d.closed {
 				d.log.Warn("Received ack after close, dropping")
 				if err == nil {
-					recordBatcher.RemoveMessages(batch)
+					recordBatcher.RemoveBatch(tb)
 				}
 				return nil
 			}
 
 			if err != nil {
 				d.log.Warnf("Batch nacked from shard %s (table %s): %v", shardID, tableName, err)
-				recordBatcher.RemoveMessages(batch)
+				recordBatcher.RemoveBatch(tb)
 				return err
 			}
 
-			// Mark messages as acked and checkpoint if needed
-			if checkpointer != nil {
-				if ackErr := recordBatcher.AckMessages(ackCtx, checkpointer, batch); ackErr != nil {
-					d.log.Errorf("Failed to checkpoint shard %s (table %s) after ack: %v", shardID, tableName, ackErr)
-					return ackErr
-				}
-				d.log.Debugf("Successfully checkpointed %d messages from shard %s (table %s)", len(batch), shardID, tableName)
+			if ackErr := recordBatcher.AckBatch(tb); ackErr != nil {
+				d.log.Errorf("Failed to acknowledge batch from shard %s (table %s): %v", shardID, tableName, ackErr)
+				return ackErr
 			}
+			d.log.Debugf("Acknowledged %d messages from shard %s (table %s)", batchLen, shardID, tableName)
 			return nil
+		}
+
+		// Incremental snapshot: drop held snapshot items these records
+		// supersede before the records can be enqueued (spec, Safety rule).
+		// Records skipped by the failover replay are never enqueued, so they
+		// must not drop the snapshot item either.
+		if n := inc.TouchRecords(failoverKeptRecords(getRecords.Records, failoverCutoff)); n > 0 {
+			d.metrics.snapshotWindowDropped.Incr(int64(n))
+		}
+
+		// Signal table: act on control signals before the batch can be
+		// enqueued and acked, so a request is never lost to a crash. This
+		// sits after AddMessages because the ctx-cancelled send below
+		// untracks from exactly that state; a cancel while retrying a
+		// checkpoint write leaves the batch unsent and undoes it the same
+		// way, so the signal is read again.
+		if ts.isSignalTable && !d.handleSignalRecords(ctx, getRecords.Records) {
+			recordBatcher.RemoveBatch(tb)
+			return
 		}
 
 		// Send to channel
 		select {
 		case <-ctx.Done():
+			// The batch was never dispatched: untrack it or its messages
+			// would pin the tracker budget forever.
+			recordBatcher.RemoveBatch(tb)
 			return
 		case d.msgChan <- asyncMessage{msg: batch, ackFn: ackFunc}:
-			d.log.Debugf("Sent batch of %d records from shard %s (table %s)", len(batch), shardID, tableName)
+			d.log.Debugf("Sent batch of %d records from shard %s (table %s)", batchLen, shardID, tableName)
+			inc.ObserveRecords(shardID, getRecords.Records)
 		}
+		if shardClosed {
+			d.completeTableShard(tableName, ts, shardID)
+			return
+		}
+	}
+}
+
+// completeTableShard hands a multi-table shard read to the end of its closed
+// shard to the batcher, then marks it exhausted and completed (see
+// markShardCompleted) and wakes the coordinator so child shards held back
+// behind it start right away. The batcher's persister writes the completion
+// marker later, once the shard's last batch is acknowledged (see
+// RecordBatcher.CloseShard), on its own context, so the cleanup ticker
+// cancelling this reader's context cannot fail it.
+//
+// Children are therefore released before the parent's marker is durable. A
+// crash before the marker lands re-reads the parent from its last
+// checkpoint after the children's newer records were delivered, so those
+// duplicates arrive out of per-key order. Nothing is lost. Holding the
+// children until the batcher no longer tracks the parent closes the window
+// and is tracked separately; do not move markShardCompleted after a
+// synchronous write here, the persister is the only checkpoint writer.
+func (d *dynamoDBCDCInput) completeTableShard(tableName string, ts *tableStream, shardID string) {
+	ts.recordBatcher.CloseShard(shardID)
+
+	ts.mu.Lock()
+	markShardCompleted(ts.shardReaders, &ts.completedShards, shardID)
+	ts.incremental.Exhausted(shardID)
+	ts.mu.Unlock()
+	d.log.Infof("Shard %s (table %s) exhausted", shardID, tableName)
+	signalShardRefresh(ts.shardRefreshCh)
+}
+
+// signalShardRefresh asks a coordinator for an immediate shard refresh
+// without blocking (a pending signal already covers this one).
+func signalShardRefresh(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
@@ -2243,6 +3472,20 @@ func shouldSkipFailoverRecord(record types.Record, failoverCutoff time.Time) boo
 	return record.Dynamodb.ApproximateCreationDateTime.Before(failoverCutoff)
 }
 
+// failoverKeptRecords returns the records shouldSkipFailoverRecord keeps.
+func failoverKeptRecords(records []types.Record, failoverCutoff time.Time) []types.Record {
+	if failoverCutoff.IsZero() {
+		return records
+	}
+	kept := make([]types.Record, 0, len(records))
+	for _, r := range records {
+		if !shouldSkipFailoverRecord(r, failoverCutoff) {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
 // convertTableRecordsToBatch converts DynamoDB Stream records to Benthos messages for a specific table
 func convertTableRecordsToBatch(records []types.Record, tableName, shardID string, dedupeBuffer *snapshotSequenceBuffer, failoverCutoff time.Time, failoverSkipped *service.MetricCounter) service.MessageBatch {
 	batch := make(service.MessageBatch, 0, len(records))
@@ -2258,9 +3501,8 @@ func convertTableRecordsToBatch(records []types.Record, tableName, shardID strin
 
 		// CDC deduplication: skip records already seen in snapshot
 		if dedupeBuffer != nil && record.Dynamodb != nil && record.Dynamodb.ApproximateCreationDateTime != nil {
-			cdcTimestamp := record.Dynamodb.ApproximateCreationDateTime.Format(time.RFC3339Nano)
 			keyStr := buildItemKeyFromStream(record.Dynamodb.Keys)
-			if keyStr != "" && dedupeBuffer.ShouldSkipCDCEvent(keyStr, cdcTimestamp) {
+			if keyStr != "" && dedupeBuffer.ShouldSkipCDCEvent(keyStr, *record.Dynamodb.ApproximateCreationDateTime) {
 				continue
 			}
 		}
@@ -2318,22 +3560,21 @@ func convertTableRecordsToBatch(records []types.Record, tableName, shardID strin
 	return batch
 }
 
-// flushCheckpoint flushes pending checkpoints for a given checkpointer/batcher pair.
-// Returns true if any error occurred during flush.
-func (d *dynamoDBCDCInput) flushCheckpoint(ctx context.Context, cp *Checkpointer, batcher *RecordBatcher, label string) bool {
-	if cp == nil || batcher == nil {
+// flushCheckpoint writes everything a batcher's persister had not persisted
+// when it stopped: unpersisted frontiers and pending shard completions.
+// Returns true if any write failed.
+func (d *dynamoDBCDCInput) flushCheckpoint(ctx context.Context, batcher *RecordBatcher, label string) bool {
+	if batcher == nil {
 		return false
 	}
-
-	pending := batcher.PendingCheckpoints()
-	if len(pending) == 0 {
-		return false
-	}
-
-	d.log.Infof("Flushing %d pending checkpoints for %s on close", len(pending), label)
-	if err := cp.FlushCheckpoints(ctx, pending); err != nil {
+	d.log.Debugf("Flushing pending checkpoints for %s on close", label)
+	if err := batcher.Flush(ctx); err != nil {
 		d.log.Errorf("Failed to flush checkpoints for %s: %v", label, err)
-		d.metrics.checkpointFailures.Incr(1)
+		if ctx.Err() != nil {
+			// The batcher counts only writes the store refused; checkpoints
+			// left unwritten because Close ran out of time count here.
+			d.metrics.checkpointFailures.Incr(1)
+		}
 		return true
 	}
 	return false
@@ -2356,11 +3597,30 @@ func (d *dynamoDBCDCInput) startBackgroundWorker(name string, fn func(context.Co
 	}()
 }
 
-// startTableCoordinator launches a table stream coordinator goroutine.
+// startSingleTableCoordinator launches the single-table shard coordinator
+// and the checkpoint persister of d.recordBatcher. It is the single-table
+// counterpart of startTableCoordinator and the only place that persister
+// starts: callers reach it once the connection attempt can no longer fail,
+// so an attempt that fails (and is retried by Benthos) leaves no worker
+// behind. The persister stops with the other workers at soft stop; Close
+// then flushes whatever it had not written yet.
+func (d *dynamoDBCDCInput) startSingleTableCoordinator() {
+	d.startBackgroundWorker("checkpoint persister", d.recordBatcher.Run)
+	d.startBackgroundWorker("shard coordinator", d.startShardCoordinator)
+}
+
+// startTableCoordinator launches a table stream coordinator goroutine and
+// the table's checkpoint persister.
 func (d *dynamoDBCDCInput) startTableCoordinator(tableName string, ts *tableStream) {
+	d.startBackgroundWorker("checkpoint persister for table "+tableName, ts.recordBatcher.Run)
 	d.startBackgroundWorker(
 		"coordinator for table "+tableName,
 		func(ctx context.Context) {
+			// Deferred so a panic, recovered by startBackgroundWorker, still
+			// releases a backfill waiting on this table.
+			if ts.coordinatorDone != nil {
+				defer close(ts.coordinatorDone)
+			}
 			d.startTableStreamCoordinator(ctx, tableName, ts)
 		},
 	)
@@ -2382,6 +3642,24 @@ func (d *dynamoDBCDCInput) updateTotalShardsMetric() {
 	// Also include single-table mode shards
 	total += int64(len(d.shardReaders))
 	d.metrics.shardsTracked.Set(total)
+}
+
+// totalActiveShards sums the running shard readers published by every table
+// coordinator.
+func (d *dynamoDBCDCInput) totalActiveShards() int64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var total int64
+	for _, ts := range d.tableStreams {
+		total += ts.activeShards.Load()
+	}
+	return total
+}
+
+// updateActiveShardsMetric sets the shards_active gauge to the total across
+// table streams, mirroring updateTotalShardsMetric for shards_tracked.
+func (d *dynamoDBCDCInput) updateActiveShardsMetric() {
+	d.metrics.shardsActive.Set(d.totalActiveShards())
 }
 
 // cleanupTableExhaustedShards removes exhausted shards for a specific table
@@ -2434,10 +3712,56 @@ func (d *dynamoDBCDCInput) cleanupExhaustedShards(activeShards map[string]contex
 	}
 }
 
+// completeShard hands a single-table shard read to the end of its closed shard
+// to the batcher, then marks it exhausted and completed. As in
+// completeTableShard, child shards are released before the parent's
+// completion marker is durable, so a crash in between redelivers parent
+// records out of per-key order (no loss).
+func (d *dynamoDBCDCInput) completeShard(shardID string) {
+	d.recordBatcher.CloseShard(shardID)
+
+	d.mu.Lock()
+	markShardCompleted(d.shardReaders, &d.completedShards, shardID)
+	d.incremental.Exhausted(shardID)
+	d.mu.Unlock()
+	d.log.Infof("Shard %s exhausted", shardID)
+	signalShardRefresh(d.shardRefreshCh)
+}
+
+// releaseShardReader is called by a single-table reader giving up on its
+// shard: it unregisters the reader and asks the coordinator for an immediate
+// refresh. Marking the reader exhausted instead would keep the shard known to
+// discovery until the next cleanup tick, stalling a still-listed shard for up
+// to shardCleanupInterval after a transient error; unregistered, the refresh
+// re-registers it from its checkpoint right away, while a shard that is truly
+// gone is no longer listed and stays dropped. In incremental mode the shard
+// is also dropped from the shard progress tracker, so a gone shard cannot hold
+// snapshot pages back, and a re-registered one starts over from its
+// checkpoint.
+func (d *dynamoDBCDCInput) releaseShardReader(shardID string) {
+	d.mu.Lock()
+	delete(d.shardReaders, shardID)
+	d.incremental.Release(shardID)
+	d.mu.Unlock()
+	signalShardRefresh(d.shardRefreshCh)
+}
+
+// releaseShardReader is the multi-table form of
+// dynamoDBCDCInput.releaseShardReader.
+func (ts *tableStream) releaseShardReader(shardID string) {
+	ts.mu.Lock()
+	delete(ts.shardReaders, shardID)
+	ts.incremental.Release(shardID)
+	ts.mu.Unlock()
+	signalShardRefresh(ts.shardRefreshCh)
+}
+
 // startShardReader continuously reads from a single shard and sends batches to the channel
 func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string) {
 	d.log.Debugf("Starting reader for shard %s", shardID)
 	defer d.log.Debugf("Stopped reader for shard %s", shardID)
+
+	inc := d.incremental
 
 	idleTimer := time.NewTimer(d.conf.pollInterval)
 	idleTimer.Stop()
@@ -2460,8 +3784,12 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 		default:
 		}
 
-		// Apply backpressure if too many messages are in flight
-		for d.recordBatcher.ShouldThrottle() {
+		// Reserve tracker budget for this read BEFORE issuing it: reserving
+		// up front bounds the whole fleet of readers to the global budget
+		// (no first-wave overshoot), and the per-shard cap parks a shard
+		// whose batches never settle downstream without starving the rest.
+		reserve := d.conf.batchSize
+		for !d.recordBatcher.TryReserve(shardID, reserve) {
 			d.log.Debugf("Throttling shard %s due to too many in-flight messages", shardID)
 			throttleTimer.Reset(d.conf.throttleBackoff)
 			select {
@@ -2472,17 +3800,23 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 		}
 
 		// Get current reader state
-		iterator := d.getShardIterator(shardID)
+		iterator, closed := d.getShardIterator(shardID)
 		if iterator == nil {
+			d.recordBatcher.Release(shardID, reserve)
+			if closed {
+				d.completeShard(shardID)
+			}
 			return
 		}
 
 		// Read records from the shard (I/O operation - no lock held)
+		pollStart := time.Now()
 		getRecords, err := d.streamsClient.GetRecords(ctx, &dynamodbstreams.GetRecordsInput{
 			ShardIterator: iterator,
 			Limit:         aws.Int32(int32(d.conf.batchSize)),
 		})
 		if err != nil {
+			d.recordBatcher.Release(shardID, reserve)
 			if isThrottlingError(err) {
 				wait := boff.NextBackOff()
 				d.log.Debugf("Throttled on shard %s, backing off for %v", shardID, wait)
@@ -2493,11 +3827,7 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 			}
 			if isTrimmedDataAccessError(err) {
 				d.log.Warnf("Shard %s trimmed, attempting iterator refresh", shardID)
-				iterRes, iterErr := d.streamsClient.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-					StreamArn:         d.streamArn,
-					ShardId:           &shardID,
-					ShardIteratorType: types.ShardIteratorTypeTrimHorizon,
-				})
+				iterRes, iterErr := d.acquireShardIterator(ctx, d.streamArn, shardID, types.ShardIteratorTypeTrimHorizon, nil)
 				if iterErr == nil {
 					d.mu.Lock()
 					if reader, ok := d.shardReaders[shardID]; ok {
@@ -2506,17 +3836,19 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 					d.mu.Unlock()
 					continue
 				}
-				// Iterator refresh failed — shard is truly gone, mark exhausted and signal coordinator
-				d.log.Warnf("Shard %s iterator refresh failed, marking exhausted: %v", shardID, iterErr)
-				d.mu.Lock()
-				if reader, ok := d.shardReaders[shardID]; ok {
-					reader.exhausted = true
+				if isIteratorThrottlingError(iterErr) {
+					wait := boff.NextBackOff()
+					d.log.Debugf("Throttled refreshing trimmed iterator on shard %s, backing off for %v", shardID, wait)
+					if err := smithytime.SleepWithContext(ctx, wait); err != nil {
+						return
+					}
+					continue
 				}
-				d.mu.Unlock()
-				select {
-				case d.shardRefreshCh <- struct{}{}:
-				default:
-				}
+				// Iterator refresh failed: drop the reader and let discovery
+				// re-register the shard from its checkpoint if it is still
+				// listed (a gone shard is not).
+				d.log.Warnf("Shard %s iterator refresh failed, handing it back to shard discovery: %v", shardID, iterErr)
+				d.releaseShardReader(shardID)
 				return
 			}
 			if isExpiredIteratorError(err) {
@@ -2530,6 +3862,14 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 
 				newIter, refreshErr := d.refreshExpiredIterator(ctx, d.checkpointer, aws.ToString(d.streamArn), shardID, lastSeq)
 				if refreshErr != nil {
+					// The stream or shard no longer exists, so the refresh can
+					// never succeed: hand the shard back to discovery, mirroring
+					// the trimmed-data refresh-failure branch above.
+					if isStreamsResourceNotFoundError(refreshErr) {
+						d.log.Warnf("Shard %s no longer exists, handing it back to shard discovery: %v", shardID, refreshErr)
+						d.releaseShardReader(shardID)
+						return
+					}
 					// Refreshing can fail transiently (e.g. throttling or a
 					// network blip). Wait poll_interval and let the loop retry
 					// the refresh rather than spinning, until it succeeds or the
@@ -2564,16 +3904,14 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 		// Success - reset backoff
 		boff.Reset()
 
-		// Update iterator
+		// Update iterator. A nil NextShardIterator means the shard is closed
+		// and this page is its last: its records are still delivered below
+		// before the shard is marked completed.
+		shardClosed := false
 		d.mu.Lock()
 		if reader, ok := d.shardReaders[shardID]; ok {
 			reader.iterator = getRecords.NextShardIterator
-			if reader.iterator == nil {
-				reader.exhausted = true
-				d.log.Infof("Shard %s exhausted", shardID)
-				d.mu.Unlock()
-				return
-			}
+			shardClosed = reader.iterator == nil
 			if seq := lastRecordSequenceNumber(getRecords.Records); seq != "" {
 				reader.lastSequenceNumber = seq
 			}
@@ -2581,7 +3919,13 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 		d.mu.Unlock()
 
 		if len(getRecords.Records) == 0 {
+			d.recordBatcher.Release(shardID, reserve)
+			if shardClosed {
+				d.completeShard(shardID)
+				return
+			}
 			// No records available: wait before polling again
+			inc.ObserveIdle(shardID, pollStart)
 			idleTimer.Reset(d.conf.pollInterval)
 			select {
 			case <-ctx.Done():
@@ -2592,61 +3936,89 @@ func (d *dynamoDBCDCInput) startShardReader(ctx context.Context, shardID string)
 		}
 
 		// Convert records to messages
-		batch := d.convertRecordsToBatch(getRecords.Records, shardID, d.getShardCutoff(shardID))
+		failoverCutoff := d.getShardCutoff(shardID)
+		batch := d.convertRecordsToBatch(getRecords.Records, shardID, failoverCutoff)
 		if len(batch) == 0 {
+			d.recordBatcher.Release(shardID, reserve)
+			if shardClosed {
+				d.completeShard(shardID)
+				return
+			}
 			continue
 		}
 
-		// Track messages in batcher
-		batch = d.recordBatcher.AddMessages(batch, shardID)
+		// Track messages in batcher (consumes len(batch) of the reservation;
+		// return the surplus from records filtered out during conversion).
+		// Settlement goes through the returned handle: wrappers between this
+		// input and the pipeline (auto_replay_nacks) rewrite the batch
+		// slice's message pointers, so the batch itself cannot identify the
+		// tracked state afterwards.
+		tb := d.recordBatcher.AddMessages(batch, shardID)
+		d.recordBatcher.Release(shardID, reserve-len(batch))
 
-		// Track pending ack
-		d.pendingAcks.Add(1)
-
-		// Create ack function
-		checkpointer := d.checkpointer
+		// Create ack function. Settling never touches the checkpoint store:
+		// the batcher's persister writes the shard's progress on its own.
 		recordBatcher := d.recordBatcher
-		ackFunc := func(ackCtx context.Context, err error) error {
-			defer d.pendingAcks.Done()
+		batchLen := len(batch)
+		ackFunc := func(_ context.Context, err error) error {
+			d.ackMu.RLock()
+			defer d.ackMu.RUnlock()
 
 			// Check if already closed
-			if d.closed.Load() {
+			if d.closed {
 				d.log.Warn("Received ack after close, dropping")
 				if err == nil {
-					recordBatcher.RemoveMessages(batch)
+					recordBatcher.RemoveBatch(tb)
 				}
 				return nil
 			}
 
 			if err != nil {
 				d.log.Warnf("Batch nacked from shard %s: %v", shardID, err)
-				recordBatcher.RemoveMessages(batch)
+				recordBatcher.RemoveBatch(tb)
 				return err // Propagate nack error
 			}
 
-			// Mark messages as acked and checkpoint if needed
-			if checkpointer != nil {
-				if ackErr := recordBatcher.AckMessages(ackCtx, checkpointer, batch); ackErr != nil {
-					d.log.Errorf("Failed to checkpoint shard %s after ack: %v", shardID, ackErr)
-					return ackErr // Propagate checkpoint failure
-				}
-				d.log.Debugf("Successfully checkpointed %d messages from shard %s", len(batch), shardID)
+			if ackErr := recordBatcher.AckBatch(tb); ackErr != nil {
+				d.log.Errorf("Failed to acknowledge batch from shard %s: %v", shardID, ackErr)
+				return ackErr
 			}
+			d.log.Debugf("Acknowledged %d messages from shard %s", batchLen, shardID)
 			return nil
+		}
+
+		// Incremental snapshot: drop held snapshot items these records
+		// supersede before the records can be enqueued (spec, Safety rule).
+		// Records skipped by the failover replay are never enqueued, so they
+		// must not drop the snapshot item either.
+		if n := inc.TouchRecords(failoverKeptRecords(getRecords.Records, failoverCutoff)); n > 0 {
+			d.metrics.snapshotWindowDropped.Incr(int64(n))
 		}
 
 		// Send to channel
 		select {
 		case <-ctx.Done():
+			// The batch was never dispatched: untrack it or its messages
+			// would pin the tracker budget forever.
+			recordBatcher.RemoveBatch(tb)
 			return
 		case d.msgChan <- asyncMessage{msg: batch, ackFn: ackFunc}:
-			d.log.Debugf("Sent batch of %d records from shard %s", len(batch), shardID)
+			d.log.Debugf("Sent batch of %d records from shard %s", batchLen, shardID)
+			inc.ObserveRecords(shardID, getRecords.Records)
+		}
+		if shardClosed {
+			d.completeShard(shardID)
+			return
 		}
 	}
 }
 
-// handleSnapshotBatch processes a batch of items from the snapshot scan
-func (d *dynamoDBCDCInput) handleSnapshotBatch(ctx context.Context, items []map[string]dynamodbtypes.AttributeValue, segment int, tableName string) error {
+// handleSnapshotBatch processes a batch of items from the snapshot scan.
+// keySchema is the table's primary key, copied into each record's
+// dynamodb.keys so READ records carry the same keys object as stream events.
+// lastKey is the scan position after this batch; it is registered with the
+// segment's ordered ack tracker and persisted only once acknowledged.
+func (d *dynamoDBCDCInput) handleSnapshotBatch(ctx context.Context, items []map[string]dynamodbtypes.AttributeValue, segment int, tableName string, keySchema []dynamodbtypes.KeySchemaElement, lastKey map[string]dynamodbtypes.AttributeValue, tracker *snapshotAckTracker, ackGate *sync.WaitGroup) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -2654,8 +4026,7 @@ func (d *dynamoDBCDCInput) handleSnapshotBatch(ctx context.Context, items []map[
 	// Read immutable fields once before loop (not once per item)
 	d.mu.RLock()
 	buffer := d.snapshot.seqBuffer
-	startTime := d.snapshot.startTime
-	keySchema := d.keySchema
+	dedupeStart := d.snapshot.startTime.Add(-snapshotDedupeClockSkewMargin)
 	d.mu.RUnlock()
 
 	batch := make(service.MessageBatch, 0, len(items))
@@ -2673,11 +4044,14 @@ func (d *dynamoDBCDCInput) handleSnapshotBatch(ctx context.Context, items []map[
 		dynamoData := map[string]any{
 			"newImage": convertDynamoDBAttributeMap(item),
 		}
+		if keys := snapshotItemKeys(item, keySchema); keys != nil {
+			dynamoData["keys"] = keys
+		}
 		if buffer != nil {
 			keyStr := buildItemKeyString(item, keySchema)
 			if keyStr != "" {
 				// Record this item in the snapshot buffer (with timestamp as sequence for deduplication)
-				buffer.RecordSnapshotItem(keyStr, startTime.Format(time.RFC3339Nano))
+				buffer.RecordSnapshotItem(keyStr, dedupeStart)
 			}
 		}
 
@@ -2702,35 +4076,63 @@ func (d *dynamoDBCDCInput) handleSnapshotBatch(ctx context.Context, items []map[
 		d.log.Warn("Snapshot deduplication buffer overflowed - duplicates may occur during CDC overlap")
 	}
 
-	// Track pending ack
-	d.pendingAcks.Add(1)
+	// Register with the segment's ordered ack tracker: the scan position is
+	// only persisted once this batch (and everything before it) is acked.
+	resolve := tracker.TrackBatch(segment, lastKey, len(batch))
 
-	// Create simple ack function for snapshot records
-	ackFunc := func(_ context.Context, err error) error {
-		defer d.pendingAcks.Done()
+	// Track the pending ack in the snapshot completion gate.
+	ackGate.Add(1)
 
-		if d.closed.Load() {
+	ackFunc := func(ackCtx context.Context, _ error) error {
+		defer ackGate.Done()
+		d.ackMu.RLock()
+		defer d.ackMu.RUnlock()
+
+		if d.closed {
 			d.log.Debug("Received snapshot ack after close, dropping")
 			return nil
 		}
 
-		if err != nil {
-			d.log.Warnf("Snapshot batch nacked from segment %d: %v", segment, err)
-			return err
+		// The ack error is deliberately ignored: nacks are replayed by
+		// auto_replay_nacks (the default), and disabling that is a documented
+		// opt-in to DROP rejected messages, so the segment's checkpoint must
+		// advance past them rather than pin the tracker.
+		if ackErr := tracker.Ack(ackCtx, segment, len(batch), resolve); ackErr != nil {
+			d.metrics.checkpointFailures.Incr(1)
+			d.log.Errorf("Failed to checkpoint snapshot segment %d after ack: %v", segment, ackErr)
+			return ackErr
 		}
-
 		return nil
 	}
 
 	// Send to channel (with backpressure handling)
 	select {
 	case <-ctx.Done():
-		d.pendingAcks.Done() // Undo the Add(1) above
+		ackGate.Done() // Undo the Add(1) above
 		return ctx.Err()
 	case d.msgChan <- asyncMessage{msg: batch, ackFn: ackFunc}:
 		d.log.Debugf("Sent snapshot batch of %d records from segment %d", len(batch), segment)
 		return nil
 	}
+}
+
+// snapshotItemKeys returns the primary key attributes of a scanned item,
+// shaped like a stream record's dynamodb.keys. It returns nil when the key
+// schema is unknown or the item lacks a key attribute.
+func snapshotItemKeys(item map[string]dynamodbtypes.AttributeValue, keySchema []dynamodbtypes.KeySchemaElement) map[string]any {
+	if len(keySchema) == 0 {
+		return nil
+	}
+	keys := make(map[string]any, len(keySchema))
+	for _, keyElem := range keySchema {
+		name := aws.ToString(keyElem.AttributeName)
+		v, exists := item[name]
+		if !exists {
+			return nil
+		}
+		keys[name] = convertDynamoDBAttributeValue(v)
+	}
+	return keys
 }
 
 // buildItemKeyString creates a string representation of an item's primary key for deduplication.
@@ -2863,9 +4265,8 @@ func (d *dynamoDBCDCInput) convertRecordsToBatch(records []types.Record, shardID
 
 		// CDC deduplication: skip records already seen in snapshot
 		if dedupeBuffer != nil && record.Dynamodb != nil && record.Dynamodb.ApproximateCreationDateTime != nil {
-			cdcTimestamp := record.Dynamodb.ApproximateCreationDateTime.Format(time.RFC3339Nano)
 			keyStr := buildItemKeyFromStream(record.Dynamodb.Keys)
-			if keyStr != "" && dedupeBuffer.ShouldSkipCDCEvent(keyStr, cdcTimestamp) {
+			if keyStr != "" && dedupeBuffer.ShouldSkipCDCEvent(keyStr, *record.Dynamodb.ApproximateCreationDateTime) {
 				continue
 			}
 		}
@@ -2929,8 +4330,10 @@ func (d *dynamoDBCDCInput) ReadBatch(ctx context.Context) (service.MessageBatch,
 		return nil, nil, service.ErrNotConnected
 	}
 
-	// Check if snapshot failed and propagate the error
-	if d.snapshot != nil && d.snapshot.state.Load() == snapshotStateFailed {
+	// Check if snapshot failed and propagate the error. A failed incremental
+	// backfill is not fatal: the table keeps streaming and the backfill is
+	// retried in-process with backoff.
+	if d.snapshot != nil && d.conf.snapshot.mode != snapshotModeIncremental && d.snapshot.state.Load() == snapshotStateFailed {
 		if d.snapshot.err != nil {
 			return nil, nil, d.snapshot.err
 		}
@@ -2965,8 +4368,15 @@ func (d *dynamoDBCDCInput) ReadBatch(ctx context.Context) (service.MessageBatch,
 }
 
 func (d *dynamoDBCDCInput) Close(ctx context.Context) error {
-	// Mark as closed to reject new acks
-	d.closed.Store(true)
+	// Wait for the ack functions that are running, then drop all later acks.
+	// Do not wait for the other acks, because they can never come: Benthos
+	// drops a batch at shutdown without its ack when the batch did not get
+	// into the pipeline, and the batches that stay in msgChan are never
+	// delivered. Their records are not checkpointed, so a restart that resumes
+	// from a checkpoint reads them again.
+	d.ackMu.Lock()
+	d.closed = true
+	d.ackMu.Unlock()
 
 	// Trigger graceful shutdown (shutSig is immutable after Connect())
 	d.log.Debug("Initiating graceful shutdown")
@@ -2997,23 +4407,8 @@ func (d *dynamoDBCDCInput) Close(ctx context.Context) error {
 		d.log.Warn("Timeout waiting for background workers")
 	}
 
-	// Wait for pending acknowledgments with timeout
-	d.log.Debug("Waiting for pending acknowledgments")
-	acksDone := make(chan struct{})
-	go func() {
-		d.pendingAcks.Wait()
-		close(acksDone)
-	}()
-
-	select {
-	case <-acksDone:
-		d.log.Debug("All pending acks completed")
-	case <-time.After(defaultShutdownTimeout):
-		d.log.Warn("Timeout waiting for pending acks, proceeding with shutdown")
-	}
-
 	// Flush single-table mode checkpoints (fields immutable after Connect())
-	d.flushCheckpoint(ctx, d.checkpointer, d.recordBatcher, "single-table")
+	d.flushCheckpoint(ctx, d.recordBatcher, "single-table")
 
 	// Flush multi-table mode checkpoints
 	d.mu.RLock()
@@ -3022,10 +4417,13 @@ func (d *dynamoDBCDCInput) Close(ctx context.Context) error {
 	d.mu.RUnlock()
 
 	for tableName, ts := range tableStreamsCopy {
-		d.flushCheckpoint(ctx, ts.checkpointer, ts.recordBatcher, "table "+tableName)
+		d.flushCheckpoint(ctx, ts.recordBatcher, "table "+tableName)
 	}
 
-	// Clear references to help GC
+	// Clear references to help GC. Keep msgChan and shutSig: ReadBatch reads
+	// them without a lock, and the Benthos auto-retry wrapper can call
+	// ReadBatch from its own goroutine while Close runs. After Close, the
+	// soft stop signal makes ReadBatch return ErrNotConnected.
 	d.mu.Lock()
 	d.dynamoClient = nil
 	d.streamsClient = nil
@@ -3033,8 +4431,6 @@ func (d *dynamoDBCDCInput) Close(ctx context.Context) error {
 	d.keySchema = nil
 	d.checkpointer = nil
 	d.recordBatcher = nil
-	d.msgChan = nil
-	d.shutSig = nil
 	d.tableStreams = nil
 	if d.snapshot != nil {
 		d.snapshot.seqBuffer = nil

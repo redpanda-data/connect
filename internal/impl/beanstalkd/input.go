@@ -17,7 +17,7 @@ package beanstalkd
 import (
 	"context"
 	"errors"
-	"sync"
+	"net"
 	"time"
 
 	"github.com/beanstalkd/go-beanstalk"
@@ -44,8 +44,7 @@ func init() {
 }
 
 type beanstalkdReader struct {
-	connection *beanstalk.Conn
-	connMut    sync.Mutex
+	connection connHolder
 
 	address string
 	log     *service.Logger
@@ -65,55 +64,75 @@ func newBeanstalkdReaderFromConfig(conf *service.ParsedConfig, log *service.Logg
 	return &bs, nil
 }
 
-func (bs *beanstalkdReader) Connect(context.Context) error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	conn, err := beanstalk.Dial("tcp", bs.address)
+func (bs *beanstalkdReader) Connect(ctx context.Context) error {
+	dialer := &net.Dialer{
+		Timeout:   beanstalk.DefaultDialTimeout,
+		KeepAlive: beanstalk.DefaultKeepAlivePeriod,
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", bs.address)
 	if err != nil {
 		return err
 	}
 
-	bs.connection = conn
+	// A connection still set here is replaced after an invalid server reply,
+	// see Read. Acks still pending on the old connection fail, and the server
+	// makes their jobs ready again once it sees the connection close.
+	bs.connection.set(beanstalk.NewConn(newReplyGuardConn(conn)))
 	return nil
 }
 
-func (bs *beanstalkdReader) disconnect() error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	if bs.connection != nil {
-		if err := bs.connection.Close(); err != nil {
-			return err
-		}
+// dropConnection closes and clears conn when it is still the current
+// connection, so that the next Read asks for a new one. The server makes the
+// jobs conn had reserved ready again once it sees the connection close.
+func (bs *beanstalkdReader) dropConnection(conn *beanstalk.Conn, err error) {
+	if bs.connection.drop(conn) {
+		bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
 	}
-
-	return nil
 }
 
 func (bs *beanstalkdReader) Read(context.Context) (*service.Message, service.AckFunc, error) {
-	if bs.connection == nil {
+	// Connect can replace the connection while acks are in flight, so take it
+	// once and keep using it: a job can only be deleted or released on the
+	// connection that reserved it.
+	conn := bs.connection.get()
+
+	if conn == nil {
 		return nil, nil, service.ErrNotConnected
 	}
 
-	id, body, err := bs.connection.Reserve(time.Millisecond * 200)
+	id, body, err := conn.Reserve(time.Millisecond * 200)
 	if err != nil {
 		if errors.Is(err, beanstalk.ErrTimeout) {
-			err = context.Canceled
+			return nil, nil, context.Canceled
+		}
+		if errors.Is(err, errInvalidReply) {
+			// The reply stream is out of step with the protocol, so this
+			// connection is unusable: ask for a new one.
+			bs.log.Errorf("Dropping the connection to %v: %v", bs.address, err)
+			return nil, nil, service.ErrNotConnected
+		}
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+			return nil, nil, service.ErrNotConnected
 		}
 		return nil, nil, err
 	}
 
 	msg := service.NewMessage(body)
 	return msg, func(_ context.Context, res error) error {
+		var err error
 		if res == nil {
-			return bs.connection.Delete(id)
+			err = conn.Delete(id)
+		} else {
+			err = conn.Release(id, 2, time.Millisecond*200)
 		}
-		return bs.connection.Release(id, 2, time.Millisecond*200)
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+		}
+		return err
 	}, nil
 }
 
-func (bs *beanstalkdReader) Close(context.Context) (err error) {
-	err = bs.disconnect()
-	return
+func (bs *beanstalkdReader) Close(context.Context) error {
+	return bs.connection.close()
 }

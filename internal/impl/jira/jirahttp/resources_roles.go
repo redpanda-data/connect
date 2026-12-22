@@ -1,16 +1,10 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
 // resources_roles.go implements Jira resource handlers for roles.
 // It fetches Jira roles from the API and transforms them into service messages with optional field filtering.
@@ -21,9 +15,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // SearchRolesResource retrieves all Jira roles and returns them as a batch
@@ -78,7 +72,7 @@ func (j *Client) SearchRolesResource(
 
 // searchRoles fetches all Jira roles from the API and returns them as a list.
 func (j *Client) searchRoles(ctx context.Context) ([]any, error) {
-	apiUrl, err := url.Parse(j.baseURL + jiraAPIBasePath + "/role")
+	apiUrl, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/role")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}

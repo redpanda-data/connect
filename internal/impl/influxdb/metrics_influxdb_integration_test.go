@@ -48,7 +48,10 @@ func TestInfluxIntegration(t *testing.T) {
 			"INFLUXDB_ADMIN_PASSWORD": "admin",
 		}),
 		testcontainers.WithWaitStrategy(
-			wait.ForHTTP("/ping").WithPort("8086/tcp").WithStartupTimeout(30*time.Second),
+			// Plain /ping returns 204 No Content, which the wait strategy's
+			// default status matcher (200 only) rejects. ?verbose=true makes
+			// InfluxDB respond 200 instead.
+			wait.ForHTTP("/ping?verbose=true").WithPort("8086/tcp").WithStartupTimeout(30*time.Second),
 		),
 	)
 	testcontainers.CleanupContainer(t, ctr)
@@ -64,10 +67,12 @@ func TestInfluxIntegration(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// The test expects exactly 1 point, which is the final flush of Close. With a long interval, no loop tick can
+	// write another point first, even when the runner is slow.
 	pConf, err := configSpec().ParseYAML(fmt.Sprintf(`
 url: %v
 db: db0
-interval: 1s
+interval: 1h
 tags:
   hostname: localhost
 `, url), nil)
@@ -77,7 +82,6 @@ tags:
 	if err != nil {
 		t.Fatalf("problem creating to InfluxDB: %s", err)
 	}
-	i.client = c
 
 	t.Run("testInfluxConnect", func(t *testing.T) {
 		testInfluxConnect(t, i, c)

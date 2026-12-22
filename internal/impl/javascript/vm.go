@@ -118,14 +118,24 @@ func parseArgs(call goja.FunctionCall, ptrs ...any) error {
 		case *any:
 			*p = arg.Export()
 		default:
-			return fmt.Errorf("encountered unhandled type %T while trying to parse %v into %v", arg.ExportType().String(), arg, p)
+			return fmt.Errorf("encountered unhandled type %s while trying to parse %v into %T", exportTypeName(arg), arg, ptr)
 		}
 		if err != nil {
-			return fmt.Errorf("could not parse %v (%s) into %v (%T): %v", arg, arg.ExportType().String(), ptr, ptr, err)
+			return fmt.Errorf("could not parse %v (%s) into %v (%T): %v", arg, exportTypeName(arg), ptr, ptr, err)
 		}
 	}
 
 	return nil
+}
+
+// exportTypeName returns the name of the Go type a JavaScript value exports
+// to. A null or undefined value has no export type, in which case the value's
+// own string form is returned instead.
+func exportTypeName(arg goja.Value) string {
+	if t := arg.ExportType(); t != nil {
+		return t.String()
+	}
+	return arg.String()
 }
 
 func (r *vmRunner) reset() {

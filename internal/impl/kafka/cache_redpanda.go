@@ -34,22 +34,22 @@ func redpandaCacheConfig() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Stable().
 		Categories("Services").
-		Summary(`A Kafka cache using the https://github.com/twmb/franz-go[Franz Kafka client library^].`).
+		Summary(`A Kafka cache implemented using the https://github.com/twmb/franz-go[Franz Kafka client library^].`).
 		Description(`
 A cache that stores data in a Kafka topic.
 
 This cache is useful for data that is written frequently and queried infrequently.
-Reads of the cache require reading the entire topic partition, so if there is a need for frequent reads, it's recommended to put an in memory caching layer in front of this cache.
+Reads from the cache require scanning the entire topic partition. If you expect frequent access, consider placing an in-memory caching layer in front of this one.
 
-Topics that are used as caches should be compacted so that reads are less expensive when they rescan the topic, as only the latest value is needed.
+Because only the latest values are needed, configure compaction for topics used as caches so that reads are less expensive when topics are rescanned. See xref:streaming:manage:cluster-maintenance/compaction-settings.adoc[Compaction settings].
 
-This cache does not support any special TTL mechanism, any TTL should be handled by the Kafka topic itself using data retention policies.
-`).
+The cache does not have any time-to-live (TTL) mechanism. Use the Kafka topic retention policies to manage TTL.
+`).Version("4.55.0").
 		Fields(FranzConnectionFields()...).
 		Fields(
 			service.NewStringField(rcFieldTopic).Description("The topic to store data in."),
 			service.NewBoolField(rcFieldAllowAutoTopicCreation).
-				Description("Enables topics to be auto created if they do not exist when fetching their metadata.").
+				Description("Enables topics to be auto created if they do not exist when fetching their metadata.").Version("4.59.0").
 				Default(true).
 				Advanced(),
 		)
@@ -142,10 +142,20 @@ func (r *redpandaCache) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, fmt.Errorf("missing or unknown topic %s", r.topic)
 	}
 	partition := int32(kgo.StickyKeyPartitioner(nil).ForTopic(r.topic).Partition(kgo.KeyStringRecord(key, ""), len(partitionOffsets)))
-	var highWatermark int64 = -1
-	if partition, ok := partitionOffsets[partition]; ok {
-		// The offset here is the high watermark, so -1 gives the offset of the last existing record in the topic partition.
-		highWatermark = partition.Offset - 1
+	starts, err := admin.ListStartOffsets(ctx, r.topic)
+	if err != nil {
+		return nil, err
+	}
+	var start, end int64
+	if s, ok := starts.Lookup(r.topic, partition); ok {
+		start = s.Offset
+	}
+	if e, ok := partitionOffsets[partition]; ok {
+		end = e.Offset
+	}
+	highWatermark, ok := redpandaCacheLastOffset(start, end)
+	if !ok {
+		return nil, service.ErrKeyNotFound
 	}
 	client.AddConsumePartitions(map[string]map[int32]kgo.Offset{
 		r.topic: {partition: kgo.NewOffset().AtStart()},
@@ -168,6 +178,16 @@ func (r *redpandaCache) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, service.ErrKeyNotFound
 	}
 	return latest.Value, nil
+}
+
+// redpandaCacheLastOffset gives the offset of the last record that Get must
+// read, from the log start offset and the high watermark of the partition.
+// It is false when the partition has no record, so there is nothing to read.
+func redpandaCacheLastOffset(start, end int64) (int64, bool) {
+	if start >= end {
+		return -1, false
+	}
+	return end - 1, true
 }
 
 // Close implements service.Cache.

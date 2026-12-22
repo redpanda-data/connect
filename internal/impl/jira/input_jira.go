@@ -1,16 +1,10 @@
 // Copyright 2026 Redpanda Data, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
 package jira
 
@@ -29,6 +23,7 @@ import (
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
 	"github.com/redpanda-data/connect/v4/internal/httpclient"
 	"github.com/redpanda-data/connect/v4/internal/impl/jira/jiraauth"
@@ -82,11 +77,11 @@ func pruneSeen(seen map[string]time.Time, cur time.Time, overlap time.Duration) 
 func newJiraInputConfigSpec() *service.ConfigSpec {
 	spec := service.NewConfigSpec().
 		Categories("Services").
-		Version("4.96.0").
+		Version("4.100.0").
 		Summary("Streams Jira issues, comments, or changelog entries via JQL with incremental polling.").
-		Description(`Periodically queries Jira's REST API using a JQL filter and emits one message per resource. The cursor (max issue ` + "`updated`" + ` timestamp, plus the set of issue versions already emitted at the boundary) is persisted via the configured cache resource after every fully-acknowledged page, so progress survives restarts — including mid-backfill — and boundary issues are not re-emitted on every poll.
+		Description(`Periodically queries Jira's REST API using a JQL filter and emits one message per resource. The cursor (max issue ` + "`updated`" + ` timestamp, plus the set of issue versions already emitted at the boundary) is persisted via the configured cache resource after every fully-acknowledged page, so progress survives restarts (including mid-backfill), and boundary issues are not re-emitted on every poll.
 
-Authentication uses API token (email + token) basic auth. The ` + "`backoff`" + ` settings govern the adaptive backoff applied to 429 responses; retries of 502/503/504 responses use a fixed three-attempt policy.
+Set ` + "`base_url`" + ` to the URL of your Jira instance, for example ` + "`https://your-domain.atlassian.net`" + `. Authentication uses API token (email + token) basic auth. The ` + "`backoff`" + ` settings govern the adaptive backoff applied to 429 responses; retries of 502/503/504 responses use a fixed three-attempt policy.
 
 Each message body is the raw JSON of the resource. Metadata fields:
 
@@ -97,7 +92,7 @@ Each message body is the raw JSON of the resource. Metadata fields:
 - ` + "`jira_event_type`" + ` - "issue" / "comment" / "changelog"
 - ` + "`jira_self`" + ` - Jira API URL of the resource
 
-Limitations (v1): OAuth and the worklogs resource are not yet supported. For resource=comments and resource=changelog, only the first page of child resources (up to ~50 comments or ~100 changelog entries per issue update) is emitted; a WARN is logged when truncation is detected. Use a downstream Jira processor to fetch the full child set if your issues exceed this limit.`).
+Limitations (v1): OAuth and the worklogs resource are not yet supported. For resource=comments and resource=changelog, only the first page of child resources (up to ~50 comments or ~100 changelog entries per issue update) is emitted; a WARN is logged when truncation is detected. To fetch the full child set for issues that exceed this limit, query the Jira REST API directly.`).
 		Field(service.NewObjectField("auth",
 			service.NewStringField("email").
 				Description("Email or username of the Jira account."),
@@ -502,7 +497,7 @@ func (r *reader) Connect(ctx context.Context) error {
 	// Validate auth via /myself, and capture the account timezone: JQL date
 	// literals are evaluated in the requesting account's timezone, so the
 	// cursor predicate must be rendered in it rather than UTC.
-	myselfURL, err := url.Parse(r.cfg.httpCfg.BaseURL + "/rest/api/3/myself")
+	myselfURL, err := redact.ParseURL(r.cfg.httpCfg.BaseURL + "/rest/api/3/myself")
 	if err != nil {
 		return fmt.Errorf("invalid base_url: %w", err)
 	}
@@ -519,7 +514,7 @@ func (r *reader) Connect(ctx context.Context) error {
 	}
 	r.setCursor(c)
 	r.connected.Store(true)
-	r.log.Infof("connected to %s as %s", r.cfg.httpCfg.BaseURL, r.cfg.authEmail)
+	r.log.Infof("connected to %s as %s", redact.String(r.cfg.httpCfg.BaseURL), r.cfg.authEmail)
 	return nil
 }
 
@@ -788,7 +783,7 @@ func (*reader) messageFromIssue(raw json.RawMessage, meta rawIssue) *service.Mes
 // keys containing slashes or unicode (which Jira technically allows for some
 // projects) round-trip safely.
 func (r *reader) fetchComments(ctx context.Context, issue rawIssue) ([]*service.Message, error) {
-	u, err := url.Parse(r.cfg.httpCfg.BaseURL + "/rest/api/3/issue/" + url.PathEscape(issue.Key) + "/comment")
+	u, err := redact.ParseURL(r.cfg.httpCfg.BaseURL + "/rest/api/3/issue/" + url.PathEscape(issue.Key) + "/comment")
 	if err != nil {
 		return nil, err
 	}
@@ -876,7 +871,7 @@ func (r *reader) messagesFromChangelog(raw json.RawMessage, meta rawIssue) ([]*s
 }
 
 func (r *reader) buildSearchURL() (*url.URL, error) {
-	u, err := url.Parse(r.cfg.httpCfg.BaseURL + "/rest/api/3/search/jql")
+	u, err := redact.ParseURL(r.cfg.httpCfg.BaseURL + "/rest/api/3/search/jql")
 	if err != nil {
 		return nil, err
 	}

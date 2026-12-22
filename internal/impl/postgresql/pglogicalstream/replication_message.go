@@ -111,6 +111,14 @@ func (*baseMessage) lengthError(name string, expectedLen, actualLen int) error {
 	return fmt.Errorf("%s must have %d bytes, got %d bytes", name, expectedLen, actualLen)
 }
 
+// needBytes returns a length error when src has fewer than n bytes from low.
+func (*baseMessage) needBytes(name string, src []byte, low int, n uint64) error {
+	if low > len(src) || uint64(len(src)-low) < n {
+		return fmt.Errorf("%s must have %d bytes, got %d bytes", name, uint64(low)+n, len(src))
+	}
+	return nil
+}
+
 func (*baseMessage) decodeStringError(name, field string) error {
 	return fmt.Errorf("%s.%s decode string error", name, field)
 }
@@ -298,6 +306,9 @@ func (m *RelationMessage) Decode(src []byte) error {
 	}
 	low += used
 
+	if err := m.needBytes("RelationMessage", src, low, 3); err != nil {
+		return err
+	}
 	m.ReplicaIdentity = src[low]
 	low++
 
@@ -305,6 +316,9 @@ func (m *RelationMessage) Decode(src []byte) error {
 	low += used
 
 	for i := range int(m.ColumnNum) {
+		if err := m.needBytes("RelationMessage", src, low, 1); err != nil {
+			return err
+		}
 		column := new(RelationMessageColumn)
 		column.Flags = src[low]
 		low++
@@ -314,6 +328,9 @@ func (m *RelationMessage) Decode(src []byte) error {
 		}
 		low += used
 
+		if err := m.needBytes("RelationMessage", src, low, 8); err != nil {
+			return err
+		}
 		column.DataType, used = m.decodeUint32(src[low:])
 		low += used
 
@@ -407,23 +424,33 @@ type TupleData struct {
 func (m *TupleData) Decode(src []byte) (int, error) {
 	var low, used int
 
+	if err := m.needBytes("TupleData", src, low, 2); err != nil {
+		return 0, err
+	}
 	m.ColumnNum, used = m.decodeUint16(src)
 	low += used
 
 	for range int(m.ColumnNum) {
+		if err := m.needBytes("TupleData", src, low, 1); err != nil {
+			return 0, err
+		}
 		column := new(TupleDataColumn)
 		column.DataType = src[low]
 		low += 1
 
 		switch column.DataType {
 		case TupleDataTypeText, TupleDataTypeBinary:
+			if err := m.needBytes("TupleData", src, low, 4); err != nil {
+				return 0, err
+			}
 			column.Length, used = m.decodeUint32(src[low:])
 			low += used
 
-			column.Data = make([]byte, int(column.Length))
-			for j := range int(column.Length) {
-				column.Data[j] = src[low+j]
+			if err := m.needBytes("TupleData", src, low, uint64(column.Length)); err != nil {
+				return 0, err
 			}
+			column.Data = make([]byte, int(column.Length))
+			copy(column.Data, src[low:])
 			low += int(column.Length)
 		case TupleDataTypeNull, TupleDataTypeToast:
 		}
@@ -527,6 +554,12 @@ func (m *UpdateMessage) Decode(src []byte) (err error) {
 			return m.decodeTupleDataError("UpdateMessage", "OldTuple", err)
 		}
 		low += used
+		if err := m.needBytes("UpdateMessage", src, low, 1); err != nil {
+			return err
+		}
+		if src[low] != UpdateMessageTupleTypeNew {
+			return m.invalidTupleTypeError("UpdateMessage", "NewTupleType", "N", src[low])
+		}
 		low++
 		fallthrough
 	case UpdateMessageTupleTypeNew:
@@ -573,8 +606,8 @@ type DeleteMessage struct {
 
 // Decode decodes a message from src.
 func (m *DeleteMessage) Decode(src []byte) (err error) {
-	if len(src) < 4 {
-		return m.lengthError("DeleteMessage", 4, len(src))
+	if len(src) < 5 {
+		return m.lengthError("DeleteMessage", 5, len(src))
 	}
 
 	var low, used int
@@ -628,6 +661,9 @@ func (m *TruncateMessage) Decode(src []byte) (err error) {
 	m.Option = src[low]
 	low++
 
+	if err := m.needBytes("TruncateMessage", src, low, 4*uint64(m.RelationNum)); err != nil {
+		return err
+	}
 	m.RelationIDs = make([]uint32, m.RelationNum)
 	for i := range int(m.RelationNum) {
 		m.RelationIDs[i], used = m.decodeUint32(src[low:])
@@ -665,11 +701,20 @@ func (m *LogicalDecodingMessage) Decode(src []byte) (err error) {
 	low += used
 
 	m.Prefix, used = m.decodeString(src[low:])
+	if used < 0 {
+		return m.decodeStringError("LogicalDecodingMessage", "Prefix")
+	}
 	low += used
 
+	if err := m.needBytes("LogicalDecodingMessage", src, low, 4); err != nil {
+		return err
+	}
 	contentLength, used := m.decodeUint32(src[low:])
 	low += used
 
+	if err := m.needBytes("LogicalDecodingMessage", src, low, uint64(contentLength)); err != nil {
+		return err
+	}
 	m.Content = src[low : low+int(contentLength)]
 
 	m.SetType(MessageTypeMessage)
@@ -679,6 +724,9 @@ func (m *LogicalDecodingMessage) Decode(src []byte) (err error) {
 
 // Parse parse a logical replication message.
 func Parse(data []byte) (m Message, err error) {
+	if len(data) == 0 {
+		return nil, (*baseMessage)(nil).lengthError("Message", 1, 0)
+	}
 	var decoder MessageDecoder
 	msgType := MessageType(data[0])
 	switch msgType {

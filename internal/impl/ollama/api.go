@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // Options represents model options for Ollama
@@ -167,7 +169,7 @@ func ClientFromEnvironment() (*Client, error) {
 	if host == "" {
 		host = "http://127.0.0.1:11434"
 	}
-	u, err := url.Parse(host)
+	u, err := redact.ParseURL(host)
 	if err != nil {
 		return nil, fmt.Errorf("invalid OLLAMA_HOST: %w", err)
 	}
@@ -230,6 +232,10 @@ func (c *Client) Pull(ctx context.Context, req *PullRequest, fn func(ProgressRes
 	return scanner.Err()
 }
 
+// maxChatLine is the largest line of a chat response: with stream false,
+// the whole answer is one line.
+const maxChatLine = 64 << 20
+
 // Chat sends a chat request to Ollama.
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn func(ChatResponse) error) error {
 	reqURL := c.baseURL.JoinPath("/api/chat")
@@ -255,6 +261,7 @@ func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn func(ChatRespons
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(nil, maxChatLine)
 	for scanner.Scan() {
 		var chatResp ChatResponse
 		if err := json.Unmarshal(scanner.Bytes(), &chatResp); err != nil {

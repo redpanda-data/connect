@@ -101,6 +101,30 @@ type changeTableRowIter struct {
 	userColTypes []*sql.ColumnType
 }
 
+// changeTableQuery returns the query, and its arguments, reading the rows of
+// changeTable up to toLSN in commit order. A non-empty fromLSN is an exclusive
+// lower bound, the position already read. An empty fromLSN means nothing was
+// read yet, so the change table is read from its own start_lsn (inclusive): the
+// low end of its capture instance's validity range. Rows below it are expired
+// and may be part way through deletion by the cleanup job.
+func changeTableQuery(changeTable UserDefinedTable, fromLSN, toLSN LSN) (string, []any) {
+	var (
+		lowerBound string
+		args       []any
+	)
+	switch {
+	case len(fromLSN) != 0:
+		lowerBound = "[__$start_lsn] > ? AND "
+		args = append(args, fromLSN)
+	case len(changeTable.startLSN) != 0:
+		lowerBound = "[__$start_lsn] >= ? AND "
+		args = append(args, changeTable.startLSN)
+	}
+	args = append(args, toLSN, toLSN)
+	q := fmt.Sprintf("SELECT * FROM %s WITH (NOLOCK) WHERE %s(? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", changeTable.ToChangeTable(), lowerBound)
+	return q, args
+}
+
 // newChangeTableRowIter returns an custom row iterator for the given changeTable.
 func newChangeTableRowIter(
 	ctx context.Context,
@@ -109,13 +133,14 @@ func newChangeTableRowIter(
 	fromLSN, toLSN LSN,
 	logger *service.Logger,
 ) (*changeTableRowIter, error) {
-	// Note: LSN is varbinary type so can sort correctly for LSNs
-	// Inspired by Debezium https://github.com/debezium/debezium/blob/main/debezium-connector-sqlserver/src/main/java/io/debezium/connector/sqlserver/SqlServerConnection.java?plain=1#L177
+	// Note: LSN is varbinary type so can sort correctly for LSNs.
+	// Like Debezium, a table with no position read yet starts at its own
+	// change table's start_lsn: https://github.com/debezium/debezium/blob/main/debezium-connector-sqlserver/src/main/java/io/debezium/connector/sqlserver/SqlServerConnection.java
 
 	// "Sequence of the operation as represented in the transaction log. Should not be used for ordering. Instead, use the __$command_id column"
 	// source: https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/cdc-capture-instance-ct-transact-sql?view=sql-server-ver17
-	q := fmt.Sprintf("SELECT * FROM %s WITH (NOLOCK) WHERE (? IS NULL OR [__$start_lsn] > ?) AND (? IS NULL OR [__$start_lsn] <= ?) ORDER BY [__$start_lsn] ASC, [__$command_id] ASC, [__$operation] ASC", changeTable.ToChangeTable())
-	rows, err := db.QueryContext(ctx, q, fromLSN, fromLSN, toLSN, toLSN) //nolint:rowserrcheck
+	q, args := changeTableQuery(changeTable, fromLSN, toLSN)
+	rows, err := db.QueryContext(ctx, q, args...) //nolint:rowserrcheck
 	if err != nil {
 		return nil, err
 	}
@@ -332,9 +357,42 @@ func mapScannedValue(val any, colType *sql.ColumnType) any {
 	return val
 }
 
+// txnBoundary tracks transaction boundaries in the globally LSN-ordered row
+// stream. All rows of one transaction share a __$start_lsn, so an LSN change
+// between consecutive rows proves the previous transaction is fully read (and,
+// because rows are published synchronously in read order, fully published).
+type txnBoundary struct {
+	prev         LSN
+	lastComplete LSN
+}
+
+// Observe records the current row's LSN and returns the start LSN of the most
+// recent transaction whose rows have all been observed — empty until the first
+// boundary is crossed.
+func (t *txnBoundary) Observe(lsn LSN) LSN {
+	if bytes.Equal(lsn, t.prev) {
+		// Same transaction continuing: nothing changes, and skipping the
+		// copy avoids one allocation per row on large transactions.
+		return t.lastComplete
+	}
+	if len(t.prev) != 0 {
+		t.lastComplete = t.prev
+	}
+	// Copy: the iterator may reuse the underlying array on the next scan.
+	t.prev = append(t.prev[:0:0], lsn...)
+	return t.lastComplete
+}
+
 // ChangePublisher is responsible for handling and processing of a replication.MessageEvent.
 type ChangePublisher interface {
 	Publish(ctx context.Context, msg MessageEvent) error
+	// CheckpointWindow records that every transaction up to and including lsn
+	// has been fully published (a polling window drained). Once all batches
+	// published before this call are acknowledged, lsn may be persisted as the
+	// resume position — without it the final transaction of a burst would only
+	// be checkpointed when a later transaction appears, re-delivering it on
+	// every restart of an idle stream.
+	CheckpointWindow(ctx context.Context, lsn LSN) error
 }
 
 // ChangeTableStream tracks and streams all change events from the configured change
@@ -362,9 +420,12 @@ func NewChangeTableStream(tables []UserDefinedTable, publisher ChangePublisher, 
 func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, startPos LSN) error {
 	r.log.Infof("Starting streaming %d change table(s)", len(r.tables))
 	var (
-		startLSN LSN // load last checkpoint; nil means start from beginning in tables
+		startLSN LSN // load last checkpoint; nil means every table is read from its own start_lsn
 		endLSN   LSN // often set to fn_cdc_get_max_lsn(); nil means no upper bound
 		lastLSN  LSN
+		// boundary computes each row's CheckpointLSN: the last transaction
+		// whose rows are all published, the only safe resume position.
+		boundary txnBoundary
 	)
 
 	if len(startPos) != 0 {
@@ -386,11 +447,9 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 
 		iters := make([]*changeTableRowIter, 0, len(r.tables))
 		for _, changeTable := range r.tables {
-			if len(startLSN) == 0 {
-				// if no previous LSN is set, start from beginning dictated by tracking table
-				startLSN = changeTable.startLSN
-			}
-
+			// Without a previous LSN each table is read from its own change
+			// table's start_lsn. Capture instances are created at different
+			// LSNs, so one table's start position must never bound another's.
 			it, err := newChangeTableRowIter(ctx, db, changeTable, startLSN, endLSN, r.log)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -415,13 +474,16 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 			cur := item.iter.current
 
 			msg := MessageEvent{
-				Table:       item.iter.table.Name,
-				Schema:      item.iter.table.Schema,
-				Data:        cur.columns,
-				LSN:         cur.startLSN,
-				Operation:   cur.operation.String(),
-				ColumnNames: item.iter.userColNames,
-				ColumnTypes: item.iter.userColTypes,
+				Table:         item.iter.table.Name,
+				Schema:        item.iter.table.Schema,
+				Data:          cur.columns,
+				LSN:           cur.startLSN,
+				SeqVal:        cur.seqVal,
+				CommandID:     cur.commandID,
+				CheckpointLSN: boundary.Observe(cur.startLSN),
+				Operation:     cur.operation.String(),
+				ColumnNames:   item.iter.userColNames,
+				ColumnTypes:   item.iter.userColTypes,
 			}
 
 			if err := r.publisher.Publish(ctx, msg); err != nil {
@@ -448,12 +510,20 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 			}
 		}
 
-		if len(lastLSN) != 0 {
-			if !bytes.Equal(startLSN, lastLSN) {
-				startLSN = lastLSN
-			} else {
-				r.log.Debug("No more changes across all change tables, backing off...")
-				time.Sleep(r.backoffInterval)
+		if len(lastLSN) != 0 && !bytes.Equal(startLSN, lastLSN) {
+			// The window is drained: every transaction <= lastLSN is fully
+			// published, so the exact end position may be checkpointed once
+			// the window's batches are acked.
+			if err := r.publisher.CheckpointWindow(ctx, lastLSN); err != nil {
+				return fmt.Errorf("checkpointing window end: %w", err)
+			}
+			startLSN = lastLSN
+		} else {
+			r.log.Debug("No more changes across all change tables, backing off...")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(r.backoffInterval):
 			}
 		}
 	}
@@ -461,8 +531,10 @@ func (r *ChangeTableStream) ReadChangeTables(ctx context.Context, db *sql.DB, st
 
 // UserDefinedTable represents a found user's SQL Server table (called a user-defined table) in SQL.
 type UserDefinedTable struct {
-	Schema   string
-	Name     string
+	Schema string
+	Name   string
+	// startLSN is the start_lsn of the table's capture instance, the low end
+	// of its validity range, read when the table is verified.
 	startLSN LSN
 }
 

@@ -9,6 +9,7 @@
 package otlp
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -20,8 +21,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -75,36 +78,48 @@ Exposes an OpenTelemetry Collector HTTP receiver that accepts traces, logs, and 
 Telemetry data is received in OTLP format (protobuf or JSON) and converted to individual Redpanda OTEL v1 messages.
 Each signal (span, log record, or metric) becomes a separate message with embedded Resource and Scope metadata.
 
-## Endpoints
+== Endpoints
 
-- `+"`/v1/traces`"+` - OpenTelemetry traces
-- `+"`/v1/logs`"+` - OpenTelemetry logs
-- `+"`/v1/metrics`"+` - OpenTelemetry metrics
+- `+"`/v1/traces`"+`: OpenTelemetry traces
+- `+"`/v1/logs`"+`: OpenTelemetry logs
+- `+"`/v1/metrics`"+`: OpenTelemetry metrics
 
-## Protocols
+== Protocols
 
 This input supports OTLP/HTTP on the default port 4318. It accepts both:
-- `+"`application/x-protobuf`"+` - OTLP protobuf format
-- `+"`application/json`"+` - OTLP JSON format
 
-## Output Format
+- `+"`application/x-protobuf`"+`: OTLP protobuf format
+- `+"`application/json`"+`: OTLP JSON format
+
+A request body can be compressed with gzip, with the header `+"`Content-Encoding: gzip`"+`.
+
+== Output format
 
 Each OTLP export request is unbatched into individual messages:
-- **Traces**: One message per span
-- **Logs**: One message per log record
-- **Metrics**: One message per metric
 
-Messages are encoded in Redpanda OTEL v1 format (protobuf or JSON, configurable via `+"`encoding`"+` field).
+- *Traces*: One message per span
+- *Logs*: One message per log record
+- *Metrics*: One message per metric
 
-Each message includes the following metadata:
-- `+"`otel_signal_type`"+`: The signal type - "trace", "log", or "metric"
-- `+"`otel_encoding`"+` : The message encoding - "json" or "protobuf"
+Messages are encoded in Redpanda OTEL v1 format (protobuf or JSON, configurable using the `+"`encoding`"+` field).
 
-## Authentication
+== Metadata
 
-When `+"`auth_token`"+` is configured, clients must include the token in the HTTP Authorization header:
+This input adds the following metadata fields to each message:
 
-**Go Client Example:**
+- `+"`otel_signal_type`"+`: The signal type (`+"`trace`"+`, `+"`log`"+`, or `+"`metric`"+`).
+- `+"`otel_encoding`"+`: The message encoding (`+"`json`"+` or `+"`protobuf`"+`).
+- `+"`otel_trace_id`"+`: The base64-encoded trace ID. Set on trace messages only.
+- `+"`otel_span_id`"+`: The base64-encoded span ID. Set on trace messages only.
+
+You can access these metadata fields using xref:configuration:interpolation.adoc#bloblang-queries[function interpolation].
+
+== Authentication
+
+When `+"`auth_token`"+` is configured, clients must include the token in the HTTP `+"`Authorization`"+` header:
+
+*Go client example:*
+
 `+"```go"+`
 import (
     "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -119,7 +134,8 @@ exporter, err := otlptracehttp.New(ctx,
 )
 `+"```"+`
 
-**cURL Example:**
+*cURL example:*
+
 `+"```bash"+`
 curl -X POST http://localhost:4318/v1/traces \
   -H "Content-Type: application/x-protobuf" \
@@ -127,19 +143,18 @@ curl -X POST http://localhost:4318/v1/traces \
   --data-binary @traces.pb
 `+"```"+`
 
-**Environment Variable:**
+*Environment variable:*
+
 `+"```bash"+`
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer your-token-here"
 `+"```"+`
 
-## Rate Limiting
+== Rate limiting
 
-An optional rate limit resource can be specified to throttle incoming requests. When the rate limit is breached, requests will receive a 429 (Too Many Requests) response.
+You can specify an optional rate limit resource using the `+"`rate_limit`"+` field to throttle incoming requests. When the rate limit is reached, the input delays processing each request until the rate limit resource grants access.
 `).
 		Fields(
-			service.NewStringEnumField(fieldEncoding, "protobuf", "json").
-				Description("Encoding format for messages in the batch. Options: 'protobuf' or 'json'.").
-				Default(string(EncodingJSON)),
+			inputEncodingField(),
 			service.NewStringField(hiFieldAddress).
 				Description("The address to listen on for HTTP connections.").
 				Default(defaultHTTPAddress),
@@ -148,7 +163,7 @@ An optional rate limit resource can be specified to throttle incoming requests. 
 			).Description("TLS configuration for HTTP.").
 				Advanced(),
 			service.NewStringField(hiFieldAuthToken).
-				Description("Optional bearer token for authentication. When set, requests must include 'Authorization: Bearer <token>' header.").
+				Description("Optional bearer token for authentication. When set, requests must include the `Authorization: Bearer <token>` header.").
 				Default("").
 				Secret().
 				Advanced(),
@@ -161,17 +176,12 @@ An optional rate limit resource can be specified to throttle incoming requests. 
 				Default(defaultHTTPWriteTimeout.String()).
 				Advanced(),
 			service.NewIntField(hiFieldMaxBodySize).
-				Description("Maximum size of HTTP request body in bytes.").
+				Description("Maximum size of HTTP request body in bytes. A compressed body must also fit after it is decompressed.").
 				Default(defaultHTTPMaxBodySize).
 				Advanced(),
-			service.NewStringField(fieldRateLimit).
-				Description("An optional rate limit resource to throttle requests.").
-				Default(""),
+			inputRateLimitField(),
 			netutil.ListenerConfigSpec(),
-			service.NewObjectField(schemaRegistryField, schemaRegistryConfigFields()...).
-				Description("Optional Schema Registry configuration for adding Schema Registry wire format headers to messages.").
-				Optional().
-				Advanced(),
+			inputSchemaRegistryField(),
 		)
 }
 
@@ -438,6 +448,23 @@ func (hi *httpOTLPInput) handler() http.Handler {
 			http.Error(w, "Failed to read request", http.StatusBadRequest)
 			return
 		}
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+		case "", "identity":
+		case "gzip":
+			var tooLarge bool
+			if body, tooLarge, err = gunzipBody(body, hi.conf.MaxBodySize); err != nil {
+				hi.log.Warnf("Failed to decompress request body: %v", err)
+				http.Error(w, "Failed to decompress request", http.StatusBadRequest)
+				return
+			}
+			if tooLarge {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		default:
+			http.Error(w, "unsupported content encoding (supported: gzip)", http.StatusUnsupportedMediaType)
+			return
+		}
 
 		var obj interface {
 			json.Unmarshaler
@@ -602,6 +629,25 @@ func (hi *httpOTLPInput) handler() http.Handler {
 		}
 		_, _ = w.Write(respBytes)
 	})
+}
+
+// gunzipBody returns body decompressed with gzip. A compressed body can be
+// far smaller than what it holds, so no more than limit bytes are read out
+// of it: tooLarge is true when it holds more.
+func gunzipBody(body []byte, limit int) (out []byte, tooLarge bool, err error) {
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, false, err
+	}
+	defer r.Close()
+
+	if out, err = io.ReadAll(io.LimitReader(r, int64(limit)+1)); err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return nil, true, nil
+	}
+	return out, false, nil
 }
 
 func marshalContentType(resp interface {

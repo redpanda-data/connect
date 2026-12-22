@@ -32,8 +32,7 @@ func (*schemaMigrationNeededError) Error() string {
 }
 
 func asSchemaMigrationError(err error) (*schemaMigrationNeededError, bool) {
-	var nullColumnErr *streaming.NonNullColumnError
-	if errors.As(err, &nullColumnErr) {
+	if nullColumnErr, ok := errors.AsType[*streaming.NonNullColumnError](err); ok {
 		// Return an error so that we release our read lock and can take the write lock
 		// to forcibly reopen all our channels to get a new schema.
 		return &schemaMigrationNeededError{
@@ -42,16 +41,14 @@ func asSchemaMigrationError(err error) (*schemaMigrationNeededError, bool) {
 			},
 		}, true
 	}
-	var missingColumnErr *streaming.MissingColumnError
-	if errors.As(err, &missingColumnErr) {
+	if missingColumnErr, ok := errors.AsType[*streaming.MissingColumnError](err); ok {
 		return &schemaMigrationNeededError{
 			runMigration: func(ctx context.Context, evolver *snowpipeSchemaEvolver) error {
 				return evolver.MigrateMissingColumn(ctx, missingColumnErr)
 			},
 		}, true
 	}
-	var batchErr *streaming.BatchSchemaMismatchError[*streaming.MissingColumnError]
-	if errors.As(err, &batchErr) {
+	if batchErr, ok := errors.AsType[*streaming.BatchSchemaMismatchError[*streaming.MissingColumnError]](err); ok {
 		return &schemaMigrationNeededError{
 			runMigration: func(ctx context.Context, evolver *snowpipeSchemaEvolver) error {
 				for _, missingCol := range batchErr.Errors {
@@ -170,8 +167,8 @@ func (o *snowpipeSchemaEvolver) MigrateNotNullColumn(ctx context.Context, col *s
 	o.logger.Infof("identified new schema - attempting to alter table to remove null constraint on column: %s", col.ColumnName())
 	err := o.RunSQLMigration(
 		ctx,
-		// This looks very scary and it *should*. This is prone to SQL injection attacks. The column name here
-		// comes directly from the Snowflake API so it better not have a SQL injection :)
+		// This looks very scary and it *should*. This is prone to SQL injection attacks. The column name is
+		// quoted according to the rules in Snowflake's documentation (via col.ColumnName()).
 		fmt.Sprintf(`ALTER TABLE IDENTIFIER(?) ALTER
       %s DROP NOT NULL,
       %s COMMENT 'column altered to be nullable by schema evolution from Redpanda Connect'`,

@@ -4,13 +4,16 @@
 
 -- Enable output for debugging
 SET SERVEROUTPUT ON;
+-- Don't echo the old/new lines when &products_total is substituted
+SET VERIFY OFF;
 
 -- Switch to testdb schema
 ALTER SESSION SET CURRENT_SCHEMA = testdb;
 /
 
 DECLARE
-    products_total NUMBER := 50000;
+    -- products_total is defined by the sqlcl:pdb:data:products task (TOTAL=...)
+    products_total NUMBER := &products_total;
     products_batch_size NUMBER := 10000;
     products_current NUMBER := 0;
     products_batch_end NUMBER;
@@ -29,8 +32,8 @@ BEGIN
         SELECT
             'product-' || n,                                                 -- name
             'info-' || n,                                                    -- info
-            RPAD('This is inlined' || n || '. ', 5, 'X'),                    -- description ~500 KB
-            RPAD('This out out of lined' || n || '. ', 100000, 'X'),         -- description ~500 KB
+            RPAD('This is inlined' || n || '. ', 5, 'X'),                    -- inlinedesc: 5 characters, as RPAD also truncates
+            RPAD('This out out of lined' || n || '. ', 100000, 'X'),         -- outoflinedesc: 4,000 characters (~8 KB as NCLOB, so stored out of line), as RPAD in SQL caps at 4,000
             'help' || n || '@example.com',                                   -- email
             SYSDATE - MOD(n, 10000),                                         -- date_added, spread over ~27 years
             SYSTIMESTAMP,                                                    -- join_date
@@ -53,6 +56,13 @@ BEGIN
     END LOOP;
 
     DBMS_OUTPUT.PUT_LINE('Completed: ' || products_current || ' rows inserted into testdb.products');
+END;
+/
+
+-- Gather optimizer statistics so the snapshot can split testdb.products into parallel chunks
+BEGIN
+    DBMS_STATS.GATHER_TABLE_STATS(ownname => 'TESTDB', tabname => 'PRODUCTS');
+    DBMS_OUTPUT.PUT_LINE('Gathered optimizer statistics for testdb.products');
 END;
 /
 

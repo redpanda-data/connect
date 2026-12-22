@@ -41,43 +41,63 @@ func watchInputSpec() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Stable().
 		Categories("Services", "SpiceDB").
+		Version("4.39.0").
 		Summary(`Consume messages from the Watch API from SpiceDB.`).
 		Description(`
-The SpiceDB input allows you to consume messages from the Watch API of a SpiceDB instance.
+The SpiceDB input allows you to consume messages from the https://buf.build/authzed/api/docs/main:authzed.api.v1#authzed.api.v1.WatchService.Watch[Watch API^] of a https://authzed.com/docs/spicedb/getting-started/discovering-spicedb[SpiceDB^] instance.
 This input is useful for applications that need to react to changes in the data managed by SpiceDB in real-time.
 
 == Credentials
 
-You need to provide the endpoint of your SpiceDB instance and a Bearer token for authentication.
+You need to provide the <<endpoint,endpoint>> of your SpiceDB instance and a <<bearer_token,bearer token>> for authentication.
 
+[[cache-overview]]
 == Cache
 
-The zed token of the newest update consumed and acked is stored in a cache in order to start reading from it each time the input is initialised.
+You must provide a xref:components:caches/about.adoc[cache resource] in the <<cache,`+"`cache`"+`>> field. The input stores the https://authzed.com/docs/spicedb/concepts/consistency#zedtokens[ZedToken^] of the newest update consumed and acked in this cache in order to start reading from it each time the input is initialised.
 Ideally this cache should be persisted across restarts.
 `).
 		Fields(
 			service.NewURLField("endpoint").
-				Description("The SpiceDB endpoint.").
+				Description("The endpoint of your SpiceDB instance.").
 				Example("grpc.authzed.com:443"),
 			service.NewStringField("bearer_token").
-				Description("The SpiceDB Bearer token used to authenticate against the SpiceDB instance.").
+				Description("The SpiceDB bearer token to use to authenticate with your SpiceDB instance.").
 				Default("").
 				Example("t_your_token_here_1234567deadbeef").
 				Secret(),
 			service.NewStringField("max_receive_message_bytes").
-				Description("Maximum message size in bytes the SpiceDB client can receive.").
+				Description("The maximum message size (in bytes) this input can receive. If a message exceeds this limit, an `rpc error` is written to the Redpanda Connect logs.").
 				Advanced().
 				Default("4MB").
 				Example("100MB").
 				Example("50mib"),
 			service.NewStringField("cache").
-				Description("A cache resource to use for performing unread message backfills, the ID of the last message received will be stored in this cache and used for subsequent requests.").
+				Description("The cache resource that stores the ZedToken (ID) of the last message the input processed. When the input starts, it resumes the watch from the stored ZedToken, so it backfills updates it hasn't read yet. The input stores the ZedToken when each message is acknowledged, whether or not the message reached its outputs, so a message that fails isn't read again after a restart.").
 				ShortDescription("Cache resource for unread message backfills, storing the ID of the last message received."),
 			service.NewStringField("cache_key").
-				Description("The key identifier used when storing the ID of the last message received.").
+				Description("The key identifier to use when storing the ZedToken (ID) of the last message received.").
 				Default("authzed.com/spicedb/watch/last_zed_token").
 				Advanced(),
 			service.NewTLSToggledField("tls"),
+		).
+		Example(
+			"Store the ZedToken in Redis",
+			"Consumes updates from the Watch API and stores the ZedToken of the last acknowledged update in a Redis cache, so that the input resumes from that point after a restart.",
+			`
+input:
+  spicedb_watch:
+    endpoint: grpc.authzed.com:443
+    bearer_token: "${SPICEDB_TOKEN}"
+    tls:
+      enabled: true
+    cache: spicedb_cache
+
+cache_resources:
+  - label: spicedb_cache
+    redis:
+      url: redis://localhost:6379
+`,
 		)
 }
 
@@ -97,6 +117,8 @@ type watchInput struct {
 
 	connMut sync.Mutex
 	msgChan chan *watchMsg
+	// watchDone is closed when the watch goroutine of the last Connect stops.
+	watchDone chan struct{}
 }
 
 func newWatchInput(pConf *service.ParsedConfig, mgr *service.Resources) (*watchInput, error) {
@@ -165,6 +187,7 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 		err = cacheErr
 	}
 	if err != nil {
+		_ = client.Close()
 		return fmt.Errorf("obtaining latest processed zed token: %v", err)
 	}
 	if lastZedToken != "" {
@@ -172,10 +195,16 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 			Token: lastZedToken,
 		}
 	}
-	// 4. start the watch
-	wi.msgChan = make(chan *watchMsg)
+	// 4. start the watch. The goroutine closes msgChan when it stops, and
+	// then Read reports a lost connection, so that Connect runs again.
+	msgChan := make(chan *watchMsg)
+	watchDone := make(chan struct{})
+	wi.msgChan, wi.watchDone = msgChan, watchDone
 	go func() {
-		defer wi.shutSig.TriggerHasStopped()
+		defer close(watchDone)
+		defer close(msgChan)
+		// Each Connect makes its own client: close it when its stream ends.
+		defer func() { _ = client.Close() }()
 		ctx, cancel := wi.shutSig.SoftStopCtx(ctx)
 		defer cancel()
 		stream, err := client.Watch(ctx, &v1.WatchRequest{
@@ -197,14 +226,14 @@ func (wi *watchInput) Connect(ctx context.Context) error {
 			if err != nil {
 				wi.logger.Errorf("unable to watch stream: %s", err)
 				select {
-				case wi.msgChan <- &watchMsg{err: err}:
+				case msgChan <- &watchMsg{err: err}:
 				case <-wi.shutSig.SoftStopChan():
 				}
 				// If we encounter an error, we should stop the watch.
 				return
 			}
 			select {
-			case wi.msgChan <- &watchMsg{msg: watchResp}:
+			case msgChan <- &watchMsg{msg: watchResp}:
 			case <-wi.shutSig.SoftStopChan():
 				return
 			}
@@ -223,11 +252,18 @@ func (wi *watchInput) Read(ctx context.Context) (*service.Message, service.AckFu
 		return nil, nil, service.ErrNotConnected
 	}
 
-	var watchMsg *watchMsg
+	var (
+		watchMsg *watchMsg
+		open     bool
+	)
 	select {
-	case watchMsg = <-wi.msgChan:
+	case watchMsg, open = <-wi.msgChan:
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
+	}
+	if !open {
+		wi.msgChan = nil
+		return nil, nil, service.ErrNotConnected
 	}
 	if watchMsg.err != nil {
 		return nil, nil, watchMsg.err
@@ -253,12 +289,12 @@ func (wi *watchInput) Close(ctx context.Context) error {
 	go func() {
 		wi.shutSig.TriggerSoftStop()
 		wi.connMut.Lock()
-		if wi.msgChan == nil {
-			// Indicates that we were never connected, so indicate shutdown is
-			// complete.
-			wi.shutSig.TriggerHasStopped()
-		}
+		watchDone := wi.watchDone
 		wi.connMut.Unlock()
+		if watchDone != nil {
+			<-watchDone
+		}
+		wi.shutSig.TriggerHasStopped()
 	}()
 	select {
 	case <-wi.shutSig.HasStoppedChan():

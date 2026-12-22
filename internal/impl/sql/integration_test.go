@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -25,9 +26,11 @@ import (
 	"time"
 
 	gonanoid "github.com/matoous/go-nanoid/v2"
+	"github.com/moby/moby/api/types/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -466,10 +469,15 @@ processors:
 	"baz": "and this"
 }`, i, i)))
 		}
-		require.NoError(t, inFn(t.Context(), insertBatch))
+		// Bound each step. If the database stops, the stream retries without end, and the test must fail fast.
+		writeCtx, writeDone := context.WithTimeout(t.Context(), 30*time.Second)
+		defer writeDone()
+		require.NoError(t, inFn(writeCtx, insertBatch))
 		require.NoError(t, streamIn.StopWithin(15*time.Second))
 
-		require.NoError(t, streamOut.Run(t.Context()))
+		readCtx, readDone := context.WithTimeout(t.Context(), 30*time.Second)
+		defer readDone()
+		require.NoError(t, streamOut.Run(readCtx))
 
 		assert.Equal(t, []string{
 			"{\"bar\":0,\"baz\":\"and this\",\"foo\":\"doc-0\"}",
@@ -587,10 +595,15 @@ processors:
 	"baz": "and this"
 }`, i, i)))
 		}
-		require.NoError(t, inFn(t.Context(), insertBatch))
+		// Bound each step. If the database stops, the stream retries without end, and the test must fail fast.
+		writeCtx, writeDone := context.WithTimeout(t.Context(), 30*time.Second)
+		defer writeDone()
+		require.NoError(t, inFn(writeCtx, insertBatch))
 		require.NoError(t, streamIn.StopWithin(15*time.Second))
 
-		require.NoError(t, streamOut.Run(t.Context()))
+		readCtx, readDone := context.WithTimeout(t.Context(), 30*time.Second)
+		defer readDone()
+		require.NoError(t, streamOut.Run(readCtx))
 
 		assert.Equal(t, []string{
 			"{\"bar\":0,\"baz\":\"and this\",\"foo\":\"doc-0\"}",
@@ -726,8 +739,9 @@ sql_insert:
 	})
 }
 
-func runClickhouseTest(t *testing.T, dsnScheme string) {
-	t.Parallel()
+// startClickhouse starts one Clickhouse container and returns its mapped native port.
+func startClickhouse(t *testing.T) string {
+	t.Helper()
 
 	pwd, err := os.Getwd()
 	require.NoError(t, err)
@@ -751,8 +765,14 @@ func runClickhouseTest(t *testing.T, dsnScheme string) {
 
 	mappedPort, err := ctr.MappedPort(t.Context(), "9000/tcp")
 	require.NoError(t, err)
+	return mappedPort.Port()
+}
+
+func runClickhouseTest(t *testing.T, dsnScheme, port string) {
+	t.Parallel()
 
 	var db *sql.DB
+	var err error
 	t.Cleanup(func() {
 		if db != nil {
 			db.Close()
@@ -768,7 +788,7 @@ func runClickhouseTest(t *testing.T, dsnScheme string) {
 		return name, err
 	}
 
-	dsn := fmt.Sprintf("%s://localhost:%s/", dsnScheme, mappedPort.Port())
+	dsn := fmt.Sprintf("%s://localhost:%s/", dsnScheme, port)
 	require.Eventually(t, func() bool {
 		if db != nil {
 			db.Close()
@@ -782,7 +802,7 @@ func runClickhouseTest(t *testing.T, dsnScheme string) {
 			db = nil
 			return false
 		}
-		if _, err := createTable("footable"); err != nil {
+		if _, err := createTable("footable_" + dsnScheme); err != nil {
 			db.Close()
 			db = nil
 			return false
@@ -796,6 +816,10 @@ func runClickhouseTest(t *testing.T, dsnScheme string) {
 
 func TestIntegrationClickhouse(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
+
+	// Both DSN schemes use the same container. Each subtest creates tables with unique names.
+	port := startClickhouse(t)
 
 	tests := []struct {
 		name      string
@@ -813,31 +837,16 @@ func TestIntegrationClickhouse(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			runClickhouseTest(t, test.dsnScheme)
+			runClickhouseTest(t, test.dsnScheme, port)
 		})
 	}
 }
 
 func TestIntegrationPostgres(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
-	ctr, err := testcontainers.Run(t.Context(), "postgres:latest",
-		testcontainers.WithExposedPorts("5432/tcp"),
-		testcontainers.WithEnv(map[string]string{
-			"POSTGRES_USER":     "testuser",
-			"POSTGRES_PASSWORD": "testpass",
-			"POSTGRES_DB":       "testdb",
-		}),
-		testcontainers.WithWaitStrategy(
-			wait.ForListeningPort("5432/tcp").WithStartupTimeout(3*time.Minute),
-		),
-	)
-	testcontainers.CleanupContainer(t, ctr)
-	require.NoError(t, err)
-
-	mp, err := ctr.MappedPort(t.Context(), "5432/tcp")
-	require.NoError(t, err)
-	dsn := fmt.Sprintf("postgres://testuser:testpass@localhost:%s/testdb?sslmode=disable", mp.Port())
+	dsn := sharedPostgres(t)
 
 	for _, driver := range []string{
 		"postgres",
@@ -887,6 +896,7 @@ func TestIntegrationPostgres(t *testing.T) {
 
 func TestIntegrationPostgresVector(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctr, err := testcontainers.Run(t.Context(), "pgvector/pgvector:pg16",
 		testcontainers.WithExposedPorts("5432/tcp"),
@@ -1007,6 +1017,7 @@ suffix: ORDER BY embedding <-> '[3,1,2]' LIMIT 1
 
 func TestIntegrationMySQL(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctr, err := testcontainers.Run(t.Context(), "mysql:latest",
 		testcontainers.WithExposedPorts("3306/tcp"),
@@ -1068,33 +1079,72 @@ func TestIntegrationMySQL(t *testing.T) {
 	testSuite(t, "mysql", dsn, createTable)
 }
 
-func TestIntegrationMSSQL(t *testing.T) {
-	integration.CheckSkip(t)
-
-	testPassword := "ins4n3lyStrongP4ssword"
-	ctr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/mssql/server:2025-latest",
-		testcontainers.WithImagePlatform("linux/amd64"),
-		testcontainers.WithExposedPorts("1433/tcp"),
-		testcontainers.WithEnv(map[string]string{
-			"ACCEPT_EULA": "Y",
-			"SA_PASSWORD": testPassword,
-		}),
-		testcontainers.WithWaitStrategy(
-			wait.ForListeningPort("1433/tcp").WithStartupTimeout(3*time.Minute),
-		),
+// startMSSQLContainer starts the SQL Server container for
+// TestIntegrationMSSQL and stops it at the end of the test.
+func startMSSQLContainer(t *testing.T, password string) testcontainers.Container {
+	t.Helper()
+	// When other test packages load the Docker host, SQL Server 2025 can crash in sqlpal.dll a few seconds after
+	// the start. The port can be open before that, so wait until a query runs. ForSQL fails as soon as the container
+	// exits, and then the test starts a new container. The retry is only for a container that exits: a container
+	// that hangs uses all of the deadline. When the wait fails, testcontainers writes the container logs to the test
+	// log.
+	//
+	// All attempts share one deadline, to stay well below the 10m package timeout
+	// (cmd/tools/integration/packages.json).
+	const maxAttempts = 3
+	var (
+		startDeadline = time.Now().Add(5 * time.Minute)
+		ctr           testcontainers.Container
+		err           error
 	)
+	for attempt := 1; ; attempt++ {
+		// WithWaitStrategy stops the wait after 60s. Under amd64 emulation, SQL Server can need more time to start
+		// when it runs in parallel with the other tests, so set the deadline explicitly.
+		waitFor := time.Until(startDeadline)
+		ctr, err = testcontainers.Run(t.Context(), "mcr.microsoft.com/mssql/server:2025-latest",
+			testcontainers.WithLogger(log.TestLogger(t)),
+			testcontainers.WithImagePlatform("linux/amd64"),
+			testcontainers.WithExposedPorts("1433/tcp"),
+			testcontainers.WithEnv(map[string]string{
+				"ACCEPT_EULA": "Y",
+				"SA_PASSWORD": password,
+			}),
+			testcontainers.WithWaitStrategyAndDeadline(waitFor,
+				wait.ForSQL("1433/tcp", "mssql", func(host string, port network.Port) string {
+					return mssqlDSN(password, host, port.Port())
+				}).WithStartupTimeout(waitFor).WithPollInterval(time.Second),
+			),
+		)
+		if err == nil || attempt == maxAttempts || time.Until(startDeadline) < time.Minute {
+			break
+		}
+		t.Logf("SQL Server start attempt %d/%d failed: %v", attempt, maxAttempts, err)
+		// A failed container that still runs adds load to the Docker host, and that load makes SQL Server crash.
+		if termErr := testcontainers.TerminateContainer(ctr); termErr != nil {
+			t.Logf("Cannot terminate the failed SQL Server container: %v", termErr)
+		}
+	}
 	testcontainers.CleanupContainer(t, ctr)
 	require.NoError(t, err)
+	return ctr
+}
 
-	mp, err := ctr.MappedPort(t.Context(), "1433/tcp")
+func mssqlDSN(password, host, port string) string {
+	return fmt.Sprintf("sqlserver://sa:%s@%s:%s?database=master", password, host, port)
+}
+
+func TestIntegrationMSSQL(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	testPassword := "ins4n3lyStrongP4ssword"
+	mp, err := startMSSQLContainer(t, testPassword).MappedPort(t.Context(), "1433/tcp")
 	require.NoError(t, err)
 
-	var db *sql.DB
-	t.Cleanup(func() {
-		if db != nil {
-			db.Close()
-		}
-	})
+	dsn := mssqlDSN(testPassword, "localhost", mp.Port())
+	db, err := sql.Open("mssql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
 
 	createTable := func(name string) (string, error) {
 		_, err := db.Exec(fmt.Sprintf(`create table %s (
@@ -1105,34 +1155,15 @@ func TestIntegrationMSSQL(t *testing.T) {
 		)`, name))
 		return name, err
 	}
-
-	dsn := fmt.Sprintf("sqlserver://sa:"+testPassword+"@localhost:%s?database=master", mp.Port())
-	require.Eventually(t, func() bool {
-		if db != nil {
-			db.Close()
-		}
-		db, err = sql.Open("mssql", dsn)
-		if err != nil {
-			return false
-		}
-		if err = db.Ping(); err != nil {
-			db.Close()
-			db = nil
-			return false
-		}
-		if _, err := createTable("footable"); err != nil {
-			db.Close()
-			db = nil
-			return false
-		}
-		return true
-	}, 3*time.Minute, time.Second)
+	_, err = createTable("footable")
+	require.NoError(t, err)
 
 	testSuite(t, "mssql", dsn, createTable)
 }
 
 func TestIntegrationSQLite(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	var db *sql.DB
 	var err error
@@ -1175,6 +1206,7 @@ func TestIntegrationSQLite(t *testing.T) {
 
 func TestIntegrationOracle(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctr, err := testcontainers.Run(t.Context(), "gvenzl/oracle-free:slim-faststart",
 		testcontainers.WithExposedPorts("1521/tcp"),
@@ -1241,6 +1273,7 @@ func TestIntegrationOracle(t *testing.T) {
 
 func TestIntegrationTrino(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	testPassword := ""
 	ctr, err := testcontainers.Run(t.Context(), "trinodb/trino:latest",
@@ -1301,6 +1334,39 @@ create table %s (
 	testSuite(t, "trino", dsn, createTable)
 }
 
+// waitReady calls connect until it returns nil, for at most timeout. If the
+// service in ctr is not ready by then, it logs the container state and logs
+// and fails the test with the last error of connect. name identifies the
+// service in the messages.
+func waitReady(t *testing.T, name string, ctr testcontainers.Container, timeout time.Duration, connect func() error) {
+	t.Helper()
+	// Not assert.Eventually: it runs the condition in a goroutine and does not wait for it at the timeout, so a try
+	// that is still running would write the variables of connect while the test reads them.
+	deadline := time.Now().Add(timeout)
+	lastErr := connect()
+	for lastErr != nil && time.Now().Before(deadline) {
+		time.Sleep(time.Second)
+		lastErr = connect()
+	}
+	if lastErr == nil {
+		return
+	}
+	if state, err := ctr.State(t.Context()); err != nil {
+		t.Logf("Cannot get the %s container state: %v", name, err)
+	} else {
+		t.Logf("%s container state: status=%s exit_code=%d oom_killed=%v error=%q",
+			name, state.Status, state.ExitCode, state.OOMKilled, state.Error)
+	}
+	if logs, err := ctr.Logs(t.Context()); err != nil {
+		t.Logf("Cannot get the %s container logs: %v", name, err)
+	} else {
+		b, _ := io.ReadAll(logs)
+		logs.Close()
+		t.Logf("%s container logs:\n%s", name, b)
+	}
+	require.FailNow(t, name+" is not ready", "last error: %v", lastErr)
+}
+
 func TestIntegrationCosmosDB(t *testing.T) {
 	integration.CheckSkip(t)
 
@@ -1312,17 +1378,15 @@ func TestIntegrationCosmosDB(t *testing.T) {
 		// This is a third-party bug we cannot fix; skip until gjrc is patched.
 		t.Skip("skipping: gjrc v0.2.2 has a known data race in GjrcResponse.Body")
 	}
+	t.Parallel()
 
-	ctr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest",
-		testcontainers.WithImagePlatform("linux/amd64"),
-		testcontainers.WithExposedPorts("8081/tcp"),
-		testcontainers.WithEnv(map[string]string{
-			// The bigger the value, the longer it takes for the container to start up.
-			"AZURE_COSMOS_EMULATOR_PARTITION_COUNT":         "2",
-			"AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE": "false",
-		}),
-		testcontainers.WithWaitStrategy(
-			wait.ForListeningPort("8081/tcp").WithStartupTimeout(3*time.Minute),
+	// The vNext emulator is a native Linux image (amd64 and arm64) that serves plain HTTP. It reports readiness on
+	// port 8080.
+	ctr, err := testcontainers.Run(t.Context(), "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest",
+		testcontainers.WithExposedPorts("8081/tcp", "8080/tcp"),
+		// WithWaitStrategy and ForHTTP each stop the wait after 60s. Under CPU load, the emulator can need more time.
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForHTTP("/ready").WithPort("8080/tcp").WithStartupTimeout(2*time.Minute),
 		),
 	)
 	testcontainers.CleanupContainer(t, ctr)
@@ -1339,7 +1403,7 @@ func TestIntegrationCosmosDB(t *testing.T) {
 	})
 
 	createContainer := func(name string) (string, error) {
-		_, err := db.Exec(fmt.Sprintf(`create collection %s with pk=/foo`, name))
+		_, err := db.Exec(fmt.Sprintf(`create collection if not exists %s with pk=/foo`, name))
 		return name, err
 	}
 
@@ -1347,38 +1411,29 @@ func TestIntegrationCosmosDB(t *testing.T) {
 	dummyContainer := "ChallengerDeep"
 	emulatorAccountKey := "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 	dsn := fmt.Sprintf(
-		"AccountEndpoint=https://localhost:%s;AccountKey=%s;DefaultDb=%s;AutoId=true;InsecureSkipVerify=true",
+		"AccountEndpoint=http://localhost:%s;AccountKey=%s;DefaultDb=%s;AutoId=true",
 		mp.Port(), emulatorAccountKey, dummyDatabase,
 	)
 
-	require.Eventually(t, func() bool {
-		if db != nil {
-			db.Close()
+	// Each try must be idempotent. A try can create the database and then fail to create the collection, for example
+	// with a 408 or a client timeout while the emulator starts its partitions. With a plain "create database", all
+	// later tries then fail with 409 Conflict until the wait stops.
+	waitReady(t, "Cosmos DB emulator", ctr, 3*time.Minute, func() error {
+		var err error
+		if db, err = sql.Open("gocosmos", dsn); err != nil {
+			return err
 		}
-		db, err = sql.Open("gocosmos", dsn)
+		if _, err = db.Exec(fmt.Sprintf(`create database if not exists %s`, dummyDatabase)); err == nil {
+			_, err = createContainer(dummyContainer)
+		}
 		if err != nil {
-			return false
-		}
-		if err = db.Ping(); err != nil {
 			db.Close()
 			db = nil
-			return false
 		}
-		if _, err := db.Exec(fmt.Sprintf(`create database %s`, dummyDatabase)); err != nil {
-			db.Close()
-			db = nil
-			return false
-		}
-		if _, err := createContainer(dummyContainer); err != nil {
-			db.Close()
-			db = nil
-			return false
-		}
-		return true
-	}, 3*time.Minute, time.Second)
+		return err
+	})
 
-	// TODO: Enable the full test suite once https://github.com/microsoft/gocosmos/issues/15 is addressed and increase
-	// increase `AZURE_COSMOS_EMULATOR_PARTITION_COUNT` so the emulator can create all the required containers. Note
+	// TODO: Enable the full test suite once https://github.com/microsoft/gocosmos/issues/15 is addressed. Note
 	// that select queries must prefix the column names with the container name (i.e `test.foo`) and, also `select *`
 	// will return the autogenerated `id` column, which will break the naive diff when asserting the results.
 	// testSuite(t, "gocosmos", dsn, createContainer)

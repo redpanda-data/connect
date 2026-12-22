@@ -114,7 +114,7 @@ func (w *writer) Write(ctx context.Context, msg *service.Message) error {
 
 	var cMsg discordgo.MessageSend
 	if err := json.Unmarshal(rawContent, &cMsg); err == nil {
-		_, err = sess.ChannelMessageSendComplex(w.channelID, &cMsg)
+		_, err = sess.ChannelMessageSendComplex(w.channelID, &cMsg, discordgo.WithContext(ctx))
 		return err
 	}
 

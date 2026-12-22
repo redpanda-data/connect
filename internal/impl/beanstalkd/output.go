@@ -16,7 +16,6 @@ package beanstalkd
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/beanstalkd/go-beanstalk"
@@ -32,9 +31,7 @@ func beanstalkdOutputConfig() *service.ConfigSpec {
 		Field(service.NewStringField("address").
 			Description("An address to connect to.").
 			Example("127.0.0.1:11300")).
-		Field(service.NewIntField("max_in_flight").
-			Description("The maximum number of messages to have in flight at a given time. Increase to improve throughput.").
-			Default(64))
+		Field(service.NewOutputMaxInFlightField())
 }
 
 func init() {
@@ -51,8 +48,7 @@ func init() {
 }
 
 type beanstalkdWriter struct {
-	connection *beanstalk.Conn
-	connMut    sync.Mutex
+	connection connHolder
 
 	address string
 	log     *service.Logger
@@ -73,22 +69,25 @@ func newBeanstalkdWriterFromConfig(conf *service.ParsedConfig, log *service.Logg
 }
 
 func (bs *beanstalkdWriter) Connect(context.Context) error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
+	// With several writers in flight, the engine can call Connect again after
+	// another writer has already dialled a new connection. Keep that one: a
+	// connection that turns out to be dead is dropped by the Write that fails
+	// on it, and the following Connect dials.
+	return bs.connection.dialIfNone(func() (*beanstalk.Conn, error) {
+		return beanstalk.Dial("tcp", bs.address)
+	})
+}
 
-	conn, err := beanstalk.Dial("tcp", bs.address)
-	if err != nil {
-		return err
+// dropConnection closes and clears conn when it is still the current
+// connection, so that the next Write asks for a new one.
+func (bs *beanstalkdWriter) dropConnection(conn *beanstalk.Conn, err error) {
+	if bs.connection.drop(conn) {
+		bs.log.Warnf("Lost the connection to %v, reconnecting: %v", bs.address, err)
 	}
-
-	bs.connection = conn
-	return nil
 }
 
 func (bs *beanstalkdWriter) Write(_ context.Context, msg *service.Message) error {
-	bs.connMut.Lock()
-	conn := bs.connection
-	bs.connMut.Unlock()
+	conn := bs.connection.get()
 
 	if conn == nil {
 		return service.ErrNotConnected
@@ -98,18 +97,16 @@ func (bs *beanstalkdWriter) Write(_ context.Context, msg *service.Message) error
 	if err != nil {
 		return err
 	}
-	_, err = conn.Put(msgBytes, 2, 0, time.Second*2)
-	return err
+	if _, err = conn.Put(msgBytes, 2, 0, time.Second*2); err != nil {
+		if isConnectionError(err) {
+			bs.dropConnection(conn, err)
+			return service.ErrNotConnected
+		}
+		return err
+	}
+	return nil
 }
 
 func (bs *beanstalkdWriter) Close(context.Context) error {
-	bs.connMut.Lock()
-	defer bs.connMut.Unlock()
-
-	if bs.connection != nil {
-		if err := bs.connection.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return bs.connection.close()
 }

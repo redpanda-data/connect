@@ -1,0 +1,3 @@
+name: mysql_jdbc_sink_kafka_connect
+kind: comparison
+summary: Confluent JDBC sink connector on Kafka Connect, writing Kafka into MySQL 8.0, compared with sql_insert_mysql; run by hand

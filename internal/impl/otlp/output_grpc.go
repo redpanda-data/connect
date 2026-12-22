@@ -10,7 +10,6 @@ package otlp
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/utils/netutil"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 	"github.com/redpanda-data/connect/v4/internal/impl/otlp/otlpconv"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/oauth2"
@@ -47,13 +47,16 @@ const (
 )
 
 type grpcOutputConfig struct {
-	Endpoint     string
-	Headers      map[string]*service.InterpolatedString
-	TLS          tlsClientConfig
-	OAuth2       oauth2.Config
-	Timeout      time.Duration
-	Compression  string
-	DialerConfig netutil.DialerConfig
+	Endpoint string
+	Headers  map[string]*service.InterpolatedString
+	// StaticHeaders is set in place of Headers when the header values are
+	// not interpolated.
+	StaticHeaders metadata.MD
+	TLS           tlsClientConfig
+	OAuth2        oauth2.Config
+	Timeout       time.Duration
+	Compression   string
+	DialerConfig  netutil.DialerConfig
 }
 
 // GRPCOutputSpec returns the configuration spec for the OTLP gRPC output.
@@ -66,23 +69,25 @@ func GRPCOutputSpec() *service.ConfigSpec {
 		Description(`
 Sends OpenTelemetry telemetry data to a remote collector via OTLP/gRPC protocol.
 
-Accepts batches of Redpanda OTEL v1 protobuf messages (spans, log records, or metrics) and converts them to OTLP format for transmission to OpenTelemetry collectors.
+Accepts batches of Redpanda OTEL v1 messages (spans, log records, or metrics) and converts them to OTLP format for transmission to OpenTelemetry collectors.
 
-## Input Format
+== Input format
 
-Expects messages in Redpanda OTEL v1 protobuf format with metadata:
-- `+"`signal_type`"+`: "trace", "log", or "metric"
+This output expects messages in Redpanda OTEL v1 format (protobuf or JSON, detected automatically) with the following metadata:
 
-Each batch must contain messages of the same signal type.
-The entire batch is converted to a single OTLP export request and sent via gRPC.
+- `+"`otel_signal_type`"+`: The signal type (`+"`trace`"+`, `+"`log`"+`, or `+"`metric`"+`)
 
-## Authentication
+Messages produced by the `+"`otlp_grpc`"+` and `+"`otlp_http`"+` inputs already include this metadata.
 
-Supports multiple authentication methods:
-- Bearer token authentication (via auth_token field)
-- OAuth v2 (via oauth2 configuration block)
+A field or enum value name in a JSON message that the Redpanda OTEL v1 format does not have is dropped, and the rest of the message is sent. A JSON message with no known field fails every message of its signal type. Other signal types in the same batch are still sent.
 
-Note: OAuth2 requires TLS to be enabled.
+A batch can contain messages of more than one signal type. The messages of each signal type are converted to a single OTLP export request and sent using gRPC.
+
+== Authentication
+
+This output supports OAuth v2 authentication using the `+"`oauth2`"+` configuration block. OAuth v2 requires TLS to be enabled.
+
+To send a static bearer token, add an `+"`authorization`"+` header using the `+"`headers`"+` field.
 `).
 		Fields(
 			service.NewStringField(goFieldEndpoint).
@@ -95,6 +100,8 @@ Note: OAuth2 requires TLS to be enabled.
 				}).
 				Default(map[string]any{}).
 				Advanced(),
+			interpolateHeaderValuesField(),
+			partialSuccessField(),
 			service.NewDurationField(goFieldTimeout).
 				Description("Timeout for gRPC requests.").
 				Default("30s").
@@ -110,7 +117,7 @@ Note: OAuth2 requires TLS to be enabled.
 				Optional(),
 			netutil.DialerConfigSpec(),
 		).
-		Fields(oauth2.FieldSpec()).
+		Fields(service.NewOAuth2Field("oauth2")).
 		Fields(service.NewOutputMaxInFlightField())
 }
 
@@ -142,8 +149,20 @@ func GRPCOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 	if conf.Endpoint, err = pConf.FieldString(goFieldEndpoint); err != nil {
 		return nil, err
 	}
-	if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+	interpolateHeaders, err := pConf.FieldBool(fieldInterpolateHeaderValues)
+	if err != nil {
 		return nil, err
+	}
+	if interpolateHeaders {
+		if conf.Headers, err = pConf.FieldInterpolatedStringMap(goFieldHeaders); err != nil {
+			return nil, err
+		}
+	} else {
+		headers, err := pConf.FieldStringMap(goFieldHeaders)
+		if err != nil {
+			return nil, err
+		}
+		conf.StaticHeaders = metadata.New(headers)
 	}
 	if conf.Timeout, err = pConf.FieldDuration(goFieldTimeout); err != nil {
 		return nil, err
@@ -176,8 +195,12 @@ func GRPCOutputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (
 		}
 	}
 
+	base, err := newOTLPOutput(pConf, mgr)
+	if err != nil {
+		return nil, err
+	}
 	return &grpcOTLPOutput{
-		otlpOutput: newOTLPOutput(mgr),
+		otlpOutput: base,
 		conf:       conf,
 	}, nil
 }
@@ -222,20 +245,10 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 
 	// Configure TLS
 	if o.conf.TLS.Enabled {
-		tlsConf := &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: o.conf.TLS.SkipCertVerify,
+		tlsConf, err := o.conf.TLS.build()
+		if err != nil {
+			return err
 		}
-
-		// Load client certificate if provided
-		if o.conf.TLS.CertFile != "" && o.conf.TLS.KeyFile != "" {
-			cert, err := tls.LoadX509KeyPair(o.conf.TLS.CertFile, o.conf.TLS.KeyFile)
-			if err != nil {
-				return fmt.Errorf("load TLS certificate: %w", err)
-			}
-			tlsConf.Certificates = []tls.Certificate{cert}
-		}
-
 		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConf)))
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -256,7 +269,7 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 	// Establish connection
 	conn, err := grpc.NewClient(o.conf.Endpoint, opts...)
 	if err != nil {
-		return fmt.Errorf("create gRPC client: %w", err)
+		return fmt.Errorf("create gRPC client: %w", redact.Error(err, redact.Conns(o.conf.Endpoint)))
 	}
 
 	o.conn = conn
@@ -264,39 +277,35 @@ func (o *grpcOTLPOutput) Connect(_ context.Context) error {
 	o.logClient = plogotlp.NewGRPCClient(conn)
 	o.metricClient = pmetricotlp.NewGRPCClient(conn)
 
-	o.log.Infof("Connected to OTLP gRPC endpoint: %s", o.conf.Endpoint)
+	o.log.Infof("Connected to OTLP gRPC endpoint: %s", redact.String(o.conf.Endpoint))
 	return nil
 }
 
 // WriteBatch converts and sends a batch of messages to the remote collector.
 func (o *grpcOTLPOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) error {
-	// Apply timeout
-	if o.conf.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
-		defer cancel()
-	}
-
-	// Detect signal type from first message
-	signalType, err := detectSignalType(batch)
-	if err != nil {
-		return fmt.Errorf("detect signal type: %w", err)
-	}
-
-	// Convert and send based on signal type
-	switch signalType {
-	case SignalTypeTrace:
-		return o.sendTraces(ctx, batch)
-	case SignalTypeLog:
-		return o.sendLogs(ctx, batch)
-	case SignalTypeMetric:
-		return o.sendMetrics(ctx, batch)
-	default:
-		return fmt.Errorf("unknown signal_type: %s", signalType)
-	}
+	return writeBySignalType(batch, func(signalType SignalType, part service.MessageBatch) error {
+		// The timeout is for one request, and each signal type is one.
+		ctx := ctx
+		if o.conf.Timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, o.conf.Timeout)
+			defer cancel()
+		}
+		switch signalType {
+		case SignalTypeTrace:
+			return o.sendTraces(ctx, part)
+		case SignalTypeLog:
+			return o.sendLogs(ctx, part)
+		default:
+			return o.sendMetrics(ctx, part)
+		}
+	})
 }
 
 func (o *grpcOTLPOutput) headersFrom(ctx context.Context, batch service.MessageBatch) (context.Context, error) {
+	if len(o.conf.StaticHeaders) > 0 {
+		return metadata.NewOutgoingContext(ctx, o.conf.StaticHeaders), nil
+	}
 	if len(o.conf.Headers) == 0 {
 		return ctx, nil
 	}
@@ -328,12 +337,8 @@ func (o *grpcOTLPOutput) sendTraces(ctx context.Context, batch service.MessageBa
 	if err != nil {
 		return fmt.Errorf("export traces: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedSpans() > 0 {
-		return fmt.Errorf("export traces: %d spans were rejected by the collector: %s",
-			s.RejectedSpans(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("traces", "spans", s.RejectedSpans(), s.ErrorMessage())
 }
 
 func (o *grpcOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatch) error {
@@ -352,12 +357,8 @@ func (o *grpcOTLPOutput) sendLogs(ctx context.Context, batch service.MessageBatc
 	if err != nil {
 		return fmt.Errorf("export logs: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedLogRecords() > 0 {
-		return fmt.Errorf("export logs: %d spans were rejected by the collector: %s",
-			s.RejectedLogRecords(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("logs", "log records", s.RejectedLogRecords(), s.ErrorMessage())
 }
 
 func (o *grpcOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageBatch) error {
@@ -376,12 +377,8 @@ func (o *grpcOTLPOutput) sendMetrics(ctx context.Context, batch service.MessageB
 	if err != nil {
 		return fmt.Errorf("export metrics: %w", err)
 	}
-	if s := resp.PartialSuccess(); s.RejectedDataPoints() > 0 {
-		return fmt.Errorf("export metrics: %d spans were rejected by the collector: %s",
-			s.RejectedDataPoints(), s.ErrorMessage())
-	}
-
-	return nil
+	s := resp.PartialSuccess()
+	return o.partialSuccess("metrics", "data points", s.RejectedDataPoints(), s.ErrorMessage())
 }
 
 // Close closes the gRPC connection.

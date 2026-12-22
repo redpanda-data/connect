@@ -1,6 +1,27 @@
 version: "3"
 
+# The snapshot benchmarks follow the benchmark suite contract, see
+# cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
+# - task bench:start                              # up, load, reset, run, down (users table)
+# - task bench:start SCENARIO=snapshot-narrow     # the cart table instead of users
+# The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
+# bench:run, bench:down.
+includes:
+  std:
+    taskfile: ../../../../taskfiles/bench-suite.yml
+    flatten: true
+
 vars:
+  SCENARIO: '{{.SCENARIO | default "snapshot-wide"}}'
+  # Rows to load, and the size of the text column of a row. The defaults are
+  # those of the scenario: users (snapshot-wide) is 150K rows of about 650 KB,
+  # cart (snapshot-narrow) is 10M rows of about 520 B.
+  ROWS: '{{.ROWS | default (ternary "10000000" "150000" (eq .SCENARIO "snapshot-narrow"))}}'
+  ROW_BYTES: '{{.ROW_BYTES | default (ternary "520" "650000" (eq .SCENARIO "snapshot-narrow"))}}'
+  # batching.count of the input, recorded with the result.
+  BATCH: '{{.BATCH | default "1000"}}'
+  # The pipeline bench:run measures.
+  CONFIG: '{{.CONFIG | default "./benchmark_config.yaml"}}'
   PG_DSN: '{{.PG_DSN | default "postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable"}}'
   PG_USER: '{{.PG_USER | default "postgres"}}'
   PG_PASSWORD: '{{.PG_PASSWORD | default "postgres"}}'
@@ -10,7 +31,58 @@ vars:
   KAFKA_PG_DSN: '{{.KAFKA_PG_DSN | default "postgres://postgres:postgres@localhost:5432/benchdb?sslmode=disable"}}'
   KAFKA_BOOTSTRAP: '{{.KAFKA_BOOTSTRAP | default "localhost:9092"}}'
 
+env:
+  # Read by benchmark_config.yaml.
+  PG_DSN: '{{.PG_DSN}}'
+  BENCH_VAR_BATCH: '{{.BATCH}}'
+
 tasks:
+
+  bench:up:
+    desc: Start PostgreSQL and create the benchmark tables
+    cmds:
+      - task: bench:down
+      - task: postgres:up
+      - task: psql:create
+
+  bench:load:
+    desc: Empty the tables and load the scenario's table with ROWS rows of about ROW_BYTES (APPEND=1 keeps what is there)
+    cmds:
+      - task: psql:truncate
+      - task: 'load:{{.SCENARIO}}'
+      - task: psql:analyze
+
+  bench:down:
+    desc: Stop and remove the PostgreSQL container
+    # Quiet and successful when the container does not exist.
+    cmd: docker rm -fv postgres-bench >/dev/null 2>&1 || true
+
+  bench:reset:
+    desc: Clear benchmark in preparation for a new run
+    cmds:
+      - task: psql:drop-slot
+      # Recreated empty, as the file cache does not create its directory.
+      - cmd: rm -rf ./checkpoints && mkdir -p ./checkpoints
+      - cmd: rm -f ./benchmark_results.json
+      - cmd: rm -f ./benchmark_logs.log
+
+  bench:run:
+    desc: Run the snapshot benchmark on the loaded data until the input goes idle, and write result.json
+    cmds:
+      - task: bench:connect
+        vars:
+          CONFIG: '{{.CONFIG}}'
+
+  load:snapshot-wide:
+    internal: true
+    cmds:
+      - psql {{.PG_DSN}} -q -v ON_ERROR_STOP=1 -v rows={{.ROWS}} -v row_bytes={{.ROW_BYTES}} -f users.sql
+
+  load:snapshot-narrow:
+    internal: true
+    cmds:
+      - psql {{.PG_DSN}} -q -v ON_ERROR_STOP=1 -v rows={{.ROWS}} -v row_bytes={{.ROW_BYTES}} -f cart.sql
+
   # ── PostgreSQL container ──────────────────────────────────────────────────────
 
   postgres:up:
@@ -39,80 +111,62 @@ tasks:
     cmds:
       - psql {{.PG_DSN}} < create.sql
 
-  psql:data:users:
-    desc: Insert 150K users rows (~625 KB each)
-    cmds:
-      - psql {{.PG_DSN}} < users.sql
+  # users and cart are loaded by bench:load, which picks the table from
+  # SCENARIO and its size from ROWS and ROW_BYTES.
 
   psql:data:products:
     desc: Insert 150K products rows
     cmds:
       - psql {{.PG_DSN}} < products.sql
 
-  psql:data:cart:
-    desc: Insert 10M cart rows (~600 B each)
+  psql:analyze:
+    desc: Analyse the benchmark tables so the snapshot can report progress against their row estimates
     cmds:
-      - psql {{.PG_DSN}} < cart.sql
+      - psql {{.PG_DSN}} -q -c "ANALYZE public.users, public.products, public.cart;"
 
   psql:truncate:
-    desc: Truncate all benchmark tables
+    desc: Truncate all benchmark tables (skipped with APPEND=1)
+    status:
+      - '[ -n "{{.APPEND}}" ]'
     cmds:
-      - psql {{.PG_DSN}} -c "TRUNCATE public.users, public.products, public.cart;"
+      - psql {{.PG_DSN}} -q -c "TRUNCATE public.users, public.products, public.cart;"
 
   psql:drop-slot:
     desc: Drop the bench_slot replication slot so benchmarks can be re-run
     cmds:
       - psql {{.PG_DSN}} -c "SELECT pg_drop_replication_slot('bench_slot') FROM pg_replication_slots WHERE slot_name = 'bench_slot';"
 
-  # ── CDC / Snapshot benchmarks ────────────────────────────────────────────────
-
-  bench:run:
-    desc: Run snapshot benchmark with current table data
-    env:
-      PG_DSN: '{{.PG_DSN}}'
+  psql:create:signal-table:
+    desc: Create rpcn_signal_table in the public schema used for control signalling
     cmds:
-      - task psql:drop-slot
-      - go run ../../../../cmd/redpanda-connect/main.go run ./benchmark_config.yaml
+      - psql {{.PG_DSN}} -c "CREATE TABLE IF NOT EXISTS public.rpcn_signal_table (id SERIAL PRIMARY KEY, type VARCHAR(32), data TEXT);"
+
+  psql:signal:log:
+    desc: Insert a log signal into public.rpcn_signal_table to trigger a log entry
+    deps: [psql:create:signal-table]
+    cmds:
+      - |
+        psql {{.PG_DSN}} -c "INSERT INTO public.rpcn_signal_table (type, data) VALUES ('log', '{\"message\": \"Signal message\"}');"
+
+  psql:signal:snapshot-execute:cart:
+    desc: Insert a snapshot-execute signal into public.rpcn_signal_table to incrementally backfill cart
+    deps: [psql:create:signal-table]
+    cmds:
+      - |
+        psql {{.PG_DSN}} -c "INSERT INTO public.rpcn_signal_table (type, data) VALUES ('snapshot-execute', '{\"tables\": [\"cart\"]}');"
+
+  # ── CDC / Snapshot benchmarks ────────────────────────────────────────────────
 
   bench:run:cdc:
     desc: Run CDC benchmark (stream_snapshot=false) — start first, then insert data in a second terminal
-    env:
-      PG_DSN: '{{.PG_DSN}}'
+    # Runs the incremental-snapshot config (stream_snapshot off, signal table).
+    # It is outside the suite contract: it runs until interrupted and writes
+    # no result. Load rows from a second terminal with
+    # `task bench:load APPEND=1`.
     cmds:
-      - task psql:drop-slot
-      - go run ../../../../cmd/redpanda-connect/main.go run --set input.postgres_cdc.stream_snapshot=false ./benchmark_config.yaml
-
-  bench:users:
-    desc: "Truncate, load 150K large users rows, run snapshot benchmark (e.g. task bench:users CORES=2 BATCH=1000)"
-    vars:
-      CORES: '{{.CORES | default ""}}'
-      BATCH: '{{.BATCH | default "1000"}}'
-    env:
-      PG_DSN: '{{.PG_DSN}}'
-    cmds:
-      - task psql:drop-slot
-      - psql {{.PG_DSN}} -c "TRUNCATE public.users, public.products, public.cart;"
-      - task psql:data:users
-      - |
-        {{if .CORES}}GOMAXPROCS={{.CORES}} {{end}}go run ../../../../cmd/redpanda-connect/main.go run \
-          --set input.postgres_cdc.batching.count={{.BATCH}} \
-          ./benchmark_config.yaml
-
-  bench:cart:
-    desc: "Truncate, load 10M small cart rows, run snapshot benchmark (e.g. task bench:cart CORES=4 BATCH=5000)"
-    vars:
-      CORES: '{{.CORES | default ""}}'
-      BATCH: '{{.BATCH | default "1000"}}'
-    env:
-      PG_DSN: '{{.PG_DSN}}'
-    cmds:
-      - task psql:drop-slot
-      - psql {{.PG_DSN}} -c "TRUNCATE public.users, public.products, public.cart;"
-      - task psql:data:cart
-      - |
-        {{if .CORES}}GOMAXPROCS={{.CORES}} {{end}}go run ../../../../cmd/redpanda-connect/main.go run \
-          --set input.postgres_cdc.batching.count={{.BATCH}} \
-          ./benchmark_config.yaml
+      - task: psql:drop-slot
+      - cmd: mkdir -p ./checkpoints
+      - go run ../../../../cmd/redpanda-connect/main.go run ./benchmark_config_incremental.yaml
 
   # ── Kafka → PostgreSQL benchmarks (vs Kafka Connect JDBC Sink) ───────────────
   # Infrastructure: task up/down from kafka-connector/

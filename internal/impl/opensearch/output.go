@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,24 +29,27 @@ import (
 	"github.com/opensearch-project/opensearch-go/v3/opensearchutil"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
 	"github.com/redpanda-data/connect/v4/internal/impl/aws/config"
+	"github.com/redpanda-data/connect/v4/internal/impl/elasticsearch/esoutput"
 )
 
 const (
-	esoFieldURLs         = "urls"
-	esoFieldID           = "id"
-	esoFieldAction       = "action"
-	esoFieldIndex        = "index"
-	esoFieldPipeline     = "pipeline"
-	esoFieldRouting      = "routing"
-	esoFieldTLS          = "tls"
-	esoFieldAuth         = "basic_auth"
-	esoFieldAuthEnabled  = "enabled"
-	esoFieldAuthUsername = "username"
-	esoFieldAuthPassword = "password"
-	esoFieldBatching     = "batching"
-	esoFieldAWS          = "aws"
+	esoFieldURLs                = esoutput.FieldURLs
+	esoFieldID                  = esoutput.FieldID
+	esoFieldAction              = "action"
+	esoFieldIndex               = esoutput.FieldIndex
+	esoFieldPipeline            = esoutput.FieldPipeline
+	esoFieldRouting             = esoutput.FieldRouting
+	esoFieldTLS                 = "tls"
+	esoFieldAuth                = esoutput.FieldBasicAuth
+	esoFieldAuthEnabled         = esoutput.FieldBasicAuthEnabled
+	esoFieldAuthUsername        = esoutput.FieldBasicAuthUsername
+	esoFieldAuthPassword        = esoutput.FieldBasicAuthPassword
+	esoFieldBatching            = "batching"
+	esoFieldAWS                 = "aws"
+	esoFieldCompressRequestBody = "compress_request_body"
 	// ESOFieldAWSEnabled enabled field.
 	ESOFieldAWSEnabled = "enabled"
 )
@@ -121,6 +124,10 @@ func esoConfigFromParsed(pConf *service.ParsedConfig) (conf esoConfig, err error
 		}
 	}
 
+	if conf.clientOpts.Client.CompressRequestBody, err = pConf.FieldBool(esoFieldCompressRequestBody); err != nil {
+		return
+	}
+
 	if conf.actionStr, err = pConf.FieldInterpolatedString(esoFieldAction); err != nil {
 		return
 	}
@@ -152,44 +159,25 @@ func OutputSpec() *service.ConfigSpec {
 		Categories("Services").
 		Summary(`Publishes messages into an Elasticsearch index. If the index does not exist then it is created with a dynamic mapping.`).
 		Description(`
-Both the `+"`id` and `index`"+` fields can be dynamically set using function interpolations described xref:configuration:interpolation.adoc#bloblang-queries[here]. When sending batched messages these interpolations are performed per message part.`+service.OutputPerformanceDocs(true, true)).
+Both the `+"`id` and `index`"+` fields can be dynamically set using function interpolations described xref:configuration:interpolation.adoc#bloblang-queries[here]. When sending batched messages these interpolations are performed per message part.`+service.OutputPerformanceDocs(true, true)).Version("4.25.0").
 		Fields(
-			service.NewStringListField(esoFieldURLs).
-				Description("A list of URLs to connect to. If an item of the list contains commas it will be expanded into multiple URLs.").
-				Example([]string{"http://localhost:9200"}),
-			service.NewInterpolatedStringField(esoFieldIndex).
-				Description("The index to place messages."),
+			esoutput.URLsField(),
+			esoutput.IndexField("OpenSearch"),
 			service.NewInterpolatedStringField(esoFieldAction).
-				Description("The action to take on the document. This field must resolve to one of the following action types: `index`, `update` or `delete`.").
+				Description(`The action to take on the document. This field must resolve to one of the following action types: `+"`"+`index`+"`"+`, `+"`"+`update`+"`"+` or `+"`"+`delete`+"`"+`.`).
 				ShortDescription("The action to take on the document: index, update or delete."),
-			service.NewInterpolatedStringField(esoFieldID).
-				Description("The ID for indexed messages. Interpolation should be used in order to create a unique ID for each message.").
-				Example(`${!counter()}-${!timestamp_unix()}`),
-			service.NewInterpolatedStringField(esoFieldPipeline).
-				Description("An optional pipeline id to preprocess incoming documents.").
-				Advanced().
-				Default(""),
-			service.NewInterpolatedStringField(esoFieldRouting).
-				Description("The routing key to use for the document.").
-				Advanced().
-				Default(""),
+			esoutput.IDField(),
+			esoutput.PipelineField(),
+			esoutput.RoutingField(),
 			service.NewTLSToggledField(esoFieldTLS),
+			service.NewBoolField(esoFieldCompressRequestBody).
+				Description("Enable gzip compression of HTTP request bodies on the OpenSearch client. OpenSearch 2.x servers accept `Content-Encoding: gzip` natively; this is useful to reduce bandwidth on cross-cloud or cross-region bulk writes.").
+				Default(false).
+				Advanced(),
 			service.NewOutputMaxInFlightField(),
 		).
 		Fields(
-			service.NewObjectField(esoFieldAuth,
-				service.NewBoolField(esoFieldAuthEnabled).
-					Description("Whether to use basic authentication in requests.").
-					Default(false),
-				service.NewStringField(esoFieldAuthUsername).
-					Description("A username to authenticate as.").
-					Default(""),
-				service.NewStringField(esoFieldAuthPassword).
-					Description("A password to authenticate with.").
-					Default("").Secret(),
-			).Description("Allows you to specify basic authentication.").
-				Advanced().
-				Optional(),
+			esoutput.BasicAuthField("OpenSearch"),
 			service.NewBatchPolicyField(esoFieldBatching),
 			AWSField(),
 		).
@@ -251,7 +239,7 @@ func (e *Output) Connect(context.Context) error {
 
 	client, err := opensearchapi.NewClient(e.conf.clientOpts)
 	if err != nil {
-		return err
+		return redact.Error(err, redact.Conns(e.conf.clientOpts.Client.Addresses...))
 	}
 
 	e.client = client
@@ -408,10 +396,18 @@ func buildBulkableRequest(p *pendingBulkIndex, onError func(err error)) (r *open
 		err error,
 	) {
 		if err == nil {
-			if biri.Error.Type == "" {
-				biri.Error.Type = fmt.Sprintf("status %v", biri.Status)
+			switch {
+			case biri.Error == nil && p.Action == "delete" && biri.Status == http.StatusNotFound:
+				// The document is not there: the delete is done.
+				return
+			case biri.Error == nil:
+				err = fmt.Errorf("status %v", biri.Status)
+			default:
+				if biri.Error.Type == "" {
+					biri.Error.Type = fmt.Sprintf("status %v", biri.Status)
+				}
+				err = fmt.Errorf("%v: %v", biri.Error.Type, biri.Error.Reason)
 			}
-			err = fmt.Errorf("%v: %v", biri.Error.Type, biri.Error.Reason)
 		}
 		onError(err)
 	}

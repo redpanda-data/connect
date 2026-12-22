@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"github.com/twmb/avro"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 func avroConfigSpec() *service.ConfigSpec {
@@ -51,7 +52,7 @@ specified encoding.`).
 		Field(service.NewStringEnumField("encoding", "textual", "binary", "single").Description("An Avro encoding format to use for conversions to and from a schema.").Default("textual")).
 		Field(service.NewStringField("schema").Description("A full Avro schema to use.").Default("")).
 		Field(service.NewStringField("schema_path").
-			Description("The path of a schema document to apply. Use either this or the `schema` field. URLs must begin with `file://` or `http://`. Note that `file://` URLs must use absolute paths (e.g. `file:///absolute/path/to/spec.avsc`); relative paths are not supported.").
+			Description("The path of a schema document to apply. Use either this or the `schema` field. URLs must begin with `file://` or `http://`. Note that `file://` URLs must use absolute paths (for example, `file:///absolute/path/to/spec.avsc`); relative paths are not supported.").
 			ShortDescription("Path of a schema document to apply. Use either this or the schema field.").
 			Default("").
 			Example("file:///path/to/spec.avsc").
@@ -178,12 +179,12 @@ func loadSchema(schemaPath string) (string, error) {
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, schemaPath, http.NoBody)
 	if err != nil {
-		return "", err
+		return "", redact.Error(err, redact.Conns(schemaPath))
 	}
 
 	response, err := c.Do(req)
 	if err != nil {
-		return "", err
+		return "", redact.Error(err, redact.Conns(schemaPath))
 	}
 
 	defer response.Body.Close()

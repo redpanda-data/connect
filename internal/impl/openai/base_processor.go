@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,10 +16,12 @@ package openai
 
 import (
 	"context"
+	"fmt"
 
 	oai "github.com/sashabaranov/go-openai"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 const (
@@ -31,12 +33,12 @@ const (
 func baseConfigFieldsWithModels(modelExamples ...any) []*service.ConfigField {
 	return []*service.ConfigField{
 		service.NewStringField(opFieldServerAddress).
-			Description("The Open API endpoint that the processor sends requests to. Update the default value to use another OpenAI compatible service.").
+			Description("The OpenAI API endpoint to which the processor sends requests. Update the default value to use a different OpenAI-compatible service.").
 			ShortDescription("The endpoint requests are sent to. Change it to use another OpenAI compatible service.").
 			Default("https://api.openai.com/v1"),
 		service.NewStringField(opFieldAPIKey).
 			Secret().
-			Description("The API key for OpenAI API."),
+			Description("The API secret key for OpenAI API."),
 		service.NewStringField(opFieldModel).
 			Description("The name of the OpenAI model to use.").
 			Examples(modelExamples...),
@@ -56,6 +58,9 @@ func newBaseProcessor(conf *service.ParsedConfig) (*baseProcessor, error) {
 	sa, err := conf.FieldString(opFieldServerAddress)
 	if err != nil {
 		return nil, err
+	}
+	if _, err := redact.ParseURL(sa); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", opFieldServerAddress, err)
 	}
 	k, err := conf.FieldString(opFieldAPIKey)
 	if err != nil {

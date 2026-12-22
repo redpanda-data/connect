@@ -42,15 +42,16 @@ import (
 
 const (
 	// S3 Input SQS Fields
-	s3iSQSFieldURL              = "url"
-	s3iSQSFieldEndpoint         = "endpoint"
-	s3iSQSFieldEnvelopePath     = "envelope_path"
-	s3iSQSFieldKeyPath          = "key_path"
-	s3iSQSFieldBucketPath       = "bucket_path"
-	s3iSQSFieldDelayPeriod      = "delay_period"
-	s3iSQSFieldMaxMessages      = "max_messages"
-	s3iSQSFieldWaitTimeSeconds  = "wait_time_seconds"
-	s3iSQSNackVisibilityTimeout = "nack_visibility_timeout"
+	s3iSQSFieldURL                 = "url"
+	s3iSQSFieldEndpoint            = "endpoint"
+	s3iSQSFieldEnvelopePath        = "envelope_path"
+	s3iSQSFieldKeyPath             = "key_path"
+	s3iSQSFieldBucketPath          = "bucket_path"
+	s3iSQSFieldDelayPeriod         = "delay_period"
+	s3iSQSFieldMaxMessages         = "max_messages"
+	s3iSQSFieldWaitTimeSeconds     = "wait_time_seconds"
+	s3iSQSNackVisibilityTimeout    = "nack_visibility_timeout"
+	s3iSQSFieldZeroKeyWarnInterval = "zero_key_warn_interval"
 
 	// S3 Input Fields
 	s3iFieldBucket             = "bucket"
@@ -61,15 +62,16 @@ const (
 )
 
 type s3iSQSConfig struct {
-	URL               string
-	Endpoint          string
-	EnvelopePath      string
-	KeyPath           string
-	BucketPath        string
-	DelayPeriod       string
-	MaxMessages       int64
-	WaitTimeSeconds   int64
-	VisibilityTimeout int32
+	URL                 string
+	Endpoint            string
+	EnvelopePath        string
+	KeyPath             string
+	BucketPath          string
+	DelayPeriod         string
+	MaxMessages         int64
+	WaitTimeSeconds     int64
+	VisibilityTimeout   int32
+	ZeroKeyWarnInterval time.Duration
 }
 
 func s3iSQSConfigFromParsed(pConf *service.ParsedConfig) (conf s3iSQSConfig, err error) {
@@ -98,6 +100,9 @@ func s3iSQSConfigFromParsed(pConf *service.ParsedConfig) (conf s3iSQSConfig, err
 		return
 	}
 	if conf.VisibilityTimeout, err = baws.Int32Field(pConf, s3iSQSNackVisibilityTimeout); err != nil {
+		return
+	}
+	if conf.ZeroKeyWarnInterval, err = pConf.FieldDuration(s3iSQSFieldZeroKeyWarnInterval); err != nil {
 		return
 	}
 	return
@@ -152,35 +157,56 @@ If your notification events are being routed to SQS via an SNS topic then the ev
 
 When using SQS please make sure you have sensible values for `+"`sqs.max_messages`"+` and also the visibility timeout of the queue itself. When Redpanda Connect consumes an S3 object the SQS message that triggered it is not deleted until the S3 object has been sent onwards. This ensures at-least-once crash resiliency, but also means that if the S3 object takes longer to process than the visibility timeout of your queue then the same objects might be processed multiple times.
 
+Amazon S3 sends an `+"`s3:TestEvent`"+` notification whenever a bucket's event configuration is saved, to verify the queue is reachable. Redpanda Connect detects these (including via an SNS envelope) and deletes them automatically. Any other message with no extractable target key, for example due to a misconfigured `+"`sqs.key_path`"+`/`+"`sqs.bucket_path`"+`, is logged as a warning and left on the queue instead.
+
 == Download large files
 
 When downloading large files it's often necessary to process it in streamed parts in order to avoid loading the entire file in memory at a given time. In order to do this a `+"<<scanner, `scanner`>>"+` can be specified that determines how to break the input into smaller individual messages.
 
+== S3-compatible storage
+
+To consume from an S3-compatible storage service, such as Cloudflare R2, MinIO, or DigitalOcean Spaces, set `+"`endpoint`"+` to the URL of the service. Many of these services also require `+"`force_path_style_urls`"+` to be `+"`true`"+`. For example, to consume from Cloudflare R2, set `+"`endpoint`"+` to your account's R2 endpoint URL, set `+"`region`"+` to `+"`auto`"+`, and enable `+"`force_path_style_urls`"+`:
+
+`+"```yaml"+`
+input:
+  aws_s3:
+    bucket: r2-bucket
+    endpoint: https://<account-id>.r2.cloudflarestorage.com
+    force_path_style_urls: true
+    region: auto
+    credentials:
+      id: <r2-access-key-id>
+      secret: <r2-secret-access-key>
+`+"```"+`
+
+To find your account ID and generate R2 API credentials, see https://developers.cloudflare.com/r2/api/tokens/[Cloudflare R2 authentication^].
+
+[[credentials-overview]]
 == Credentials
 
-By default Redpanda Connect will use a shared credentials file when connecting to AWS services. It's also possible to set them explicitly at the component level, allowing you to transfer data across accounts. You can find out more  in xref:guides:cloud/aws.adoc[].
+By default Redpanda Connect will use a shared credentials file when connecting to AWS services. It's also possible to set them explicitly at the component level, allowing you to transfer data across accounts. You can find out more in xref:guides:cloud/aws.adoc[AWS credentials].
 
 == Metadata
 
 This input adds the following metadata fields to each message:
 
-- s3_key
-- s3_bucket
-- s3_last_modified_unix
-- s3_last_modified (RFC3339)
-- s3_content_type
-- s3_content_encoding
-- s3_version_id
+- `+"`s3_key`"+`
+- `+"`s3_bucket`"+`
+- `+"`s3_last_modified_unix`"+`
+- `+"`s3_last_modified`"+` (RFC3339)
+- `+"`s3_content_type`"+`
+- `+"`s3_content_encoding`"+`
+- `+"`s3_version_id`"+`
 - All user defined metadata
 
 You can access these metadata fields using xref:configuration:interpolation.adoc#bloblang-queries[function interpolation]. Note that user defined metadata is case insensitive within AWS, and it is likely that the keys will be received in a capitalized form, if you wish to make them consistent you can map all metadata keys to lower or uppercase using a Bloblang mapping such as `+"`meta = meta().map_each_key(key -> key.lowercase())`"+`.`).
 		Fields(
 			service.NewStringField(s3iFieldBucket).
-				Description("The bucket to consume from. If the field `sqs.url` is specified this field is optional.").
+				Description("The name of the bucket to consume from, such as `my-bucket`. Use the bucket name, not its ARN. If the field `sqs.url` is specified this field is optional.").
 				ShortDescription("The bucket to consume from. Optional when sqs.url is specified.").
 				Default(""),
 			service.NewStringField(s3iFieldPrefix).
-				Description("An optional path prefix, if set only objects with the prefix are consumed when walking a bucket.").
+				Description("An optional path prefix, if set only objects with the prefix are consumed when walking a bucket. This field accepts a single prefix. To consume objects under several prefixes in the same bucket, use one `aws_s3` input for each prefix in a xref:components:inputs/broker.adoc[`broker` input].").
 				Default(""),
 		).
 		Fields(config.SessionFields()...).
@@ -191,7 +217,7 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 				Default(false).
 				Advanced(),
 			service.NewBoolField(s3iFieldDeleteObjects).
-				Description("Whether to delete downloaded objects from the bucket once they are processed.").
+				Description("Whether to delete each object from its S3 bucket after all of its messages are acknowledged successfully. Objects whose messages fail to process are left in the bucket.").
 				Default(false).
 				Advanced(),
 		).
@@ -230,13 +256,21 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 					Default(10).
 					Advanced(),
 				service.NewIntField(s3iSQSFieldWaitTimeSeconds).
-					Description("Whether to set the wait time. Enabling this activates long-polling. Valid values: 0 to 20.").
+					Description("Whether to set the wait time. Enabling this activates long-polling. Valid values: 0 to 20.").Version("4.17.0").
 					Default(0).
 					Advanced(),
 				service.NewIntField(s3iSQSNackVisibilityTimeout).
-					Description("Custom SQS Nack Visibility timeout in seconds. Default is 0").
+					Description("Custom SQS Nack Visibility timeout in seconds. Default is 0").Version("4.78.0").
 					Default(0).
 					Optional(),
+				service.NewDurationField(s3iSQSFieldZeroKeyWarnInterval).
+					Description("A message from which no target key can be extracted (for example, due to a misconfigured `key_path`/`bucket_path`) is never deleted, so it's redelivered and re-evaluated repeatedly until the underlying issue is fixed. This field limits how often that condition is logged as a warning, to avoid flooding the logs; every occurrence is still logged at debug level. Set to `0s` to warn on every occurrence.").Version("4.103.2").
+					ShortDescription("How often to repeat the warning for a message with no extractable target key.").
+					Example("10s").
+					Example("0s").
+					Default("30s").
+					LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+s3iSQSFieldZeroKeyWarnInterval+` must not be negative" ] }`).
+					Advanced(),
 			).
 				Description("Consume SQS messages in order to trigger key downloads.").
 				Optional(),
@@ -407,6 +441,8 @@ type sqsTargetReader struct {
 	nextRequest time.Time
 
 	pending []*s3ObjectTarget
+
+	lastZeroKeyWarnAt time.Time
 }
 
 func newSQSTargetReader(
@@ -472,20 +508,20 @@ func digStrsFromSlices(slice []any) []string {
 	return strs
 }
 
-func (s *sqsTargetReader) parseObjectPaths(sqsMsg *string) ([]s3ObjectTarget, error) {
+func (s *sqsTargetReader) parseObjectPaths(sqsMsg *string) (*gabs.Container, []s3ObjectTarget, error) {
 	gObj, err := gabs.ParseJSON([]byte(*sqsMsg))
 	if err != nil {
-		return nil, fmt.Errorf("parsing SQS message: %v", err)
+		return nil, nil, fmt.Errorf("parsing SQS message: %v", err)
 	}
 
 	if s.conf.SQS.EnvelopePath != "" {
 		d := gObj.Path(s.conf.SQS.EnvelopePath).Data()
 		if str, ok := d.(string); ok {
 			if gObj, err = gabs.ParseJSON([]byte(str)); err != nil {
-				return nil, fmt.Errorf("parsing enveloped message: %v", err)
+				return nil, nil, fmt.Errorf("parsing enveloped message: %v", err)
 			}
 		} else {
-			return nil, fmt.Errorf("expected string at envelope path, found %T", d)
+			return nil, nil, fmt.Errorf("expected string at envelope path, found %T", d)
 		}
 	}
 
@@ -510,14 +546,14 @@ func (s *sqsTargetReader) parseObjectPaths(sqsMsg *string) ([]s3ObjectTarget, er
 	objects := make([]s3ObjectTarget, 0, len(keys))
 	for i, key := range keys {
 		if key, err = url.QueryUnescape(key); err != nil {
-			return nil, fmt.Errorf("parsing key from SQS message: %v", err)
+			return nil, nil, fmt.Errorf("parsing key from SQS message: %v", err)
 		}
 		bucket := s.conf.Bucket
 		if len(buckets) > i {
 			bucket = buckets[i]
 		}
 		if bucket == "" {
-			return nil, errors.New("required bucket was not found in SQS message")
+			return nil, nil, errors.New("required bucket was not found in SQS message")
 		}
 		objects = append(objects, s3ObjectTarget{
 			key:    key,
@@ -525,7 +561,8 @@ func (s *sqsTargetReader) parseObjectPaths(sqsMsg *string) ([]s3ObjectTarget, er
 		})
 	}
 
-	return objects, nil
+	// return gabs.Container to save reparsing
+	return gObj, objects, nil
 }
 
 func (s *sqsTargetReader) readSQSEvents(ctx context.Context) ([]*s3ObjectTarget, error) {
@@ -542,8 +579,8 @@ func (s *sqsTargetReader) readSQSEvents(ctx context.Context) ([]*s3ObjectTarget,
 		QueueUrl:            &s.conf.SQS.URL,
 		MaxNumberOfMessages: int32(s.conf.SQS.MaxMessages),
 		WaitTimeSeconds:     int32(s.conf.SQS.WaitTimeSeconds),
-		AttributeNames: []sqstypes.QueueAttributeName{
-			sqstypes.QueueAttributeName(sqstypes.MessageSystemAttributeNameSentTimestamp),
+		MessageSystemAttributeNames: []sqstypes.MessageSystemAttributeName{
+			sqstypes.MessageSystemAttributeNameSentTimestamp,
 		},
 		MessageAttributeNames: []string{
 			string(sqstypes.MessageSystemAttributeNameSentTimestamp),
@@ -570,15 +607,30 @@ func (s *sqsTargetReader) readSQSEvents(ctx context.Context) ([]*s3ObjectTarget,
 			continue
 		}
 
-		objects, err := s.parseObjectPaths(sqsMsg.Body)
+		gObj, objects, err := s.parseObjectPaths(sqsMsg.Body)
 		if err != nil {
 			addDudFn(sqsMsg)
 			s.log.Errorf("SQS extract key error: %v", err)
 			continue
 		}
 		if len(objects) == 0 {
+			if isS3TestEvent(gObj) {
+				s.log.Debugf("Received S3 test event, deleting: %s", *sqsMsg.Body)
+				if err := s.ackSQSMessage(ctx, sqsMsg); err != nil {
+					s.log.Errorf("Failed to delete SQS test event message: %v", err)
+				}
+				continue
+			}
 			addDudFn(sqsMsg)
-			s.log.Debug("Extracted zero target keys from SQS message")
+			if now := time.Now(); now.Sub(s.lastZeroKeyWarnAt) >= s.conf.SQS.ZeroKeyWarnInterval {
+				s.lastZeroKeyWarnAt = now
+				s.log.Warnf(
+					"Extracted zero target keys from SQS message using key_path %q (bucket_path %q) - this likely indicates a misconfigured key_path/bucket_path, or an unrecognised notification event type: %s",
+					s.conf.SQS.KeyPath, s.conf.SQS.BucketPath, *sqsMsg.Body,
+				)
+			} else {
+				s.log.Debugf("Extracted zero target keys from SQS message: %s", *sqsMsg.Body)
+			}
 			continue
 		}
 
@@ -660,6 +712,14 @@ func (s *sqsTargetReader) ackSQSMessage(ctx context.Context, msg sqstypes.Messag
 		ReceiptHandle: msg.ReceiptHandle,
 	})
 	return err
+}
+
+func isS3TestEvent(gObj *gabs.Container) bool {
+	if gObj == nil {
+		return false
+	}
+	event, ok := gObj.Path("Event").Data().(string)
+	return ok && event == "s3:TestEvent"
 }
 
 //------------------------------------------------------------------------------

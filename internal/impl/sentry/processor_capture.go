@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 const (
@@ -41,7 +42,7 @@ func newCaptureProcessorConfig() *service.ConfigSpec {
 				Description("The DSN address to send sentry events to. If left empty, then SENTRY_DSN is used."),
 
 			service.NewInterpolatedStringField("message").
-				Description("A message to set on the sentry event").
+				Description(`A message to set on the sentry event`).
 				Example("webhook event received").
 				Example("failed to find product in database: ${! error() }"),
 
@@ -53,7 +54,7 @@ func newCaptureProcessorConfig() *service.ConfigSpec {
 				Example(`root = deleted()`),
 
 			service.NewBloblangField("extras").
-				Description("A mapping that must evaluate to an object. If this mapping produces a value, then it is attached to the sentry event as a context named `extras`. (Prior to v4.x this populated the event's deprecated Additional Data section, which the upstream sentry-go SDK removed.)").
+				Description("A mapping that must evaluate to an object. If this mapping produces a value, then it is attached to the sentry event as a context named `extras`. (Prior to v4.x this populated the event's deprecated Additional Data section, which the upstream sentry-go SDK removed.)").Version("4.55.0").
 				ShortDescription("A mapping evaluating to an object, attached to the Sentry event as a context named extras.").
 				Optional().
 				Example(`root.foo = "bar"`).
@@ -61,7 +62,7 @@ func newCaptureProcessorConfig() *service.ConfigSpec {
 
 			service.NewInterpolatedStringMapField("tags").
 				Optional().
-				Description("Sets key/value string tags on an event. Unlike context, these are indexed and searchable on Sentry but have length limitations.").
+				Description(`Sets key/value string tags on an event. Unlike context, these are indexed and searchable on Sentry but have length limitations.`).
 				ShortDescription("Key/value string tags on an event. Indexed and searchable, but length limited."),
 
 			service.NewStringField("environment").
@@ -201,7 +202,7 @@ func newCaptureProcessor(conf *service.ParsedConfig, mgr *service.Resources, opt
 
 	client, err := sentry.NewClient(*clientOptions)
 	if err != nil {
-		return nil, fmt.Errorf("creating sentry client: %w", err)
+		return nil, fmt.Errorf("creating sentry client: %w", redact.Error(err, redact.Conns(dsn)))
 	}
 
 	version := mgr.EngineVersion()

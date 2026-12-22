@@ -1,34 +1,35 @@
 http:
   debug_endpoints: true
 
+# The pipeline the snapshot scenarios measure: a blocking snapshot of the
+# benchmark tables. The incremental-snapshot setup, with its signal table, is
+# in benchmark_config_incremental.yaml.
 input:
-  postgres_cdc:
-    dsn: ${PG_DSN:postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable}
-    stream_snapshot: true
-    schema: public
-    tables:
-      - users
-      - products
-      - cart
-    slot_name: bench_slot
-    batching:
-      count: 1000
-      period: 1s
-
-# pipeline:
-#   processors:
-#     - mapping: |
-#         root.payload = this
-#         root.metadata = @
+  # After the snapshot the input keeps streaming and never ends: read_until
+  # closes it once no message has arrived for the idle timeout, so the run
+  # stops by itself and the benchmark processor logs its total. See
+  # cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      postgres_cdc:
+        dsn: ${PG_DSN:postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable}
+        stream_snapshot: true
+        schema: public
+        tables:
+          - users
+          - products
+          - cart
+        slot_name: bench_slot
+        batching:
+          count: ${BENCH_VAR_BATCH:1000}
+          period: 1s
 
 output:
   processors:
     - benchmark:
         interval: 1s
         count_bytes: true
-  # file:
-  #   path: "./benchmark_results.json"
-  #   codec: lines
   drop: {}
 
 logger:

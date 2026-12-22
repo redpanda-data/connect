@@ -49,7 +49,7 @@ Messages are not acknowledged at the input level until they have been added to t
 == Batching
 
 Messages that are logically batched at the point where they are added to the buffer will continue to be associated with that batch when they are consumed. This buffer is also more efficient when storing messages within batches, and therefore it is recommended to use batching at the input level in high-throughput use cases even if they are not required for processing.
-`).
+`).Version("4.11.0").
 		Field(service.NewStringField("path").
 			Description(`The path of the database file, which will be created if it does not already exist.`)).
 		Field(service.NewProcessorListField("pre_processors").
@@ -517,6 +517,10 @@ func readBatchV0(b []byte) (service.MessageBatch, []byte, error) {
 	if parts, b, err = readUint32(b); err != nil {
 		return nil, nil, err
 	}
+	// Each message takes at least 8 bytes: its two lengths.
+	if uint64(parts) > uint64(len(b))/8 {
+		return nil, nil, errFailedParse
+	}
 
 	batch := make(service.MessageBatch, parts)
 	for i := uint32(0); i < parts; i++ {
@@ -535,12 +539,18 @@ func readMessageV0(b []byte) (*service.Message, []byte, error) {
 	if contentLen, b, err = readUint32(b); err != nil {
 		return nil, nil, err
 	}
+	if uint64(contentLen) > uint64(len(b)) {
+		return nil, nil, errFailedParse
+	}
 	metaBytes := b[:contentLen]
 	b = b[contentLen:]
 
 	// Content bytes.
 	if contentLen, b, err = readUint32(b); err != nil {
 		return nil, nil, err
+	}
+	if uint64(contentLen) > uint64(len(b)) {
+		return nil, nil, errFailedParse
 	}
 	contentBytes := b[:contentLen]
 	b = b[contentLen:]

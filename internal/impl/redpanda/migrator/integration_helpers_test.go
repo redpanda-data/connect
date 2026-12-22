@@ -62,10 +62,26 @@ const (
 
 type redpandatestConfigOpt func(redpandatestConfigOptKind, *redpandatest.Config)
 
+// containerPairSlots limits how many tests hold a source and destination
+// pair of Redpanda containers at the same time. The tests in this package run
+// in parallel, and without a limit go test starts up to GOMAXPROCS pairs. On
+// a CI runner with 32 CPUs that is 64 containers. Each container reserves
+// about 2000 Linux AIO events (with redpandatest.WithLowAIOUsage) from a host
+// limit of 65536, and asks Redpanda for 1 GiB of memory.
+var containerPairSlots = make(chan struct{}, 8)
+
 // startRedpandaSourceAndDestination starts two containers for Redpanda and
 // returns the EmbeddedRedpandaCluster for each container.
+//
+// It blocks until a slot in containerPairSlots is free, and frees the slot
+// when the test ends. A test must not call it again while it holds a slot,
+// for example from a parallel subtest, or the package can deadlock.
 func startRedpandaSourceAndDestination(t *testing.T, opts ...redpandatestConfigOpt) (src, dst EmbeddedRedpandaCluster) {
 	var err error
+
+	// Registered before the container cleanups, so it runs after them.
+	containerPairSlots <- struct{}{}
+	t.Cleanup(func() { <-containerPairSlots })
 
 	src = EmbeddedRedpandaCluster{t: t}
 	dst = EmbeddedRedpandaCluster{t: t}
@@ -106,7 +122,17 @@ func startRedpandaSourceAndDestination(t *testing.T, opts ...redpandatestConfigO
 	t.Cleanup(func() { dst.Client.Close() })
 
 	src.Admin = kadm.NewClient(src.Client)
-	dst.Admin = kadm.NewClient(dst.Client)
+
+	// The destination admin uses its own client, not dst.Client. dst.Client
+	// consumes migratorTestTopic before the topic exists, so its metadata
+	// cache keeps UNKNOWN_TOPIC_OR_PARTITION for the topic. franz-go v1.22.2
+	// does not drop that entry when the client creates the topic, and
+	// kadm.Client.ListTopics reads the cache. A topic lookup on dst.Client
+	// right after the create then fails.
+	dstAdminClient, err := kgo.NewClient(kgo.SeedBrokers(dst.BrokerAddr))
+	require.NoError(t, err)
+	t.Cleanup(func() { dstAdminClient.Close() })
+	dst.Admin = kadm.NewClient(dstAdminClient)
 
 	src.CreateTopic(migratorTestTopic)
 
@@ -331,7 +357,7 @@ func consume(cluster EmbeddedRedpandaCluster, topic, group string, numMessages i
 
 // ListTopics lists all topics.
 func (e *EmbeddedRedpandaCluster) ListTopics() []string {
-	metadata, err := e.Admin.Metadata(e.t.Context())
+	metadata, err := e.Admin.Metadata(kadm.WithAuthorizedOps(e.t.Context()))
 	require.NoError(e.t, err)
 
 	topics := make([]string, 0, len(metadata.Topics))
@@ -580,16 +606,12 @@ func startConfluent(t *testing.T, connect bool) EmbeddedConfluentCluster {
 	admin := kadm.NewClient(client)
 
 	return EmbeddedConfluentCluster{
-		EmbeddedRedpandaCluster: EmbeddedRedpandaCluster{
-			Endpoints: redpandatest.Endpoints{
-				BrokerAddr:        brokerAddr,
-				SchemaRegistryURL: schemaRegistryURL,
-			},
-			Client: client,
-			Admin:  admin,
-			t:      t,
-		},
-		ConnectURL: connectURL,
+		BrokerAddr:        brokerAddr,
+		SchemaRegistryURL: schemaRegistryURL,
+		Client:            client,
+		Admin:             admin,
+		t:                 t,
+		ConnectURL:        connectURL,
 	}
 }
 

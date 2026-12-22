@@ -15,11 +15,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
+	dockercontainer "github.com/moby/moby/api/types/container"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -38,12 +40,9 @@ import (
 	_ "github.com/redpanda-data/connect/v4/public/components/redpanda"
 )
 
-func producerConfig(transport string, encoding Encoding, broker, srURL, topic string) string {
-	port := "4318"
-
+func producerConfig(transport string, encoding Encoding, port int, broker, srURL, topic string) string {
 	inputType := "otlp_http"
 	if transport == "grpc" {
-		port = "4317"
 		inputType = "otlp_grpc"
 	}
 
@@ -53,7 +52,7 @@ logger:
 
 input:
   %s:
-    address: "0.0.0.0:%s"
+    address: "0.0.0.0:%d"
     encoding: "%s"
     schema_registry:
       url: "%s"
@@ -65,6 +64,7 @@ output:
     max_in_flight: 1
     batching:
       count: 10
+      period: 100ms
     metadata:
       include_patterns: ["otel_.*"]
 `, inputType, port, encoding, srURL, broker, topic)
@@ -104,7 +104,7 @@ output:
 `, broker, topic, srURL, outputConfig)
 }
 
-func otelgenCommand(signalType SignalType, transport string, rate int, duration time.Duration) []string {
+func otelgenCommand(signalType SignalType, transport string, port int, rate int, duration time.Duration) []string {
 	cmd := []string{
 		signalType.String() + "s", // telemetrygen expects plural forms: traces, logs, metrics
 		"--rate", fmt.Sprintf("%d", rate),
@@ -112,10 +112,11 @@ func otelgenCommand(signalType SignalType, transport string, rate int, duration 
 		"--workers", "1",
 		"--otlp-insecure",
 	}
+	endpoint := fmt.Sprintf("host.docker.internal:%d", port)
 	if transport == "grpc" {
-		cmd = append(cmd, "--otlp-endpoint", "host.docker.internal:4317")
+		cmd = append(cmd, "--otlp-endpoint", endpoint)
 	} else {
-		cmd = append(cmd, "--otlp-http", "--otlp-endpoint", "host.docker.internal:4318")
+		cmd = append(cmd, "--otlp-http", "--otlp-endpoint", endpoint)
 	}
 
 	return cmd
@@ -148,8 +149,15 @@ func TestIntegrationOTLPWithSchemaRegistry(t *testing.T) {
 		{SignalTypeMetric, EncodingProtobuf, "grpc"},
 	}
 
+	// cap how many tests/containers run concurrently
+	sem := make(chan struct{}, 4)
+
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%s_%s_%s", tc.signalType, tc.transport, tc.encoding), func(t *testing.T) {
+			t.Parallel()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
 			t.Log("Given: Redpanda with Schema Registry")
 			seed, srURL := startRedpandaWithSchemaRegistry(t)
 			t.Logf("Redpanda broker: %s", seed)
@@ -164,8 +172,10 @@ func TestIntegrationOTLPWithSchemaRegistry(t *testing.T) {
 			t.Logf("OTel Collector endpoints - HTTP: %s, gRPC: %s", collectorHTTP, collectorGRPC)
 
 			t.Log("When: generating telemetry data and sending to Redpanda via Benthos pipeline")
-			ps := startStream(t, producerConfig(tc.transport, tc.encoding, seed, srURL, topic))
-			runOtelgen(t, otelgenCommand(tc.signalType, tc.transport, *soakRate, *soakDuration))
+			producerPort := freePortBelowEphemeral(t)
+			ps := startStream(t, producerConfig(tc.transport, tc.encoding, producerPort, seed, srURL, topic))
+			waitForListening(t, producerPort)
+			runOtelgen(t, otelgenCommand(tc.signalType, tc.transport, producerPort, *soakRate, *soakDuration))
 			require.NoError(t, ps.StopWithin(3*time.Second))
 
 			t.Log("And: reading from Redpanda and sending to OTel Collector via pipeline")
@@ -230,20 +240,27 @@ func runOtelgen(t *testing.T, cmd []string) {
 	ctx := t.Context()
 
 	container, err := testcontainers.GenericContainer(t.Context(), testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:      "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest",
-			Cmd:        cmd,
-			WaitingFor: wait.ForExit().WithExitTimeout((*soakDuration) + 30*time.Second),
-			// telemetrygen reaches the collector (published on the host) via
-			// host.docker.internal, which only resolves automatically on Docker
-			// Desktop. Map it to the host gateway so the container can reach the
-			// host on Linux CI runners too.
-			HostConfigModifier: func(hc *container.HostConfig) {
-				hc.ExtraHosts = []string{"host.docker.internal:host-gateway"}
-			},
+		Image:      "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest",
+		Cmd:        cmd,
+		WaitingFor: wait.ForExit().WithExitTimeout((*soakDuration) + 30*time.Second),
+		// telemetrygen reaches the collector (published on the host) via
+		// host.docker.internal, which only resolves automatically on Docker
+		// Desktop. Map it to the host gateway so the container can reach the
+		// host on Linux CI runners too.
+		HostConfigModifier: func(hc *dockercontainer.HostConfig) {
+			hc.ExtraHosts = []string{"host.docker.internal:host-gateway"}
 		},
 		Started: true,
 	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil && container != nil {
+		// Show what telemetrygen did before the wait failed.
+		if logs, logErr := container.Logs(ctx); logErr == nil {
+			b, _ := io.ReadAll(logs)
+			logs.Close()
+			t.Logf("otelgen logs:\n%s", string(b))
+		}
+	}
 	require.NoError(t, err)
 
 	state, err := container.State(ctx)
@@ -261,6 +278,8 @@ func runOtelgen(t *testing.T, cmd []string) {
 	require.Equal(t, 0, state.ExitCode, "otelgen should complete successfully")
 }
 
+// startOtelCollectorContainerWithDebugExporter starts an OTel Collector that logs what it receives. Docker picks the host
+// ports, so they cannot collide with the ports that freePortBelowEphemeral gives to the producer pipelines.
 func startOtelCollectorContainerWithDebugExporter(t *testing.T, sig SignalType) (httpEndpoint, grpcEndpoint string, container testcontainers.Container) {
 	t.Helper()
 
@@ -315,14 +334,12 @@ service:
 		}
 	})
 
-	// Get mapped ports
-	httpPort, err := container.MappedPort(ctx, "4318")
+	httpPort, err := container.MappedPort(ctx, "4318/tcp")
 	require.NoError(t, err)
-	grpcPort, err := container.MappedPort(ctx, "4317")
+	grpcPort, err := container.MappedPort(ctx, "4317/tcp")
 	require.NoError(t, err)
-
-	httpEndpoint = fmt.Sprintf("localhost:%s", httpPort.Port())
-	grpcEndpoint = fmt.Sprintf("localhost:%s", grpcPort.Port())
+	httpEndpoint = "localhost:" + httpPort.Port()
+	grpcEndpoint = "localhost:" + grpcPort.Port()
 	return
 }
 
@@ -371,4 +388,39 @@ func startStream(t *testing.T, confYAML string) *service.Stream {
 	})
 
 	return stream
+}
+
+// freePortBelowEphemeral returns a free TCP port between 20000 and 32767.
+//
+// integration.GetFreePort returns a port from the Linux ephemeral range (32768-60999 by default), and Docker publishes
+// the ports of other containers on random ports from the same range. When other test packages run at the same time,
+// a container can take the port before this test binds it: the otlp input then fails with "address already in use",
+// and waitForListening connects to the Docker proxy instead. Docker does not pick ports below the ephemeral range.
+// The bounds assume the default ip_local_port_range of the Linux CI runners.
+func freePortBelowEphemeral(t *testing.T) int {
+	t.Helper()
+	for range 100 {
+		port := 20000 + rand.IntN(32768-20000)
+		l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+		if err != nil {
+			continue
+		}
+		require.NoError(t, l.Close())
+		return port
+	}
+	require.FailNow(t, "no free port between 20000 and 32767")
+	return 0
+}
+
+func waitForListening(t *testing.T, port int) {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "otlp input server did not start listening on %s in time", addr)
 }

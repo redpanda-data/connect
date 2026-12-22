@@ -14,7 +14,10 @@
 
 package dispatch
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // CtxOnTriggerSignal creates a context that is enriched with a closure function
 // which may be called by downstream components once any batch or transaction
@@ -27,7 +30,9 @@ import "context"
 //     the regular acknowledgement mechanism.
 func CtxOnTriggerSignal(ctx context.Context, fn func()) context.Context {
 	v, _ := ctx.Value(triggerKey).(triggerType)
-	v = append(v, fn)
+	// slices.Clip, so that two contexts made from one parent do
+	// not share a free slot of its slice.
+	v = append(slices.Clip(v), fn)
 	return context.WithValue(ctx, triggerKey, v)
 }
 

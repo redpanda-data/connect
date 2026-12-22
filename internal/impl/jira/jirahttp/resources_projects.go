@@ -1,16 +1,10 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
 // resources_projects.go implements Jira resource handlers for projects,
 // including project search, types, categories, and versions.
@@ -22,10 +16,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strconv"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // SearchProjectsResource retrieves Jira projects based on the provided parameters
@@ -103,7 +97,7 @@ func (j *Client) searchAllProjects(ctx context.Context, queryParams map[string]s
 			break
 		}
 		next := res.NextPage
-		parsed, err := url.Parse(next)
+		parsed, err := redact.ParseURL(next)
 		if err != nil {
 			return nil, fmt.Errorf("invalid URL: %v", err)
 		}
@@ -122,7 +116,7 @@ func (j *Client) searchAllProjects(ctx context.Context, queryParams map[string]s
 // Function to get a single page of issues using startAt offset strategy
 // The MaxResults can be overridden by the processor parameters (up to 5000 - default 50).
 func (j *Client) searchProjectsPage(ctx context.Context, qp map[string]string, startAt int) (*ProjectSearchResponse, error) {
-	urlString, err := url.Parse(j.baseURL + jiraAPIBasePath + "/project/search")
+	urlString, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/project/search")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}
@@ -160,7 +154,7 @@ func (j *Client) searchProjectsPage(ctx context.Context, qp map[string]string, s
 func (j *Client) SearchProjectTypesResource(ctx context.Context, q *JsonInputQuery, custom map[string]string) (service.MessageBatch, error) {
 	var batch service.MessageBatch
 
-	urlString, err := url.Parse(j.baseURL + jiraAPIBasePath + "/project/type")
+	urlString, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/project/type")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}
@@ -210,7 +204,7 @@ func (j *Client) SearchProjectTypesResource(ctx context.Context, q *JsonInputQue
 func (j *Client) SearchProjectCategoriesResource(ctx context.Context, q *JsonInputQuery, custom map[string]string) (service.MessageBatch, error) {
 	var batch service.MessageBatch
 
-	urlString, err := url.Parse(j.baseURL + jiraAPIBasePath + "/projectCategory")
+	urlString, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/projectCategory")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}
@@ -267,7 +261,7 @@ func (j *Client) SearchProjectVersionsResource(
 ) (service.MessageBatch, error) {
 	var batch service.MessageBatch
 
-	apiUrl, err := url.Parse(j.baseURL + jiraAPIBasePath + "/project/" + inputQuery.Project + "/versions")
+	apiUrl, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/project/" + inputQuery.Project + "/versions")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}

@@ -1,16 +1,10 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
 
 // resources_issues.go implements Jira resource handlers for issues and issue transitions.
 // These functions are called by the resource dispatcher in resources.go.
@@ -21,10 +15,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strconv"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // SearchIssuesResource performs a search for the issues resource.
@@ -99,7 +93,7 @@ func (j *Client) searchAllIssues(ctx context.Context, queryParams map[string]str
 // searchIssuesPage function to get a single page of issues using nextPageToken strategy
 // The MaxResults can be overridden by the processor parameters (up to 5000 - default 50).
 func (j *Client) searchIssuesPage(ctx context.Context, qp map[string]string, nextPageToken string) (*SearchJQLResponse, error) {
-	apiUrl, err := url.Parse(j.baseURL + jiraAPIBasePath + "/search/jql")
+	apiUrl, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/search/jql")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}
@@ -139,7 +133,7 @@ func (j *Client) searchIssuesPage(ctx context.Context, qp map[string]string, nex
 func (j *Client) SearchIssueTransitionsResource(ctx context.Context, q *JsonInputQuery, custom, params map[string]string) (service.MessageBatch, error) {
 	var batch service.MessageBatch
 
-	apiUrl, err := url.Parse(j.baseURL + jiraAPIBasePath + "/issue/" + q.Issue + "/transitions")
+	apiUrl, err := redact.ParseURL(j.baseURL + jiraAPIBasePath + "/issue/" + q.Issue + "/transitions")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
 	}

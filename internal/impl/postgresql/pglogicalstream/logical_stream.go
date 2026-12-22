@@ -27,6 +27,7 @@ import (
 
 	"github.com/redpanda-data/connect/v4/internal/asyncroutine"
 	"github.com/redpanda-data/connect/v4/internal/impl/postgresql/pglogicalstream/sanitize"
+	"github.com/redpanda-data/connect/v4/internal/replication/incrementalsnapshot"
 )
 
 const decodingPlugin = "pgoutput"
@@ -38,9 +39,9 @@ type Stream struct {
 
 	shutSig *shutdown.Signaller
 
-	ackedLSNMu sync.Mutex
-	// The LSN acked by the stream, we may not have acked this to postgres yet (ack, ack, ack)
-	ackedLSN LSN
+	// acked is the highest position the consumer acknowledged. The reader loop
+	// may not have confirmed it to Postgres yet.
+	acked ackedPosition
 
 	standbyMessageTimeout time.Duration
 	messages              chan []StreamMessage
@@ -62,6 +63,21 @@ type Stream struct {
 	heartbeat               *heartbeat
 	maxSnapshotWorkers      int
 	unchangedToastValue     any
+
+	// externallyManagedPublication means the publication is owned outside
+	// the connector: it is validated rather than created or altered, and may
+	// change while the stream runs.
+	externallyManagedPublication bool
+
+	// streamMaxRows caps the rows the streaming reader accumulates before
+	// handing a batch to the consumer. Defaults to streamBatchMaxRows; named
+	// to avoid clashing with that constant.
+	streamMaxRows      int
+	pgVersion          int
+	signalTable        *incrementalsnapshot.TableID
+	incSnapshot        incrementalSnapshot
+	snapshotSchema     string
+	IsBlockingSnapshot bool
 }
 
 // NewPgStream creates a new instance of the Stream struct.
@@ -74,8 +90,8 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 	// if we successfully create a stream.
 	var cleanups []func()
 	defer func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
+		for _, cleanup := range slices.Backward(cleanups) {
+			cleanup()
 		}
 	}()
 
@@ -83,7 +99,7 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 		config.Logger.Debug("Waiting to ping database...")
 	})
 	debugger.Start()
-	dbConn, err := pgconn.ConnectConfig(ctx, config.DBConfig.Copy())
+	dbConn, err := pgconn.ConnectConfig(ctx, config.dbConfigCopy())
 	debugger.Stop()
 	if err != nil {
 		return nil, err
@@ -115,9 +131,13 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 	if config.BatchSize > 0 {
 		batchSize = config.BatchSize
 	}
+	streamMaxRows := streamBatchMaxRows
+	if config.StreamBatchMaxRows > 0 {
+		streamMaxRows = min(streamBatchMaxRows, config.StreamBatchMaxRows)
+	}
 	stream := &Stream{
 		pgConn:                dbConn,
-		messages:              make(chan []StreamMessage),
+		messages:              make(chan []StreamMessage, streamChannelDepth),
 		errors:                make(chan error, 1),
 		snapshotAcked:         make(chan struct{}),
 		slotName:              config.ReplicationSlotName,
@@ -129,7 +149,9 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 		includeTxnMarkers:     config.IncludeTxnMarkers,
 		standbyMessageTimeout: config.PgStandbyTimeout,
 		unchangedToastValue:   config.UnchangedToastValue,
+		streamMaxRows:         streamMaxRows,
 	}
+	stream.externallyManagedPublication = config.ExternallyManagedPublication
 
 	monitor, err := NewMonitor(ctx, config, stream.logger, tables, stream.slotName)
 	if err != nil {
@@ -143,11 +165,9 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 	})
 
 	if config.HeartbeatInterval > 0 {
-		stream.heartbeat, err = newHeartbeat(
-			config,
-			"redpanda_connect_"+stream.slotName,
-			`{"type":"heartbeat"}`,
-		)
+		interval := effectiveHeartbeatInterval(config.HeartbeatInterval, config.IncrementalSnapshotCfg())
+		prefix := "redpanda_connect_" + stream.slotName
+		stream.heartbeat, err = newHeartbeat(config, interval, prefix, `{"type":"heartbeat"}`, stream.incSnapshot.backfilling.Load)
 		if err != nil {
 			return nil, err
 		}
@@ -159,9 +179,13 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 		})
 	}
 
-	var version int
-	if version, err = getPostgresVersion(config); err != nil {
+	if stream.pgVersion, err = getPostgresVersion(config); err != nil {
 		return nil, err
+	}
+	if config.ExternallyManagedPublication {
+		if err := checkExternalPublicationVersion(stream.pgVersion); err != nil {
+			return nil, err
+		}
 	}
 
 	pluginArguments := []string{
@@ -170,20 +194,84 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 		fmt.Sprintf("publication_names 'pglog_stream_%s'", config.ReplicationSlotName),
 	}
 
-	if version > 14 {
+	// The incremental snapshot advances only on a
+	// decoded COMMIT, which on a quiet table only the heartbeat produces.
+	// PostgreSQL 13 has no "messages" option and refuses the slot. From
+	// PostgreSQL 15 an empty transaction is dropped, so without the decoded
+	// message no BEGIN or COMMIT arrives. Earlier versions still send the
+	// empty transaction, and its BEGIN carries a real xid.
+	if stream.pgVersion > 14 {
 		pluginArguments = append(pluginArguments, "messages 'true'")
 	}
 
 	stream.decodingPluginArguments = pluginArguments
 
+	tablesForPublication := tables
+	// The tables an externally managed publication must already cover. Unlike
+	// tablesForPublication this includes the signal table even when tables is
+	// empty, since a FOR TABLE publication would not stream its rows.
+	tablesRequiredInPublication := tables
+	if config.SignalTableName != "" {
+		signalTable, err := validateSignalTable(ctx, stream, schema, config)
+		if err != nil {
+			return nil, fmt.Errorf("validating signal table: %w", err)
+		}
+		tablesRequiredInPublication = append(slices.Clone(tables), signalTable)
+
+		// An empty tables list means the publication covers FOR ALL TABLES, already including the signal table.
+		// Appending it here would collapse that into a single-table publication and silently stop replicating everything else.
+		if len(tables) > 0 {
+			tablesForPublication = append(slices.Clone(tables), signalTable)
+		}
+
+		// Unquoted, to compare against a decoded row.
+		signalTableID, err := normalizeTableID(schema, config.SignalTableName)
+		if err != nil {
+			return nil, fmt.Errorf("resolving signal table: %w", err)
+		}
+		stream.signalTable = &signalTableID
+	}
+	stream.snapshotSchema = config.DBSchema
+
 	pubName := "pglog_stream_" + config.ReplicationSlotName
-	stream.logger.Infof("Creating publication %s for tables: %s", pubName, tables)
-	if err = CreatePublication(ctx, stream.pgConn, pubName, tables); err != nil {
-		return nil, err
+	if config.ExternallyManagedPublication {
+		// Checked on every connect, so a table dropped from the publication
+		// since the last one fails here rather than going silently missing.
+		stream.logger.Infof("Validating externally managed publication %s for tables: %s", pubName, tablesRequiredInPublication)
+		filtered, err := ValidatePublication(ctx, stream.pgConn, pubName, tablesRequiredInPublication)
+		if err != nil {
+			return nil, fmt.Errorf("validating publication: %w", err)
+		}
+		if len(filtered) > 0 {
+			stream.logger.Warnf("Publication %s streams table(s) %s with a row filter or a column list, so only the rows and columns it selects are replicated. The initial snapshot still reads every row and column, and an incremental snapshot signal naming one of them will be rejected.",
+				pubName, filtered)
+		}
+		// Watched while the stream runs, since an externally managed
+		// publication can change at any time and a table dropped from it
+		// simply stops streaming.
+		stream.monitor.WatchPublication(pubName, tablesRequiredInPublication)
+	} else {
+		stream.logger.Infof("Creating publication %s for tables: %s", pubName, tablesForPublication)
+		if err = CreatePublication(ctx, stream.pgConn, pubName, tablesForPublication); err != nil {
+			return nil, err
+		}
 	}
 	cleanups = append(cleanups, func() {
 		// TODO: Drop publication if it was created (meaning it's not existing state we might want to keep).
 	})
+
+	if err := stream.setupIncrementalSnapshot(ctx, config); err != nil {
+		return nil, fmt.Errorf("setting up incremental snapshot: %w", err)
+	}
+	if stream.incSnapshot.conn != nil {
+		cleanups = append(cleanups, func() {
+			if stream != nil && stream.incSnapshot.conn != nil {
+				if err := stream.incSnapshot.conn.Close(); err != nil {
+					config.Logger.Warnf("unable to properly cleanup incremental snapshot connection on stream creation failure: %s", err)
+				}
+			}
+		})
+	}
 
 	query, err := sanitize.SQLQuery("SELECT confirmed_flush_lsn, plugin FROM pg_replication_slots WHERE slot_name = $1", config.ReplicationSlotName)
 	if err != nil {
@@ -206,9 +294,7 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 			return nil, fmt.Errorf("replication slot %s already exists with different output plugin: %s", config.ReplicationSlotName, outputPlugin)
 		}
 		if confirmedLSNFromDB > 0 {
-			stream.ackedLSNMu.Lock()
-			stream.ackedLSN = confirmedLSNFromDB
-			stream.ackedLSNMu.Unlock()
+			stream.acked.raise(confirmedLSNFromDB)
 		}
 		if config.StreamOldData {
 			for _, table := range tables {
@@ -216,6 +302,15 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 			}
 		}
 		stream.logger.Debugf("starting stream from LSN %s", confirmedLSNFromDB.String())
+		if stream.incSnapshot.coordinator != nil {
+			if err := stream.incSnapshot.coordinator.Start(ctx); err != nil {
+				return nil, fmt.Errorf("starting incremental snapshot: %w", err)
+			}
+			// Start plans the first chunk, so it decides whether the
+			// heartbeat owes transaction ids before the first tick.
+			stream.incSnapshot.backfilling.Store(!stream.incSnapshot.coordinator.Idle())
+			stream.logger.Debugf("Incremental snapshot: coordinator started")
+		}
 		if err = stream.startLr(ctx, confirmedLSNFromDB); err != nil {
 			return nil, err
 		}
@@ -231,6 +326,7 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 
 	var snapshotter *snapshotter
 	if config.StreamOldData {
+		stream.IsBlockingSnapshot = true
 		// A crash between snapshot completion and slot promotion leaves <slot>_tmp
 		// behind, owned by the dead session. We only get here when no permanent
 		// slot exists, so any leftover _tmp slot is necessarily stale - drop it
@@ -328,9 +424,20 @@ func NewPgStream(ctx context.Context, config *Config) (*Stream, error) {
 				return
 			}
 		}
-		stream.ackedLSNMu.Lock()
-		stream.ackedLSN = startLSN
-		stream.ackedLSNMu.Unlock()
+		// No AckLSN call comes before this line, because snapshot rows have
+		// no stamp. So raise sets the position to startLSN, as a plain set
+		// does.
+		stream.acked.raise(startLSN)
+		if stream.incSnapshot.coordinator != nil {
+			if err := stream.incSnapshot.coordinator.Start(ctx); err != nil {
+				stream.errors <- fmt.Errorf("starting incremental snapshot: %w", err)
+				return
+			}
+			// Start plans the first chunk, so it decides whether the
+			// heartbeat owes transaction ids before the first tick.
+			stream.incSnapshot.backfilling.Store(!stream.incSnapshot.coordinator.Idle())
+			stream.logger.Debugf("Incremental snapshot: coordinator started")
+		}
 		if err := stream.startLr(ctx, startLSN); err != nil {
 			stream.errors <- fmt.Errorf("starting logical replication: %w", err)
 			return
@@ -375,88 +482,92 @@ func (s *Stream) AckLSN(_ context.Context, lsn string) error {
 	if err != nil {
 		return fmt.Errorf("unable to parse LSN: %w", err)
 	}
-	s.ackedLSNMu.Lock()
-	defer s.ackedLSNMu.Unlock()
 	if s.shutSig.IsHardStopSignalled() {
 		return fmt.Errorf("unable to ack LSN %s stream shutting down", lsn)
 	}
-	s.ackedLSN = parsed
+	s.acked.raise(parsed)
 	return nil
 }
 
-func (s *Stream) getAckedLSN() LSN {
-	s.ackedLSNMu.Lock()
-	ackedLSN := s.ackedLSN
-	s.ackedLSNMu.Unlock()
-	return ackedLSN
-}
-
-func (s *Stream) commitAckedLSN(ctx context.Context, lsn LSN) error {
-	err := SendStandbyStatusUpdate(
-		ctx,
-		s.pgConn,
-		StandbyStatusUpdate{
-			WALWritePosition: lsn + 1,
-			ReplyRequested:   true,
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("sending standby status message at LSN %s: %w", lsn, err)
-	}
-	return nil
-}
-
-func (s *Stream) streamMessages(currentLSN LSN) error {
+func (s *Stream) streamMessages(startLSN LSN) error {
 	var (
 		relations = map[uint32]*RelationMessage{}
 		typeMap   = pgtype.NewMap()
 		// schemaCache maps relation ID to its serialized schema. It is keyed by relation ID
 		// and invalidated whenever a RelationMessage for that ID is received (which PostgreSQL
 		// sends before any DML when the table definition changes).
-		schemaCache = map[uint32]any{}
-		// If we don't stream commit messages we could not ack them, which means postgres will replay the whole transaction
-		// so if we're at the end of a stream and we get an ack for the last message in a txn, we need to ack the txn not the
-		// last message.
-		lastEmittedLSN       = currentLSN
-		lastEmittedCommitLSN = currentLSN
+		schemaCache          = map[uint32]any{}
+		ledger               = newConfirmLedger(startLSN)
 		currentTxnCommitTime time.Time
+		currentTxnXid        uint32
+		// Decoded rows are accumulated here and handed to the consumer at commit
+		// boundaries or when a cap is hit, instead of one row per channel send.
+		batch = newStreamBatch(s.streamMaxRows, streamBatchMaxBytes, startLSN)
 	)
 
-	commitLSN := func(force bool) (committed bool, err error) {
-		ctx, done := s.shutSig.HardStopCtx(context.Background())
-		defer done()
-		ackedLSN := s.getAckedLSN()
-		if ackedLSN == lastEmittedLSN {
-			ackedLSN = lastEmittedCommitLSN
-		}
-		if force || ackedLSN > currentLSN {
-			if err := s.commitAckedLSN(ctx, ackedLSN); err != nil {
-				return false, err
-			}
-			// Update the currentLSN
-			currentLSN = ackedLSN
-			return true, nil
-		}
-		return false, nil
+	confirm := func(force bool) (sent bool, err error) {
+		return ledger.confirm(s.acked.load(), force, func(u StandbyStatusUpdate) error {
+			// SendStandbyStatusUpdate writes synchronously and ignores its
+			// context, so there is nothing for a cancellable one to interrupt.
+			return SendStandbyStatusUpdate(context.Background(), s.pgConn, u)
+		})
 	}
 	defer func() {
-		if _, err := commitLSN(false); err != nil {
+		if _, err := confirm(false); err != nil {
 			s.logger.Errorf("unable to acknowledge LSN on stream shutdown: %v", err)
 		}
 	}()
 
-	nextStandbyMessageDeadline := time.Now().Add(s.standbyMessageTimeout)
 	ctx, done := s.shutSig.SoftStopCtx(context.Background())
 	defer done()
+
+	// flush hands the pending batch to the consumer and tells the ledger. It
+	// tells the ledger after a successful send, or at once when there is
+	// nothing to send, so a suppressed commit with no pending rows still moves
+	// the commit that the ledger can confirm.
+	flush := func() error {
+		msgs, promotedAck, promotedCommit := batch.take()
+		if len(msgs) > 0 {
+			select {
+			case s.messages <- msgs:
+			case <-ctx.Done():
+				// The batch was never handed over, so it was never emitted:
+				// leave the bookkeeping where the consumer last saw it. A soft
+				// stop is a clean shutdown, not a stream error.
+				if s.shutSig.IsSoftStopSignalled() {
+					return nil
+				}
+				return ctx.Err()
+			}
+		}
+		ledger.handedOver(len(msgs) > 0, promotedAck, promotedCommit)
+		return nil
+	}
+
+	nextStandbyMessageDeadline := time.Now().Add(s.standbyMessageTimeout)
+	// The receive deadline only moves when a standby status update is sent or a
+	// keepalive requests a reply, so build the deadline context once per move
+	// instead of allocating a timer per row.
+	var (
+		recvCtx      context.Context
+		recvCancel   context.CancelFunc = func() {}
+		recvDeadline time.Time
+	)
+	defer func() { recvCancel() }()
 	for !s.shutSig.IsSoftStopSignalled() {
-		if committed, err := commitLSN(time.Now().After(nextStandbyMessageDeadline)); err != nil {
+		if sent, err := confirm(time.Now().After(nextStandbyMessageDeadline)); err != nil {
 			return err
-		} else if committed {
+		} else if sent {
 			nextStandbyMessageDeadline = time.Now().Add(s.standbyMessageTimeout)
 		}
-		recvCtx, cancel := context.WithDeadline(ctx, nextStandbyMessageDeadline)
+		if recvCtx == nil || !recvDeadline.Equal(nextStandbyMessageDeadline) {
+			recvCancel()
+			var newCancel context.CancelFunc
+			recvCtx, newCancel = context.WithDeadline(ctx, nextStandbyMessageDeadline)
+			recvCancel = newCancel
+			recvDeadline = nextStandbyMessageDeadline
+		}
 		rawMsg, err := s.pgConn.ReceiveMessage(recvCtx)
-		cancel() // don't leak goroutine
 		hitStandbyTimeout := errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil
 		if err != nil {
 			if hitStandbyTimeout || pgconn.Timeout(err) {
@@ -496,26 +607,58 @@ func (s *Stream) streamMessages(currentLSN LSN) error {
 			if err != nil {
 				return fmt.Errorf("parsing XLogData: %w", err)
 			}
-			msgLSN := xld.WALStart + LSN(len(xld.WALData))
-			result, err := s.processChange(ctx, msgLSN, xld, relations, typeMap, schemaCache, &currentTxnCommitTime)
+			// The stamp of the change is its WALStart: the LSN of the change
+			// record, or the end LSN of the transaction for a commit. The
+			// payload length is not a WAL distance, so it does not move it.
+			// Stamps are not unique: the first change of a transaction often
+			// starts at the end LSN of the commit before it, and a begin shares
+			// its stamp with the first change.
+			msgLSN := xld.WALStart
+			message, result, err := s.processChange(ctx, msgLSN, xld, relations, typeMap, schemaCache, &currentTxnCommitTime, &currentTxnXid)
 			if err != nil {
 				return fmt.Errorf("decoding postgres changes failed: %w", err)
 			}
-			// See the explanation above about lastEmittedCommitLSN but if this is a commit message, we want to
-			// only remap the commit of the last message in a transaction, so only update the remapped value if
-			// it was a suppressed commit, otherwise we just provide a noop mapping of commit LSN
+			// A suppressed commit only moves the commit LSN the batch's last row
+			// is stamped with. An emitted message moves both; when that message
+			// is itself the commit marker (include_transaction_markers) it also
+			// closes the transaction.
 			switch result {
 			case changeResultSuppressedCommitMessage:
-				lastEmittedCommitLSN = msgLSN
+				batch.markCommit(msgLSN)
 			case changeResultEmittedMessage:
-				lastEmittedLSN = msgLSN
-				lastEmittedCommitLSN = msgLSN
+				// The caps apply before the next row goes in, not right after
+				// a row lands: a transaction that ends exactly on a cap then
+				// still waits for its commit record, and its last row is
+				// stamped with the commit rather than its own LSN.
+				if batch.full() {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+				batch.append(*message, len(xld.WALData), msgLSN)
+				if message.Operation == CommitOpType {
+					batch.markCommit(msgLSN)
+				}
+			}
+			// Flush decisions are made only here, on XLogData. The walsender can
+			// interleave keepalive frames between one transaction's XLogData frames
+			// when the client is slow, so rows routinely sit pending across
+			// keepalives; that is harmless because keepalives never flush. What makes
+			// this correct is proto_version 1 (see decodingPluginArguments in
+			// NewPgStream): a transaction's rows always end with its commit record
+			// before the next transaction's rows begin, so a commit-triggered flush
+			// is always a transaction boundary.
+			if batch.commitPending() {
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		default:
 			return fmt.Errorf("unknown message type: %c", msg.Data[0])
 		}
 	}
-	// clean shutdown, return nil
+	// clean shutdown, return nil. Anything still pending in the batch was never
+	// handed to the consumer, so it was never acked and will be re-read on restart.
 	return nil
 }
 
@@ -527,11 +670,19 @@ const (
 	changeResultEmittedMessage          processChangeResult = 2
 )
 
-// Handle handles the pgoutput output.
-func (s *Stream) processChange(ctx context.Context, msgLSN LSN, xld XLogData, relations map[uint32]*RelationMessage, typeMap *pgtype.Map, schemaCache map[uint32]any, currentTxnCommitTime *time.Time) (processChangeResult, error) {
+// processChange decodes one XLogData payload into at most one StreamMessage.
+// It does not send; the caller batches emitted messages (see streamMessages).
+//
+// A commit also drives the incremental snapshot, which sends whatever chunk
+// it releases on the messages channel from here, so those rows precede the
+// committed transaction's own rows, which the caller flushes afterwards. The
+// consumer therefore tracks the snapshot state before the commit position,
+// which is the safe order: the state can never be persisted as progress past
+// a commit that was not confirmed first.
+func (s *Stream) processChange(ctx context.Context, msgLSN LSN, xld XLogData, relations map[uint32]*RelationMessage, typeMap *pgtype.Map, schemaCache map[uint32]any, currentTxnCommitTime *time.Time, currentTxnXid *uint32) (*StreamMessage, processChangeResult, error) {
 	logicalMsg, err := Parse(xld.WALData)
 	if err != nil {
-		return changeResultNoMessage, err
+		return nil, changeResultNoMessage, err
 	}
 
 	// Invalidate the schema cache when a RelationMessage arrives — PostgreSQL sends one
@@ -541,33 +692,38 @@ func (s *Stream) processChange(ctx context.Context, msgLSN LSN, xld XLogData, re
 		delete(schemaCache, rel.RelationID)
 	}
 
-	// capture transaction commit time for insert, update and delete events
+	// capture transaction commit time and xid for insert, update and delete events
 	if begin, ok := logicalMsg.(*BeginMessage); ok {
 		*currentTxnCommitTime = begin.CommitTime
+		*currentTxnXid = begin.Xid
 	} else if _, ok := logicalMsg.(*CommitMessage); ok {
+		if err := s.advanceIncrementalSnapshot(ctx, *currentTxnXid); err != nil {
+			return nil, changeResultNoMessage, err
+		}
 		*currentTxnCommitTime = time.Time{}
+		*currentTxnXid = 0
 	}
 
 	// parse changes inside the transaction
 	message, err := toStreamMessage(logicalMsg, relations, typeMap, s.unchangedToastValue)
 	if err != nil {
-		return changeResultNoMessage, err
+		return nil, changeResultNoMessage, err
 	}
 	if message == nil {
 		// In the case of heartbeats we can treat that the same as suppressed commit messages and advance the LSN that way.
 		// this is only needed for low frequency tables to continue to progress the LSN.
 		if logicalMsg, ok := logicalMsg.(*LogicalDecodingMessage); ok && logicalMsg.Prefix == "redpanda_connect_"+s.slotName {
-			return changeResultSuppressedCommitMessage, nil
+			return nil, changeResultSuppressedCommitMessage, nil
 		}
-		return changeResultNoMessage, nil
+		return nil, changeResultNoMessage, nil
 	}
 
 	if !s.includeTxnMarkers {
 		switch message.Operation {
 		case CommitOpType:
-			return changeResultSuppressedCommitMessage, nil
+			return nil, changeResultSuppressedCommitMessage, nil
 		case BeginOpType:
-			return changeResultNoMessage, nil
+			return nil, changeResultNoMessage, nil
 		}
 	}
 
@@ -593,15 +749,20 @@ func (s *Stream) processChange(ctx context.Context, msgLSN LSN, xld XLogData, re
 		}
 	}
 
+	// A rejected signal is logged there and does not reach here: this row is
+	// not acknowledged yet, so failing redelivers it.
+	if err := s.dispatchSnapshotSignal(ctx, message); err != nil {
+		return nil, changeResultNoMessage, fmt.Errorf("dispatching snapshot signal: %w", err)
+	}
+
+	if err := s.deduplicateStreamedRow(ctx, message); err != nil {
+		return nil, changeResultNoMessage, err
+	}
+
 	message.CommitTime = *currentTxnCommitTime
 	lsn := msgLSN.String()
 	message.LSN = &lsn
-	select {
-	case s.messages <- []StreamMessage{*message}:
-		return changeResultEmittedMessage, nil
-	case <-ctx.Done():
-		return changeResultNoMessage, ctx.Err()
-	}
+	return message, changeResultEmittedMessage, nil
 }
 
 func (s *Stream) processSnapshot(ctx context.Context, snapshotter *snapshotter) error {
@@ -614,7 +775,7 @@ func (s *Stream) processSnapshot(ctx context.Context, snapshotter *snapshotter) 
 		}
 	}()
 
-	snapshotTasks := []func(context.Context) error{}
+	var perTableTasks [][]func(context.Context) error
 
 	for _, table := range s.tables {
 		s.logger.Infof("Planning snapshot scan for table: %v", table)
@@ -672,10 +833,11 @@ func (s *Stream) processSnapshot(ctx context.Context, snapshotter *snapshotter) 
 			)
 		}
 
+		tableTasks := make([]func(context.Context) error, 0, len(ranges))
 		for _, r := range ranges {
 			start := r[0]
 			end := r[1]
-			snapshotTasks = append(snapshotTasks, func(ctx context.Context) error {
+			tableTasks = append(tableTasks, func(ctx context.Context) error {
 				s.logger.Debugf("Scanning %s in range (%+v %+v]", table, start, end)
 				err := s.scanTableRange(ctx, snapshotter, table, start, end, primaryKeyColumns)
 				if err != nil {
@@ -684,7 +846,9 @@ func (s *Stream) processSnapshot(ctx context.Context, snapshotter *snapshotter) 
 				return err
 			})
 		}
+		perTableTasks = append(perTableTasks, tableTasks)
 	}
+	snapshotTasks := orderSnapshotTasks(perTableTasks)
 	s.logger.Debugf("Starting snapshot processing")
 	// Run all the snapshot reads now
 	wg, ctx := errgroup.WithContext(ctx)
@@ -699,12 +863,30 @@ func (s *Stream) processSnapshot(ctx context.Context, snapshotter *snapshotter) 
 	return nil
 }
 
+// orderSnapshotTasks flattens per-table tasks, putting single-task tables
+// first so their serial scans overlap the chunked work.
+func orderSnapshotTasks[T any](perTable [][]T) []T {
+	var serial, chunked []T
+	for _, tasks := range perTable {
+		if len(tasks) == 1 {
+			serial = append(serial, tasks...)
+		} else {
+			chunked = append(chunked, tasks...)
+		}
+	}
+	return append(serial, chunked...)
+}
+
 func (s *Stream) scanTableRange(ctx context.Context, snapshotter *snapshotter, table TableFQN, minExclusive, maxInclusive primaryKey, primaryKeyIndex []string) error {
 	txn, err := snapshotter.AcquireReaderTxn(ctx)
 	if err != nil {
 		return err
 	}
 	defer snapshotter.ReleaseReaderTxn(txn)
+
+	// minExclusive is also the previous range's maxInclusive, which another worker may still be
+	// paging up to. Page with a copy, so recording this range's last key doesn't move that bound.
+	minExclusive = slices.Clone(minExclusive)
 
 	unquotedTable, err := sanitize.UnquotePostgresIdentifier(table.Table)
 	if err != nil {
@@ -820,9 +1002,42 @@ func (s *Stream) Errors() chan error {
 	return s.errors
 }
 
-func (s *Stream) getPrimaryKeyColumn(ctx context.Context, table TableFQN) ([]string, error) {
-	/// Query to get all primary key columns in their correct order
-	q, err := sanitize.SQLQuery(`
+// undedupableTablesQuery lists the partitioned parents in a schema when the
+// publication does not republish their changes under the parent's name. It
+// returns nothing when the publication does, since there is then nothing a
+// backfill could not deduplicate.
+func undedupableTablesQuery(schema, publication string) (string, error) {
+	return sanitize.SQLQuery(`
+        SELECT c.relname
+        FROM   pg_class c
+        JOIN   pg_namespace n ON n.oid = c.relnamespace
+        WHERE  c.relkind = 'p'
+        AND    n.nspname = $1
+        AND    NOT COALESCE((SELECT p.pubviaroot FROM pg_publication p WHERE p.pubname = $2), false)
+        ORDER BY c.relname;
+    `, schema, publication)
+}
+
+// toastFidelityQuery reports whether a table replicates full old tuples, and
+// whether it has any column large enough to be stored out of line.
+func toastFidelityQuery(table string) (string, error) {
+	return sanitize.SQLQuery(`
+        SELECT c.relreplident = 'f',
+               EXISTS (SELECT 1
+                       FROM   pg_attribute a
+                       WHERE  a.attrelid = c.oid
+                       AND    a.attnum > 0
+                       AND    NOT a.attisdropped
+                       AND    a.attstorage IN ('x', 'e'))
+        FROM   pg_class c
+        WHERE  c.oid = $1::regclass;
+    `, table)
+}
+
+// primaryKeyColumnsQuery returns the query used to resolve table's primary
+// key columns, in index order.
+func primaryKeyColumnsQuery(table string) (string, error) {
+	return sanitize.SQLQuery(`
         SELECT a.attname
         FROM   pg_index i
         JOIN   pg_attribute a ON a.attrelid = i.indrelid
@@ -830,7 +1045,18 @@ func (s *Stream) getPrimaryKeyColumn(ctx context.Context, table TableFQN) ([]str
         WHERE  i.indrelid = $1::regclass
         AND    i.indisprimary
         ORDER BY array_position(i.indkey, a.attnum);
-    `, table.String())
+    `, table)
+}
+
+// getPrimaryKeyColumn resolves table's primary key columns over s.pgConn.
+// Only safe to call before logical replication starts (COPY BOTH mode) --
+// s.pgConn is the dedicated replication protocol connection from that point
+// on, and issuing a plain Exec on it concurrently corrupts/deadlocks the
+// stream. Callers that may run once streaming has started (e.g. incremental
+// snapshot's PK resolution) must instead use resolveIncrementalPKColumns,
+// which queries over s.incSnapshot.conn.
+func (s *Stream) getPrimaryKeyColumn(ctx context.Context, table TableFQN) ([]string, error) {
+	q, err := primaryKeyColumnsQuery(table.String())
 	if err != nil {
 		return nil, fmt.Errorf("sanitizing query: %w", err)
 	}
@@ -862,13 +1088,24 @@ func (s *Stream) Stop(ctx context.Context) error {
 	stopNowCtx, done := s.shutSig.HardStopCtx(ctx)
 	defer done()
 	wg.Go(func() error {
-		// Wait for streamMessages to finish using pgConn before closing it,
-		// otherwise we race on pgconn internal state (lock field, write buffer).
+		// Wait for streamMessages to finish using pgConn (and, if incremental
+		// snapshotting is enabled, incSnapshot.conn) before closing them,
+		// otherwise we race on pgconn internal state (lock field, write buffer)
+		// or on a connection that's mid-query.
 		select {
 		case <-s.shutSig.HasStoppedChan():
 		case <-stopNowCtx.Done():
 		}
-		return s.pgConn.Close(stopNowCtx)
+		var errs []error
+		if err := s.pgConn.Close(stopNowCtx); err != nil {
+			errs = append(errs, err)
+		}
+		if s.incSnapshot.conn != nil {
+			if err := s.incSnapshot.conn.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
 	})
 	wg.Go(func() error {
 		return s.monitor.Stop()
@@ -894,4 +1131,53 @@ func (s *Stream) Stop(ctx context.Context) error {
 	case <-s.shutSig.HasStoppedChan():
 	}
 	return err
+}
+
+var requiredSignalTableColumns = []string{"id", "type", "data"}
+
+// validateSignalTable verifies the signal table exists and has the
+// documented id/type/data columns.
+func validateSignalTable(ctx context.Context, stream *Stream, schema string, config *Config) (TableFQN, error) {
+	normalizedSignalTable, err := sanitize.NormalizePostgresIdentifier(config.SignalTableName)
+	if err != nil {
+		return TableFQN{}, fmt.Errorf("invalid signal table name %q: %w", config.SignalTableName, err)
+	}
+	signalTable := TableFQN{Schema: schema, Table: normalizedSignalTable}
+
+	wireSchema, err := sanitize.UnquotePostgresIdentifier(signalTable.Schema)
+	if err != nil {
+		return TableFQN{}, fmt.Errorf("verifying schema: %w", err)
+	}
+	wireSignalTable, err := sanitize.UnquotePostgresIdentifier(signalTable.Table)
+	if err != nil {
+		return TableFQN{}, fmt.Errorf("verifying signal table name: %w", err)
+	}
+	sql := "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2"
+	query, err := sanitize.SQLQuery(sql, wireSchema, wireSignalTable)
+	if err != nil {
+		return TableFQN{}, err
+	}
+	res, err := stream.pgConn.Exec(ctx, query).ReadAll()
+	if err != nil {
+		return TableFQN{}, fmt.Errorf("checking signal table %s columns: %w", signalTable, err)
+	}
+	if len(res) == 0 || len(res[0].Rows) == 0 {
+		return signalTable, fmt.Errorf("signal table %s does not exist", signalTable)
+	}
+
+	columns := make(map[string]bool, len(res[0].Rows))
+	for _, row := range res[0].Rows {
+		columns[string(row[0])] = true
+	}
+	var missing []string
+	for _, required := range requiredSignalTableColumns {
+		if !columns[required] {
+			missing = append(missing, required)
+		}
+	}
+	if len(missing) > 0 {
+		return signalTable, fmt.Errorf("signal table %s is missing required column(s): %s", signalTable, strings.Join(missing, ", "))
+	}
+
+	return signalTable, nil
 }

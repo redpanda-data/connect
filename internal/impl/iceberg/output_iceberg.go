@@ -11,8 +11,7 @@ package iceberg
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"time"
+	"strings"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/io"
@@ -20,6 +19,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
 	baws "github.com/redpanda-data/connect/v4/internal/impl/aws"
 	"github.com/redpanda-data/connect/v4/internal/impl/iceberg/catalogx"
@@ -67,21 +67,62 @@ type icebergOutput struct {
 	logger *service.Logger
 }
 
-// opMetrics holds counters for row-level operations and commit health. Row
+// opMetrics holds counters for row-level operations, commit health and table
+// maintenance. Row
 // operations share a single counter labelled by operation (insert/upsert/
 // delete), following the Prometheus convention of one metric with a label
 // rather than one metric per verb, so they aggregate cleanly. The holder is nil
-// in tests that construct writers/committers directly; the incr* methods are
+// in tests that construct writers/committers directly; its methods are
 // nil-safe so callers need not check.
 type opMetrics struct {
-	rowOps         *service.MetricCounter // labelled by "operation"
+	rowOps *service.MetricCounter // labelled by "operation"
+	// commits counts data commit transactions, labelled by outcome (see
+	// commitOutcomeLabel). One transaction is one commitLocked call, which
+	// lands at most one snapshot. It is not one per writer
+	// batch, because the committer can merge many pending appends into one
+	// transaction. It is not one per attempt, because the retries of a
+	// transaction do not each count. Maintenance commits are not counted
+	// here. The failure rate is the share of non-success outcomes.
+	commits *service.MetricCounter
+	// commitFailures counts the data commit transactions that failed. It is
+	// the sum of the non-success outcomes of commits, and it stays so that
+	// dashboards and alerts built on it keep working.
 	commitFailures *service.MetricCounter
+	// maintenanceFailures counts failed maintenance passes (table
+	// properties, snapshot expiry, the manifest-merge property), labelled by
+	// operation. It is the
+	// alertable signal for retention that has silently stopped working.
+	maintenanceFailures *service.MetricCounter
+	// retainedSnapshots is each table's current snapshot count, labelled by
+	// table (namespace.table). One series per table this output writes, so
+	// an output routing to many tables emits many series; the count is
+	// what climbs towards a catalog's metadata ceiling when expiry fails,
+	// and it is meaningless aggregated across tables.
+	retainedSnapshots *service.MetricGauge
 }
 
 func newOpMetrics(m *service.Metrics) *opMetrics {
 	return &opMetrics{
-		rowOps:         m.NewCounter("iceberg_row_operations_total", "operation"),
-		commitFailures: m.NewCounter("iceberg_commit_failures_total"),
+		rowOps:              m.NewCounter("iceberg_row_operations_total", "operation"),
+		commits:             m.NewCounter("iceberg_commits_total", "outcome"),
+		commitFailures:      m.NewCounter("iceberg_commit_failures_total"),
+		maintenanceFailures: m.NewCounter("iceberg_table_maintenance_failures_total", "operation"),
+		retainedSnapshots:   m.NewGauge("iceberg_retained_snapshots", "table"),
+	}
+}
+
+// Tests read the emitted values through newRecordingOpMetrics, which backs
+// *service.Metrics with an in-memory exporter.
+
+func (m *opMetrics) incrMaintenanceFailure(operation string) {
+	if m != nil {
+		m.maintenanceFailures.Incr(1, operation)
+	}
+}
+
+func (m *opMetrics) setRetainedSnapshots(table string, n int64) {
+	if m != nil {
+		m.retainedSnapshots.Set(n, table)
 	}
 }
 
@@ -103,8 +144,13 @@ func (m *opMetrics) incrDeleted(n int64) {
 	}
 }
 
-func (m *opMetrics) incrCommitFailure() {
-	if m != nil {
+// recordCommit counts one data commit call that ended with err.
+func (m *opMetrics) recordCommit(err error) {
+	if m == nil {
+		return
+	}
+	m.commits.Incr(1, commitOutcomeLabel(err))
+	if err != nil {
 		m.commitFailures.Incr(1)
 	}
 }
@@ -145,6 +191,10 @@ func newIcebergOutputFromConfig(conf *service.ParsedConfig, mgr *service.Resourc
 		return nil, fmt.Errorf("parsing commit config: %w", err)
 	}
 
+	if commitCfg.TableProperties, err = parseTableProperties(conf); err != nil {
+		return nil, err
+	}
+
 	// Parse row-level operation config
 	rowOpCfg, err := parseRowOpConfig(conf)
 	if err != nil {
@@ -161,6 +211,23 @@ func newIcebergOutputFromConfig(conf *service.ParsedConfig, mgr *service.Resourc
 		if maxInFlight, err := conf.FieldInt(ioFieldMaxInFlight); err == nil && maxInFlight > 1 {
 			mgr.Logger().Warnf("row_operation can produce upsert/delete operations but max_in_flight is %d; concurrent batches may commit out of order and corrupt the last-writer-wins result. Set max_in_flight: 1 for keyed (change-data-capture) workloads.", maxInFlight)
 		}
+	}
+
+	// Copy-on-write trades write amplification for engine-readable (delete-file-
+	// free) tables. Surface that characteristic and its mitigations once at
+	// startup so it is not a surprise in production. This is distinct from the
+	// max_in_flight ordering warning above (which is about correctness, not cost)
+	// and stays silent for merge-on-read and append-only configs.
+	if msg, ok := rowOpCfg.cowAmplificationWarning(); ok {
+		mgr.Logger().Infof("%s", msg)
+	}
+
+	// Cleanup of a failed commit's files is on by default; turning it off is an
+	// incident escape hatch that trades orphaned storage for never deleting
+	// anything. Say so once at startup so the resulting object growth is not a
+	// mystery later — the per-commit skips are logged at debug only.
+	if commitCfg.DisableCleanupOnFailure {
+		mgr.Logger().Infof("%s.%s is disabled: failed commits will leave their written files orphaned in storage on every write path. Run Iceberg orphan-file removal to reclaim them.", ioFieldCommit, ioFieldCleanupOnFailure)
 	}
 
 	// Parse parquet config
@@ -180,8 +247,19 @@ func newIcebergOutputFromConfig(conf *service.ParsedConfig, mgr *service.Resourc
 		}
 	}
 
+	// Compression is deliberately optional: unset means "defer to the table's
+	// write.parquet.compression-codec property, else uncompressed", which is
+	// resolved per table when its writer is built (resolveParquetCompression).
+	var parquetCompression string
+	if conf.Contains(ioFieldParquet, ioFieldParquetCompression) {
+		if parquetCompression, err = conf.FieldString(ioFieldParquet, ioFieldParquetCompression); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", ioFieldParquetCompression, err)
+		}
+	}
+
 	rtr := NewRouter(catalogCfg, namespaceStr, tableStr, caseSensitive, schemaEvoCfg, commitCfg, rowOpCfg, writerOpts, mgr.Logger())
 	rtr.metrics = newOpMetrics(mgr.Metrics())
+	rtr.parquetCompression = parquetCompression
 	return &icebergOutput{
 		router: rtr,
 		logger: mgr.Logger(),
@@ -249,7 +327,7 @@ func parseCatalogConfig(conf *service.ParsedConfig) (catalogx.Config, error) {
 		}
 		serverURI, _ := conf.FieldString(ioFieldCatalog, ioFieldCatalogAuth, ioFieldCatalogAuthOAuth2, ioFieldOAuth2ServerURI)
 		if serverURI != "" {
-			cfg.OAuth2ServerURI, err = url.Parse(serverURI)
+			cfg.OAuth2ServerURI, err = redact.ParseURL(serverURI)
 			if err != nil {
 				return cfg, fmt.Errorf("parsing oauth2 server URI: %w", err)
 			}
@@ -302,7 +380,22 @@ func parseStorageProps(conf *service.ParsedConfig) (iceberg.Properties, error) {
 		return props, nil
 	}
 
-	// Check for S3 configuration
+	// The storage lint rule rejects this too, but lint does not always run
+	// (for example with --chilled).
+	var set []string
+	for _, f := range []string{ioFieldStorageS3, ioFieldStorageGCS, ioFieldStorageAzure} {
+		if conf.Contains(ioFieldStorage, f) {
+			set = append(set, f)
+		}
+	}
+	if len(set) > 1 {
+		return nil, fmt.Errorf("%s: specify at most one of %s, %s or %s, got %s",
+			ioFieldStorage, ioFieldStorageS3, ioFieldStorageGCS, ioFieldStorageAzure, strings.Join(set, ", "))
+	}
+
+	// Contains is true only when the user wrote the block, because no field
+	// under aws_s3 or gcp_cloud_storage has a default. Keep it that way, or the
+	// first block with a default wins for every config.
 	if conf.Contains(ioFieldStorage, ioFieldStorageS3) {
 		return parseS3Props(conf)
 	}
@@ -346,9 +439,13 @@ func parseS3Props(conf *service.ParsedConfig) (iceberg.Properties, error) {
 	// iceberg-go uses S3ForceVirtualAddressing which is the inverse:
 	// - force_path_style_urls=true  → S3ForceVirtualAddressing="false" (path-style)
 	// - force_path_style_urls=false → S3ForceVirtualAddressing="true"  (virtual-hosted, AWS default)
-	forcePathStyle, err := conf.FieldBool(ioFieldStorage, ioFieldStorageS3, ioFieldS3ForcePathStyleURLs)
-	if err != nil {
-		return nil, err
+	// The field is optional with no spec default (see its spec), so absent means false.
+	forcePathStyle := false
+	if conf.Contains(ioFieldStorage, ioFieldStorageS3, ioFieldS3ForcePathStyleURLs) {
+		var err error
+		if forcePathStyle, err = conf.FieldBool(ioFieldStorage, ioFieldStorageS3, ioFieldS3ForcePathStyleURLs); err != nil {
+			return nil, err
+		}
 	}
 	if forcePathStyle {
 		props[io.S3ForceVirtualAddressing] = "false"
@@ -523,7 +620,7 @@ func parseSchemaEvolutionConfig(conf *service.ParsedConfig) (SchemaEvolutionConf
 
 	// Parse table location prefix if present
 	if conf.Contains(ioFieldSchemaEvolution, ioFieldSchemaEvolutionTableLoc) {
-		cfg.TableLocation, err = conf.FieldString(ioFieldSchemaEvolution, ioFieldSchemaEvolutionTableLoc)
+		cfg.TableLocation, err = conf.FieldInterpolatedString(ioFieldSchemaEvolution, ioFieldSchemaEvolutionTableLoc)
 		if err != nil {
 			return cfg, err
 		}
@@ -578,6 +675,19 @@ func parseRowOpConfig(conf *service.ParsedConfig) (RowOpConfig, error) {
 		return cfg, err
 	}
 
+	// merge_strategy carries Default(merge-on-read) and is a validated enum, so
+	// FieldString returns a known value without a Contains guard.
+	strategy, err := conf.FieldString(ioFieldMergeStrategy)
+	if err != nil {
+		return cfg, err
+	}
+	switch mergeStrategy(strategy) {
+	case mergeStrategyMOR, mergeStrategyCOW:
+		cfg.MergeStrategy = mergeStrategy(strategy)
+	default:
+		return cfg, fmt.Errorf("invalid %s %q: must be %q or %q", ioFieldMergeStrategy, strategy, mergeStrategyMOR, mergeStrategyCOW)
+	}
+
 	if static, ok := op.Static(); ok {
 		parsed, err := parseRowOperation(static)
 		if err != nil {
@@ -594,9 +704,8 @@ func parseRowOpConfig(conf *service.ParsedConfig) (RowOpConfig, error) {
 // parseCommitConfig parses the commit configuration.
 func parseCommitConfig(conf *service.ParsedConfig) (CommitConfig, error) {
 	cfg := CommitConfig{
-		ManifestMergeEnabled: true,
-		MaxSnapshotAge:       24 * time.Hour,
-		MaxRetries:           3,
+		MaintenanceInterval: defaultMaintenanceInterval,
+		MaxRetries:          3,
 	}
 	if !conf.Contains(ioFieldCommit) {
 		return cfg, nil
@@ -610,10 +719,31 @@ func parseCommitConfig(conf *service.ParsedConfig) (CommitConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
+	// The lint rules in config.go enforce the same bounds, but lint can be
+	// skipped (--chilled), and a sub-minute age is the multi-writer rewrite
+	// case the field's description warns about, so they hold here too.
+	if cfg.MaxSnapshotAge != 0 && cfg.MaxSnapshotAge < minSnapshotAge {
+		return cfg, fmt.Errorf("%s.%s must be zero or at least %s, got %s", ioFieldCommit, ioFieldMaxSnapshotAge, minSnapshotAge, cfg.MaxSnapshotAge)
+	}
+	cfg.MaintenanceInterval, err = conf.FieldDuration(ioFieldCommit, ioFieldMaintenanceInterval)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.MaintenanceInterval <= 0 {
+		return cfg, fmt.Errorf("%s.%s must be a positive duration, got %s", ioFieldCommit, ioFieldMaintenanceInterval, cfg.MaintenanceInterval)
+	}
 	cfg.MaxRetries, err = conf.FieldInt(ioFieldCommit, ioFieldMaxCommitRetries)
 	if err != nil {
 		return cfg, err
 	}
+	// The config field is positively named (`cleanup_on_failure`, defaulting to
+	// true) while the Go field is the negation, so that a zero-value
+	// CommitConfig keeps cleanup enabled — see CommitConfig.
+	cleanupOnFailure, err := conf.FieldBool(ioFieldCommit, ioFieldCleanupOnFailure)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.DisableCleanupOnFailure = !cleanupOnFailure
 	return cfg, nil
 }
 

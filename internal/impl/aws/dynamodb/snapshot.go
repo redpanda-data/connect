@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	streamstypes "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
+	"github.com/aws/smithy-go"
 	smithytime "github.com/aws/smithy-go/time"
 	"github.com/cenkalti/backoff/v4"
 	"golang.org/x/sync/errgroup"
@@ -32,15 +34,16 @@ type DynamoItems = []map[string]dynamodbtypes.AttributeValue
 
 // SnapshotScannerConfig holds configuration for snapshot scanning.
 type SnapshotScannerConfig struct {
-	Client             *dynamodb.Client
-	Table              string
-	Segments           int
-	BatchSize          int
-	Throttle           time.Duration
-	MaxBackoff         time.Duration // Maximum backoff on throttling errors (0 = no limit).
-	Checkpointer       *Checkpointer
-	CheckpointInterval int // Checkpoint every N batches (default: 10).
-	Logger             *service.Logger
+	Client    *dynamodb.Client
+	Table     string
+	Segments  int
+	BatchSize int
+	Throttle  time.Duration
+	// ConsistentRead requests strongly consistent Scan reads (2x RCU). The
+	// incremental snapshot mode needs it: a write whose stream record was
+	// processed before a page opened must be visible to that page's read.
+	ConsistentRead bool
+	Logger         *service.Logger
 }
 
 // SnapshotScanner performs a parallel scan of a DynamoDB table using the
@@ -48,21 +51,22 @@ type SnapshotScannerConfig struct {
 // resumable checkpointing, adaptive backoff on throttling, and reports
 // progress through user-supplied callbacks.
 type SnapshotScanner struct {
-	client             *dynamodb.Client
-	table              string
-	segments           int
-	batchSize          int
-	throttle           time.Duration
-	maxBackoff         time.Duration
-	checkpointer       *Checkpointer
-	checkpointInterval int // Checkpoint every N batches (0 = every batch)
-	log                *service.Logger
+	client         *dynamodb.Client
+	table          string
+	segments       int
+	batchSize      int
+	throttle       time.Duration
+	consistentRead bool
+	log            *service.Logger
 
-	// Callbacks
-	onBatch            func(ctx context.Context, items DynamoItems, segment int) error
-	onProgress         func(segment, totalSegments int, recordsRead int64)
-	onCheckpointFailed func(segment int, err error)
-	onSegmentComplete  func(segment int, duration time.Duration, recordsRead int64)
+	// Callbacks. Progress persistence is NOT the scanner's job: batches carry
+	// their scan resume position (lastKey) to the batch callback, and the
+	// consumer persists positions only after downstream acknowledgement.
+	onBatch           func(ctx context.Context, items DynamoItems, segment int, lastKey map[string]dynamodbtypes.AttributeValue) error
+	onProgress        func(segment, totalSegments int, recordsRead int64)
+	onSegmentSealed   func(ctx context.Context, segment int) error
+	onSegmentComplete func(segment int, duration time.Duration, recordsRead int64)
+	beforeRequest     func(segment int)
 
 	// State tracking
 	activeSegments atomic.Int32
@@ -70,27 +74,29 @@ type SnapshotScanner struct {
 
 // NewSnapshotScanner creates a new snapshot scanner.
 func NewSnapshotScanner(conf SnapshotScannerConfig) *SnapshotScanner {
-	checkpointInterval := conf.CheckpointInterval
-	if checkpointInterval == 0 {
-		checkpointInterval = 10 // Default: checkpoint every 10 batches.
-	}
-
 	return &SnapshotScanner{
-		client:             conf.Client,
-		table:              conf.Table,
-		segments:           conf.Segments,
-		batchSize:          conf.BatchSize,
-		throttle:           conf.Throttle,
-		maxBackoff:         conf.MaxBackoff,
-		checkpointer:       conf.Checkpointer,
-		checkpointInterval: checkpointInterval,
-		log:                conf.Logger,
+		client:         conf.Client,
+		table:          conf.Table,
+		segments:       conf.Segments,
+		batchSize:      conf.BatchSize,
+		throttle:       conf.Throttle,
+		consistentRead: conf.ConsistentRead,
+		log:            conf.Logger,
 	}
 }
 
-// SetBatchCallback sets the callback for processing batches of items.
-func (s *SnapshotScanner) SetBatchCallback(fn func(ctx context.Context, items DynamoItems, segment int) error) {
+// SetBatchCallback sets the callback for processing batches of items. lastKey
+// is the scan position after the batch (nil when the batch ends the segment);
+// it is the only position safe to persist once the batch is acknowledged.
+func (s *SnapshotScanner) SetBatchCallback(fn func(ctx context.Context, items DynamoItems, segment int, lastKey map[string]dynamodbtypes.AttributeValue) error) {
 	s.onBatch = fn
+}
+
+// SetBeforeRequestCallback sets a callback fired immediately before every
+// Scan request of a segment, retries included. The incremental snapshot uses
+// it to open the page's window before the read starts.
+func (s *SnapshotScanner) SetBeforeRequestCallback(fn func(segment int)) {
+	s.beforeRequest = fn
 }
 
 // SetProgressCallback sets the callback for progress updates.
@@ -98,9 +104,11 @@ func (s *SnapshotScanner) SetProgressCallback(fn func(segment, totalSegments int
 	s.onProgress = fn
 }
 
-// SetCheckpointFailedCallback sets the callback for checkpoint failures.
-func (s *SnapshotScanner) SetCheckpointFailedCallback(fn func(segment int, err error)) {
-	s.onCheckpointFailed = fn
+// SetSegmentSealedCallback sets the callback fired when a segment's scan has
+// emitted its last batch, so the consumer can register the segment-complete
+// marker behind all of the segment's in-flight batches.
+func (s *SnapshotScanner) SetSegmentSealedCallback(fn func(ctx context.Context, segment int) error) {
+	s.onSegmentSealed = fn
 }
 
 // SetSegmentCompleteCallback sets the callback for segment completion with duration tracking.
@@ -160,7 +168,6 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 	var (
 		lastEvaluatedKey = startKey
 		recordsRead      int64
-		batchCount       int
 		throttleTicker   = time.NewTicker(s.throttle)
 		firstRequest     = true
 	)
@@ -169,7 +176,9 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 	boff := backoff.NewExponentialBackOff()
 	boff.InitialInterval = 200 * time.Millisecond
 	boff.MaxInterval = 5 * time.Second
-	boff.MaxElapsedTime = s.maxBackoff
+	// Never give up on throttling: the scan waits for capacity rather than
+	// failing the snapshot.
+	boff.MaxElapsedTime = 0
 
 	for {
 		select {
@@ -188,20 +197,21 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 		}
 		firstRequest = false
 
+		if s.beforeRequest != nil {
+			s.beforeRequest(segment)
+		}
+
 		result, err := s.client.Scan(ctx, &dynamodb.ScanInput{
 			TableName:         aws.String(s.table),
 			Limit:             aws.Int32(int32(s.batchSize)),
 			Segment:           aws.Int32(int32(segment)),
 			TotalSegments:     aws.Int32(int32(s.segments)),
 			ExclusiveStartKey: lastEvaluatedKey,
-			ConsistentRead:    aws.Bool(false),
+			ConsistentRead:    aws.Bool(s.consistentRead),
 		})
 		if err != nil {
 			if isThrottlingError(err) {
 				wait := boff.NextBackOff()
-				if wait == backoff.Stop {
-					return fmt.Errorf("scan throttle backoff exceeded max time for segment %d: %w", segment, err)
-				}
 				s.log.Warnf("Segment %d throttled, backing off for %v", segment, wait)
 				if err := smithytime.SleepWithContext(ctx, wait); err != nil {
 					return ctx.Err()
@@ -215,27 +225,15 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 		if len(result.Items) == 0 {
 			lastEvaluatedKey = result.LastEvaluatedKey
 			if lastEvaluatedKey == nil {
-				return s.completeSegment(segment, startTime, recordsRead)
+				return s.completeSegment(ctx, segment, startTime, recordsRead)
 			}
 			continue
 		}
 
-		if err := s.onBatch(ctx, result.Items, segment); err != nil {
+		if err := s.onBatch(ctx, result.Items, segment, result.LastEvaluatedKey); err != nil {
 			return fmt.Errorf("processing batch for segment %d: %w", segment, err)
 		}
 		recordsRead += int64(len(result.Items))
-		batchCount++
-
-		if s.shouldCheckpoint(batchCount, result.LastEvaluatedKey) {
-			if err := s.checkpointer.UpdateSnapshotProgress(ctx, segment, result.LastEvaluatedKey, recordsRead); err != nil {
-				s.log.Warnf("Failed to update checkpoint for segment %d: %v", segment, err)
-				if s.onCheckpointFailed != nil {
-					s.onCheckpointFailed(segment, err)
-				}
-			} else {
-				s.log.Debugf("Checkpointed segment %d at %d records (%d batches)", segment, recordsRead, batchCount)
-			}
-		}
 
 		if s.onProgress != nil {
 			s.onProgress(segment, s.segments, recordsRead)
@@ -243,21 +241,19 @@ func (s *SnapshotScanner) scanSegment(ctx context.Context, segment int, startKey
 
 		lastEvaluatedKey = result.LastEvaluatedKey
 		if lastEvaluatedKey == nil {
-			return s.completeSegment(segment, startTime, recordsRead)
+			return s.completeSegment(ctx, segment, startTime, recordsRead)
 		}
 	}
 }
 
-// shouldCheckpoint returns true when a checkpoint should be written.
-func (s *SnapshotScanner) shouldCheckpoint(batchCount int, lastKey map[string]dynamodbtypes.AttributeValue) bool {
-	if s.checkpointer == nil || batchCount == 0 {
-		return false
+// completeSegment seals the segment (registering its ack-gated completion
+// marker), logs completion, and fires the metrics callback.
+func (s *SnapshotScanner) completeSegment(ctx context.Context, segment int, startTime time.Time, recordsRead int64) error {
+	if s.onSegmentSealed != nil {
+		if err := s.onSegmentSealed(ctx, segment); err != nil {
+			return fmt.Errorf("sealing segment %d: %w", segment, err)
+		}
 	}
-	return batchCount%s.checkpointInterval == 0 || lastKey == nil
-}
-
-// completeSegment logs segment completion and fires the callback.
-func (s *SnapshotScanner) completeSegment(segment int, startTime time.Time, recordsRead int64) error {
 	duration := time.Since(startTime)
 	s.log.Infof("Segment %d completed: %d records read in %v", segment, recordsRead, duration)
 	if s.onSegmentComplete != nil {
@@ -309,11 +305,46 @@ func isExpiredIteratorError(err error) bool {
 	return ok
 }
 
+// isIteratorThrottlingError reports whether a GetShardIterator failure is
+// throttling. The GetShardIterator operation models no throttling exception,
+// so AWS throttling codes reach the caller as generic API errors and are
+// matched by code (the SDK retryer's own throttle list) on top of the typed
+// checks in isThrottlingError.
+func isIteratorThrottlingError(err error) bool {
+	if isThrottlingError(err) {
+		return true
+	}
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	if !ok {
+		return false
+	}
+	_, throttled := retry.DefaultThrottleErrorCodes[apiErr.ErrorCode()]
+	return throttled
+}
+
+// isStreamsResourceNotFoundError returns true when a DynamoDB Streams call
+// fails because the requested stream or shard no longer exists. Unlike a
+// throttle or a network blip this is permanent: a deleted shard can never be
+// read again, so callers should hand it back to shard discovery rather than
+// retry. Deliberately matches only the Streams API type, not the DynamoDB
+// table API's ResourceNotFoundException (e.g. a missing checkpoint table).
+func isStreamsResourceNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	_, ok := errors.AsType[*streamstypes.ResourceNotFoundException](err)
+	return ok
+}
+
 // SnapshotCheckpoint holds the progress of a snapshot scan.
 type SnapshotCheckpoint struct {
 	Complete        bool
 	SegmentProgress map[int]*SegmentState
-	mu              sync.RWMutex
+	// TotalSegments is the segment count the stored positions were scanned
+	// with, or zero when unknown (no progress, or rows written before the
+	// count was stored).
+	TotalSegments int
+	mu            sync.RWMutex
 }
 
 // SegmentState holds the state of a single scan segment.
@@ -346,6 +377,33 @@ func (c *SnapshotCheckpoint) SegmentStartKey(segment int) map[string]dynamodbtyp
 	return nil
 }
 
+// ScanSegments returns the segment count a scan resuming from c must use.
+// A Scan segment's key range depends on the total segment count, so stored
+// positions are only valid under the count they were read with: when c
+// carries progress under another count than configured, the stored count
+// wins and resumed reports true. Otherwise it returns configured.
+func (c *SnapshotCheckpoint) ScanSegments(configured int) (segments int, resumed bool) {
+	if c == nil {
+		return configured, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.Complete || len(c.SegmentProgress) == 0 || c.TotalSegments <= 0 || c.TotalSegments == configured {
+		return configured, false
+	}
+	return c.TotalSegments, true
+}
+
+// resolveSnapshotSegments returns the segment count for a scan resuming from
+// resume, warning when stored progress overrides the configured count.
+func resolveSnapshotSegments(resume *SnapshotCheckpoint, configured int, table string, log *service.Logger) int {
+	segments, resumed := resume.ScanSegments(configured)
+	if resumed {
+		log.Warnf("Resuming the snapshot of table %s with the %d segments its progress was stored under, not the configured snapshot_segments %d; the configured count applies to the next snapshot", table, segments, configured)
+	}
+	return segments
+}
+
 // SegmentComplete returns true if the given segment has already finished scanning.
 func (c *SnapshotCheckpoint) SegmentComplete(segment int) bool {
 	if c == nil {
@@ -372,15 +430,15 @@ func (c *SnapshotCheckpoint) IsComplete() bool {
 	return c.Complete
 }
 
-// MarkSegmentComplete marks a segment as complete.
-func (c *SnapshotCheckpoint) MarkSegmentComplete(segment int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.SegmentProgress[segment] == nil {
-		c.SegmentProgress[segment] = &SegmentState{}
+// HasSegmentProgress reports whether any segment has recorded progress.
+func (c *SnapshotCheckpoint) HasSegmentProgress() bool {
+	if c == nil {
+		return false
 	}
-	c.SegmentProgress[segment].Complete = true
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.SegmentProgress) > 0
 }
 
 // MarkComplete marks the entire snapshot as complete.

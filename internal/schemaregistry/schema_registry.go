@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/twmb/franz-go/pkg/sr"
 
@@ -33,6 +34,9 @@ const (
 	fieldTLS     = "tls"
 )
 
+// URLFieldDescription is the description of a Schema Registry base URL field.
+const URLFieldDescription = "The base URL of the schema registry service."
+
 // ConfigFields returns the standard Schema Registry configuration fields.
 // These fields can be embedded in any component that needs Schema Registry integration.
 func ConfigFields() []*service.ConfigField {
@@ -46,9 +50,23 @@ func ConfigFields() []*service.ConfigField {
 			Advanced(),
 		service.NewTLSToggledField(fieldTLS),
 	}
-	fields = append(fields, oauth2.FieldSpec())
+	fields = append(fields, service.NewOAuth2Field("oauth2").Version("4.82.0"))
 	fields = append(fields, service.NewHTTPRequestAuthSignerFields()...)
 	return fields
+}
+
+// BasicAuthFromURL returns u without its userinfo, and the client options that
+// send the userinfo as basic auth instead, as the client includes request URLs
+// in its errors. Options added after them, such as a request signer, take
+// precedence. u is not modified.
+func BasicAuthFromURL(u *url.URL) (*url.URL, []sr.ClientOpt) {
+	if u.User == nil {
+		return u, nil
+	}
+	pass, _ := u.User.Password()
+	stripped := *u
+	stripped.User = nil
+	return &stripped, []sr.ClientOpt{sr.BasicAuth(u.User.Username(), pass)}
 }
 
 // ClientFromParsed creates a franz-go Schema Registry client from a parsed
@@ -80,8 +98,11 @@ func ClientFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (*sr.
 
 	opts := []sr.ClientOpt{
 		sr.UserAgent("redpanda-connect"),
-		sr.URLs(srURL.String()),
 	}
+	// A request signer or OAuth2 still takes precedence over URL userinfo.
+	srURL, authOpts := BasicAuthFromURL(srURL)
+	opts = append(opts, authOpts...)
+	opts = append(opts, sr.URLs(srURL.String()))
 
 	var oa2Conf oauth2.Config
 	if pConf.Contains("oauth2") {

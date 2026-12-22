@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed as a Redpanda Enterprise file under the Redpanda Community
 // License (the "License"); you may not use this file except in compliance with
@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/serviceaccount"
 )
@@ -51,10 +53,10 @@ The processor sends a message to the agent and polls for task completion. The ag
 is returned as the processor output.
 
 For more information about the A2A protocol, see https://a2a-protocol.org/latest/specification`).
-		Version("4.40.0").
+		Version("4.68.0").
 		Fields(
 			service.NewURLField(ampFieldAgentCardURL).
-				Description("URL for the A2A agent card. Can be either a base URL (e.g., `https://example.com`) or a full path to the agent card (e.g., `https://example.com/.well-known/agent.json`). If no path is provided, defaults to `/.well-known/agent.json`. Authentication uses OAuth2 from environment variables."),
+				Description("URL for the A2A agent card. Can be either a base URL (for example, `https://example.com`) or a full path to the agent card (for example, `https://example.com/.well-known/agent.json`). If no path is provided, defaults to `/.well-known/agent.json`. Authentication uses OAuth2 from environment variables."),
 			service.NewInterpolatedStringField(ampFieldPrompt).
 				Description("The user prompt to send to the agent. By default, the processor submits the entire payload as a string.").
 				Optional(),
@@ -148,7 +150,7 @@ func makeProcessor(conf *service.ParsedConfig, mgr *service.Resources) (service.
 		agentcard.WithPath(cardPath),
 		agentcard.WithRequestHeader("Authorization", "Bearer "+token.AccessToken))
 	if err != nil {
-		return nil, fmt.Errorf("fetching agent card from %s: %w", agentCardURL, err)
+		return nil, fmt.Errorf("fetching agent card from %s: %w", redact.String(agentCardURL), redact.Error(err, redact.Conns(agentCardURL, baseURL)))
 	}
 
 	mgr.Logger().Debugf("Fetched agent card: %s (version: %s, protocol: %s)", card.Name, card.Version, card.ProtocolVersion)
@@ -221,7 +223,7 @@ func (p *messageProcessor) Process(ctx context.Context, msg *service.Message) (s
 	a2aMessage := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: promptText})
 
 	// Send message
-	p.logger.Debugf("Sending message/send to agent: %s", p.agentURL)
+	p.logger.Debugf("Sending message/send to agent: %s", redact.String(p.agentURL))
 	result, err := p.client.SendMessage(ctx, &a2a.MessageSendParams{
 		Message: a2aMessage,
 	})
@@ -282,9 +284,9 @@ func (p *messageProcessor) handleTaskResult(ctx context.Context, task *a2a.Task)
 			p.logger.Debugf("  History[%d]: Role=%s, MessageID=%s, Parts=%d", i, histMsg.Role, histMsg.ID, len(histMsg.Parts))
 		}
 
-		for i := len(task.History) - 1; i >= 0; i-- {
-			if task.History[i].Role == a2a.MessageRoleAgent {
-				lastAgentMessage = task.History[i]
+		for i, v := range slices.Backward(task.History) {
+			if v.Role == a2a.MessageRoleAgent {
+				lastAgentMessage = v
 				p.logger.Debugf("Found last agent message at history index %d (MessageID=%s)", i, lastAgentMessage.ID)
 				break
 			}

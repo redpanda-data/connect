@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed as a Redpanda Enterprise file under the Redpanda Community
 // License (the "License"); you may not use this file except in compliance with
@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,8 +33,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 
+	awsconfig "github.com/redpanda-data/connect/v4/internal/impl/aws/config"
 	"github.com/redpanda-data/connect/v4/internal/license"
+	cdcreplication "github.com/redpanda-data/connect/v4/internal/replication"
+	"github.com/redpanda-data/connect/v4/internal/sqlredact"
 	"github.com/redpanda-data/connect/v4/internal/sqlutil"
 )
 
@@ -72,100 +78,96 @@ var mysqlStreamConfigSpec = service.NewConfigSpec().
 	Stable().
 	Categories("Services").
 	Version("4.45.0").
-	Summary("Enables MySQL streaming for RedPanda Connect.").
+	Summary("Streams data changes from a MySQL or MariaDB database, using the binary log to capture data updates.").
 	Description(`
+This input reads the MySQL https://dev.mysql.com/doc/refman/8.4/en/binary-log.html[binary log (`+"`binlog`"+`)^] to capture changes to the tables listed in <<tables,`+"`tables`"+`>> as they happen.
+
+This input is built on the https://github.com/go-mysql-org/go-mysql?tab=readme-ov-file#replication[`+"`go-mysql` canal library"+`^] but uses a custom approach for streaming historical data.
+
+== Required privileges
+
+To stream changes, the MySQL user needs the `+"`REPLICATION SLAVE`"+` and `+"`REPLICATION CLIENT`"+` privileges, and `+"`SELECT`"+` on the tables in `+"`tables`"+`. To take a snapshot, the user also needs `+"`LOCK TABLES`"+` and either `+"`RELOAD`"+` or `+"`FLUSH_TABLES`"+`.
+
+== Snapshot and streaming modes
+
+When `+"`stream_snapshot`"+` is `+"`true`"+` and `+"`checkpoint_cache`"+` holds no binlog position, this input takes a snapshot before it streams changes:
+
+. It runs `+"`FLUSH TABLES ... WITH READ LOCK`"+` on the selected tables, which blocks writes to them.
+. It opens one `+"`START TRANSACTION WITH CONSISTENT SNAPSHOT`"+` transaction for each snapshot worker, so that every worker reads the same state of the database.
+. It reads the current binlog position and then runs `+"`UNLOCK TABLES`"+` to release the lock.
+. It reads each table in primary key order within those transactions.
+. It streams changes from the binlog position that it read in step 3, which covers the changes made while the snapshot was read.
+
+The binlog position is stored in `+"`checkpoint_cache`"+` only after the snapshot is acknowledged, so if the pipeline restarts before then, the snapshot runs again from the start.
+
+When `+"`stream_snapshot`"+` is `+"`false`"+` and no position is stored, this input starts streaming from the current binlog position. In both modes, a restart resumes streaming from the binlog position stored in `+"`checkpoint_cache`"+`.
+
+The stored position is a binlog file name and offset on one server, not a GTID. After a failover to another server, the stored position is no longer valid. If the server purges the binlog file that the stored position names, the input logs an error and reconnects repeatedly. It does not take a snapshot or skip to the current position. In either case, delete the stored position from `+"`checkpoint_cache`"+` to start again.
+
+== Data types
+
+Column values keep their MySQL types where an equivalent exists. Integer, `+"`YEAR`"+`, and `+"`BIT`"+` columns become integers. `+"`FLOAT`"+` and `+"`DOUBLE`"+` columns become floating-point numbers. `+"`DATE`"+`, `+"`DATETIME`"+`, and `+"`TIMESTAMP`"+` columns become timestamps. Binary and `+"`BLOB`"+` columns become byte arrays. `+"`SET`"+` columns become arrays of strings. `+"`JSON`"+` columns become structured values. `+"`DECIMAL`"+` and `+"`NUMERIC`"+` columns become strings to preserve their precision, as do text, `+"`ENUM`"+`, and `+"`TIME`"+` columns. For example, a `+"`DECIMAL(10,2)`"+` value of `+"`123.45`"+` becomes the string `+"`\"123.45\"`"+`.
+
+For zero, partial-zero and invalid dates, the snapshot and the stream give the same value. A zero date such as `+"`0000-00-00`"+` has no timestamp form, so it becomes `+"`null`"+`. A date with a zero month or day, such as `+"`2024-00-15`"+`, also becomes `+"`null`"+`. With `+"`ALLOW_INVALID_DATES`"+`, MySQL can store a date that does not exist, such as `+"`2024-02-30`"+`. Such a `+"`DATE`"+` becomes `+"`null`"+`. Such a `+"`DATETIME`"+` before 1970 also becomes `+"`null`"+`. Such a `+"`DATETIME`"+` from 1970 on moves to a nearby valid date: `+"`2024-02-30 10:00:00`"+` becomes `+"`2024-03-01 10:00:00`"+`. Valid dates before 1970 keep their value.
+
 == Metadata
 
 This input adds the following metadata fields to each message:
 
-- operation: The type of operation (insert, update, delete, or read for snapshot messages)
-- table: The name of the table
-- binlog_position: The binlog position (for CDC messages only, not set for snapshot messages)
-- schema: The table schema in benthos common schema format, compatible with processors like parquet_encode
+- `+"`operation`"+`: The type of operation (`+"`insert`"+`, `+"`update`"+`, `+"`delete`"+`, or `+"`read`"+` for snapshot messages).
+- `+"`table`"+`: The name of the table.
+- `+"`binlog_position`"+`: The binlog position (for CDC messages only, not set for snapshot messages).
+- `+"`schema`"+`: The table schema in benthos common schema format, compatible with processors like `+"`parquet_encode`"+`.
 `).
 	Fields(
 		service.NewStringAnnotatedEnumField(fieldMySQLFlavor, map[string]string{
 			gomysql.MySQLFlavor:   "MySQL flavored databases.",
 			gomysql.MariaDBFlavor: "MariaDB flavored databases.",
 		}).
-			Description("The type of MySQL database to connect to.").
+			Description("The type of MySQL database to connect to.").Version("4.48.0").
 			Default(gomysql.MySQLFlavor),
 		service.NewStringField(fieldMySQLDSN).
-			Description("The DSN of the MySQL database to connect to.").
+			Description("The data source name (DSN) of the MySQL database from which you want to stream updates. Use the format `user:password@tcp(localhost:3306)/database`.").
 			Example("user:password@tcp(localhost:3306)/database"),
 		service.NewStringListField(fieldMySQLTables).
-			Description("A list of tables to stream from the database.").
+			Description("A list of the database table names to stream changes from. Specify each table name as a separate item, without a database prefix. A name can be up to 64 characters long. It must start with an ASCII letter, `_`, or a character from U+0080 to U+FFFF, and can also contain digits and `$` after that. Names with other characters, such as `-`, are not supported. The input checks these rules when it starts, not during linting.").
 			Example([]string{"table1", "table2"}).
 			LintRule("root = if this.length() == 0 { [ \"field 'tables' must contain at least one table\" ] }"),
 		service.NewStringField(fieldCheckpointCache).
-			Description("A https://www.docs.redpanda.com/redpanda-connect/components/caches/about[cache resource^] to use for storing the current latest BinLog Position that has been successfully delivered, this allows Redpanda Connect to continue from that BinLog Position upon restart, rather than consume the entire state of the table.").
+			Description("A xref:components:caches/about.adoc[cache resource] to store the binlog position of the most recent data update delivered by Redpanda Connect. After a restart, Redpanda Connect can continue processing changes from this last known position, avoiding the need to reprocess all table updates.").
 			ShortDescription("Cache resource storing the last delivered BinLog position, so restarts resume instead of re-reading the table."),
 		service.NewStringField(fieldCheckpointKey).
-			Description("The key to use to store the snapshot position in `"+fieldCheckpointCache+"`. An alternative key can be provided if multiple CDC inputs share the same cache.").
+			Description("The key identifier used to store the binlog position in `"+fieldCheckpointCache+"`. If you have multiple `mysql_cdc` inputs sharing the same cache, you can provide an alternative key.").
 			Default("mysql_binlog_position"),
 		service.NewIntField(fieldSnapshotMaxBatchSize).
-			Description("The maximum number of rows to be streamed in a single batch when taking a snapshot.").
+			Description("The maximum number of table rows to fetch in each batch when taking a snapshot. This option is only available when `stream_snapshot` is set to `true`.").
 			Default(1000),
 		service.NewIntField(fieldMaxReconnectAttempts).
-			Description("The maximum number of attempts the MySQL driver will try to re-establish a broken connection before Connect attempts reconnection. A zero or negative number means infinite retry attempts.").
+			Description("The maximum number of attempts the MySQL driver will try to re-establish a broken connection before Connect attempts reconnection. A zero or negative number means infinite retry attempts.").Version("4.72.0").
 			ShortDescription("Attempts the MySQL driver makes to re-establish a broken connection. Zero or less means infinite.").
 			Advanced().
 			Default(10),
 		service.NewBoolField(fieldStreamSnapshot).
-			Description("If set to true, the connector will query all the existing data as a part of snapshot process. Otherwise, it will start from the current binlog position.").
+			Description("When set to `true`, this input streams a snapshot of all existing data in the source database before streaming data changes. To use this setting, all database tables that you want to replicate _must_ have a primary key. When set to `false`, the input starts streaming from the current binlog position.").
 			ShortDescription("Query all existing data as a snapshot first. Otherwise streaming starts from the current binlog position."),
 		service.NewIntField(fieldMaxParallelSnapshotTables).
-			Description("Specifies the number of tables that will be snapshotted in parallel.").
+			Description("Specifies the number of tables that will be snapshotted in parallel.").Version("4.90.0").
 			Default(1).
 			LintRule(`root = if this < 1 { [ "`+fieldMaxParallelSnapshotTables+` must be at least 1" ] }`),
 		service.NewAutoRetryNacksToggleField(),
-		service.NewIntField(fieldCheckpointLimit).
-			Description("The maximum number of messages that can be processed at a given time. Increasing this limit enables parallel processing and batching at the output level. Any given BinLog Position will not be acknowledged unless all messages under that offset are delivered in order to preserve at least once delivery guarantees.").
-			ShortDescription("The maximum number of messages that can be processed at a given time.").
-			Default(1024),
+		cdcreplication.CheckpointLimitField("binlog position"),
 		service.NewTLSField("tls").
-			Description("Using this field overrides the SSL/TLS settings in the environment and DSN.").
+			Description("Custom TLS settings for the MySQL connection. When `enabled` is `true`, these settings replace any `tls` parameter in the `dsn`, and the server name is set to the host from the DSN.").Version("4.72.0").
 			Optional(),
-		service.NewObjectField(fieldAWSIAMAuth,
+		service.NewObjectField(fieldAWSIAMAuth, slices.Concat([]*service.ConfigField{
 			service.NewBoolField(FieldAWSIAMAuthEnabled).
-				Description("Enable AWS IAM authentication for MySQL. When enabled, an IAM authentication token is generated and used as the password. When using IAM authentication ensure `"+fieldMaxReconnectAttempts+"` is set to a low value to ensure it can refresh credentials.").
+				Description("Enable AWS IAM authentication for MySQL. When enabled, an IAM authentication token is generated and used as the password. When using IAM authentication ensure `" + fieldMaxReconnectAttempts + "` is set to a low value to ensure it can refresh credentials.").
 				Default(false),
-			service.NewStringField("region").
-				Description("The AWS region where the MySQL instance is located. If no region is specified then the environment default will be used.").
-				Optional(),
+			awsconfig.IAMAuthRegionField("MySQL"),
 			service.NewStringField("endpoint").
-				Description("The MySQL endpoint hostname (e.g., mydb.abc123.us-east-1.rds.amazonaws.com)."),
-			service.NewStringField("id").
-				Description("The ID of credentials to use.").
-				Optional().Advanced(),
-			service.NewStringField("secret").
-				Description("The secret for the credentials being used.").
-				Optional().Advanced().Secret(),
-			service.NewStringField("token").
-				Description("The token for the credentials being used, required when using short term credentials.").
-				Optional().Advanced(),
-			service.NewStringField("role").
-				Description("Optional AWS IAM role ARN to assume for authentication. Alternatively, use `roles` array for role chaining instead.").
-				ShortDescription("Optional AWS IAM role ARN to assume for authentication.").
-				Optional(),
-			service.NewStringField("role_external_id").
-				Description("Optional external ID for the role assumption. Only used with the `role` field. Alternatively, use `roles` array for role chaining instead.").
-				ShortDescription("Optional external ID for the role assumption. Only used alongside the role field.").
-				Optional(),
-			service.NewObjectListField("roles",
-				service.NewStringField("role").
-					Default("").
-					Description("AWS IAM role ARN to assume."),
-				service.NewStringField("role_external_id").
-					Description("Optional external ID for the role assumption.").
-					Default("").
-					Optional(),
-			).
-				Description("Optional array of AWS IAM roles to assume for authentication. Roles can be assumed in sequence, enabling chaining for purposes such as cross-account access. Each role can optionally specify an external ID.").
-				ShortDescription("AWS IAM roles to assume for authentication. Assumed in sequence to allow role chaining.").
-				Optional(),
-		).
-			Description("AWS IAM authentication configuration for MySQL instances. When enabled, IAM credentials are used to generate temporary authentication tokens instead of a static password.").
+				Description("The MySQL endpoint hostname (for example, mydb.abc123.us-east-1.rds.amazonaws.com)."),
+		}, awsconfig.IAMAuthStaticCredentialFields(), awsconfig.IAMAuthRoleFields(false))...).
+			Description("AWS IAM authentication configuration for MySQL instances. When enabled, IAM credentials are used to generate temporary authentication tokens instead of a static password.").Version("4.72.0").
 			ShortDescription("AWS IAM authentication configuration for MySQL instances.").
 			Advanced().
 			Optional(),
@@ -250,10 +252,13 @@ func newMySQLStreamInput(conf *service.ParsedConfig, res *service.Resources) (s 
 	}
 	i.mysqlConfig, err = mysql.ParseDSN(i.dsn)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing mysql DSN: %v", err)
+		return nil, fmt.Errorf("error parsing mysql DSN: %w", redact.Error(err, redact.Conns(i.dsn)))
 	}
-	// We require this configuration option is enabled.
-	i.mysqlConfig.ParseTime = true
+	// The snapshot scans DATE, DATETIME and TIMESTAMP columns as strings,
+	// because it needs the string that MySQL gave to page through a table
+	// with a date primary key. parseSnapshotTime then gives the values
+	// that the stream gives.
+	i.mysqlConfig.ParseTime = false
 
 	// Configure TLS if specified
 	if i.customTLSConfig, err = conf.FieldTLS("tls"); err != nil {
@@ -377,7 +382,7 @@ func (i *mysqlStreamInput) Connect(ctx context.Context) error {
 	// create snapshot instance if we were requested and haven't finished it before.
 	var snapshot *Snapshot
 	if i.streamSnapshot && pos == nil {
-		db, err := sql.Open("mysql", i.mysqlConfig.FormatDSN())
+		db, err := sqlredact.Open("mysql", i.mysqlConfig.FormatDSN())
 		if err != nil {
 			return fmt.Errorf("connecting to MySQL server: %s", err)
 		}
@@ -562,6 +567,10 @@ func (i *mysqlStreamInput) snapshotTable(ctx context.Context, snapshot *Snapshot
 		return err
 	}
 	i.logger.Tracef("primary keys for table %s: %v", table, tablePks)
+	declared, err := snapshot.getDecimalColumnTypes(ctx, tx, table)
+	if err != nil {
+		return err
+	}
 	lastSeenPksValues := map[string]any{}
 	for _, pk := range tablePks {
 		lastSeenPksValues[pk] = nil
@@ -585,7 +594,11 @@ func (i *mysqlStreamInput) snapshotTable(ctx context.Context, snapshot *Snapshot
 			return fmt.Errorf("fetching column types: %s", err)
 		}
 
-		values, mappers := prepSnapshotScannerAndMappers(colTypes)
+		values, mappers, err := prepSnapshotScannerAndMappers(colTypes, declared, i.mysqlConfig.Loc)
+		if err != nil {
+			_ = batchRows.Close()
+			return fmt.Errorf("preparing snapshot of table %s: %w", table, err)
+		}
 		columns, err := batchRows.Columns()
 		if err != nil {
 			_ = batchRows.Close()
@@ -611,7 +624,17 @@ func (i *mysqlStreamInput) snapshotTable(ctx context.Context, snapshot *Snapshot
 				}
 				row[columns[idx]] = v
 				if _, ok := lastSeenPksValues[columns[idx]]; ok {
-					lastSeenPksValues[columns[idx]] = v
+					// The next batch starts after this key. Use the string
+					// that MySQL gave where there is one: the mapped value
+					// of a partial-zero date such as 2024-00-15 is nil, and
+					// a moved date such as 2024-03-01 for 2024-02-30 sorts
+					// after other keys, so the next batch would skip or
+					// repeat rows.
+					if s, ok := value.(*sql.NullString); ok && s.Valid {
+						lastSeenPksValues[columns[idx]] = s.String
+					} else {
+						lastSeenPksValues[columns[idx]] = v
+					}
 				}
 			}
 
@@ -656,7 +679,55 @@ func snapshotValueMapper[T any](v any) (any, error) {
 	return s.V, nil
 }
 
-func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mappers []func(any) (any, error)) {
+// parseSnapshotTime parses a DATE, DATETIME or TIMESTAMP string from the
+// snapshot into a time.Time in loc. For a zero, partial-zero or invalid date,
+// it gives the same value as the stream: nil, or the moved date for an invalid
+// DATETIME from 1970 on.
+func parseSnapshotTime(s string, loc *time.Location) (any, error) {
+	if len(s) < len("2006-01-02") || s[4] != '-' || s[7] != '-' {
+		return nil, fmt.Errorf("invalid date value %q", s)
+	}
+	year, errY := strconv.Atoi(s[0:4])
+	month, errM := strconv.Atoi(s[5:7])
+	day, errD := strconv.Atoi(s[8:10])
+	if err := errors.Join(errY, errM, errD); err != nil {
+		return nil, fmt.Errorf("invalid date value %q: %w", s, err)
+	}
+	// A zero (0000-00-00) or partial-zero (2024-00-15) date has no
+	// time.Time form. The stream gives nil for it (see parseBinlogTime).
+	if month == 0 || day == 0 {
+		return nil, nil
+	}
+	var clock time.Time
+	if len(s) > len("2006-01-02") {
+		// The layout accepts an optional fraction (DATETIME(6)).
+		var err error
+		if clock, err = time.Parse(" 15:04:05.999999999", s[10:]); err != nil {
+			return nil, fmt.Errorf("invalid datetime value %q: %w", s, err)
+		}
+	}
+	// With ALLOW_INVALID_DATES, MySQL stores a date that does not exist,
+	// such as 2024-02-30. The stream gives nil for such a DATE and for such
+	// a DATETIME before 1970, because go-mysql gives these as strings. From
+	// 1970 on, go-mysql gives a DATETIME as a time.Time from time.Date,
+	// which moves 2024-02-30 to 2024-03-01. Do the same here.
+	if d := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC); d.Month() != time.Month(month) || d.Day() != day {
+		isDate := len(s) == len("2006-01-02")
+		if isDate || year < 1970 {
+			return nil, nil
+		}
+	}
+	return time.Date(year, time.Month(month), day, clock.Hour(), clock.Minute(), clock.Second(), clock.Nanosecond(), loc), nil
+}
+
+// prepSnapshotScannerAndMappers gives a scan destination and a mapper for each
+// snapshot column. loc is the time zone of DATE, DATETIME and TIMESTAMP
+// values, from the loc DSN option. declared maps the name of a DECIMAL column
+// to its declared type (see getDecimalColumnTypes), which gives precision and
+// scale as in the stream: the driver reports one digit too few for an UNSIGNED
+// column. A DECIMAL column with no declared type is an error here, before any
+// row of the batch is read.
+func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, declared map[string]string, loc *time.Location) (values []any, mappers []func(any) (any, error), err error) {
 	stringMapping := func(mapper func(s string) (any, error)) func(any) (any, error) {
 		return func(v any) (any, error) {
 			s, ok := v.(*sql.NullString)
@@ -670,24 +741,19 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 		}
 	}
 	for _, col := range cols {
-		var val any
-		var mapper func(any) (any, error)
+		var (
+			val    any
+			mapper func(any) (any, error)
+		)
 		switch col.DatabaseTypeName() {
 		case "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB":
 			val = new(sql.Null[[]byte])
 			mapper = snapshotValueMapper[[]byte]
-		case "DATETIME", "TIMESTAMP":
-			val = new(sql.NullTime)
-			mapper = func(v any) (any, error) {
-				s, ok := v.(*sql.NullTime)
-				if !ok {
-					return nil, fmt.Errorf("expected %T got %T", time.Time{}, v)
-				}
-				if !s.Valid {
-					return nil, nil
-				}
-				return s.Time, nil
-			}
+		case "DATETIME", "TIMESTAMP", "DATE":
+			val = new(sql.NullString)
+			mapper = stringMapping(func(s string) (any, error) {
+				return parseSnapshotTime(s, loc)
+			})
 		case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "YEAR",
 			"UNSIGNED TINYINT", "UNSIGNED SMALLINT", "UNSIGNED MEDIUMINT":
 			val = new(sql.NullInt32)
@@ -701,7 +767,25 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 				}
 				return s.Int32, nil
 			}
-		case "BIGINT", "UNSIGNED INT", "UNSIGNED BIGINT":
+		case "UNSIGNED BIGINT":
+			// Above math.MaxInt64 a value does not fit sql.NullInt64. Map it
+			// as the binlog does (mapMessageColumn): int64 if it fits, else
+			// uint64.
+			val = new(sql.Null[uint64])
+			mapper = func(v any) (any, error) {
+				s, ok := v.(*sql.Null[uint64])
+				if !ok {
+					return nil, fmt.Errorf("expected %T got %T", uint64(0), v)
+				}
+				if !s.Valid {
+					return nil, nil
+				}
+				if s.V > math.MaxInt64 {
+					return s.V, nil
+				}
+				return int64(s.V), nil
+			}
+		case "BIGINT", "UNSIGNED INT":
 			val = new(sql.NullInt64)
 			mapper = func(v any) (any, error) {
 				s, ok := v.(*sql.NullInt64)
@@ -714,13 +798,22 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 				return s.Int64, nil
 			}
 		case "DECIMAL", "NUMERIC":
-			precision, scale, hasSize := col.DecimalSize()
+			name := col.Name()
 			val = new(sql.NullString)
+			rawType, exists := declared[name]
+			if !exists {
+				return nil, nil, fmt.Errorf("no declared type for decimal column %q", name)
+			}
+			precision, scale, parsed := parseMySQLDecimal(rawType)
 			mapper = stringMapping(func(s string) (any, error) {
-				if !hasSize {
+				if !parsed {
 					return s, nil
 				}
-				return sqlutil.CanonicaliseDecimal(s, int32(precision), int32(scale))
+				out, err := sqlutil.CanonicaliseDecimal(s, precision, scale)
+				if err != nil {
+					return nil, fmt.Errorf("normalising decimal column %q: %w", name, err)
+				}
+				return out, nil
 			})
 		case "FLOAT":
 			val = new(sql.Null[float32])
@@ -760,18 +853,6 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 					n = (n << 8) | int64(b)
 				}
 				return n, nil
-			}
-		case "DATE":
-			val = new(sql.NullTime)
-			mapper = func(v any) (any, error) {
-				s, ok := v.(*sql.NullTime)
-				if !ok {
-					return nil, fmt.Errorf("expected %T got %T", &sql.NullTime{}, v)
-				}
-				if !s.Valid {
-					return nil, nil
-				}
-				return s.Time, nil
 			}
 		default:
 			val = new(sql.Null[string])
@@ -1051,6 +1132,11 @@ func (i *mysqlStreamInput) OnRow(e *canal.RowsEvent) error {
 
 func (i *mysqlStreamInput) onMessage(e *canal.RowsEvent, initValue, incrementValue int) error {
 	for pi := initValue; pi < len(e.Rows); pi += incrementValue {
+		// canal loads the table metadata from the live database. A row from
+		// before a DROP COLUMN can have more values than the table has columns.
+		if len(e.Rows[pi]) > len(e.Table.Columns) {
+			return fmt.Errorf("binlog row of table %s has %d values, but the table metadata has %d columns: the table changed after the row was written. Each restart reads this row again; to go on, delete the binlog position in the checkpoint cache (the input then starts at the current position or takes a new snapshot), which skips the binlog from this row on", e.Table.Name, len(e.Rows[pi]), len(e.Table.Columns))
+		}
 		message := map[string]any{}
 		for i, v := range e.Rows[pi] {
 			col := e.Table.Columns[i]
@@ -1072,6 +1158,35 @@ func (i *mysqlStreamInput) onMessage(e *canal.RowsEvent, initValue, incrementVal
 		}
 	}
 	return nil
+}
+
+// parseBinlogTime parses a DATE or DATETIME string from the binlog decoder
+// into a time.Time in UTC. It returns nil for a zero, partial-zero or invalid
+// date.
+func parseBinlogTime(layout, s string) (any, error) {
+	// go-mysql gives a string for DATE, for a zero DATETIME, and for a
+	// DATETIME before 1970. The string always starts with YYYY-MM-DD.
+	//
+	// MySQL can store a zero date (0000-00-00) and a date with a zero month
+	// or day (2024-00-15, a date where only the year is known). time.Time
+	// cannot hold a zero month or day, so give nil. This loses the known
+	// part of a partial-zero date. We accept that, because the schema type
+	// is a timestamp, and a string does not match it.
+	//
+	// parseSnapshotTime gives the same values for these dates in the
+	// snapshot. Keep the two in step.
+	if len(s) >= len("2006-01-02") && (s[5:7] == "00" || s[8:10] == "00") {
+		return nil, nil
+	}
+	t, err := time.Parse(layout, s)
+	if err != nil {
+		// With ALLOW_INVALID_DATES in the SQL mode, MySQL stores a date
+		// such as 2024-02-30 that time.Time cannot hold. Give nil, as for a
+		// zero date: an error restarts the input at the same binlog
+		// position, so the stream would stop.
+		return nil, nil
+	}
+	return t, nil
 }
 
 func mapMessageColumn(v any, col schema.TableColumn) (any, error) {
@@ -1147,15 +1262,16 @@ func mapMessageColumn(v any, col schema.TableColumn) (any, error) {
 	case schema.TYPE_DATE:
 		switch d := v.(type) {
 		case string:
-			return time.Parse("2006-01-02", d)
+			return parseBinlogTime("2006-01-02", d)
 		case time.Time:
 			return d, nil
 		default:
 			return nil, fmt.Errorf("expected string or time.Time for date column got: %T", v)
 		}
 	case schema.TYPE_DATETIME, schema.TYPE_TIMESTAMP:
-		if _, ok := v.(string); ok {
-			return nil, nil
+		if s, ok := v.(string); ok {
+			// time.Parse accepts the optional fraction (DATETIME(6)).
+			return parseBinlogTime("2006-01-02 15:04:05", s)
 		}
 		return v, nil
 	case schema.TYPE_ENUM:
@@ -1168,12 +1284,21 @@ func mapMessageColumn(v any, col schema.TableColumn) (any, error) {
 		}
 		return col.EnumValues[ordinal-1], nil
 	case schema.TYPE_JSON:
-		s, ok := v.(string)
-		if !ok {
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
 			return nil, fmt.Errorf("expected string value for json column got: %T", v)
 		}
+		if len(raw) == 0 {
+			// An empty JSON document in the binlog.
+			return nil, nil
+		}
 		var decoded any
-		if err := json.Unmarshal([]byte(s), &decoded); err != nil {
+		if err := json.Unmarshal(raw, &decoded); err != nil {
 			return nil, err
 		}
 		return decoded, nil

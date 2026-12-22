@@ -32,6 +32,7 @@ const (
 func redpandaOutputConfig() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Stable().
+		Version("4.39.0").
 		Categories("Services").
 		Summary("A Kafka output using the https://github.com/twmb/franz-go[Franz Kafka client library^].").
 		Description(`
@@ -39,7 +40,7 @@ Writes a batch of messages to Kafka brokers and waits for acknowledgement before
 `).
 		Fields(redpandaOutputConfigFields()...).
 		LintRule(FranzWriterConfigLints()).
-		Example("Simple Common Output", "Data is generated and written to a topic bar, targeting the cluster configured within the redpanda block at the bottom. This is useful as it allows us to configure TLS and SASL only once for potentially multiple inputs and outputs.", `
+		Example("Simple Common Output", "Data is generated and written to a topic `bar`, targeting the cluster configured within the `redpanda` block at the bottom. This lets you configure TLS and SASL once and share them across multiple inputs and outputs.", `
 input:
   generate:
     interval: 1s
@@ -64,6 +65,36 @@ redpanda:
     - mechanism: SCRAM-SHA-512
       password: bar
       username: foo
+`).
+		Example("Deletes From CDC", "Changes from a PostgreSQL table are written to a compacted topic keyed by the primary key. The `postgres_cdc` input sets the `operation` metadata field to `delete` for deleted rows, so `tombstone` writes those as records with a null value and compaction removes the key. Other operations are written with their row as the value.", `
+input:
+  postgres_cdc:
+    dsn: postgres://user:pass@localhost:5432/db?sslmode=disable
+    slot_name: users_slot
+    schema: public
+    tables: [ users ]
+    stream_snapshot: true
+
+output:
+  redpanda:
+    seed_brokers: [ "127.0.0.1:9092" ]
+    topic: users
+    key: ${! this.id }
+    tombstone: ${! @operation == "delete" }
+`).
+		Example("Topic Mirror", "Records are copied from one topic to another. The `redpanda` input sets the `kafka_tombstone_message` metadata field to `true` for tombstones and `false` otherwise, so `tombstone` keeps tombstones as records with a null value instead of writing them as empty records.", `
+input:
+  redpanda:
+    seed_brokers: [ "127.0.0.1:9092" ]
+    topics: [ source ]
+    consumer_group: mirror
+
+output:
+  redpanda:
+    seed_brokers: [ "127.0.0.1:9092" ]
+    topic: destination
+    key: ${! @kafka_key }
+    tombstone: ${! @kafka_tombstone_message }
 `)
 }
 
@@ -73,12 +104,12 @@ func redpandaOutputConfigFields() []*service.ConfigField {
 		FranzWriterConfigFields(),
 		[]*service.ConfigField{
 			service.NewIntField(roFieldMaxInFlight).
-				Description("The maximum number of batches to be sending in parallel at any given time.").
+				Description(FranzMaxInFlightDescription + " Increase this number to improve throughput until performance plateaus.").
 				Default(256),
 			service.NewBatchPolicyField(roFieldBatching).
-				Description("Optional explicit batching policy for the output. Note that when batches are formed at the input level they can be expanded by this policy, but not contracted. When consuming data from a Redpanda input it is recommended to tune batches from the input config via the `max_yield_batch_bytes` field, or the `unordered_processing.batching` field if appropriate.").
+				Description("Optional explicit batching policy for the output. Note that when batches are formed at the input level they can be expanded by this policy, but not contracted. When consuming data from a Redpanda input it is recommended to tune batches from the input config via the `max_yield_batch_bytes` field, or the `unordered_processing.batching` field if appropriate.").Version("4.75.0").
 				ShortDescription("Optional explicit batching policy for the output. Input-level batches can be expanded by this policy but not contracted."),
-			service.NewInjectTracingSpanMappingField(),
+			service.NewInjectTracingSpanMappingField().Version("4.85.0"),
 		},
 		FranzProducerFields(),
 	)
@@ -111,38 +142,10 @@ func init() {
 			}
 
 			if connDetails.IsConfigured() {
-				var client *kgo.Client
-				var clientMut sync.Mutex
-
 				if output, err = NewFranzWriterFromConfig(
 					conf,
-					NewFranzWriterHooks(
-						func(ctx context.Context, fn FranzSharedClientUseFn) error {
-							clientMut.Lock()
-							defer clientMut.Unlock()
-
-							if client == nil {
-								var err error
-								if client, err = NewFranzClient(ctx, append(connDetails.FranzOpts(), producerOpts...)...); err != nil {
-									return err
-								}
-							}
-							return fn(&FranzSharedClientInfo{
-								Client:      client,
-								ConnDetails: connDetails,
-							})
-						}).WithYieldClientFn(
-						func(context.Context) error {
-							clientMut.Lock()
-							defer clientMut.Unlock()
-
-							if client == nil {
-								return nil
-							}
-							client.Close()
-							client = nil
-							return nil
-						})); err != nil {
+					newRedpandaOutputClient(connDetails, producerOpts).hooks(),
+				); err != nil {
 					mgr.Logger().Errorf("Failed creating writer from config: %v", err)
 					return
 				}
@@ -171,4 +174,82 @@ func init() {
 
 			return
 		})
+}
+
+// redpandaOutputClient is the client of a redpanda output with its own
+// connection fields, created on first use. Writes hold the read lock for as
+// long as they use the client, including the wait for their acks, so that up
+// to max_in_flight batches are produced concurrently. Creating and closing the
+// client take the write lock, so the client is never closed under a write that
+// is still waiting on its acks.
+type redpandaOutputClient struct {
+	connDetails  *FranzConnectionDetails
+	producerOpts []kgo.Opt
+
+	mu     sync.RWMutex
+	client *kgo.Client
+}
+
+func newRedpandaOutputClient(connDetails *FranzConnectionDetails, producerOpts []kgo.Opt) *redpandaOutputClient {
+	return &redpandaOutputClient{
+		connDetails:  connDetails,
+		producerOpts: producerOpts,
+	}
+}
+
+func (c *redpandaOutputClient) hooks() franzWriterHooks {
+	return NewFranzWriterHooks(c.use).WithYieldClientFn(c.close)
+}
+
+// use calls fn with the client, creating the client first if there is none.
+func (c *redpandaOutputClient) use(ctx context.Context, fn FranzSharedClientUseFn) error {
+	c.mu.RLock()
+	if c.client == nil {
+		// A read lock cannot be upgraded, so the client is created under the
+		// write lock and the read lock is taken again afterwards.
+		c.mu.RUnlock()
+		if err := c.connect(ctx); err != nil {
+			return err
+		}
+		c.mu.RLock()
+	}
+	defer c.mu.RUnlock()
+
+	// Benthos closes the output only after every write has returned, so the
+	// client is nil here only if close ran between connect and RLock above.
+	// ErrNotConnected sends benthos into its reconnect path.
+	if c.client == nil {
+		return service.ErrNotConnected
+	}
+	return fn(&FranzSharedClientInfo{
+		Client:      c.client,
+		ConnDetails: c.connDetails,
+	})
+}
+
+func (c *redpandaOutputClient) connect(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.client != nil {
+		return nil
+	}
+	client, err := NewFranzClient(ctx, append(c.connDetails.FranzOpts(), c.producerOpts...)...)
+	if err != nil {
+		return err
+	}
+	c.client = client
+	return nil
+}
+
+func (c *redpandaOutputClient) close(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.client == nil {
+		return nil
+	}
+	c.client.Close()
+	c.client = nil
+	return nil
 }

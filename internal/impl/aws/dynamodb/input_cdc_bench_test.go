@@ -181,7 +181,7 @@ credentials:
 				parsed, err := spec.ParseYAML(confStr, nil)
 				require.NoError(b, err)
 
-				input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+				input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 				require.NoError(b, err)
 
 				require.NoError(b, input.Connect(ctx))
@@ -259,7 +259,7 @@ credentials:
 				parsed, err := spec.ParseYAML(confStr, nil)
 				require.NoError(b, err)
 
-				input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+				input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 				require.NoError(b, err)
 
 				require.NoError(b, input.Connect(ctx))

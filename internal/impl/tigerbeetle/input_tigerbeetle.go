@@ -51,6 +51,13 @@ const (
 	shutdownTimeout       = 5 * time.Second
 )
 
+// minClusterVersion is the oldest TigerBeetle cluster release that accepts
+// the linked tigerbeetle-go client. A cluster evicts a client with a higher
+// release, so this value must equal the client release. The input docs and
+// the integration test read it. TestMinClusterVersionMatchesClient fails when
+// a tigerbeetle-go bump leaves this value behind.
+const minClusterVersion = "0.16.78"
+
 func configSpec() *service.ConfigSpec {
 	jsonSampleObject, err := json.MarshalIndent(JsonChangeEvent{
 		Timestamp: "1745328372758695656",
@@ -102,15 +109,15 @@ func configSpec() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Stable().
 		Categories("Services").
-		Version("0.0.1").
-		Summary("Enables TigerBeetle CDC streaming for Redpanda Connect.").
-		Description(`Listens to a TigerBeetle cluster and creates a message for each change.
+		Version("4.65.0").
+		Summary("Streams change data capture (CDC) events from a TigerBeetle cluster.").
+		Description(`Listens to a TigerBeetle cluster and creates a message for each change. Each change is a transfer event, such as a single-phase transfer or a step of a two-phase transfer, together with the state of its debit and credit accounts after the change.
 
-Each message is a JSON object like:
+Each message is a JSON object that includes the event timestamp and type, the ledger, the transfer, and the debit and credit accounts, like:
 
 `+fmt.Sprintf("```json\n%s\n```", string(jsonSampleObject))+`
 
-For more information refer to https://docs.tigerbeetle.com/operating/cdc/
+For more information, see the https://docs.tigerbeetle.com/operating/cdc/[TigerBeetle CDC documentation^].
 
 == Metadata
 
@@ -132,12 +139,16 @@ messages that could have been already delivered to consumers.
 
 It is the consumer’s responsibility to perform idempotency checks when processing messages.
 
+This input keeps one batch in flight to preserve event order. It delivers the next batch only after the current one is acknowledged, so a higher output `+"`max_in_flight`"+` does not raise throughput. Each batch holds the events of one request, so `+"`event_count_max`"+` sets the maximum batch size.
+
 == Upgrading
 
-The TigerBeetle client version must not be newer than the cluster version, as it will fail
-with an error message if so.
+Requires TigerBeetle cluster version `+minClusterVersion+` or later.
 
-Requires TigerBeetle cluster version 0.16.57 or greater.`).
+A cluster older than this version rejects the connection, and the input logs
+`+"`Client was evicted; release too new.`"+`
+A newer version of Redpanda Connect can require a newer cluster version.
+Upgrade the cluster before you upgrade Redpanda Connect.`).
 		Fields(
 			service.NewStringField(fieldClusterID).
 				Description("The TigerBeetle unique 128-bit cluster ID.").
@@ -152,13 +163,16 @@ Requires TigerBeetle cluster version 0.16.57 or greater.`).
 				 		[ "field '`+fieldAddresses+`' must contain at least one address" ]
 					}`),
 			service.NewStringField(fieldProgressCache).
-				Description("A https://docs.redpanda.com/redpanda-connect/components/caches/about[cache resource^] "+
+				Description("A xref:components:caches/about.adoc[cache resource] "+
 					"used to track progress by storing the last acknowledged timestamp.\n"+
 					"This allows Redpanda Connect to resume from the latest delivered event "+
-					"upon restart.").
+					"upon restart.\n"+
+					"The input stores the timestamp under the key `timestamp_last_<cluster_id>` "+
+					"as an 8-byte little-endian unsigned integer.\n"+
+					"A value of any other length makes the input fail to connect.").
 				ShortDescription("Cache resource tracking progress by storing the last acknowledged timestamp."),
 			service.NewStringField(fieldRateLimit).
-				Description("An optional https://docs.redpanda.com/redpanda-connect/components/rate_limits/about/[rate limit^] "+
+				Description("An optional xref:components:rate_limits/about.adoc[rate limit] "+
 					"to throttle the number of **requests** made to TigerBeetle.").
 				ShortDescription("An optional rate limit resource to throttle requests made to TigerBeetle.").
 				Default(""),
@@ -190,7 +204,7 @@ Requires TigerBeetle cluster version 0.16.57 or greater.`).
 						[ "field '`+fieldTimestampInitial+`' must be a valid integer" ]
 					}`),
 			service.NewIntField(fieldTimeoutSeconds).
-				Description("The timeout in seconds, for querying the TigerBeetle cluster.").
+				Description("The timeout in seconds, for querying the TigerBeetle cluster.").Version("4.82.0").
 				Default(timeoutSecondsDefault).
 				LintRule(`root = if this <= 0 {
 						[ "field '`+fieldTimeoutSeconds+`' must be greater than 0" ]

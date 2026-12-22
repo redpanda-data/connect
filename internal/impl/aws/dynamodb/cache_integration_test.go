@@ -42,7 +42,9 @@ func createTable(ctx context.Context, t testing.TB, dynamoPort, id string) error
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("xxxxx", "xxxxx", "xxxxx")),
 		config.WithRegion("us-east-1"),
 	)
-	require.NoError(t, err)
+	if err != nil {
+		return err
+	}
 
 	conf.BaseEndpoint = &endpoint
 	client := dynamodb.NewFromConfig(conf)
@@ -51,8 +53,7 @@ func createTable(ctx context.Context, t testing.TB, dynamoPort, id string) error
 		TableName: &table,
 	})
 	if err != nil {
-		var derr *types.ResourceNotFoundException
-		if !errors.As(err, &derr) {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); !ok {
 			return err
 		}
 	}
@@ -94,6 +95,7 @@ func createTable(ctx context.Context, t testing.TB, dynamoPort, id string) error
 
 func TestIntegrationDynamoDBCache(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctr, err := testcontainers.Run(t.Context(), "amazon/dynamodb-local:latest",
 		testcontainers.WithExposedPorts("8000/tcp"),

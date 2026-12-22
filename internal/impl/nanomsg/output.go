@@ -46,8 +46,7 @@ func outputConfigSpec() *service.ConfigSpec {
 		Summary(`Send messages over a Nanomsg socket.`).
 		Description(`Currently only PUSH and PUB sockets are supported.`+service.OutputPerformanceDocs(true, false)).
 		Fields(
-			service.NewURLListField(noFieldURLs).
-				Description("A list of URLs to connect to. If an item of the list contains commas it will be expanded into multiple URLs."),
+			urlsField(),
 			service.NewBoolField(noFieldBind).
 				Description("Whether the URLs listed should be bind (otherwise they are connected to).").
 				Default(false),
@@ -124,7 +123,7 @@ func getOutputSocketFromType(t string) (mangos.Socket, error) {
 	return nil, errors.New("invalid Scalability Protocols socket type")
 }
 
-func (s *nanomsgWriter) Connect(context.Context) error {
+func (s *nanomsgWriter) Connect(context.Context) (err error) {
 	s.sockMut.Lock()
 	defer s.sockMut.Unlock()
 
@@ -136,6 +135,11 @@ func (s *nanomsgWriter) Connect(context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			socket.Close()
+		}
+	}()
 
 	// Set timeout to prevent endless lock.
 	if s.socketType == "PUSH" {

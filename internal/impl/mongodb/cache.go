@@ -16,6 +16,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,13 +47,25 @@ func mongodbCacheConfig() *service.ConfigSpec {
 func init() {
 	service.MustRegisterCache(
 		"mongodb", mongodbCacheConfig(),
-		func(conf *service.ParsedConfig, _ *service.Resources) (service.Cache, error) {
-			return newMongodbCacheFromConfig(conf)
+		func(conf *service.ParsedConfig, mgr *service.Resources) (service.Cache, error) {
+			return newMongodbCacheFromConfig(conf, mgr.Logger())
 		})
 }
 
-func newMongodbCacheFromConfig(parsedConf *service.ParsedConfig) (*mongodbCache, error) {
-	client, database, err := getClient(parsedConf)
+func newMongodbCacheFromConfig(parsedConf *service.ParsedConfig, logger *service.Logger) (*mongodbCache, error) {
+	// The cache has no connection lifecycle of its own, so the client (and with
+	// it any AWS credentials) is established once here. See the docs on the
+	// `aws` field for the refresh implications.
+	cc, err := ClientConfigFromParsed(parsedConf, logger)
+	if err != nil {
+		return nil, err
+	}
+	if cc.AssumesRole() || cc.UsesSessionToken() {
+		return nil, errors.New("aws.role, aws.roles and aws.token cannot be used with the mongodb cache: session credentials expire and this component has no reconnect lifecycle to refresh them; use the ambient credential chain or long-lived access keys instead")
+	}
+	connectCtx, cancel := context.WithTimeout(context.Background(), clientConstructTimeout)
+	defer cancel()
+	client, database, err := cc.Connect(connectCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,13 +113,20 @@ func (m *mongodbCache) Get(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, service.ErrKeyNotFound
 	}
+	return cacheValue(document, m.valueField)
+}
 
-	value, err := document.LookupErr(m.valueField)
+// cacheValue returns the value field of a cache document.
+func cacheValue(document bson.Raw, valueField string) ([]byte, error) {
+	value, err := document.LookupErr(valueField)
 	if err != nil {
-		return nil, fmt.Errorf("error getting field from document %s: %v", m.valueField, err)
+		return nil, fmt.Errorf("error getting field from document %s: %v", valueField, err)
 	}
 
-	valueStr := value.StringValue()
+	valueStr, ok := value.StringValueOK()
+	if !ok {
+		return nil, fmt.Errorf("field %s of the document is a %s, not a string", valueField, value.Type)
+	}
 	return []byte(valueStr), nil
 }
 
@@ -147,7 +167,9 @@ func getMongoErrorCode(err error) int {
 	default:
 		errorCode = 0
 	case mongo.WriteException:
-		errorCode = e.WriteErrors[0].Code
+		if len(e.WriteErrors) > 0 {
+			errorCode = e.WriteErrors[0].Code
+		}
 	case mongo.CommandError:
 		errorCode = int(e.Code)
 	}

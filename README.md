@@ -187,9 +187,25 @@ task lint   # lint the codebase
 task test   # unit and template tests
 ```
 
+## External Contributions
+
+Submit external source code contributions as [GitHub issues](https://github.com/redpanda-data/connect/issues). Each issue must define:
+
+- The problem and its impact.
+- Steps to reproduce, if applicable.
+- The proposed solution and its technical rationale.
+- Acceptance criteria and expected behavior.
+- A link to a reference implementation, if available.
+
+AI has made code generation easier. However, the increase in security attacks and spam has led us to temporarily suspend external pull requests. Our engineering teams and coding agents will work from GitHub issues.
+
+Redpanda powers some of the world's most critical systems across government, transportation, payments, and logistics. We must maintain high standards of code quality, correctness, and security.
+
+We intend to resume external pull requests when we can safely accept and verify contributions at scale.
+
 ## Contributing
 
-Contributions are welcome. Before opening a pull request, please make sure it has been:
+Before opening a pull request, make sure it has been:
 
 - Unit tested with `task test`
 - Linted with `task lint`
@@ -201,21 +217,21 @@ Most integration tests spin up Docker containers, so they're skipped by `task te
 go test -run "^Test.*Integration.*$" ./internal/impl/<connector directory>/...
 ```
 
-[inputs]: https://docs.redpanda.com/redpanda-connect/components/inputs/about
-[about-categories]: https://docs.redpanda.com/redpanda-connect/about#components
-[processors]: https://docs.redpanda.com/redpanda-connect/components/processors/about
-[outputs]: https://docs.redpanda.com/redpanda-connect/components/outputs/about
-[metrics]: https://docs.redpanda.com/redpanda-connect/components/metrics/about
-[tracers]: https://docs.redpanda.com/redpanda-connect/components/tracers/about
-[config-interp]: https://docs.redpanda.com/redpanda-connect/configuration/interpolation
-[streams-api]: https://docs.redpanda.com/redpanda-connect/guides/streams_mode/streams_api
-[streams-mode]: https://docs.redpanda.com/redpanda-connect/guides/streams_mode/about
-[general-docs]: https://docs.redpanda.com/redpanda-connect/about
-[bloblang-about]: https://docs.redpanda.com/redpanda-connect/guides/bloblang/about
-[config-doc]: https://docs.redpanda.com/redpanda-connect/configuration/about
+[inputs]: https://docs.redpanda.com/connect/components/inputs/about
+[about-categories]: https://docs.redpanda.com/connect/components/about/
+[processors]: https://docs.redpanda.com/connect/components/processors/about
+[outputs]: https://docs.redpanda.com/connect/components/outputs/about
+[metrics]: https://docs.redpanda.com/connect/components/metrics/about
+[tracers]: https://docs.redpanda.com/connect/components/tracers/about
+[config-interp]: https://docs.redpanda.com/connect/configuration/interpolation
+[streams-api]: https://docs.redpanda.com/connect/guides/streams_mode/streams_api
+[streams-mode]: https://docs.redpanda.com/connect/guides/streams_mode/about
+[general-docs]: https://docs.redpanda.com/connect/home/
+[bloblang-about]: https://docs.redpanda.com/connect/guides/bloblang/about
+[config-doc]: https://docs.redpanda.com/connect/configuration/about
 [releases]: https://github.com/redpanda-data/connect/releases
 [plugin-repo]: https://github.com/redpanda-data/redpanda-connect-plugin-example
-[getting-started]: https://docs.redpanda.com/redpanda-connect/guides/getting_started
+[getting-started]: https://docs.redpanda.com/connect/get-started/quickstarts/rpk/
 
 [godoc-badge]: https://pkg.go.dev/badge/github.com/redpanda-data/benthos/v4/public
 [godoc-url]: https://pkg.go.dev/github.com/redpanda-data/benthos/v4/public

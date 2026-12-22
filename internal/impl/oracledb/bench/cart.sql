@@ -4,13 +4,16 @@
 
 -- Enable output for debugging
 SET SERVEROUTPUT ON;
+-- Don't echo the old/new lines when &cart_total is substituted
+SET VERIFY OFF;
 
 -- Switch to testdb schema
 ALTER SESSION SET CURRENT_SCHEMA = testdb;
 /
 
 DECLARE
-    cart_total NUMBER := 10000000;
+    -- cart_total and cart_bytes are defined by the sqlcl:pdb:data:cart task (TOTAL=..., CART_BYTES=...)
+    cart_total NUMBER := &cart_total;
     cart_batch_size NUMBER := 10000;
     cart_current NUMBER := 0;
     batch_end NUMBER;
@@ -30,7 +33,7 @@ BEGIN
         SELECT
             'cart-' || n,                                                    -- name
             'cart' || n || '@example.com',                                   -- email
-            RPAD('This is about cart ' || n || '. ', 1000, 'X'),            -- info (40 repetitions ~1KB)
+            RPAD('This is about cart ' || n || '. ', &cart_bytes, 'X'),     -- info, cart_bytes characters (RPAD in SQL caps it at 4000)
             SYSDATE - MOD(n, 10000),                                         -- date_of_birth, spread over ~27 years
             SYSTIMESTAMP,                                                    -- created_at
             CASE WHEN MOD(n, 2) = 0 THEN 1 ELSE 0 END,                      -- is_active alternating 1/0
@@ -54,6 +57,13 @@ BEGIN
     END LOOP;
 
     DBMS_OUTPUT.PUT_LINE('Completed: ' || cart_current || ' rows inserted into testdb.cart');
+END;
+/
+
+-- Gather optimizer statistics so the snapshot can split testdb.cart into parallel chunks
+BEGIN
+    DBMS_STATS.GATHER_TABLE_STATS(ownname => 'TESTDB', tabname => 'CART');
+    DBMS_OUTPUT.PUT_LINE('Gathered optimizer statistics for testdb.cart');
 END;
 /
 

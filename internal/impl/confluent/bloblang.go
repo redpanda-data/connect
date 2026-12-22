@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"slices"
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 )
@@ -32,7 +31,7 @@ func registerWithSchemaRegistryHeader() {
 		Category("Encoding").
 		Description("Prepends a Confluent Schema Registry wire format header to message bytes. The header is 5 bytes: a magic byte (0x00) followed by a 4-byte big-endian schema ID. This format is required when producing messages to Kafka topics that use Confluent Schema Registry for schema validation and evolution.").
 		Param(bloblang.NewAnyParam("schema_id").Description("The schema ID from your Schema Registry (0 to 4294967295). This ID references the schema version used to encode the message.")).
-		Param(bloblang.NewAnyParam("message").Description("The serialized message bytes (e.g., Avro, Protobuf, or JSON Schema encoded data) to prepend the header to.")).
+		Param(bloblang.NewAnyParam("message").Description("The serialized message bytes (for example, Avro, Protobuf, or JSON Schema encoded data) to prepend the header to.")).
 		Example(
 			"Add Schema Registry header to Avro-encoded message",
 			`root = with_schema_registry_header(123, content())`,
@@ -84,14 +83,9 @@ func registerWithSchemaRegistryHeader() {
 				return nil, fmt.Errorf("schema ID must be a number, got %T", v)
 			}
 
-			n := len(messageBytes)
-			messageBytes = slices.Grow(messageBytes, 5)
-			messageBytes = append(messageBytes, 0, 0, 0, 0, 0)
-			copy(messageBytes[5:n+5], messageBytes[0:n])
-			messageBytes[0] = 0
-			binary.BigEndian.PutUint32(messageBytes[1:5], schemaID)
-
-			return messageBytes, nil
+			out := make([]byte, 5, 5+len(messageBytes))
+			binary.BigEndian.PutUint32(out[1:5], schemaID)
+			return append(out, messageBytes...), nil
 		}, nil
 	})
 }

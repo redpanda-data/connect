@@ -1,4 +1,4 @@
-// Copyright 2024 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ import (
 	"github.com/Azure/go-amqp"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 //go:embed input_description.adoc
@@ -41,20 +42,8 @@ func amqp1InputSpec() *service.ConfigSpec {
 		Summary("Reads messages from an AMQP (1.0) server.").
 		Description(inputDescription).
 		Fields(
-			service.NewURLField(urlField).
-				Description("A URL to connect to.").
-				Example("amqp://localhost:5672/").
-				Example("amqps://guest:guest@localhost:5672/").
-				Deprecated().
-				Optional(),
-			service.NewURLListField(urlsField).
-				Description("A list of URLs to connect to. The first URL to successfully establish a connection will be used until the connection is closed. If an item of the list contains commas it will be expanded into multiple URLs.").
-				ShortDescription("URLs to connect to. The first to connect successfully is used until the connection closes.").
-				Example([]string{"amqp://guest:guest@127.0.0.1:5672/"}).
-				Example([]string{"amqp://127.0.0.1:5672/,amqp://127.0.0.2:5672/"}).
-				Example([]string{"amqp://127.0.0.1:5672/", "amqp://127.0.0.2:5672/"}).
-				Optional().
-				Version("4.23.0"),
+			urlFieldSpec(),
+			urlsFieldSpec(),
 			service.NewStringField(sourceAddrField).
 				Description("The source address to consume from.").
 				Example("/foo").
@@ -329,12 +318,13 @@ func (a *amqp1Reader) reDial(ctx context.Context, urls []string) (conn *amqp.Con
 	for i, url := range urls {
 		conn, err = amqp.Dial(ctx, url, a.connOpts)
 		if err != nil {
-			a.log.With("error", err).Warnf("unable to connect to url %q #%d, trying next", url, i)
+			err = redact.Error(err, redact.Conns(url))
+			a.log.With("error", err).Warnf("unable to connect to url %q #%d, trying next", redact.String(url), i)
 
 			continue
 		}
 
-		a.log.Tracef("successful connection to use %q #%d", url, i)
+		a.log.Tracef("successful connection to use %q #%d", redact.String(url), i)
 
 		return conn, nil
 	}
@@ -404,6 +394,14 @@ func randomString(n int) string {
 func (a *amqp1Reader) startRenewJob(amqpMsg *amqp.Message) chan struct{} {
 	done := make(chan struct{})
 	go func() {
+		defer func() {
+			// A panic of the renew (a field of a hostile message) must not
+			// stop the process: the lock then expires, and the broker sends
+			// the message again.
+			if r := recover(); r != nil {
+				a.log.Errorf("Lock renew stopped: %v", r)
+			}
+		}()
 		ctx := context.Background()
 
 		lockedUntil, ok := amqpMsg.Annotations["x-opt-locked-until"].(time.Time)
@@ -453,6 +451,27 @@ func uuidFromLockTokenBytes(bytes []byte) (*amqp.UUID, error) {
 	return &amqpUUID, nil
 }
 
+// amqp1RenewRequest gives the renew-lock request of the Service Bus lock of
+// msg.
+func amqp1RenewRequest(msg *amqp.Message, replyTo string, lockToken amqp.UUID) *amqp.Message {
+	var messageID any
+	if msg.Properties != nil {
+		messageID = msg.Properties.MessageID
+	}
+	return &amqp.Message{
+		Properties: &amqp.MessageProperties{
+			MessageID: messageID,
+			ReplyTo:   &replyTo,
+		},
+		ApplicationProperties: map[string]any{
+			"operation": "com.microsoft:renew-lock",
+		},
+		Value: map[string]any{
+			"lock-tokens": []amqp.UUID{lockToken},
+		},
+	}
+}
+
 func (a *amqp1Reader) renewWithContext(ctx context.Context, msg *amqp.Message) (time.Time, error) {
 	a.m.RLock()
 	conn := a.conn
@@ -467,19 +486,7 @@ func (a *amqp1Reader) renewWithContext(ctx context.Context, msg *amqp.Message) (
 		return time.Time{}, err
 	}
 
-	replyTo := conn.lockRenewAddressPrefix + lockRenewResponseSuffix
-	renewMsg := &amqp.Message{
-		Properties: &amqp.MessageProperties{
-			MessageID: msg.Properties.MessageID,
-			ReplyTo:   &replyTo,
-		},
-		ApplicationProperties: map[string]any{
-			"operation": "com.microsoft:renew-lock",
-		},
-		Value: map[string]any{
-			"lock-tokens": []amqp.UUID{*lockToken},
-		},
-	}
+	renewMsg := amqp1RenewRequest(msg, conn.lockRenewAddressPrefix+lockRenewResponseSuffix, *lockToken)
 
 	err = conn.renewLockSender.Send(ctx, renewMsg, nil)
 	if err != nil {

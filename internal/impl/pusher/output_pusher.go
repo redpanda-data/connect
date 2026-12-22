@@ -26,11 +26,11 @@ func pusherOutputConfig() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Categories("Services").
 		Version("4.3.0").
-		Summary("Output for publishing messages to Pusher API (https://pusher.com)").
+		Summary("Publishes messages to the https://pusher.com[Pusher^] API.").
 		Field(service.NewBatchPolicyField("batching").
-			Description("maximum batch size is 10 (limit of the pusher library)")).
+			Description("The output sends a batch in requests of at most 10 messages each (the limit of the Pusher batch API).")).
 		Field(service.NewInterpolatedStringField("channel").
-			Description("Pusher channel to publish to. Interpolation functions can also be used").
+			Description(`Pusher channel to publish to. Interpolation functions can also be used`).
 			Example("my_channel").
 			Example("${!json(\"id\")}")).
 		Field(service.NewStringField("event").
@@ -47,7 +47,7 @@ func pusherOutputConfig() *service.ConfigSpec {
 			Description("Enable SSL encryption").
 			Default(true)).
 		Field(service.NewIntField("max_in_flight").
-			Description("The maximum number of parallel message batches to have in flight at any given time.").
+			Description("The maximum number of message batches to publish to Pusher in parallel. Each batch is sent as one trigger batch request.").
 			Default(1))
 }
 
@@ -154,8 +154,44 @@ func (p *pusherWriter) WriteBatch(_ context.Context, b service.MessageBatch) (er
 		events = append(events, event)
 	}
 	// send event array to pusher
-	err = p.client.TriggerBatch(events)
-	return err
+	for i, chunk := range pusherChunks(events) {
+		if err := p.client.TriggerBatch(chunk); err != nil {
+			return chunkError(b, i, err)
+		}
+	}
+	return nil
+}
+
+// chunkError is the error of WriteBatch when request i fails: the messages
+// of the requests before i were sent, so only the messages of request i and
+// of the later ones fail, and a retry does not send the others again.
+func chunkError(b service.MessageBatch, i int, err error) error {
+	if i == 0 {
+		return err
+	}
+	bErr := service.NewBatchError(b, err)
+	for j := i * pusherMaxBatch; j < len(b); j++ {
+		bErr = bErr.Failed(j, err)
+	}
+	return bErr
+}
+
+// pusherMaxBatch is the most events that the Pusher batch_events API takes
+// in one request.
+const pusherMaxBatch = 10
+
+// pusherChunks splits events, in order, into requests of at most
+// pusherMaxBatch events.
+func pusherChunks(events []pusher.Event) [][]pusher.Event {
+	var out [][]pusher.Event
+	for len(events) > pusherMaxBatch {
+		out = append(out, events[:pusherMaxBatch])
+		events = events[pusherMaxBatch:]
+	}
+	if len(events) > 0 {
+		out = append(out, events)
+	}
+	return out
 }
 
 func (p *pusherWriter) Close(context.Context) error {

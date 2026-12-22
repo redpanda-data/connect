@@ -14,6 +14,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +33,11 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/integration"
+
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 // createTableWithStreams creates a DynamoDB table with streams enabled for testing.
@@ -39,7 +48,9 @@ func createTableWithStreams(ctx context.Context, t testing.TB, dynamoPort, table
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("xxxxx", "xxxxx", "xxxxx")),
 		config.WithRegion("us-east-1"),
 	)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 
 	conf.BaseEndpoint = &endpoint
 	client := dynamodb.NewFromConfig(conf)
@@ -142,6 +153,7 @@ func deleteTestItem(ctx context.Context, client *dynamodb.Client, tableName, id 
 
 func TestIntegrationDynamoDBStreams(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 
@@ -191,6 +203,63 @@ func TestIntegrationDynamoDBStreams(t *testing.T) {
 		checkpointTable := "test-checkpoints-count"
 		testVerifyRecordCount(t, client, port, tableName, checkpointTable)
 	})
+
+	t.Run("MarkShardCompletedKeepsStoredPosition", func(t *testing.T) {
+		testMarkShardCompletedKeepsStoredPosition(t, client)
+	})
+
+	t.Run("SetKeepsCompletionMarker", func(t *testing.T) {
+		testSetKeepsCompletionMarker(t, client)
+	})
+}
+
+// testSetKeepsCompletionMarker (CON-600) checks the conditional plain
+// checkpoint write against a real endpoint: a Set landing after
+// MarkShardCompleted is rejected by the store, reported as success, and leaves
+// the completed row with its final position.
+func testSetKeepsCompletionMarker(t *testing.T, client *dynamodb.Client) {
+	cp, err := NewCheckpointer(t.Context(), client, CheckpointerConfig{
+		TableName: "test-checkpoints-sticky", SourceTable: "t", StreamArn: "arn:A", CheckpointLimit: 1,
+	}, service.MockResources().Logger())
+	require.NoError(t, err)
+
+	require.NoError(t, cp.MarkShardCompleted(t.Context(), "shard-1", "seq-9", ""))
+	require.NoError(t, cp.Set(t.Context(), "shard-1", "seq-7", ""), "a late plain write is not an error")
+	require.NoError(t, cp.Set(t.Context(), "shard-1", "seq-8", ""), "the shutdown flush goes through the same guarded write")
+	seq, completed, err := cp.getShardRow(t.Context(), "shard-1")
+	require.NoError(t, err)
+	assert.True(t, completed)
+	assert.Equal(t, "seq-9", seq)
+
+	// Rows without the marker keep accepting plain writes.
+	require.NoError(t, cp.Set(t.Context(), "shard-2", "seq-1", ""))
+	require.NoError(t, cp.Set(t.Context(), "shard-2", "seq-2", ""))
+	seq, completed, err = cp.getShardRow(t.Context(), "shard-2")
+	require.NoError(t, err)
+	assert.False(t, completed)
+	assert.Equal(t, "seq-2", seq)
+}
+
+// testMarkShardCompletedKeepsStoredPosition (CON-599) checks the completion
+// marker's UpdateItem against a real endpoint: marking a shard completed
+// without a final position keeps the stored sequence number.
+func testMarkShardCompletedKeepsStoredPosition(t *testing.T, client *dynamodb.Client) {
+	cp, err := NewCheckpointer(t.Context(), client, CheckpointerConfig{
+		TableName: "test-checkpoints-completed", SourceTable: "t", StreamArn: "arn:A", CheckpointLimit: 1,
+	}, service.MockResources().Logger())
+	require.NoError(t, err)
+
+	require.NoError(t, cp.Set(t.Context(), "shard-1", "seq-7", ""))
+	require.NoError(t, cp.MarkShardCompleted(t.Context(), "shard-1", "", ""))
+	seq, completed, err := cp.getShardRow(t.Context(), "shard-1")
+	require.NoError(t, err)
+	assert.True(t, completed)
+	assert.Equal(t, "seq-7", seq)
+
+	require.NoError(t, cp.MarkShardCompleted(t.Context(), "shard-2", "", ""))
+	d, err := cp.ResolveResume(t.Context(), "shard-2")
+	require.NoError(t, err)
+	assert.Equal(t, resumeCompleted, d.Mode)
 }
 
 // testReadInsertEvents verifies that INSERT events are captured.
@@ -203,6 +272,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -214,7 +284,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -227,8 +297,9 @@ credentials:
 	require.NoError(t, putTestItem(ctx, client, tableName, "test-2", "value-2"))
 
 	// Read events
-	batch, _, err := input.ReadBatch(ctx)
+	batch, ackFn, err := input.ReadBatch(ctx)
 	require.NoError(t, err)
+	require.NoError(t, ackFn(ctx, nil))
 	require.NotEmpty(t, batch)
 
 	// Verify we got INSERT events
@@ -253,6 +324,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -264,7 +336,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -285,11 +357,12 @@ credentials:
 	// Read events (may need multiple batches)
 	foundModify := false
 	for i := 0; i < 5 && !foundModify; i++ {
-		batch, _, err := input.ReadBatch(ctx)
+		batch, ackFn, err := input.ReadBatch(ctx)
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			eventName, _ := msg.MetaGet("dynamodb_event_name")
@@ -317,6 +390,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -328,7 +402,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -349,11 +423,12 @@ credentials:
 	// Read events (may need multiple batches)
 	foundRemove := false
 	for i := 0; i < 5 && !foundRemove; i++ {
-		batch, _, err := input.ReadBatch(ctx)
+		batch, ackFn, err := input.ReadBatch(ctx)
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			eventName, _ := msg.MetaGet("dynamodb_event_name")
@@ -381,6 +456,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -392,7 +468,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -441,12 +517,13 @@ credentials:
 		}
 
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			eventName, exists := msg.MetaGet("dynamodb_event_name")
@@ -482,6 +559,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: trim_horizon
 checkpoint_limit: 2
 credentials:
@@ -495,7 +573,7 @@ credentials:
 	require.NoError(t, err)
 
 	// First input instance
-	input1, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input1, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input1.Connect(ctx))
 
@@ -515,7 +593,7 @@ credentials:
 	require.NoError(t, input1.Close(ctx))
 
 	// Create second input instance (should resume from checkpoint)
-	input2, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input2, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input2.Connect(ctx))
 	t.Cleanup(func() {
@@ -526,16 +604,258 @@ credentials:
 	require.NoError(t, putTestItem(ctx, client, tableName, "checkpoint-3", "value-3"))
 
 	// Second input should read new events (not re-read old ones)
-	batch2, _, err := input2.ReadBatch(ctx)
+	batch2, ackFn2, err := input2.ReadBatch(ctx)
 	require.NoError(t, err)
+	require.NoError(t, ackFn2(ctx, nil))
 
 	// The batch may include checkpoint-3 but should not re-process already checkpointed items
 	assert.NotEmpty(t, batch2, "Should read new events after resumption")
 }
 
+// TestIntegrationDynamoDBShutdownWithBufferedBatches stops a pipeline while
+// the input has batches in its buffer that the pipeline did not get. The stop
+// must not wait for the acks of these batches, and a restart must read them
+// again.
+func TestIntegrationDynamoDBShutdownWithBufferedBatches(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	ctx := context.Background()
+
+	ctr, err := testcontainers.Run(ctx,
+		"amazon/dynamodb-local:latest",
+		testcontainers.WithExposedPorts("8000/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("8000/tcp")),
+	)
+	testcontainers.CleanupContainer(t, ctr)
+	require.NoError(t, err)
+
+	mappedPort, err := ctr.MappedPort(ctx, "8000/tcp")
+	require.NoError(t, err)
+	port := mappedPort.Port()
+
+	t.Log("Given: a table with 100 items in its stream")
+	tableName := "test-shutdown-buffered"
+	client, err := createTableWithStreams(ctx, t, port, tableName)
+	require.NoError(t, err)
+
+	const itemCount = 100
+	for i := range itemCount {
+		require.NoError(t, putTestItem(ctx, client, tableName, fmt.Sprintf("item-%03d", i), "value"))
+	}
+
+	// batch_size 1 makes each record its own batch, so the shard reader fills
+	// the buffer while the slow output holds the pipeline. checkpoint_limit 1
+	// saves each acked position.
+	inputYAML := fmt.Sprintf(`
+aws_dynamodb_cdc:
+  tables: [%s]
+  checkpoint_table: test-checkpoints-shutdown-buffered
+  endpoint: http://localhost:%s
+  region: us-east-1
+  start_from: trim_horizon
+  batch_size: 1
+  checkpoint_limit: 1
+  credentials:
+    id: xxxxx
+    secret: xxxxx
+    token: xxxxx
+`, tableName, port)
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	record := func(msg *service.Message) error {
+		structured, err := msg.AsStructured()
+		if err != nil {
+			return err
+		}
+		id, _ := structured.(map[string]any)["dynamodb"].(map[string]any)["keys"].(map[string]any)["id"].(string)
+		mu.Lock()
+		seen[id] = true
+		mu.Unlock()
+		return nil
+	}
+	seenCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen)
+	}
+
+	startStream := func(consume service.MessageHandlerFunc) *service.Stream {
+		sb := service.NewStreamBuilder()
+		require.NoError(t, sb.SetLoggerYAML("level: off"))
+		require.NoError(t, sb.AddInputYAML(inputYAML))
+		require.NoError(t, sb.AddConsumerFunc(consume))
+		stream, err := sb.Build()
+		require.NoError(t, err)
+		license.InjectTestService(stream.Resources())
+		go func() {
+			if err := stream.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}()
+		return stream
+	}
+
+	t.Log("When: a pipeline with a slow output stops after the first message")
+	// The buffer then holds batches that the pipeline did not get.
+	stream1 := startStream(func(_ context.Context, msg *service.Message) error {
+		time.Sleep(50 * time.Millisecond)
+		return record(msg)
+	})
+	require.Eventually(t, func() bool { return seenCount() > 0 }, 30*time.Second, 10*time.Millisecond,
+		"expected the first message")
+
+	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer stopCancel()
+	start := time.Now()
+	require.NoError(t, stream1.Stop(stopCtx))
+	t.Log("Then: the stop does not wait for acks that cannot come")
+	assert.Less(t, time.Since(start), 5*time.Second, "stop must not wait for acks that cannot come")
+	require.Less(t, seenCount(), itemCount, "expected undelivered batches at shutdown")
+
+	t.Log("When: the pipeline restarts")
+	stream2 := startStream(func(_ context.Context, msg *service.Message) error {
+		return record(msg)
+	})
+	t.Log("Then: it reads the records that the first run did not ack")
+	require.Eventually(t, func() bool { return seenCount() == itemCount }, 30*time.Second, 10*time.Millisecond,
+		"expected all items after restart")
+	require.NoError(t, stream2.Stop(stopCtx))
+}
+
+// TestIntegrationDynamoDBSnapshotAckGate verifies that snapshot progress and
+// completion are gated on downstream acks: a crash after the scan has read
+// (and emitted) everything but before acknowledgement must leave no snapshot
+// checkpoint state, so a restart re-delivers every item. See CON-504.
+func TestIntegrationDynamoDBSnapshotAckGate(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	ctx := context.Background()
+
+	ctr, err := testcontainers.Run(ctx,
+		"amazon/dynamodb-local:latest",
+		testcontainers.WithExposedPorts("8000/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("8000/tcp")),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := ctr.Terminate(context.Background()); err != nil {
+			t.Logf("failed to terminate dynamodb container: %v", err)
+		}
+	})
+
+	mappedPort, err := ctr.MappedPort(ctx, "8000/tcp")
+	require.NoError(t, err)
+	port := mappedPort.Port()
+
+	var client *dynamodb.Client
+	tableName := "test-snapshot-ack-gate-table"
+	checkpointTable := "test-snapshot-ack-gate-checkpoint"
+
+	require.Eventually(t, func() bool {
+		var cerr error
+		client, cerr = createTableWithStreams(ctx, t, port, tableName)
+		return cerr == nil
+	}, 60*time.Second, 500*time.Millisecond)
+
+	const itemCount = 5
+	for i := range itemCount {
+		require.NoError(t, putTestItem(ctx, client, tableName, fmt.Sprintf("gate-%d", i), fmt.Sprintf("value-%d", i)))
+	}
+
+	confStr := fmt.Sprintf(`
+tables: [%s]
+checkpoint_table: %s
+endpoint: http://localhost:%s
+region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
+snapshot_mode: snapshot_only
+snapshot_segments: 1
+snapshot_batch_size: 10
+credentials:
+  id: xxxxx
+  secret: xxxxx
+  token: xxxxx
+`, tableName, checkpointTable, port)
+
+	countCheckpointRows := func() int {
+		out, err := client.Scan(ctx, &dynamodb.ScanInput{TableName: &checkpointTable})
+		if err != nil {
+			return -1 // table may not exist yet
+		}
+		return len(out.Items)
+	}
+
+	// Run 1: receive the snapshot batch but never acknowledge it, then
+	// simulate a crash. Nothing may be persisted.
+	{
+		spec := dynamoDBCDCInputConfig()
+		parsed, err := spec.ParseYAML(confStr, nil)
+		require.NoError(t, err)
+		input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
+		require.NoError(t, err)
+		require.NoError(t, input.Connect(ctx))
+
+		readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		batch, _, err := input.ReadBatch(readCtx)
+		cancel()
+		require.NoError(t, err)
+		require.Len(t, batch, itemCount, "expected the whole snapshot in one batch")
+
+		// The pre-fix code persisted the segment position in the scanner and
+		// the completion marker right after the scan returned. When no segment
+		// is active, the scanner has done all of its work. The completion
+		// marker comes a few milliseconds later, so poll for a short window.
+		require.Eventually(t, func() bool {
+			return input.snapshot.scanner.ActiveSegments() == 0
+		}, 10*time.Second, 10*time.Millisecond, "the snapshot scan did not finish")
+		assert.Never(t, func() bool {
+			return countCheckpointRows() != 0
+		}, time.Second, 50*time.Millisecond,
+			"no snapshot checkpoint state may be persisted before the batch is acknowledged")
+
+		// Simulated crash: abandon without acking.
+		_ = input.Close(ctx)
+	}
+
+	// Run 2: restart against the same checkpoint table. Since nothing was
+	// acked, the snapshot must re-run and deliver every item again.
+	{
+		spec := dynamoDBCDCInputConfig()
+		parsed, err := spec.ParseYAML(confStr, nil)
+		require.NoError(t, err)
+		input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
+		require.NoError(t, err)
+		require.NoError(t, input.Connect(ctx))
+		t.Cleanup(func() { _ = input.Close(ctx) })
+
+		seen := 0
+		readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		for seen < itemCount {
+			batch, ackFn, err := input.ReadBatch(readCtx)
+			if errors.Is(err, service.ErrEndOfInput) {
+				break
+			}
+			require.NoError(t, err)
+			seen += len(batch)
+			require.NoError(t, ackFn(ctx, nil))
+		}
+		require.Equal(t, itemCount, seen, "the snapshot should have re-run and re-delivered every item after the crash")
+
+		// With everything acked, completion must now persist.
+		require.Eventually(t, func() bool {
+			return countCheckpointRows() > 0
+		}, 30*time.Second, 500*time.Millisecond, "snapshot completion was never persisted after a fully-acked run")
+	}
+}
+
 // TestIntegrationDynamoDBSnapshot tests snapshot functionality.
 func TestIntegrationDynamoDBSnapshot(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 
@@ -600,6 +920,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 snapshot_mode: snapshot_only
 snapshot_segments: 1
@@ -614,7 +935,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -656,6 +977,11 @@ credentials:
 
 			structured, err := msg.AsStructured()
 			require.NoError(t, err)
+			// READ records carry the primary key in dynamodb.keys, as
+			// stream events do.
+			dynamoData := structured.(map[string]any)["dynamodb"].(map[string]any)
+			newImage := dynamoData["newImage"].(map[string]any)
+			require.Equal(t, map[string]any{"id": newImage["id"]}, dynamoData["keys"])
 			messages = append(messages, structured)
 		}
 	}
@@ -682,6 +1008,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 snapshot_mode: snapshot_and_cdc
 snapshot_segments: 1
@@ -697,7 +1024,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -769,6 +1096,7 @@ tables: [%s]
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 snapshot_mode: snapshot_only
 snapshot_segments: 1
@@ -784,7 +1112,7 @@ credentials:
 	require.NoError(t, err)
 
 	// First input instance - read some messages then close (simulating crash)
-	input1, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input1, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input1.Connect(ctx))
 
@@ -805,7 +1133,7 @@ credentials:
 	require.NoError(t, input1.Close(ctx))
 
 	// Create second input instance - should resume from checkpoint
-	input2, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input2, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 	require.NoError(t, input2.Connect(ctx))
 	t.Cleanup(func() {
@@ -816,13 +1144,16 @@ credentials:
 	readCtx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel2()
 
-	batch2, _, err := input2.ReadBatch(readCtx2)
+	batch2, ackFn2, err := input2.ReadBatch(readCtx2)
 
 	// We expect either:
 	// 1. More snapshot data to read (no error)
 	// 2. Snapshot complete (ErrEndOfInput or timeout)
 	if err != nil && !errors.Is(err, service.ErrEndOfInput) && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Unexpected error on resume: %v", err)
+	}
+	if err == nil {
+		require.NoError(t, ackFn2(ctx, nil))
 	}
 
 	// If we got data, verify it's snapshot data
@@ -839,6 +1170,7 @@ credentials:
 // TestIntegrationDynamoDBMultiTable tests multi-table streaming functionality
 func TestIntegrationDynamoDBMultiTable(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 
@@ -897,6 +1229,7 @@ table_discovery_mode: includelist
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -908,7 +1241,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -928,12 +1261,13 @@ credentials:
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			tableName, exists := msg.MetaGet("dynamodb_table")
@@ -964,6 +1298,7 @@ table_discovery_mode: includelist
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -975,7 +1310,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -993,12 +1328,13 @@ credentials:
 
 	for attempt := 0; attempt < maxAttempts && eventsWithMetadata < 2; attempt++ {
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			tableName, hasTable := msg.MetaGet("dynamodb_table")
@@ -1029,6 +1365,7 @@ table_discovery_mode: includelist
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -1040,7 +1377,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1059,12 +1396,13 @@ credentials:
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			tableName, hasTable := msg.MetaGet("dynamodb_table")
@@ -1105,6 +1443,7 @@ credentials:
 // TestIntegrationDynamoDBTagDiscovery tests tag-based table discovery
 func TestIntegrationDynamoDBTagDiscovery(t *testing.T) {
 	integration.CheckSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 
@@ -1192,6 +1531,7 @@ table_tag_filter: "%s:%s"
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -1203,7 +1543,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1221,12 +1561,13 @@ credentials:
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		for _, msg := range batch {
 			tableName, exists := msg.MetaGet("dynamodb_table")
@@ -1257,6 +1598,7 @@ table_tag_filter: "%s:%s"
 checkpoint_table: %s
 endpoint: http://localhost:%s
 region: us-east-1
+poll_interval: 100ms # the default 1s adds about 1s after each empty poll
 start_from: latest
 credentials:
   id: xxxxx
@@ -1268,7 +1610,7 @@ credentials:
 	parsed, err := spec.ParseYAML(confStr, nil)
 	require.NoError(t, err)
 
-	input, err := newDynamoDBCDCInputFromConfig(parsed, service.MockResources())
+	input, err := newDynamoDBCDCInputFromConfig(parsed, licensedMockResources())
 	require.NoError(t, err)
 
 	require.NoError(t, input.Connect(ctx))
@@ -1286,12 +1628,13 @@ credentials:
 
 	for attempt := 0; attempt < maxAttempts && !foundEvent; attempt++ {
 		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, _, err := input.ReadBatch(readCtx)
+		batch, ackFn, err := input.ReadBatch(readCtx)
 		readCancel()
 		if err != nil {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
+		require.NoError(t, ackFn(ctx, nil))
 
 		if len(batch) > 0 {
 			foundEvent = true
@@ -1302,4 +1645,676 @@ credentials:
 	// If tag value matching works, we should have found events
 	// Note: DynamoDB Local may not fully support tagging, so we're lenient here
 	t.Logf("Tag value matching: found events = %v", foundEvent)
+}
+
+// incrementalSnapshotRealAWSEnv switches
+// TestIntegrationDynamoDBCDCIncrementalSnapshot from DynamoDB Local to real
+// AWS, using the default credential chain and region. DynamoDB Local rounds
+// ApproximateCreationDateTime down to the minute, so the ordering refinement
+// (which depends on stream timestamps) is only asserted against real AWS; the
+// Safety rule is clock-free and asserted on both.
+const incrementalSnapshotRealAWSEnv = "DYNAMODB_CDC_REAL_AWS"
+
+// TestIntegrationDynamoDBCDCIncrementalSnapshot backfills a table in
+// the incremental snapshot while a writer keeps updating random keys. It
+// checks the Safety rule (no snapshot item is emitted after a newer stream
+// event for its key) and that the last value the input emitted for every key
+// matches the table.
+func TestIntegrationDynamoDBCDCIncrementalSnapshot(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	ctx := t.Context()
+	realAWS := os.Getenv(incrementalSnapshotRealAWSEnv) != ""
+
+	var (
+		conf      aws.Config
+		inputConn string
+		err       error
+	)
+	if realAWS {
+		conf, err = config.LoadDefaultConfig(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, conf.Region, "set AWS_REGION to run against real AWS")
+		inputConn = "region: " + conf.Region
+	} else {
+		ctr, err := testcontainers.Run(ctx,
+			"amazon/dynamodb-local:latest",
+			testcontainers.WithExposedPorts("8000/tcp"),
+			testcontainers.WithWaitStrategy(wait.ForListeningPort("8000/tcp")),
+		)
+		testcontainers.CleanupContainer(t, ctr)
+		require.NoError(t, err)
+		mappedPort, err := ctr.MappedPort(ctx, "8000/tcp")
+		require.NoError(t, err)
+		endpoint := fmt.Sprintf("http://localhost:%v", mappedPort.Port())
+
+		conf, err = config.LoadDefaultConfig(ctx,
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("xxxxx", "xxxxx", "xxxxx")),
+			config.WithRegion("us-east-1"),
+		)
+		require.NoError(t, err)
+		conf.BaseEndpoint = &endpoint
+		inputConn = fmt.Sprintf(`region: us-east-1
+endpoint: %s
+credentials:
+  id: xxxxx
+  secret: xxxxx
+  token: xxxxx`, endpoint)
+	}
+	client := dynamodb.NewFromConfig(conf)
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	tableName := "rpcn-incremental-snapshot-" + suffix
+	checkpointTable := "rpcn-incremental-snapshot-cp-" + suffix
+	t.Cleanup(func() {
+		for _, name := range []string{tableName, checkpointTable} {
+			if _, err := client.DeleteTable(context.Background(), &dynamodb.DeleteTableInput{TableName: aws.String(name)}); err != nil {
+				t.Logf("failed to delete table %s: %v", name, err)
+			}
+		}
+	})
+
+	t.Logf("Creating table with streams: %v", tableName)
+	createTable := func() error {
+		_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
+			TableName: aws.String(tableName),
+			AttributeDefinitions: []types.AttributeDefinition{
+				{AttributeName: aws.String("pk"), AttributeType: types.ScalarAttributeTypeS},
+			},
+			KeySchema: []types.KeySchemaElement{
+				{AttributeName: aws.String("pk"), KeyType: types.KeyTypeHash},
+			},
+			BillingMode: types.BillingModePayPerRequest,
+			StreamSpecification: &types.StreamSpecification{
+				StreamEnabled:  aws.Bool(true),
+				StreamViewType: types.StreamViewTypeNewAndOldImages,
+			},
+		})
+		return err
+	}
+	// DynamoDB Local can accept connections before it serves requests.
+	require.Eventually(t, func() bool { return createTable() == nil }, time.Minute, 500*time.Millisecond)
+	require.NoError(t, dynamodb.NewTableExistsWaiter(client).Wait(ctx, &dynamodb.DescribeTableInput{
+		TableName: aws.String(tableName),
+	}, 2*time.Minute))
+
+	const itemCount = 500
+	for i := range itemCount {
+		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName: aws.String(tableName),
+			Item: map[string]types.AttributeValue{
+				"pk": &types.AttributeValueMemberS{Value: fmt.Sprintf("k%d", i)},
+				"v":  &types.AttributeValueMemberN{Value: "0"},
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	// Every write is ADD v :one, so a key's value only increases.
+	// safetyViolations are READ events emitted with a v below one already
+	// emitted for the key: a snapshot item leaving the input after a newer
+	// stream event, which the Safety rule forbids. orderRegressions are any
+	// event whose v is below the previous one emitted for the key; the
+	// ordering refinement prevents these only with accurate stream
+	// timestamps. The consumer is the only writer of this state and the test
+	// body reads it under mu.
+	var (
+		mu                                 sync.Mutex
+		last                               = map[string]int{}
+		maxSeen                            = map[string]int{}
+		events                             = map[string]int{}
+		safetyViolations, orderRegressions []string
+		consumeErrs                        []error
+		lastMsgAt                          = time.Now()
+	)
+	consume := func(_ context.Context, batch service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range batch {
+			eventName, _ := msg.MetaGet("dynamodb_event_name")
+			events[eventName]++
+
+			structured, err := msg.AsStructured()
+			if err != nil {
+				consumeErrs = append(consumeErrs, err)
+				continue
+			}
+			img, ok := structured.(map[string]any)["dynamodb"].(map[string]any)["newImage"].(map[string]any)
+			if !ok {
+				consumeErrs = append(consumeErrs, fmt.Errorf("%s message without a newImage", eventName))
+				continue
+			}
+			v, err := strconv.Atoi(fmt.Sprint(img["v"]))
+			if err != nil {
+				consumeErrs = append(consumeErrs, err)
+				continue
+			}
+			pk := img["pk"].(string)
+
+			if prev, seen := last[pk]; seen && v < prev {
+				orderRegressions = append(orderRegressions, fmt.Sprintf("%s: %s v=%d after v=%d", pk, eventName, v, prev))
+			}
+			if top, seen := maxSeen[pk]; seen && eventName == "READ" && v < top {
+				safetyViolations = append(safetyViolations, fmt.Sprintf("%s: READ v=%d after maxSeen=%d", pk, v, top))
+			}
+			if top, seen := maxSeen[pk]; !seen || v > top {
+				maxSeen[pk] = v
+			}
+			last[pk] = v
+		}
+		if len(batch) > 0 {
+			lastMsgAt = time.Now()
+		}
+		return nil
+	}
+
+	inputYAML := fmt.Sprintf(`
+tables: [%s]
+checkpoint_table: %s
+%s
+incremental_snapshot:
+  enabled: true
+snapshot_segments: 4
+snapshot_batch_size: 25
+snapshot_throttle: 10ms
+`, tableName, checkpointTable, inputConn)
+
+	// The Safety assertion depends on messages reaching the consumer in the
+	// order the input emitted them, so the pipeline must not run processor
+	// threads in parallel (the default is one per CPU, which can reorder
+	// batches). The batch consumer func is driven by a single goroutine, so
+	// it sees batches sequentially. SetThreads is used instead of a full
+	// SetYAML because SetYAML would also add the default reject output.
+	builder := service.NewStreamBuilder()
+	builder.SetThreads(1) // equivalent to pipeline: { threads: 1 }
+	require.NoError(t, builder.AddInputYAML("aws_dynamodb_cdc:\n  "+
+		strings.ReplaceAll(strings.TrimSpace(inputYAML), "\n", "\n  ")))
+	require.NoError(t, builder.AddBatchConsumerFunc(consume))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+
+	var runErr error
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		runErr = stream.Run(t.Context())
+	}()
+	t.Cleanup(func() {
+		_ = stream.StopWithin(10 * time.Second)
+		select {
+		case <-streamDone:
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				t.Errorf("stream failed: %v", runErr)
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("stream did not stop within 15s of teardown")
+		}
+	})
+
+	// Writer: bump random keys for 10 seconds while the backfill runs.
+	var (
+		writerDone atomic.Bool
+		writes     atomic.Int64
+	)
+	writerCtx, stopWriter := context.WithTimeout(ctx, 10*time.Second)
+	defer stopWriter()
+	go func() {
+		defer writerDone.Store(true)
+		for writerCtx.Err() == nil {
+			_, err := client.UpdateItem(writerCtx, &dynamodb.UpdateItemInput{
+				TableName: aws.String(tableName),
+				Key: map[string]types.AttributeValue{
+					"pk": &types.AttributeValueMemberS{Value: fmt.Sprintf("k%d", rand.IntN(itemCount))},
+				},
+				UpdateExpression: aws.String("ADD v :one"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{
+					":one": &types.AttributeValueMemberN{Value: "1"},
+				},
+			})
+			if err != nil {
+				if writerCtx.Err() == nil {
+					t.Errorf("update failed: %v", err)
+				}
+				return
+			}
+			writes.Add(1)
+		}
+	}()
+
+	// Wait until the writer has stopped, every key has been seen and nothing has
+	// arrived for the quiet period. Once the writer stops, the idle rule releases
+	// held pages after two empty polls plus 1s + 2 *
+	// incremental_snapshot.watermark_margin (about 5s). DynamoDB Local rounds
+	// stream timestamps down to the minute, which delays releases until the idle
+	// rule or the next minute, so the local quiet period is longer.
+	quiet := 5 * time.Second
+	if !realAWS {
+		quiet = 20 * time.Second
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return writerDone.Load() && len(last) >= itemCount && time.Since(lastMsgAt) >= quiet
+	}, 5*time.Minute, 500*time.Millisecond, "timed out waiting for every key and a quiet period")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, consumeErrs)
+	t.Logf("writer made %d updates; events by type: %v; safety violations: %d; order regressions: %d",
+		writes.Load(), events, len(safetyViolations), len(orderRegressions))
+	assert.Positive(t, events["READ"], "the incremental backfill emitted no snapshot items")
+	assert.Empty(t, safetyViolations, "snapshot items emitted after a newer stream event for the same key")
+	if realAWS {
+		assert.Empty(t, orderRegressions, "per-key values emitted out of order")
+	}
+
+	table := map[string]int{}
+	var startKey map[string]types.AttributeValue
+	for {
+		out, err := client.Scan(ctx, &dynamodb.ScanInput{
+			TableName:         aws.String(tableName),
+			ConsistentRead:    aws.Bool(true),
+			ExclusiveStartKey: startKey,
+		})
+		require.NoError(t, err)
+		for _, item := range out.Items {
+			pk := item["pk"].(*types.AttributeValueMemberS).Value
+			v, err := strconv.Atoi(item["v"].(*types.AttributeValueMemberN).Value)
+			require.NoError(t, err)
+			table[pk] = v
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		startKey = out.LastEvaluatedKey
+	}
+	require.Len(t, table, itemCount)
+
+	for pk, want := range table {
+		assert.Equal(t, want, last[pk], "last emitted value for %s does not match the table", pk)
+	}
+}
+
+// TestIntegrationDynamoDBCDCSnapshotSignal checks that a signal table drives
+// incremental backfills: nothing is backfilled until a snapshot-execute
+// signal arrives, the signal then backfills the table, and a repeated
+// signal backfills it again from the start.
+func TestIntegrationDynamoDBCDCSnapshotSignal(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+
+	ctx := t.Context()
+
+	ctr, err := testcontainers.Run(ctx,
+		"amazon/dynamodb-local:latest",
+		testcontainers.WithExposedPorts("8000/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("8000/tcp")),
+	)
+	testcontainers.CleanupContainer(t, ctr)
+	require.NoError(t, err)
+	mappedPort, err := ctr.MappedPort(ctx, "8000/tcp")
+	require.NoError(t, err)
+	endpoint := fmt.Sprintf("http://localhost:%v", mappedPort.Port())
+
+	conf, err := config.LoadDefaultConfig(ctx,
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("xxxxx", "xxxxx", "xxxxx")),
+		config.WithRegion("us-east-1"),
+	)
+	require.NoError(t, err)
+	conf.BaseEndpoint = &endpoint
+	inputConn := fmt.Sprintf(`region: us-east-1
+endpoint: %s
+credentials:
+  id: xxxxx
+  secret: xxxxx
+  token: xxxxx`, endpoint)
+	client := dynamodb.NewFromConfig(conf)
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	ordersTable := "orders"
+	signalTable := "rpcn_signals"
+	checkpointTable := "rpcn-snapshot-signal-cp-" + suffix
+
+	createTable := func(name, key string, view types.StreamViewType) func() error {
+		return func() error {
+			_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
+				TableName: aws.String(name),
+				AttributeDefinitions: []types.AttributeDefinition{
+					{AttributeName: aws.String(key), AttributeType: types.ScalarAttributeTypeS},
+				},
+				KeySchema: []types.KeySchemaElement{
+					{AttributeName: aws.String(key), KeyType: types.KeyTypeHash},
+				},
+				BillingMode: types.BillingModePayPerRequest,
+				StreamSpecification: &types.StreamSpecification{
+					StreamEnabled:  aws.Bool(true),
+					StreamViewType: view,
+				},
+			})
+			return err
+		}
+	}
+	// DynamoDB Local can accept connections before it serves requests.
+	require.Eventually(t, func() bool {
+		return createTable(ordersTable, "pk", types.StreamViewTypeNewAndOldImages)() == nil
+	}, time.Minute, 500*time.Millisecond)
+	require.NoError(t, createTable(signalTable, "id", types.StreamViewTypeNewImage)())
+	for _, name := range []string{ordersTable, signalTable} {
+		require.NoError(t, dynamodb.NewTableExistsWaiter(client).Wait(ctx, &dynamodb.DescribeTableInput{
+			TableName: aws.String(name),
+		}, 2*time.Minute))
+	}
+
+	const itemCount = 100
+	for i := range itemCount {
+		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName: aws.String(ordersTable),
+			Item: map[string]types.AttributeValue{
+				"pk": &types.AttributeValueMemberS{Value: fmt.Sprintf("k%d", i)},
+				"v":  &types.AttributeValueMemberN{Value: "0"},
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	// Every orders write is ADD v :one, so a key's value only increases and
+	// a READ with a v below one already seen for its key would be a snapshot
+	// item leaving the input after a newer stream event. The consumer is the
+	// only writer of this state and the test body reads it under mu.
+	var (
+		mu               sync.Mutex
+		maxSeen          = map[string]int{}
+		reads            = map[string]int{}
+		last             = map[string]int{}
+		signalRecords    int
+		streamEvents     int
+		safetyViolations []string
+		consumeErrs      []error
+	)
+	consume := func(_ context.Context, batch service.MessageBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, msg := range batch {
+			eventName, _ := msg.MetaGet("dynamodb_event_name")
+			table, _ := msg.MetaGet("dynamodb_table")
+			if table == signalTable {
+				signalRecords++
+				continue
+			}
+			structured, err := msg.AsStructured()
+			if err != nil {
+				consumeErrs = append(consumeErrs, err)
+				continue
+			}
+			img, ok := structured.(map[string]any)["dynamodb"].(map[string]any)["newImage"].(map[string]any)
+			if !ok {
+				consumeErrs = append(consumeErrs, fmt.Errorf("%s message without a newImage", eventName))
+				continue
+			}
+			v, err := strconv.Atoi(fmt.Sprint(img["v"]))
+			if err != nil {
+				consumeErrs = append(consumeErrs, err)
+				continue
+			}
+			pk := img["pk"].(string)
+			if eventName == "READ" {
+				reads[pk]++
+				if top, seen := maxSeen[pk]; seen && v < top {
+					safetyViolations = append(safetyViolations, fmt.Sprintf("%s: READ v=%d after maxSeen=%d", pk, v, top))
+				}
+			} else {
+				streamEvents++
+			}
+			if top, seen := maxSeen[pk]; !seen || v > top {
+				maxSeen[pk] = v
+			}
+			last[pk] = v
+		}
+		return nil
+	}
+	readCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, c := range reads {
+			n += c
+		}
+		return n
+	}
+
+	inputYAML := fmt.Sprintf(`
+tables: [%s]
+signal_table_name: %s
+checkpoint_table: %s
+%s
+incremental_snapshot:
+  enabled: true
+snapshot_segments: 2
+snapshot_batch_size: 25
+snapshot_throttle: 10ms
+`, ordersTable, signalTable, checkpointTable, inputConn)
+
+	// One processor thread keeps batches in emission order for the safety
+	// check (see TestIntegrationDynamoDBCDCIncrementalSnapshot).
+	builder := service.NewStreamBuilder()
+	builder.SetThreads(1)
+	require.NoError(t, builder.AddInputYAML("aws_dynamodb_cdc:\n  "+
+		strings.ReplaceAll(strings.TrimSpace(inputYAML), "\n", "\n  ")))
+	require.NoError(t, builder.AddBatchConsumerFunc(consume))
+	stream, err := builder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(stream.Resources())
+
+	var runErr error
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		runErr = stream.Run(t.Context())
+	}()
+	t.Cleanup(func() {
+		_ = stream.StopWithin(10 * time.Second)
+		select {
+		case <-streamDone:
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				t.Errorf("stream failed: %v", runErr)
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("stream did not stop within 15s of teardown")
+		}
+	})
+
+	putSignal := func(id string) {
+		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName: aws.String(signalTable),
+			Item: map[string]types.AttributeValue{
+				"id":   &types.AttributeValueMemberS{Value: id},
+				"type": &types.AttributeValueMemberS{Value: "snapshot-execute"},
+				"data": &types.AttributeValueMemberS{Value: `{"tables":["orders"]}`},
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	// The checkpoint partition for orders is keyed by its stream ARN (the
+	// default, non-global mode), as Checkpointer.hashKeyValue does.
+	descOrders, err := client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(ordersTable)})
+	require.NoError(t, err)
+	ordersPartition := aws.ToString(descOrders.Table.LatestStreamArn)
+	snapshotRowsErr := func(prefix string) ([]string, error) {
+		out, err := client.Query(ctx, &dynamodb.QueryInput{
+			TableName:              aws.String(checkpointTable),
+			ConsistentRead:         aws.Bool(true),
+			KeyConditionExpression: aws.String(checkpointHashKeyDefault + " = :hash AND begins_with(" + checkpointRangeKey + ", :prefix)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":hash":   &types.AttributeValueMemberS{Value: ordersPartition},
+				":prefix": &types.AttributeValueMemberS{Value: prefix},
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		for _, item := range out.Items {
+			ids = append(ids, item[checkpointRangeKey].(*types.AttributeValueMemberS).Value)
+		}
+		return ids, nil
+	}
+	// snapshotRows must only be called on the test goroutine; polling
+	// conditions use snapshotRowsErr because require cannot run there.
+	snapshotRows := func(prefix string) []string {
+		ids, err := snapshotRowsErr(prefix)
+		require.NoError(t, err)
+		return ids
+	}
+
+	// Wait until the input streams orders, proven by a stream event reaching
+	// the consumer (start_from is trim_horizon, so the seeded INSERTs count
+	// as well as the probe). Shard readers start inside Connect, after it
+	// has queued any backfill, so the checks below run against a connected
+	// input instead of racing Connect. Check checkpoint state as well as
+	// READs: an eager backfill could still be held back by DynamoDB Local's
+	// minute-rounded stream timestamps, so the absence of READs alone proves
+	// little.
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:        aws.String(ordersTable),
+		Key:              map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "k0"}},
+		UpdateExpression: aws.String("ADD v :one"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":one": &types.AttributeValueMemberN{Value: "1"},
+		},
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return streamEvents > 0
+	}, 2*time.Minute, 200*time.Millisecond, "timed out waiting for the input to stream orders")
+	assert.Empty(t, snapshotRows("snapshot#"), "snapshot checkpoint rows exist before any signal")
+	assert.Zero(t, readCount(), "READ events before any signal")
+
+	// Writer: bump random orders keys from just before the signal for 10s
+	// while the backfill starts, so the safety bookkeeping guards a real
+	// race. It is bounded because the idle rule that releases held pages
+	// cannot fire while writes keep arriving (the first run with a writer
+	// that lasted until the backfill completed never finished).
+	var writes atomic.Int64
+	writerCtx, stopWriter := context.WithTimeout(ctx, 10*time.Second)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for writerCtx.Err() == nil {
+			_, err := client.UpdateItem(writerCtx, &dynamodb.UpdateItemInput{
+				TableName: aws.String(ordersTable),
+				Key: map[string]types.AttributeValue{
+					"pk": &types.AttributeValueMemberS{Value: fmt.Sprintf("k%d", rand.IntN(itemCount))},
+				},
+				UpdateExpression: aws.String("ADD v :one"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{
+					":one": &types.AttributeValueMemberN{Value: "1"},
+				},
+			})
+			if err != nil {
+				if writerCtx.Err() == nil {
+					t.Errorf("update failed: %v", err)
+				}
+				return
+			}
+			writes.Add(1)
+		}
+	}()
+	t.Cleanup(func() { stopWriter(); <-writerDone })
+
+	putSignal("1")
+
+	// DynamoDB Local rounds stream timestamps down to the minute, which
+	// delays the release of held snapshot pages until the idle rule or the
+	// next minute, so the waits are generous. The writer makes the stream
+	// deliver a newer value for some keys, and the window then drops their
+	// snapshot item, so the READ count is at most itemCount; completion is
+	// the snapshot#complete row, and every key must have been seen as a READ
+	// or a stream event.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		seen, sigs := len(maxSeen), signalRecords
+		mu.Unlock()
+		if seen != itemCount || sigs < 1 {
+			return false
+		}
+		done, err := snapshotRowsErr("snapshot#complete")
+		return err == nil && len(done) == 1
+	}, 5*time.Minute, 500*time.Millisecond, "timed out waiting for the backfill and the signal record")
+	stopWriter()
+	<-writerDone
+	assert.Positive(t, writes.Load(), "the writer made no updates, so the safety check guarded no race")
+	reads1 := readCount()
+	assert.Positive(t, reads1, "the signal backfilled nothing")
+	assert.LessOrEqual(t, reads1, itemCount)
+
+	// Wait for the stream to deliver every write, then compare with the
+	// table. The writer has stopped, so the table holds its final values.
+	table := map[string]int{}
+	var startKey map[string]types.AttributeValue
+	for {
+		out, err := client.Scan(ctx, &dynamodb.ScanInput{
+			TableName:         aws.String(ordersTable),
+			ConsistentRead:    aws.Bool(true),
+			ExclusiveStartKey: startKey,
+		})
+		require.NoError(t, err)
+		for _, item := range out.Items {
+			pk := item["pk"].(*types.AttributeValueMemberS).Value
+			v, err := strconv.Atoi(item["v"].(*types.AttributeValueMemberN).Value)
+			require.NoError(t, err)
+			table[pk] = v
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		startKey = out.LastEvaluatedKey
+	}
+	require.Len(t, table, itemCount)
+	matchesTable := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for pk, want := range table {
+			if last[pk] != want {
+				return false
+			}
+		}
+		return true
+	}
+	require.Eventually(t, matchesTable, 5*time.Minute, 500*time.Millisecond, "emitted values never matched the table")
+
+	// The table's backfill has completed, so a second signal resets it and
+	// reads every item again. The stream has delivered every write and
+	// nothing writes to the table any more, so no snapshot item is dropped
+	// and the second backfill reads exactly itemCount items.
+	putSignal("2")
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		sigs := signalRecords
+		mu.Unlock()
+		if sigs < 2 || readCount() < reads1+itemCount {
+			return false
+		}
+		done, err := snapshotRowsErr("snapshot#complete")
+		return err == nil && len(done) == 1
+	}, 5*time.Minute, 500*time.Millisecond, "timed out waiting for the repeated signal to backfill the table again")
+
+	assert.Equal(t, reads1+itemCount, readCount(), "a repeated signal must backfill every item once more")
+	assert.Empty(t, snapshotRows("snapshot#requested"), "the second backfill's completion clears its request")
+	assert.True(t, matchesTable(), "the second backfill re-read values that differ from the table")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, consumeErrs)
+	n := 0
+	for _, c := range reads {
+		n += c
+	}
+	t.Logf("READ events: %d; writer updates: %d; signal records: %d; safety violations: %d; requested rows: %v; complete rows: %v",
+		n, writes.Load(), signalRecords, len(safetyViolations), snapshotRows("snapshot#requested"), snapshotRows("snapshot#complete"))
+	assert.Empty(t, safetyViolations, "snapshot items emitted after a newer stream event for the same key")
 }

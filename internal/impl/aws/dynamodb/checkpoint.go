@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,13 @@ const (
 	checkpointHashKeyDefault = "StreamArn"
 	checkpointHashKeyGlobal  = "TableId"
 	checkpointRangeKey       = "ShardID"
+
+	// checkpointShardCompletedAttr marks a shard checkpoint row whose closed
+	// shard was read to the end and fully acknowledged. Discovery skips such
+	// shards after a restart instead of reading them again from their last
+	// checkpoint (DescribeStream keeps listing closed shards for the stream's
+	// 24h retention window). Distinct from the snapshot rows' "Complete".
+	checkpointShardCompletedAttr = "ShardCompleted"
 )
 
 // checkpointDynamoAPI is the subset of the DynamoDB client the Checkpointer
@@ -40,7 +48,9 @@ type checkpointDynamoAPI interface {
 	UpdateTable(context.Context, *dynamodb.UpdateTableInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateTableOutput, error)
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
+	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 }
 
 // CheckpointerConfig carries the construction inputs for a Checkpointer.
@@ -53,6 +63,11 @@ type CheckpointerConfig struct {
 	GlobalTable     bool
 	Region          string   // pipeline's own region (global mode)
 	ReplicaRegions  []string // other regions to replicate to (global mode)
+	// ClearSnapshotRequest makes MarkSnapshotComplete delete the
+	// snapshot#requested row. Only signal_table_name writes that row, so
+	// without a signal table the delete (and its dynamodb:DeleteItem
+	// permission) is skipped.
+	ClearSnapshotRequest bool
 }
 
 // Checkpointer manages checkpoints for DynamoDB CDC shards in a DynamoDB table.
@@ -67,13 +82,16 @@ type Checkpointer struct {
 	globalTable     bool
 	region          string
 	replicaRegions  []string
-	svc             checkpointDynamoAPI
-	log             *service.Logger
+	// clearSnapshotRequest: see CheckpointerConfig.ClearSnapshotRequest.
+	clearSnapshotRequest bool
+	svc                  checkpointDynamoAPI
+	log                  *service.Logger
 
 	// resume resolution cache (global mode only)
 	resumeOnce     sync.Once
 	resumeErr      error
 	ownSeqs        map[string]string
+	ownCompleted   map[string]struct{}
 	hasForeignRows bool
 	cutoff         time.Time
 }
@@ -86,16 +104,17 @@ func NewCheckpointer(
 	log *service.Logger,
 ) (*Checkpointer, error) {
 	c := &Checkpointer{
-		tableName:       cfg.TableName,
-		sourceTable:     cfg.SourceTable,
-		streamArn:       cfg.StreamArn,
-		namespace:       cfg.Namespace,
-		checkpointLimit: cfg.CheckpointLimit,
-		globalTable:     cfg.GlobalTable,
-		region:          cfg.Region,
-		replicaRegions:  cfg.ReplicaRegions,
-		svc:             svc,
-		log:             log,
+		tableName:            cfg.TableName,
+		sourceTable:          cfg.SourceTable,
+		streamArn:            cfg.StreamArn,
+		namespace:            cfg.Namespace,
+		checkpointLimit:      cfg.CheckpointLimit,
+		globalTable:          cfg.GlobalTable,
+		region:               cfg.Region,
+		replicaRegions:       cfg.ReplicaRegions,
+		svc:                  svc,
+		clearSnapshotRequest: cfg.ClearSnapshotRequest,
+		log:                  log,
 	}
 
 	if err := c.ensureTableExists(ctx); err != nil {
@@ -281,32 +300,68 @@ func (c *Checkpointer) checkpointKey(shardID string) map[string]types.AttributeV
 
 // Get retrieves the checkpoint for a shard.
 func (c *Checkpointer) Get(ctx context.Context, shardID string) (string, error) {
+	seq, _, err := c.getShardRow(ctx, shardID)
+	return seq, err
+}
+
+// getShardRow reads a shard's checkpoint row: its sequence number ("" when
+// none is stored) and whether the shard was marked completed (see
+// MarkShardCompleted).
+func (c *Checkpointer) getShardRow(ctx context.Context, shardID string) (seq string, completed bool, err error) {
+	item, err := c.readShardRow(ctx, shardID)
+	if err != nil || item == nil {
+		return "", false, err
+	}
+	if s, ok := item["SequenceNumber"].(*types.AttributeValueMemberS); ok {
+		seq = s.Value
+	}
+	return seq, isShardCompletedRow(item), nil
+}
+
+// readShardRow returns a shard's checkpoint row, or nil when there is none.
+func (c *Checkpointer) readShardRow(ctx context.Context, shardID string) (map[string]types.AttributeValue, error) {
 	result, err := c.svc.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: aws.String(c.tableName),
 		Key:       c.checkpointKey(shardID),
 	})
 	if err != nil {
 		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("getting checkpoint for table=%s key=%s shard=%s: %w",
+		return nil, fmt.Errorf("getting checkpoint for table=%s key=%s shard=%s: %w",
 			c.tableName, c.hashKeyValue(), shardID, err)
 	}
+	return result.Item, nil
+}
 
-	if result.Item == nil {
-		return "", nil
+// rowApproximateCreationTime returns a checkpoint row's parsed
+// ApproximateCreationTime, if it has a valid one.
+func rowApproximateCreationTime(item map[string]types.AttributeValue) (time.Time, bool) {
+	tsAttr, ok := item["ApproximateCreationTime"].(*types.AttributeValueMemberS)
+	if !ok || tsAttr.Value == "" {
+		return time.Time{}, false
 	}
+	ts, err := time.Parse(time.RFC3339Nano, tsAttr.Value)
+	return ts, err == nil
+}
 
-	if s, ok := result.Item["SequenceNumber"].(*types.AttributeValueMemberS); ok {
-		return s.Value, nil
-	}
-
-	return "", nil
+// isShardCompletedRow reports whether a checkpoint row carries the shard
+// completion marker.
+func isShardCompletedRow(item map[string]types.AttributeValue) bool {
+	v, ok := item[checkpointShardCompletedAttr].(*types.AttributeValueMemberBOOL)
+	return ok && v.Value
 }
 
 // Set stores a checkpoint for a shard. approxCreationTime is the RFC3339Nano
 // ApproximateCreationDateTime of the checkpointed record (empty if unknown); it
 // is persisted only in global mode, where it drives time-based failover resume.
+//
+// The write never replaces a row that carries the completion marker (see
+// MarkShardCompleted): a checkpoint write that timed out client-side can still
+// land server-side after the shard was marked completed, and the plain row it
+// would leave behind makes a restart read the shard again. Such a late write is
+// rejected by DynamoDB and reported as success here, since the completed row
+// already records the shard's final position.
 func (c *Checkpointer) Set(ctx context.Context, shardID, sequenceNumber, approxCreationTime string) error {
 	item := c.checkpointKey(shardID)
 	item["SequenceNumber"] = &types.AttributeValueMemberS{Value: sequenceNumber}
@@ -317,11 +372,67 @@ func (c *Checkpointer) Set(ctx context.Context, shardID, sequenceNumber, approxC
 		}
 	}
 	_, err := c.svc.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: aws.String(c.tableName),
-		Item:      item,
+		TableName:                aws.String(c.tableName),
+		Item:                     item,
+		ConditionExpression:      aws.String("attribute_not_exists(#completed)"),
+		ExpressionAttributeNames: map[string]string{"#completed": checkpointShardCompletedAttr},
 	})
 	if err != nil {
+		if _, rejected := errors.AsType[*types.ConditionalCheckFailedException](err); rejected {
+			c.log.Debugf("Skipped checkpoint write for shard %s at sequence %s: the shard is already marked completed", shardID, sequenceNumber)
+			return nil
+		}
 		return fmt.Errorf("setting checkpoint for table=%s key=%s shard=%s seq=%s: %w",
+			c.tableName, c.hashKeyValue(), shardID, sequenceNumber, err)
+	}
+	return nil
+}
+
+// MarkShardCompleted stores a shard's final checkpoint together with the
+// completion marker: the closed shard was read to the end and every record
+// read from it was acknowledged, so a restart must not read it again (see
+// resumeCompleted). sequenceNumber may be empty when no record was read from
+// the shard during this run; the marker alone then suffices.
+//
+// The row is updated in place rather than replaced: attributes that are not
+// passed (an empty sequenceNumber or approxCreationTime) keep their stored
+// values. In global mode the failover cutoff is derived from every row's
+// ApproximateCreationTime, so dropping it when marking a shard that delivered
+// nothing during this run would move the other region's cutoff past records
+// it has not read.
+//
+// Unlike Set, the write is unconditional: it is the one that establishes the
+// completion marker, and it always carries the shard's final position.
+func (c *Checkpointer) MarkShardCompleted(ctx context.Context, shardID, sequenceNumber, approxCreationTime string) error {
+	sets := []string{"#completed = :completed"}
+	names := map[string]string{"#completed": checkpointShardCompletedAttr}
+	values := map[string]types.AttributeValue{
+		":completed": &types.AttributeValueMemberBOOL{Value: true},
+	}
+	if sequenceNumber != "" {
+		sets = append(sets, "#seq = :seq")
+		names["#seq"] = "SequenceNumber"
+		values[":seq"] = &types.AttributeValueMemberS{Value: sequenceNumber}
+	}
+	if c.globalTable {
+		sets = append(sets, "#stream = :stream")
+		names["#stream"] = "StreamArn"
+		values[":stream"] = &types.AttributeValueMemberS{Value: c.streamArn}
+		if approxCreationTime != "" {
+			sets = append(sets, "#act = :act")
+			names["#act"] = "ApproximateCreationTime"
+			values[":act"] = &types.AttributeValueMemberS{Value: approxCreationTime}
+		}
+	}
+	_, err := c.svc.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 aws.String(c.tableName),
+		Key:                       c.checkpointKey(shardID),
+		UpdateExpression:          aws.String("SET " + strings.Join(sets, ", ")),
+		ExpressionAttributeNames:  names,
+		ExpressionAttributeValues: values,
+	})
+	if err != nil {
+		return fmt.Errorf("marking shard completed for table=%s key=%s shard=%s seq=%s: %w",
 			c.tableName, c.hashKeyValue(), shardID, sequenceNumber, err)
 	}
 	return nil
@@ -330,6 +441,38 @@ func (c *Checkpointer) Set(ctx context.Context, shardID, sequenceNumber, approxC
 // CheckpointLimit returns the checkpoint limit for the checkpointer.
 func (c *Checkpointer) CheckpointLimit() int {
 	return c.checkpointLimit
+}
+
+// HasAnyState reports whether any checkpoint state (shard checkpoints or
+// snapshot progress) exists under this pipeline's namespace and stream/table
+// key. Used to scope start_from to genuinely fresh pipelines: shards that
+// appear once state exists are stream-rotation children whose backlog must
+// not be skipped.
+func (c *Checkpointer) HasAnyState(ctx context.Context) (bool, error) {
+	result, err := c.svc.Query(ctx, &dynamodb.QueryInput{
+		TableName:              aws.String(c.tableName),
+		KeyConditionExpression: aws.String("#hk = :hv"),
+		ExpressionAttributeNames: map[string]string{
+			"#hk": c.hashAttrName(),
+		},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":hv": &types.AttributeValueMemberS{Value: c.hashKeyValue()},
+		},
+		Limit: aws.Int32(1),
+		// This probe is the sole gate for honoring start_from: latest. An
+		// eventually consistent read could miss checkpoint rows written
+		// moments before a crash-restart and reposition shards at LATEST,
+		// silently skipping their backlog; Limit 1 makes the strong read
+		// nearly free.
+		ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+			return false, nil
+		}
+		return false, fmt.Errorf("probing checkpoint state for table=%s key=%s: %w", c.tableName, c.hashKeyValue(), err)
+	}
+	return len(result.Items) > 0, nil
 }
 
 type resumeMode int
@@ -341,6 +484,9 @@ const (
 	resumeExact
 	// resumeFailover: resume from TrimHorizon, skipping records at/under Cutoff.
 	resumeFailover
+	// resumeCompleted: the closed shard was already read to the end and fully
+	// acknowledged (see MarkShardCompleted); it must not be read again.
+	resumeCompleted
 )
 
 // ResumeDecision tells the caller how to begin reading a shard.
@@ -354,12 +500,19 @@ type ResumeDecision struct {
 // (non-global) mode it preserves today's behavior exactly. In global mode it
 // queries the table-name partition once, caches the result, and returns an
 // exact resume if rows exist for the current stream, a time-based failover
-// resume if only another region's rows exist, or default otherwise.
+// resume if only another region's rows exist, or default otherwise. In global
+// mode the shard's current row is read first, so a shard checkpointed or
+// completed during this run resumes from that row rather than from the
+// startup cache. A shard whose row carries the completion marker resolves to
+// resumeCompleted in either mode.
 func (c *Checkpointer) ResolveResume(ctx context.Context, shardID string) (ResumeDecision, error) {
 	if !c.globalTable {
-		seq, err := c.Get(ctx, shardID)
+		seq, completed, err := c.getShardRow(ctx, shardID)
 		if err != nil {
 			return ResumeDecision{}, err
+		}
+		if completed {
+			return ResumeDecision{Mode: resumeCompleted}, nil
 		}
 		if seq != "" {
 			return ResumeDecision{Mode: resumeExact, SequenceNumber: seq}, nil
@@ -372,7 +525,23 @@ func (c *Checkpointer) ResolveResume(ctx context.Context, shardID string) (Resum
 		return ResumeDecision{}, c.resumeErr
 	}
 
-	if len(c.ownSeqs) > 0 {
+	item, err := c.readShardRow(ctx, shardID)
+	if err != nil {
+		return ResumeDecision{}, err
+	}
+	if streamAttr, ok := item["StreamArn"].(*types.AttributeValueMemberS); ok && streamAttr.Value == c.streamArn {
+		if isShardCompletedRow(item) {
+			return ResumeDecision{Mode: resumeCompleted}, nil
+		}
+		if seqAttr, ok := item["SequenceNumber"].(*types.AttributeValueMemberS); ok && seqAttr.Value != "" {
+			return ResumeDecision{Mode: resumeExact, SequenceNumber: seqAttr.Value}, nil
+		}
+	}
+
+	if len(c.ownSeqs) > 0 || len(c.ownCompleted) > 0 {
+		if _, ok := c.ownCompleted[shardID]; ok {
+			return ResumeDecision{Mode: resumeCompleted}, nil
+		}
 		if seq, ok := c.ownSeqs[shardID]; ok {
 			return ResumeDecision{Mode: resumeExact, SequenceNumber: seq}, nil
 		}
@@ -385,10 +554,11 @@ func (c *Checkpointer) ResolveResume(ctx context.Context, shardID string) (Resum
 }
 
 // prepareResume queries the whole table-name partition once and classifies rows
-// into "own" (current stream) sequence numbers and the minimum
-// ApproximateCreationTime across foreign-stream shard rows.
+// into "own" (current stream) sequence numbers and completed shards, and the
+// minimum ApproximateCreationTime across foreign-stream shard rows.
 func (c *Checkpointer) prepareResume(ctx context.Context) error {
 	c.ownSeqs = map[string]string{}
+	c.ownCompleted = map[string]struct{}{}
 	var cutoffSet bool
 
 	var startKey map[string]types.AttributeValue
@@ -408,27 +578,36 @@ func (c *Checkpointer) prepareResume(ctx context.Context) error {
 			return fmt.Errorf("querying checkpoint partition for %s: %w", c.hashKeyValue(), err)
 		}
 		for _, item := range out.Items {
-			seqAttr, isShardRow := item["SequenceNumber"].(*types.AttributeValueMemberS)
-			if !isShardRow {
+			seqAttr, hasSeq := item["SequenceNumber"].(*types.AttributeValueMemberS)
+			completed := isShardCompletedRow(item)
+			if !hasSeq && !completed {
 				continue // snapshot row, not a shard checkpoint
 			}
 			shardAttr, _ := item["ShardID"].(*types.AttributeValueMemberS)
 			streamAttr, _ := item["StreamArn"].(*types.AttributeValueMemberS)
 			if streamAttr != nil && streamAttr.Value == c.streamArn {
 				if shardAttr != nil {
-					c.ownSeqs[shardAttr.Value] = seqAttr.Value
+					if completed {
+						c.ownCompleted[shardAttr.Value] = struct{}{}
+					} else {
+						c.ownSeqs[shardAttr.Value] = seqAttr.Value
+					}
 				}
 				continue
 			}
 			// Foreign-stream row: contribute to the low-water-mark cutoff.
+			ts, hasTime := rowApproximateCreationTime(item)
+			if completed && !hasTime {
+				// A closed shard that delivered nothing in the other region
+				// gives no failover position; counting it would turn a fresh
+				// region into a failover with a zero cutoff, replaying every
+				// shard from TRIM_HORIZON.
+				continue
+			}
 			c.hasForeignRows = true
-			if tsAttr, ok := item["ApproximateCreationTime"].(*types.AttributeValueMemberS); ok && tsAttr.Value != "" {
-				if ts, perr := time.Parse(time.RFC3339Nano, tsAttr.Value); perr == nil {
-					if !cutoffSet || ts.Before(c.cutoff) {
-						c.cutoff = ts
-						cutoffSet = true
-					}
-				}
+			if hasTime && (!cutoffSet || ts.Before(c.cutoff)) {
+				c.cutoff = ts
+				cutoffSet = true
 			}
 		}
 		if len(out.LastEvaluatedKey) == 0 {
@@ -446,28 +625,17 @@ type CheckpointValue struct {
 	ApproxCreationTime string
 }
 
-// FlushCheckpoints writes all pending checkpoints to DynamoDB.
-func (c *Checkpointer) FlushCheckpoints(ctx context.Context, checkpoints map[string]CheckpointValue) error {
-	for shardID, v := range checkpoints {
-		if v.SequenceNumber == "" {
-			continue
-		}
-		if err := c.Set(ctx, shardID, v.SequenceNumber, v.ApproxCreationTime); err != nil {
-			c.log.Errorf("Failed to flush checkpoint for shard %s: %v", shardID, err)
-			return err
-		}
-		c.log.Infof("Flushed checkpoint for shard %s at sequence %s", shardID, v.SequenceNumber)
-	}
-	return nil
-}
-
 // SnapshotProgress retrieves the snapshot checkpoint.
 func (c *Checkpointer) SnapshotProgress(ctx context.Context) (*SnapshotCheckpoint, error) {
 	checkpoint := NewSnapshotCheckpoint()
 
+	// Both reads are strongly consistent: right after ResetSnapshotProgress
+	// an eventually consistent read can still see the deleted marker or
+	// completed segments, and the snapshot would be skipped or truncated.
 	res, err := c.svc.GetItem(ctx, &dynamodb.GetItemInput{
-		TableName: aws.String(c.tableName),
-		Key:       c.checkpointKey("snapshot#complete"),
+		TableName:      aws.String(c.tableName),
+		Key:            c.checkpointKey("snapshot#complete"),
+		ConsistentRead: aws.Bool(true),
 	})
 	if err != nil {
 		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); !ok {
@@ -483,22 +651,35 @@ func (c *Checkpointer) SnapshotProgress(ctx context.Context) (*SnapshotCheckpoin
 	}
 
 	hashName, hashVal := c.hashAttrName(), c.hashKeyValue()
-	queryRes, err := c.svc.Query(ctx, &dynamodb.QueryInput{
-		TableName:              aws.String(c.tableName),
-		KeyConditionExpression: aws.String(hashName + " = :hash AND begins_with(ShardID, :snapshot_prefix)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":hash":            &types.AttributeValueMemberS{Value: hashVal},
-			":snapshot_prefix": &types.AttributeValueMemberS{Value: "snapshot#segment#"},
-		},
-	})
-	if err != nil {
-		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); !ok {
-			return nil, fmt.Errorf("querying snapshot progress: %w", err)
+	var startKey map[string]types.AttributeValue
+	for {
+		queryRes, err := c.svc.Query(ctx, &dynamodb.QueryInput{
+			TableName:              aws.String(c.tableName),
+			KeyConditionExpression: aws.String(hashName + " = :hash AND begins_with(ShardID, :snapshot_prefix)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":hash":            &types.AttributeValueMemberS{Value: hashVal},
+				":snapshot_prefix": &types.AttributeValueMemberS{Value: "snapshot#segment#"},
+			},
+			ConsistentRead:    aws.Bool(true),
+			ExclusiveStartKey: startKey,
+		})
+		if err != nil {
+			if _, ok := errors.AsType[*types.ResourceNotFoundException](err); !ok {
+				return nil, fmt.Errorf("querying snapshot progress: %w", err)
+			}
+			return checkpoint, nil
 		}
-		return checkpoint, nil
+		c.addSegmentProgress(checkpoint, queryRes.Items)
+		if len(queryRes.LastEvaluatedKey) == 0 {
+			return checkpoint, nil
+		}
+		startKey = queryRes.LastEvaluatedKey
 	}
+}
 
-	for _, item := range queryRes.Items {
+// addSegmentProgress parses snapshot segment rows into checkpoint.
+func (c *Checkpointer) addSegmentProgress(checkpoint *SnapshotCheckpoint, items []map[string]types.AttributeValue) {
+	for _, item := range items {
 		shardID, ok := item["ShardID"].(*types.AttributeValueMemberS)
 		if !ok {
 			c.log.Warn("Unexpected ShardID type in snapshot checkpoint item, skipping.")
@@ -527,18 +708,27 @@ func (c *Checkpointer) SnapshotProgress(ctx context.Context) (*SnapshotCheckpoin
 			state.Complete = complete.Value
 		}
 
+		if total, ok := item["TotalSegments"].(*types.AttributeValueMemberN); ok && checkpoint.TotalSegments == 0 {
+			if n, err := strconv.Atoi(total.Value); err == nil && n > 0 {
+				checkpoint.TotalSegments = n
+			}
+		}
+
 		checkpoint.SegmentProgress[segmentID] = state
 	}
-
-	return checkpoint, nil
 }
 
 // UpdateSnapshotProgress updates the checkpoint for a snapshot segment.
-func (c *Checkpointer) UpdateSnapshotProgress(ctx context.Context, segment int, lastKey map[string]types.AttributeValue, recordsRead int64) error {
+// totalSegments is the scan's segment count, stored with the row so a resume
+// keeps the segmentation the positions were read under; zero stores none.
+func (c *Checkpointer) UpdateSnapshotProgress(ctx context.Context, segment, totalSegments int, lastKey map[string]types.AttributeValue, recordsRead int64) error {
 	shardID := fmt.Sprintf("snapshot#segment#%d", segment)
 
 	item := c.checkpointKey(shardID)
 	item["RecordsRead"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(recordsRead, 10)}
+	if totalSegments > 0 {
+		item["TotalSegments"] = &types.AttributeValueMemberN{Value: strconv.Itoa(totalSegments)}
+	}
 
 	if lastKey == nil {
 		// Segment complete
@@ -572,6 +762,105 @@ func (c *Checkpointer) MarkSnapshotComplete(ctx context.Context) error {
 		return fmt.Errorf("marking snapshot complete: %w", err)
 	}
 
+	// The marker is the durable fact, so a failure to clear the request is
+	// only logged: a stale requested row is harmless once the marker exists.
+	// Without a signal table the row is never written, so no delete is sent.
+	if c.clearSnapshotRequest {
+		if _, err := c.svc.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+			TableName: aws.String(c.tableName),
+			Key:       c.checkpointKey("snapshot#requested"),
+		}); err != nil {
+			c.log.Warnf("Failed to clear requested snapshot row: %v", err)
+		}
+	}
+
 	c.log.Info("Marked snapshot as complete in checkpoint table")
+	return nil
+}
+
+// MarkSnapshotRequested durably records that an incremental snapshot has been
+// requested, so the request survives a restart before the snapshot completes.
+func (c *Checkpointer) MarkSnapshotRequested(ctx context.Context) error {
+	item := c.checkpointKey("snapshot#requested")
+	item["Requested"] = &types.AttributeValueMemberBOOL{Value: true}
+	if _, err := c.svc.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(c.tableName),
+		Item:      item,
+	}); err != nil {
+		return fmt.Errorf("marking snapshot requested: %w", err)
+	}
+	return nil
+}
+
+// SnapshotRequested reports whether an incremental snapshot request is
+// recorded. The read is strongly consistent so a request written just before
+// a restart is not missed.
+func (c *Checkpointer) SnapshotRequested(ctx context.Context) (bool, error) {
+	res, err := c.svc.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName:      aws.String(c.tableName),
+		Key:            c.checkpointKey("snapshot#requested"),
+		ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+			return false, nil
+		}
+		return false, fmt.Errorf("getting snapshot requested status: %w", err)
+	}
+	return res != nil && res.Item != nil, nil
+}
+
+// ResetSnapshotProgress deletes every snapshot segment position and then the
+// snapshot completion marker, so the next snapshot starts from scratch.
+// Segments go first and the marker last: the reset runs before any shard
+// reader advances a stream checkpoint, so a crash midway leaves the snapshot
+// complete and still stale, and the next start resets it again. Segment rows
+// are found with their own Query rather than SnapshotProgress, which stops
+// at the completion marker and would skip them. The requested row is kept:
+// it is how a signal-only reset survives a crash, and MarkSnapshotComplete
+// clears it when a signal table is configured.
+func (c *Checkpointer) ResetSnapshotProgress(ctx context.Context) error {
+	hashName, hashVal := c.hashAttrName(), c.hashKeyValue()
+	var startKey map[string]types.AttributeValue
+	for {
+		out, err := c.svc.Query(ctx, &dynamodb.QueryInput{
+			TableName:              aws.String(c.tableName),
+			KeyConditionExpression: aws.String(hashName + " = :hash AND begins_with(ShardID, :snapshot_prefix)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":hash":            &types.AttributeValueMemberS{Value: hashVal},
+				":snapshot_prefix": &types.AttributeValueMemberS{Value: "snapshot#segment#"},
+			},
+			ConsistentRead:    aws.Bool(true),
+			ExclusiveStartKey: startKey,
+		})
+		if err != nil {
+			if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+				break
+			}
+			return fmt.Errorf("querying snapshot segments: %w", err)
+		}
+		for _, item := range out.Items {
+			shardID, ok := item[checkpointRangeKey].(*types.AttributeValueMemberS)
+			if !ok {
+				continue
+			}
+			if _, err := c.svc.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+				TableName: aws.String(c.tableName),
+				Key:       c.checkpointKey(shardID.Value),
+			}); err != nil {
+				return fmt.Errorf("deleting snapshot progress row %s: %w", shardID.Value, err)
+			}
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		startKey = out.LastEvaluatedKey
+	}
+	if _, err := c.svc.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName: aws.String(c.tableName),
+		Key:       c.checkpointKey("snapshot#complete"),
+	}); err != nil {
+		return fmt.Errorf("deleting snapshot completion marker: %w", err)
+	}
 	return nil
 }

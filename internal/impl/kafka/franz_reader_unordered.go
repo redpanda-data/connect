@@ -47,31 +47,20 @@ const (
 // Deprecated: Use the franz_reader_toggled variant instead.
 func FranzReaderUnorderedConfigFields() []*service.ConfigField {
 	return []*service.ConfigField{
-		service.NewStringField(kruFieldConsumerGroup).
-			Description("An optional consumer group to consume as. When specified the partitions of specified topics are automatically distributed across consumers sharing a consumer group, and partition offsets are automatically committed and resumed under this name. Consumer groups are not supported when specifying explicit partitions to consume from in the `topics` field.").
-			ShortDescription("An optional consumer group to consume as. Partitions and offsets are managed automatically across the group.").
-			Optional(),
-		service.NewIntField(kruFieldCheckpointLimit).
-			Description("Determines how many messages of the same partition can be processed in parallel before applying back pressure. When a message of a given offset is delivered to the output the offset is only allowed to be committed when all messages of prior offsets have also been delivered, this ensures at-least-once delivery guarantees. However, this mechanism also increases the likelihood of duplicates in the event of crashes or server faults, reducing the checkpoint limit will mitigate this.").
-			ShortDescription("How many messages of the same partition may be processed in parallel before back pressure is applied.").
-			Default(1024).
-			Advanced(),
-		service.NewDurationField(kruFieldCommitPeriod).
-			Description("The period of time between each commit of the current partition offsets. Offsets are always committed during shutdown.").
+		franzConsumerGroupField(kruFieldConsumerGroup),
+		franzCheckpointLimitField(kruFieldCheckpointLimit).Advanced(),
+		commitPeriodField(kruFieldCommitPeriod).Version("4.3.0").
 			Default("5s").
 			Advanced(),
 		service.NewBoolField(kruFieldMultiHeader).
-			Description("Decode headers into lists to allow handling of multiple values with the same key").
+			Description("Decode headers into lists to allow the handling of multiple values with the same key.").Version("4.10.0").
 			Default(false).
 			Advanced(),
 		service.NewBatchPolicyField(kruFieldBatching).
-			Description("Allows you to configure a xref:configuration:batching.adoc[batching policy] that applies to individual topic partitions in order to batch messages together before flushing them for processing. Batching can be beneficial for performance as well as useful for windowed processing, and doing so this way preserves the ordering of topic partitions.").
+			Description("Configure a xref:configuration:batching.adoc[batching policy] that applies to individual topic partitions, so that the input batches messages together before flushing them for processing. Batching can improve performance and is useful for windowed processing. Batching this way preserves the ordering of topic partitions.").Version("4.15.0").
 			ShortDescription("Batching policy applied per topic partition, grouping messages before they are flushed for processing.").
 			Advanced(),
-		service.NewDurationField(kruFieldTopicLagRefreshPeriod).
-			Description("The period of time between each topic lag refresh cycle.").
-			Default("5s").
-			Advanced(),
+		franzTopicLagRefreshPeriodField(kruFieldTopicLagRefreshPeriod).Version("4.54.1"),
 	}
 }
 
@@ -91,11 +80,18 @@ type FranzReaderUnordered struct {
 
 	franzRecordToMsgFn func(record *kgo.Record) *service.Message
 
-	consumerGroup         string
-	checkpointLimit       int
-	commitPeriod          time.Duration
-	batchPolicy           service.BatchPolicy
-	topicLagRefreshPeriod time.Duration
+	consumerGroup           string
+	checkpointLimit         int
+	commitPeriod            time.Duration
+	batchPolicy             service.BatchPolicy
+	topicLagRefreshPeriod   time.Duration
+	uncommittedFromLogStart bool
+
+	// lagMetricName is the name of the consumer lag gauge emitted by this
+	// reader. It is owned by the input rather than the reader so that inputs
+	// which can be served by either reader implementation emit a consistent
+	// metric name.
+	lagMetricName string
 
 	batchChan atomic.Value
 	res       *service.Resources
@@ -117,15 +113,17 @@ func (f *FranzReaderUnordered) storeBatchChan(c chan batchWithAckFn) {
 // Deprecated: Use the toggled variant in future.
 func NewFranzReaderUnorderedFromConfig(conf *service.ParsedConfig, res *service.Resources, opts ...kgo.Opt) (*FranzReaderUnordered, error) {
 	f := FranzReaderUnordered{
-		res:     res,
-		log:     res.Logger(),
-		shutSig: shutdown.NewSignaller(),
+		res:           res,
+		log:           res.Logger(),
+		shutSig:       shutdown.NewSignaller(),
+		lagMetricName: lagMetricNameKafka,
 	}
 	f.clientOpts = func() ([]kgo.Opt, error) {
 		return slices.Clone(opts), nil
 	}
 
 	f.consumerGroup, _ = conf.FieldString(kruFieldConsumerGroup)
+	f.uncommittedFromLogStart = readsUncommittedFromLogStart(conf)
 
 	var err error
 	if f.checkpointLimit, err = conf.FieldInt(kruFieldCheckpointLimit); err != nil {
@@ -182,6 +180,11 @@ func (f *FranzReaderUnordered) recordToMessage(record *kgo.Record, consumerLag *
 //------------------------------------------------------------------------------
 
 type partitionTracker struct {
+	// batcherLock guards the batcher and topBatchRecord. A batch flushed from
+	// the batcher must also be registered with the checkpointer (see track)
+	// before this lock is released, otherwise the timed flush in loop and a
+	// flush triggered by add could register their batches in the opposite
+	// order to the one they were flushed in.
 	batcherLock    sync.Mutex
 	topBatchRecord *kgo.Record
 	batcher        *service.Batcher
@@ -234,7 +237,11 @@ func (p *partitionTracker) loop() {
 			return
 		}
 
+		// The batcher is not safe for concurrent use, and add is feeding it
+		// from the fetch loop while this runs.
+		p.batcherLock.Lock()
 		tNext, exists := p.batcher.UntilNext()
+		p.batcherLock.Unlock()
 		if !exists {
 			if flushBatchTicker != nil {
 				flushBatchTicker.Stop()
@@ -259,7 +266,7 @@ func (p *partitionTracker) loop() {
 		select {
 		case <-flushBatch:
 			var sendBatch service.MessageBatch
-			var sendRecord *kgo.Record
+			var releaseFn func() **kgo.Record
 
 			// Wrap this in a closure to make locking/unlocking easier.
 			func() {
@@ -277,12 +284,12 @@ func (p *partitionTracker) loop() {
 				if sendBatch, _ = p.batcher.Flush(closeAtLeisureCtx); len(sendBatch) == 0 {
 					return
 				}
-				sendRecord = p.topBatchRecord
+				releaseFn = p.track(sendBatch, p.topBatchRecord)
 				p.topBatchRecord = nil
 			}()
 
 			if len(sendBatch) > 0 {
-				if err := p.sendBatch(closeAtLeisureCtx, sendBatch, sendRecord); err != nil {
+				if err := p.sendBatch(closeAtLeisureCtx, sendBatch, releaseFn); err != nil {
 					return
 				}
 			}
@@ -292,11 +299,20 @@ func (p *partitionTracker) loop() {
 	}
 }
 
-func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch, r *kgo.Record) error {
+// track registers a flushed batch with the checkpointer, with r as the record
+// to commit once the batch and every batch registered before it are
+// acknowledged. The checkpointer assumes batches are registered in offset
+// order, so when a batcher is in use this must be called while still holding
+// the batcherLock that the batch was flushed under. Registering after the lock
+// is released lets a later batch get in first, and acknowledging that batch
+// would then commit an offset beyond the earlier, still unacknowledged, one.
+func (p *partitionTracker) track(b service.MessageBatch, r *kgo.Record) func() **kgo.Record {
 	p.checkpointerLock.Lock()
-	releaseFn := p.checkpointer.Track(r, int64(len(b)))
-	p.checkpointerLock.Unlock()
+	defer p.checkpointerLock.Unlock()
+	return p.checkpointer.Track(r, int64(len(b)))
+}
 
+func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch, releaseFn func() **kgo.Record) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -327,6 +343,7 @@ func (p *partitionTracker) sendBatch(ctx context.Context, b service.MessageBatch
 
 func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
 	var sendBatch service.MessageBatch
+	var releaseFn func() **kgo.Record
 	if p.batcher != nil {
 		// Wrap this in a closure to make locking/unlocking easier.
 		func() {
@@ -335,7 +352,12 @@ func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int)
 
 			if p.batcher.Add(m.msg) {
 				// Batch triggered, we flush it here synchronously.
-				sendBatch, _ = p.batcher.Flush(ctx)
+				if sendBatch, _ = p.batcher.Flush(ctx); len(sendBatch) > 0 {
+					releaseFn = p.track(sendBatch, m.r)
+				}
+				// The flush took every pending message with it, so the timed
+				// flush has nothing left that this record would represent.
+				p.topBatchRecord = nil
 			} else {
 				// Otherwise store the latest record as the representative of the
 				// pending batch offset. This will be used by the timer based
@@ -345,13 +367,14 @@ func (p *partitionTracker) add(ctx context.Context, m *msgWithRecord, limit int)
 		}()
 	} else {
 		sendBatch = service.MessageBatch{m.msg}
+		releaseFn = p.track(sendBatch, m.r)
 	}
 
 	if len(sendBatch) > 0 {
 		// Ignoring in the error here is fine, it implies shut down has been
 		// triggered and we would only acknowledge the message by committing it
 		// if it were successfully delivered.
-		_ = p.sendBatch(ctx, sendBatch, m.r)
+		_ = p.sendBatch(ctx, sendBatch, releaseFn)
 	}
 
 	p.checkpointerLock.Lock()
@@ -394,105 +417,63 @@ func (p *partitionTracker) close(ctx context.Context) error {
 
 //------------------------------------------------------------------------------
 
+// checkpointTracker hands the records of the poll loop to the
+// partitionTracker of their partition. Which partitions have one is decided
+// by the embedded partitionOwnership alone, whose assign and revoke the
+// rebalance callbacks call directly.
 type checkpointTracker struct {
-	mut    sync.Mutex
-	topics map[string]map[int32]*partitionTracker
-
-	res       *service.Resources
-	batchChan chan<- batchWithAckFn
-	commitFn  func(r *kgo.Record)
-	batchPol  service.BatchPolicy
+	*partitionOwnership[partitionTracker]
 }
 
+// newCheckpointTracker creates a checkpointTracker. holdOnFirstRecord must be
+// set when no consumer group hands out the partitions, see
+// partitionOwnership.holdOnFirstRecord, and starts is nil when the input
+// keeps no fetch starts.
 func newCheckpointTracker(
 	res *service.Resources,
 	batchChan chan<- batchWithAckFn,
 	releaseFn func(r *kgo.Record),
 	batchPol service.BatchPolicy,
+	holdOnFirstRecord bool,
+	starts *fetchStarts,
 ) *checkpointTracker {
 	return &checkpointTracker{
-		topics:    map[string]map[int32]*partitionTracker{},
-		res:       res,
-		batchChan: batchChan,
-		commitFn:  releaseFn,
-		batchPol:  batchPol,
+		partitionOwnership: newPartitionOwnership(res.Logger(), holdOnFirstRecord, starts, func() *partitionTracker {
+			var batcher *service.Batcher
+			if !batchPol.IsNoop() {
+				var err error
+				if batcher, err = batchPol.NewBatcher(res); err != nil {
+					res.Logger().Errorf("Failed to initialise batch policy: %v, falling back to individual message delivery", err)
+					batcher = nil
+				}
+			}
+			return newPartitionTracker(batcher, batchChan, releaseFn)
+		}, func(ctx context.Context, tracker *partitionTracker) {
+			tracker.markRevoked()
+			_ = tracker.close(ctx)
+		}),
 	}
 }
 
 func (c *checkpointTracker) close() {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for _, partitions := range c.topics {
-		for _, tracker := range partitions {
-			_ = tracker.close(context.Background())
-		}
+	for tracker := range c.trackers() {
+		_ = tracker.close(context.Background())
 	}
 }
 
-func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, limit int) (pauseFetch bool) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	topicTracker := c.topics[m.r.Topic]
-	if topicTracker == nil {
-		topicTracker = map[int32]*partitionTracker{}
-		c.topics[m.r.Topic] = topicTracker
-	}
-
-	partTracker := topicTracker[m.r.Partition]
-	if partTracker == nil {
-		var batcher *service.Batcher
-		if !c.batchPol.IsNoop() {
-			var err error
-			if batcher, err = c.batchPol.NewBatcher(c.res); err != nil {
-				c.res.Logger().Errorf("Failed to initialise batch policy: %v, falling back to individual message delivery", err)
-				batcher = nil
-			}
-		}
-		partTracker = newPartitionTracker(batcher, c.batchChan, c.commitFn)
-		topicTracker[m.r.Partition] = partTracker
-	}
-
-	return partTracker.add(ctx, m, limit)
+// addRecord tracks a record polled when the assignment epoch was epoch. A
+// record of a partition this input does not hold, or holds again since the
+// poll, is discarded, see partitionOwnership for why.
+func (c *checkpointTracker) addRecord(ctx context.Context, m *msgWithRecord, epoch uint64, limit int) (pauseFetch bool) {
+	c.admit(m.r.Topic, m.r.Partition, epoch, m.r.Offset, func(tracker *partitionTracker) {
+		pauseFetch = tracker.add(ctx, m, limit)
+	})
+	return pauseFetch
 }
 
 func (c *checkpointTracker) pauseFetch(topic string, partition int32, limit int) bool {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	topicTracker := c.topics[topic]
-	if topicTracker == nil {
-		return false
-	}
-	partTracker := topicTracker[partition]
-	if partTracker == nil {
-		return false
-	}
-
-	return partTracker.pauseFetch(limit)
-}
-
-func (c *checkpointTracker) removeTopicPartitions(ctx context.Context, m map[string][]int32) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for topicName, lostTopic := range m {
-		trackedTopic, exists := c.topics[topicName]
-		if !exists {
-			continue
-		}
-		for _, lostPartition := range lostTopic {
-			if trackedPartition, exists := trackedTopic[lostPartition]; exists {
-				trackedPartition.markRevoked()
-				_ = trackedPartition.close(ctx)
-			}
-			delete(trackedTopic, lostPartition)
-		}
-		if len(trackedTopic) == 0 {
-			delete(c.topics, topicName)
-		}
-	}
+	tracker := c.tracker(topic, partition)
+	return tracker != nil && tracker.pauseFetch(limit)
 }
 
 //------------------------------------------------------------------------------
@@ -542,7 +523,8 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			cl.MarkCommitRecords(r)
 		}
 	}
-	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy)
+	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
+	checkpoints := newCheckpointTracker(f.res, batchChan, commitFn, f.batchPolicy, f.consumerGroup == "", starts)
 
 	clientOpts, err := f.clientOpts()
 	if err != nil {
@@ -555,11 +537,14 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
-				checkpoints.removeTopicPartitions(rctx, m)
+				checkpoints.revoke(rctx, m)
 			}),
 			kgo.OnPartitionsLost(func(rctx context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
-				checkpoints.removeTopicPartitions(rctx, m)
+				checkpoints.revoke(rctx, m)
+			}),
+			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+				checkpoints.assign(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -580,8 +565,9 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 	go func() {
 		var consumerLag *ConsumerLag
 		if f.consumerGroup != "" {
-			topicLagGauge := f.res.Metrics().NewGauge("kafka_lag", "topic", "partition")
-			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, f.topicLagRefreshPeriod)
+			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
+			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
+			consumerLag = NewConsumerLag(cl, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, starts)
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}
@@ -609,6 +595,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
 			fetches := cl.PollFetches(stallCtx)
 			pollDone()
+			assignEpoch := checkpoints.pollEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client
@@ -650,7 +637,7 @@ func (f *FranzReaderUnordered) Connect(ctx context.Context) error {
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				record := iter.Next()
-				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), f.checkpointLimit) {
+				if checkpoints.addRecord(closeCtx, f.recordToMessage(record, consumerLag), assignEpoch, f.checkpointLimit) {
 					pauseTopicPartitions[record.Topic] = append(pauseTopicPartitions[record.Topic], record.Partition)
 				}
 			}

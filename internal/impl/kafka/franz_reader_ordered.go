@@ -39,32 +39,55 @@ const (
 	kroFieldMaxYieldBatchBytes    = "max_yield_batch_bytes"
 )
 
+// commitPeriodField returns the commit_period field of the Kafka inputs that
+// commit consumer group offsets on a timer.
+func commitPeriodField(name string) *service.ConfigField {
+	return service.NewDurationField(name).
+		Description("The period of time between each commit of the current partition offsets to the consumer group. Offsets are always committed during shutdown.")
+}
+
+// franzConsumerGroupField returns the consumer group field shared by the
+// ordered and unordered franz-go readers.
+func franzConsumerGroupField(name string) *service.ConfigField {
+	return service.NewStringField(name).
+		Description(`An optional consumer group. When you specify this value:
+
+- The partitions of any topics specified in the ` + "`topics`" + ` field are automatically distributed across consumers that share the consumer group.
+- Partition offsets are automatically committed and resumed under this name.
+
+Consumer groups are not supported when you specify explicit partitions to consume from in the ` + "`topics`" + ` field.`).
+		ShortDescription("An optional consumer group to consume as. Partitions and offsets are managed automatically across the group.").
+		Optional()
+}
+
+// franzTopicLagRefreshPeriodField returns the consumer lag refresh interval
+// field shared by the ordered and unordered franz-go readers.
+func franzTopicLagRefreshPeriodField(name string) *service.ConfigField {
+	return service.NewDurationField(name).
+		Description("The interval between consumer lag refreshes. During each cycle, this input asks the brokers for the consumer group's committed offsets and the partition end offsets. It records the difference (the number of unread messages) for each topic partition in the consumer lag metric and the `kafka_lag` metadata field. The total for the partitions assigned to this input is also set as the `input_pending` gauge. The brokers count the lag of a partition with no committed offset from its log start. Unless `start_offset` is `earliest`, such a partition counts in that total from the first record this input fetched from it instead. Lag is only refreshed when `consumer_group` is set. This field accepts Go duration format strings such as `100ms`, `1s`, or `5s`.").
+		Default("5s").
+		Advanced()
+}
+
 // FranzReaderOrderedConfigFields returns config fields for customising the
 // behaviour of kafka reader with strict ordering using the franz-go library.
 func FranzReaderOrderedConfigFields() []*service.ConfigField {
 	return []*service.ConfigField{
-		service.NewStringField(kroFieldConsumerGroup).
-			Description("An optional consumer group to consume as. When specified the partitions of specified topics are automatically distributed across consumers sharing a consumer group, and partition offsets are automatically committed and resumed under this name. Consumer groups are not supported when specifying explicit partitions to consume from in the `topics` field.").
-			ShortDescription("An optional consumer group to consume as. Partitions and offsets are managed automatically across the group.").
-			Optional(),
-		service.NewDurationField(kroFieldCommitPeriod).
-			Description("The period of time between each commit of the current partition offsets. Offsets are always committed during shutdown.").
+		franzConsumerGroupField(kroFieldConsumerGroup),
+		commitPeriodField(kroFieldCommitPeriod).
 			Default("5s").
 			Advanced(),
 		service.NewStringField(kroFieldPartitionBuffer).
-			Description("A buffer size (in bytes) for each consumed partition, allowing records to be queued internally before flushing. Increasing this may improve throughput at the cost of higher memory utilisation. Note that each buffer can grow slightly beyond this value.").
+			Description("A buffer size (in bytes) for each consumed partition, which allows the internal queuing of records before they are flushed. Increasing this value may improve throughput but results in higher memory utilization.\n\nEach buffer can grow slightly beyond this value.").
 			ShortDescription("Buffer size in bytes for each consumed partition, queueing records before they are flushed.").
 			Default("1MB").
 			Advanced(),
-		service.NewDurationField(kroFieldTopicLagRefreshPeriod).
-			Description("The period of time between each topic lag refresh cycle.").
-			Default("5s").
-			Advanced(),
+		franzTopicLagRefreshPeriodField(kroFieldTopicLagRefreshPeriod),
 		service.NewStringField(kroFieldMaxYieldBatchBytes).
 			Description("The maximum size (in bytes) for each batch yielded by this input. " +
 				"This value must be less than or equal to the `partition_buffer_bytes`. " +
 				"If using Redpanda output, this value should not be greater than the `max_message_bytes` option value (1MB by default), " +
-				"and for high-throughput scenarios they should be equal.").
+				"and for high-throughput scenarios they should be equal.").Version("4.55.0").
 			ShortDescription("Maximum size in bytes of each batch yielded by this input. Must not exceed partition_buffer_bytes.").
 			Default("32KB").
 			Advanced(),
@@ -80,12 +103,19 @@ type FranzReaderOrdered struct {
 	partState *partitionState
 	Client    *kgo.Client
 
-	consumerGroup         string
-	commitPeriod          time.Duration
-	cacheLimit            uint64
-	readBackOff           backoff.BackOff
-	topicLagRefreshPeriod time.Duration
-	batchMaxSize          uint64
+	consumerGroup           string
+	commitPeriod            time.Duration
+	cacheLimit              uint64
+	readBackOff             backoff.BackOff
+	topicLagRefreshPeriod   time.Duration
+	uncommittedFromLogStart bool
+	batchMaxSize            uint64
+
+	// lagMetricName is the name of the consumer lag gauge emitted by this
+	// reader. It is owned by the input rather than the reader so that inputs
+	// which can be served by either reader implementation emit a consistent
+	// metric name.
+	lagMetricName string
 
 	res     *service.Resources
 	log     *service.Logger
@@ -100,14 +130,16 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
 	readBackOff.MaxElapsedTime = 0
 
 	f := FranzReaderOrdered{
-		readBackOff: readBackOff,
-		res:         res,
-		log:         res.Logger(),
-		shutSig:     shutdown.NewSignaller(),
-		clientOpts:  optsFn,
+		readBackOff:   readBackOff,
+		res:           res,
+		log:           res.Logger(),
+		shutSig:       shutdown.NewSignaller(),
+		clientOpts:    optsFn,
+		lagMetricName: lagMetricNameRedpanda,
 	}
 
 	f.consumerGroup, _ = conf.FieldString(kroFieldConsumerGroup)
+	f.uncommittedFromLogStart = readsUncommittedFromLogStart(conf)
 
 	var err error
 	if f.cacheLimit, err = bytesFromStrField(kroFieldPartitionBuffer, conf); err != nil {
@@ -339,101 +371,58 @@ func (p *partitionCache) markRevoked() {
 
 //------------------------------------------------------------------------------
 
+// partitionState hands the records of the poll loop to the partitionCache of
+// their partition. Which partitions have one is decided by the embedded
+// partitionOwnership alone, whose assign and revoke the rebalance callbacks
+// call directly.
 type partitionState struct {
-	mut    sync.Mutex
-	topics map[string]map[int32]*partitionCache
-
-	commitFn func(r *kgo.Record)
+	*partitionOwnership[partitionCache]
 }
 
-func newPartitionState(releaseFn func(r *kgo.Record)) *partitionState {
+// newPartitionState creates a partitionState. holdOnFirstRecord must be set
+// when no consumer group hands out the partitions, see
+// partitionOwnership.holdOnFirstRecord, and starts is nil when the input keeps
+// no fetch starts.
+func newPartitionState(log *service.Logger, releaseFn func(r *kgo.Record), holdOnFirstRecord bool, starts *fetchStarts) *partitionState {
 	return &partitionState{
-		topics:   map[string]map[int32]*partitionCache{},
-		commitFn: releaseFn,
+		partitionOwnership: newPartitionOwnership(log, holdOnFirstRecord, starts, func() *partitionCache {
+			return newPartitionCache(releaseFn)
+		}, func(_ context.Context, partCache *partitionCache) {
+			partCache.markRevoked()
+		}),
 	}
 }
 
 func (c *partitionState) pop() *batchWithAckFn {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for _, v := range c.topics {
-		for _, p := range v {
-			if b := p.pop(); b != nil {
-				return b
-			}
+	for partCache := range c.trackers() {
+		if b := partCache.pop(); b != nil {
+			return b
 		}
 	}
 	return nil
 }
 
-func (c *partitionState) addRecords(topic string, partition int32, batch *batchWithRecords, bufferSize, maxBatchSize uint64) (pauseFetch bool) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	topicTracker := c.topics[topic]
-	if topicTracker == nil {
-		topicTracker = map[int32]*partitionCache{}
-		c.topics[topic] = topicTracker
-	}
-
-	partCache := topicTracker[partition]
-	if partCache == nil {
-		partCache = newPartitionCache(c.commitFn)
-		topicTracker[partition] = partCache
-	}
-
-	if batch != nil {
-		return partCache.push(bufferSize, maxBatchSize, batch)
-	}
-	return partCache.pauseFetch(bufferSize)
+// addRecords caches records polled when the assignment epoch was epoch. The
+// batch must not be empty. Records of a partition this input does not hold,
+// or holds again since the poll, are discarded, see partitionOwnership for
+// why.
+func (c *partitionState) addRecords(topic string, partition int32, batch *batchWithRecords, epoch, bufferSize, maxBatchSize uint64) (pauseFetch bool) {
+	c.admit(topic, partition, epoch, batch.b[0].r.Offset, func(partCache *partitionCache) {
+		pauseFetch = partCache.push(bufferSize, maxBatchSize, batch)
+	})
+	return pauseFetch
 }
 
 func (c *partitionState) pauseFetch(topic string, partition int32, limit uint64) bool {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	topicTracker := c.topics[topic]
-	if topicTracker == nil {
-		return false
-	}
-	partTracker := topicTracker[partition]
-	if partTracker == nil {
-		return false
-	}
-
-	return partTracker.pauseFetch(limit)
-}
-
-func (c *partitionState) removeTopicPartitions(m map[string][]int32) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	for topicName, lostTopic := range m {
-		trackedTopic, exists := c.topics[topicName]
-		if !exists {
-			continue
-		}
-		for _, lostPartition := range lostTopic {
-			if partCache, exists := trackedTopic[lostPartition]; exists {
-				partCache.markRevoked()
-			}
-			delete(trackedTopic, lostPartition)
-		}
-		if len(trackedTopic) == 0 {
-			delete(c.topics, topicName)
-		}
-	}
+	partCache := c.tracker(topic, partition)
+	return partCache != nil && partCache.pauseFetch(limit)
 }
 
 func (c *partitionState) tallyActivePartitions(pausedPartitions map[string][]int32) (tally int) {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
 	// This may not be 100% accurate, and perhaps even flakey, but as long as
 	// we're able to detect 0 active partitions then we're happy.
-	for topic, parts := range c.topics {
-		tally += (len(parts) - len(pausedPartitions[topic]))
+	for topic, partitions := range c.partitionsPerTopic() {
+		tally += partitions - len(pausedPartitions[topic])
 	}
 	return
 }
@@ -488,7 +477,8 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 		}
 	}
 
-	checkpoints := newPartitionState(commitFn)
+	starts := newFetchStarts(f.consumerGroup, f.uncommittedFromLogStart)
+	checkpoints := newPartitionState(f.log, commitFn, f.consumerGroup == "", starts)
 
 	if f.consumerGroup != "" {
 		clientOpts = append(clientOpts,
@@ -496,19 +486,14 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				if commitErr := c.CommitMarkedOffsets(rctx); commitErr != nil {
 					f.log.Errorf("Commit error on partition revoke: %v", commitErr)
 				}
-				checkpoints.removeTopicPartitions(m)
+				checkpoints.revoke(rctx, m)
 			}),
-			kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+			kgo.OnPartitionsLost(func(rctx context.Context, _ *kgo.Client, m map[string][]int32) {
 				// No point trying to commit our offsets, just clean up our topic map
-				checkpoints.removeTopicPartitions(m)
+				checkpoints.revoke(rctx, m)
 			}),
 			kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
-				for topic, parts := range m {
-					for _, part := range parts {
-						// Adds the partition to our checkpointer
-						checkpoints.addRecords(topic, part, nil, f.cacheLimit, f.batchMaxSize)
-					}
-				}
+				checkpoints.assign(m)
 			}),
 			kgo.ConsumerGroup(f.consumerGroup),
 			kgo.AutoCommitMarks(),
@@ -534,8 +519,9 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 	go func() {
 		var consumerLag *ConsumerLag
 		if f.consumerGroup != "" {
-			topicLagGauge := f.res.Metrics().NewGauge("redpanda_lag", "topic", "partition")
-			consumerLag = NewConsumerLag(f.Client, f.consumerGroup, f.res.Logger(), topicLagGauge, f.topicLagRefreshPeriod)
+			topicLagGauge := f.res.Metrics().NewGauge(f.lagMetricName, "topic", "partition")
+			pendingGauge := f.res.Metrics().NewGauge(InputPendingMetricName)
+			consumerLag = NewConsumerLag(f.Client, f.consumerGroup, f.res.Logger(), topicLagGauge, pendingGauge, f.topicLagRefreshPeriod, starts)
 			consumerLag.Start()
 			defer consumerLag.Stop()
 		}
@@ -559,6 +545,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 			stallCtx, pollDone := context.WithTimeout(closeCtx, time.Second)
 			fetches := f.Client.PollFetches(stallCtx)
 			pollDone()
+			assignEpoch := checkpoints.pollEpoch()
 
 			if errs := fetches.Errors(); len(errs) > 0 {
 				// Any non-temporal error sets this true and we close the client
@@ -601,13 +588,12 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
 				if len(p.Records) == 0 {
 					return
 				}
-
 				batch := recordsToBatch(p.Records, consumerLag)
 				if len(batch.b) == 0 {
 					return
 				}
 
-				if checkpoints.addRecords(p.Topic, p.Partition, &batch, f.cacheLimit, f.batchMaxSize) {
+				if checkpoints.addRecords(p.Topic, p.Partition, &batch, assignEpoch, f.cacheLimit, f.batchMaxSize) {
 					pauseTopicPartitions[p.Topic] = append(pauseTopicPartitions[p.Topic], p.Partition)
 				}
 			})

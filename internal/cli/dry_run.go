@@ -24,6 +24,7 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/kafka/enterprise"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/mcp/repository"
+	"github.com/redpanda-data/connect/v4/internal/rpcplugin"
 )
 
 func isDirectory(path string) bool {
@@ -39,12 +40,13 @@ func dryRunCli(schema *service.ConfigSchema) *cli.Command {
 		&cli.BoolFlag{
 			Name:  "verbose",
 			Value: false,
-			Usage: "Print the lint result for each target file.",
+			Usage: "Print a pass or fail result for each target and list components that do not support connection tests",
 		},
 
 		secretsFlag,
 		envFileFlag,
 		licenseFlag,
+		rpcPluginsFlag,
 	}
 
 	return &cli.Command{
@@ -52,9 +54,14 @@ func dryRunCli(schema *service.ConfigSchema) *cli.Command {
 		Usage: "Parse {{.ProductName}} configs and test the connections of each plugin",
 		Flags: flags,
 		Description: `
-Exits with a status code 1 if any connection errors are detected in a directory:
+Parses each config and tests the connections of its components. For a pipeline config file, it does not lint, so a misspelled field passes. To check fields, use the lint command.
 
-  {{.BinaryName}} dry-run ./foo.yaml`[1:],
+A directory argument is read as a resource repository. Templates in templates/ are registered. Resources in resources/inputs, resources/caches, resources/processors and resources/outputs are tested. Pipeline config files in the directory are not tested. To test pipeline configs, pass the files or a glob:
+
+  {{.BinaryName}} dry-run ./foo.yaml
+  {{.BinaryName}} dry-run './pipelines/*.yaml'
+
+Exits with status code 1 if any connection test fails.`[1:],
 		Action: func(c *cli.Context) error {
 			if err := applyEnvFileFlag(c); err != nil {
 				return err
@@ -74,6 +81,10 @@ Exits with a status code 1 if any connection errors are detected in a directory:
 
 			var err error
 			if r.secretLookupFn, err = parseSecretsFlag(r.logger, c); err != nil {
+				return err
+			}
+
+			if err := rpcplugin.DiscoverAndRegisterPlugins(service.OSFS(), schema.Environment(), rpcPluginPaths(c)); err != nil {
 				return err
 			}
 

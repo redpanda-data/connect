@@ -1,126 +1,201 @@
 version: '3'
 
-# Running Order
+# The snapshot benchmarks follow the benchmark suite contract, see
+# cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
+# - task bench:start                              # up, load, reset, run, down (users table)
+# - task bench:start SCENARIO=snapshot-wide       # the cart table instead of users
+# The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
+# bench:run, bench:down.
 #
-# task bench:setup
-# task bench:run
-# task bench:clear
-# task bench:teardown
+# The pipeline connects in CDB mode, through the CDB root. For PDB mode, point
+# benchmark_config.yaml at the TESTPDB service (see its comment) and also run
+# sqlcl:pdb:drop-cache between runs, since bench:reset only drops the CDB
+# checkpoint cache.
+includes:
+  std:
+    taskfile: ../../../../taskfiles/bench-suite.yml
+    flatten: true
 
-# Running order - Preferred (multiple PDB databases - CDB mode, connect via CDB root):
-# - task oracledb:up
-# - task oracledb:archivelog
-# - task pdb:create
-# - task pdb:setup
-# - task cdb:setup
-# - task sqlcl:pdb:data:users
-# - task connect:run
+# CONTAINER and PORT select the Oracle container and the host port it listens
+# on, so several datasets can live side by side, for example
+# task bench:up CONTAINER=oracledb-big PORT=1533.
+vars:
+  SCENARIO: '{{.SCENARIO | default "snapshot-narrow"}}'
+  # Rows to load into the scenario's table. users (snapshot-narrow) has no
+  # sized column, so ROW_BYTES applies to cart (snapshot-wide) only: it is the
+  # length of its info column, at most 4000 (the cap of RPAD in Oracle SQL).
+  ROWS: '{{.ROWS | default (ternary "3000000" "10000000" (eq .SCENARIO "snapshot-wide"))}}'
+  ROW_BYTES: '{{.ROW_BYTES | default (ternary "1000" "" (eq .SCENARIO "snapshot-wide"))}}'
+  # snapshot_max_batch_size of the input, recorded with the result.
+  BATCH: '{{.BATCH | default "160000"}}'
+  CONTAINER: '{{.CONTAINER | default "oracledb"}}'
+  PORT: '{{.PORT | default "1521"}}'
 
-# Running order (single PDB database - PDB mode, connect via PDB service):
-# - task oracledb:up
-# - task oracledb:archivelog
-# - task pdb:create
-# - task pdb:setup
-# - task sqlcl:pdb:data:users
-# - task connect:run
+env:
+  # Read by benchmark_config.yaml.
+  BENCH_ORACLE_DSN: 'oracle://c%23%23testdb:testdb123@localhost:{{.PORT}}/FREE'
+  BENCH_VAR_BATCH: '{{.BATCH}}'
 
 tasks:
 
-  bench:setup:
-    desc: Full CDB setup (preferred multi-PDB mode)
+  bench:up:
+    desc: Start Oracle, enable archive logging, create TESTPDB, its tables and the CDB users
     cmds:
-      - task: oracledb:up
-      - cmd: echo "Waiting for OracleDB..." && sleep 10
+      - task: bench:down
+      - docker run -d
+          --name {{.CONTAINER}}
+          -p {{.PORT}}:1521
+          -e ORACLE_PWD=YourPassword123
+          container-registry.oracle.com/database/free:latest-lite
+      - task: oracledb:wait
       - task: oracledb:archivelog
-      - cmd: echo "Configuring archive log" && sleep 5
       - task: pdb:create
       - task: pdb:setup
       - task: cdb:setup
-      - cmd: echo "Inserting test data, please hold..."
-      - task: sqlcl:pdb:data:users
 
-  bench:teardown:
-    desc: Teardown benchmark
+  bench:load:
+    desc: Empty the tables and load the scenario's table with ROWS rows (APPEND=1 keeps what is there)
     cmds:
-      - task: oracledb:down
+      - task: oracledb:check-recovery-area
+      - task: sqlcl:truncate
+      - task: 'load:{{.SCENARIO}}'
 
-  bench:clear:
-    desc: Clear benchmark in preparation for a new run
+  bench:reset:
+    desc: Clear what a run leaves behind, so the next run snapshots again
     cmds:
       - task: sqlcl:cdb:drop-cache
-      - cmd: rm ./benchmark_results.json
 
   bench:run:
-    desc: Run benchmark
+    desc: Run the snapshot benchmark on the loaded data until the snapshot is done, and write result.json
     cmds:
-      - task: connect:run
+      - task: bench:connect
+        vars:
+          CONFIG: ./benchmark_config.yaml
 
-  oracledb:up:
+  bench:down:
+    desc: Stop and remove the Oracle container
+    # Quiet and successful when the container does not exist.
+    cmd: docker rm -fv {{.CONTAINER}} >/dev/null 2>&1 || true
+
+  load:snapshot-narrow:
+    internal: true
     cmds:
-      - docker run -d
-          --name oracledb
-          -p 1521:1521
-          -e ORACLE_PWD=YourPassword123
-          container-registry.oracle.com/database/free:latest-lite
+      - task: sqlcl:pdb:data:users
+        vars: {TOTAL: '{{.ROWS}}'}
 
-  oracledb:down:
-    cmd: docker rm -fv oracledb
+  load:snapshot-wide:
+    internal: true
+    preconditions:
+      - sh: '[ "{{.ROW_BYTES}}" -le 4000 ]'
+        msg: 'ROW_BYTES is the length of the info column of cart, at most 4000 (the cap of RPAD in Oracle SQL)'
+    cmds:
+      - task: sqlcl:pdb:data:cart
+        vars: {TOTAL: '{{.ROWS}}', CART_BYTES: '{{.ROW_BYTES}}'}
+
+  oracledb:wait:
+    desc: Wait until the database in the container is open
+    internal: true
+    cmd: |
+      for i in $(seq 1 150); do
+        if docker logs {{.CONTAINER}} 2>&1 | grep -q 'DATABASE IS READY TO USE'; then exit 0; fi
+        sleep 2
+      done
+      echo "Oracle did not open within 300s, see: task oracledb:logs" >&2
+      exit 1
+
+  sqlcl:truncate:
+    desc: Truncate all benchmark tables in TESTPDB (skipped with APPEND=1)
+    status:
+      - '[ -n "{{.APPEND}}" ]'
+    cmd: |
+      docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB <<'SQL'
+      WHENEVER SQLERROR EXIT FAILURE
+      TRUNCATE TABLE testdb.users;
+      TRUNCATE TABLE testdb.products;
+      TRUNCATE TABLE testdb.cart;
+      SQL
+
+  # ── Data setup ───────────────────────────────────────────────────────────────
 
   oracledb:logs:
-    cmd: docker logs -f oracledb
+    cmd: docker logs -f {{.CONTAINER}}
 
   oracledb:archivelog:
     desc: Enable ARCHIVELOG mode (required for LogMiner/CDC). Must be run after oracledb:up.
     cmds:
-      - docker exec oracledb mkdir -p /opt/oracle/oradata/recovery_area
-      - docker exec -i oracledb sqlplus / as sysdba < archivelog_enable.sql
-      - docker exec oracledb lsnrctl start || true
+      - docker exec {{.CONTAINER}} mkdir -p /opt/oracle/oradata/recovery_area
+      - docker exec -i {{.CONTAINER}} sqlplus / as sysdba < archivelog_enable.sql
+      - docker exec {{.CONTAINER}} lsnrctl start || true
       - task: rman:setup
+
+  oracledb:check-recovery-area:
+    desc: Fail when the recovery area is more than 40% full, before a load that could fill it
+    # Every row loaded is also written to the archived redo logs, which fill the
+    # 20 GB recovery area (retention_setup.sql). Once it is full the database
+    # stops with ORA-00257 and the load hangs. The lite image has no RMAN to
+    # delete the logs, so start a fresh container instead: bench:start always
+    # does. A default snapshot-wide load writes about 9.4 GB, 47% of the area, so
+    # a second one in the same container is refused.
+    internal: true
+    cmd: |
+      used=$(printf "WHENEVER SQLERROR EXIT FAILURE\nSET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / space_limit) FROM v\$recovery_file_dest;\n" \
+        | docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba | tr -d '[:space:]')
+      case "$used" in
+        ''|*[!0-9]*) echo "cannot read how full the Oracle recovery area is: $used" >&2; exit 1;;
+      esac
+      if [ "$used" -gt 40 ]; then
+        echo "the Oracle recovery area is ${used}% full, and loading more may fill it: run task bench:up to start a fresh database" >&2
+        exit 1
+      fi
 
   rman:setup:
     desc: Configure archive log retention for local CDC development (keeps logs available for LogMiner)
-    cmd: docker exec -i oracledb sqlplus -s / as sysdba < retention_setup.sql
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba < retention_setup.sql
 
   sqlcl:create:
-    cmd: docker exec -i oracledb sqlplus -s system/YourPassword123@FREE < create.sql
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s system/YourPassword123@FREE < create.sql
 
   cdb:setup:
     desc: Create C##TESTDB and C##RPCN common users for CDB-mode connector testing
-    cmd: docker exec -i oracledb sqlplus -s / as sysdba < cdb_setup.sql
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba < cdb_setup.sql
 
   pdb:create:
     desc: Create and open the TESTPDB pluggable database (requires Docker, runs as SYSDBA)
-    cmd: docker exec -i oracledb sqlplus -s / as sysdba < pdb_create.sql
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba < pdb_create.sql
 
   pdb:setup:
     desc: Create users, enable supplemental logging, and create tables in TESTPDB
-    cmd: docker exec -i oracledb sqlplus -s pdbadmin/pdbadmin123@localhost:1521/TESTPDB < pluggable.sql
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s pdbadmin/pdbadmin123@localhost:1521/TESTPDB < pluggable.sql
 
   sqlcl:pdb:data:users:
-    desc: Insert test users data into TESTPDB
-    cmd: docker exec -i oracledb sqlplus -s testdb/testdb123@localhost:1521/TESTPDB < users.sql
+    desc: Insert test users data into TESTPDB (default 1000000 rows, override with TOTAL=...)
+    vars:
+      TOTAL: '{{.TOTAL | default "1000000"}}'
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE users_total = {{.TOTAL}}"; cat users.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:data:products:
-    desc: Insert test products data into TESTPDB
-    cmd: docker exec -i oracledb sqlplus -s testdb/testdb123@localhost:1521/TESTPDB < products.sql
+    desc: Insert test products data into TESTPDB (default 50000 rows, override with TOTAL=...)
+    vars:
+      TOTAL: '{{.TOTAL | default "50000"}}'
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE products_total = {{.TOTAL}}"; cat products.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:data:cart:
-    desc: Insert test cart data into TESTPDB
-    cmd: docker exec -i oracledb sqlplus -s testdb/testdb123@localhost:1521/TESTPDB < cart.sql
+    desc: Insert test cart data into TESTPDB (default 1000000 rows of a 1000-character info, override with TOTAL=... CART_BYTES=...)
+    vars:
+      TOTAL: '{{.TOTAL | default "1000000"}}'
+      CART_BYTES: '{{.CART_BYTES | default "1000"}}'
+    cmd: (echo "WHENEVER SQLERROR EXIT FAILURE"; echo "DEFINE cart_total = {{.TOTAL}}"; echo "DEFINE cart_bytes = {{.CART_BYTES}}"; cat cart.sql) | docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB
 
   sqlcl:pdb:drop-cache:
     desc: Drop the CDC checkpoint cache table from TESTPDB (PDB mode, connect via PDB service)
-    cmd: docker exec -i oracledb sqlplus -s rpcn/rpcn123@localhost:1521/TESTPDB <<< "DROP TABLE RPCN.CDC_CHECKPOINT_CACHE;"
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s rpcn/rpcn123@localhost:1521/TESTPDB <<< "DROP TABLE IF EXISTS RPCN.CDC_CHECKPOINT_CACHE;"
 
   sqlcl:cdb:drop-cache:
     desc: Drop the CDC checkpoint cache table from CDB root (CDB mode, connect via CDB root)
-    cmd: docker exec -i oracledb sqlplus -s / as sysdba <<< "DROP TABLE C##RPCN.CDC_CHECKPOINT_TESTPDB;"
+    cmd: docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba <<< "DROP TABLE IF EXISTS C##RPCN.CDC_CHECKPOINT_TESTPDB;"
 
-  connect:run:
-    desc: Run Connect using the benchmark_config.yaml configuration
-    cmd: go run ../../../../cmd/redpanda-connect/main.go run ./benchmark_config.yaml
+  # ── Debezium Setup ───────────────────────────────────────────────────────────────
 
-  # Debezium Setup
   debezium:up:
     desc: Start Debezium Server and Kafka
     cmd: docker-compose -f docker-compose.debezium.yaml up -d

@@ -42,10 +42,13 @@ type SchemaEvolutionConfig struct {
 	// PartitionSpec is an interpolated string that produces a partition spec expression
 	// when evaluated against the first message (e.g., "(year(ts), bucket(16, id))").
 	PartitionSpec *service.InterpolatedString
-	// TableLocation is a prefix used to derive table locations when the catalog
-	// does not automatically assign them (e.g., AWS Glue). When set, new table
-	// locations are derived as {prefix}{namespace}/{table}.
-	TableLocation string
+	// TableLocation is an interpolated prefix used to derive table locations
+	// when the catalog does not automatically assign them (e.g., AWS Glue).
+	// Nil means the catalog assigns the location. createTable resolves it
+	// against the first message of the batch that creates the table, and
+	// derives the location as {prefix}/{namespace}/{table}. It is not read
+	// again for an existing table.
+	TableLocation *service.InterpolatedString
 	// SchemaMetadata is the name of a message metadata field containing a schema.Common
 	// definition for determining column types during schema evolution.
 	SchemaMetadata string
@@ -67,11 +70,83 @@ const maxSchemaEvolutionRetries = 10
 type tableEntry struct {
 	mu     sync.RWMutex
 	writer *writer
+
+	// tsEncoding caches the table's resolved timestamp encoding (see
+	// resolveTimestampEncoding) so the footer-probe/stamp bootstrap runs at
+	// most once per table per process — writer re-creation (schema evolution,
+	// error recovery) reuses it. Guarded by mu; valid when tsEncodingResolved.
+	tsEncoding         icebergx.TimestampEncoding
+	tsEncodingResolved bool
+
+	// tsEncodingProbeErr negative-caches a probe-bound failure
+	// (errTimestampProbeBoundExceeded) observed on tsEncodingProbeSnapshot:
+	// the scan is deterministic for a given snapshot, so re-running it on
+	// every retried write would re-pay up to maxProbedFiles object-store
+	// footer reads under this entry's lock for the identical answer. The
+	// cache self-heals: a new snapshot (files landed) re-probes, and an
+	// operator setting the pinning property takes the property-present path,
+	// which never consults it. Guarded by mu. Only the deterministic bound
+	// error is ever cached — transient probe failures must retry.
+	tsEncodingProbeErr      error
+	tsEncodingProbeSnapshot int64
+
+	// retryPropWarned dedupes the commit.retry.num-retries hazard warning to
+	// once per table per process (writer recreation would otherwise repeat it
+	// on every failure). Guarded by mu.
+	retryPropWarned bool
+
+	// prohibitedProps persists the catalog-prohibited property keys learned
+	// by this table's committers (mirroring the tsEncoding cache pattern):
+	// writeWithRetry closes the writer on every failure, so without it each
+	// recreated committer would re-learn the keys at the cost of one rejected
+	// commit per generation. Created lazily in createWriter under mu; the set
+	// carries its own lock, so committers share it race-safely.
+	prohibitedProps *prohibitedKeySet
+	// maintenance persists, for the same reason, the table's maintenance
+	// record: the pass interval and the once-per-table warnings (see
+	// CommitConfig.Maintenance).
+	maintenance *tableMaintenanceState
+}
+
+// cachedProbeErr returns the negative-cached probe-bound error when it was
+// observed on tbl's CURRENT snapshot; a different (or absent) snapshot means
+// files have landed since, so the cache is cleared and the probe re-runs.
+// Caller must hold e.mu.
+func (e *tableEntry) cachedProbeErr(tbl *table.Table) error {
+	if e.tsEncodingProbeErr == nil {
+		return nil
+	}
+	if snap := tbl.CurrentSnapshot(); snap != nil && snap.SnapshotID == e.tsEncodingProbeSnapshot {
+		return e.tsEncodingProbeErr
+	}
+	e.tsEncodingProbeErr = nil
+	return nil
+}
+
+// noteProbeErr caches err against tbl's current snapshot when — and only
+// when — it is the deterministic probe-bound failure; transient probe
+// failures are never cached and must retry. Reports whether it cached, so the
+// caller can emit the one-time warning. Caller must hold e.mu.
+func (e *tableEntry) noteProbeErr(tbl *table.Table, err error) bool {
+	if !errors.Is(err, errTimestampProbeBoundExceeded) {
+		return false
+	}
+	snap := tbl.CurrentSnapshot()
+	if snap == nil {
+		return false
+	}
+	e.tsEncodingProbeErr = err
+	e.tsEncodingProbeSnapshot = snap.SnapshotID
+	return true
 }
 
 // Router routes message batches to per-table writers.
 type Router struct {
-	catalogCfg    catalogx.Config
+	// loadCatalog gives the catalog of each catalog client the router
+	// creates. NewRouter sets the REST loader. Tests in this package set a
+	// local catalog, so the recovery paths of writeWithRetry run without a
+	// catalog server.
+	loadCatalog   catalogx.Loader
 	namespaceStr  *service.InterpolatedString
 	tableStr      *service.InterpolatedString
 	caseSensitive bool
@@ -82,6 +157,19 @@ type Router struct {
 	resolver      *typeResolver
 
 	entries sync.Map // tableKey -> *tableEntry
+
+	// warnedCompression de-duplicates compression warnings, keyed by table and
+	// warning text together: rebuilding a writer does not re-log a warning for
+	// that table, but a second table hitting the same problem is still reported.
+	// See warnCompressionOnce.
+	warnedCompression sync.Map
+
+	// parquetCompression is the configured `parquet.compression` value, or ""
+	// when unset. Set after construction by the output, like metrics below, so
+	// NewRouter's signature stays put. Empty means each table falls back to its
+	// own write.parquet.compression-codec property — see
+	// resolveParquetCompression.
+	parquetCompression string
 
 	// metrics is optional (nil in some tests); set after construction by the
 	// output. Writers and committers inherit it.
@@ -106,7 +194,7 @@ func NewRouter(
 	logger *service.Logger,
 ) *Router {
 	return &Router{
-		catalogCfg:    catalogCfg,
+		loadCatalog:   catalogx.RESTLoader(catalogCfg),
 		namespaceStr:  namespaceStr,
 		tableStr:      tableStr,
 		caseSensitive: caseSensitive,
@@ -139,8 +227,17 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 	}
 
-	// Group messages by table key
-	groups := make(map[tableKey]service.MessageBatch)
+	// Group messages by table key. A group keeps the index in batch of each of
+	// its messages, so that an error marks only the messages of its group.
+	// groups is in the order of the first message of each table, so the
+	// write order does not change from one run to the next.
+	type group struct {
+		key     tableKey
+		batch   service.MessageBatch
+		indexes []int
+	}
+	var groups []*group
+	byKey := make(map[tableKey]*group)
 
 	nsExec := batch.InterpolationExecutor(r.namespaceStr)
 	tableExec := batch.InterpolationExecutor(r.tableStr)
@@ -156,17 +253,47 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		groups[key] = append(groups[key], msg)
+		g, exists := byKey[key]
+		if !exists {
+			g = &group{key: key}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.batch = append(g.batch, msg)
+		g.indexes = append(g.indexes, i)
 	}
 
-	// Write each group to its writer with retry loop
-	for key, groupBatch := range groups {
-		if err := r.writeWithRetry(ctx, key, groupBatch); err != nil {
-			return err
+	// Each group is a separate commit to a separate table, so a group can
+	// commit when another group fails. Thus write every group, and mark only
+	// the messages of the failed groups. If the error marks the whole batch,
+	// the input sends the whole batch again, and the groups that committed
+	// write their rows a second time.
+	//
+	// After the context is done, the Router fails the other groups without a
+	// write: a failed write closes the cached writer of its table.
+	var errs []error
+	failed := make(map[int]error)
+	for _, g := range groups {
+		err := ctx.Err()
+		if err == nil {
+			err = r.writeWithRetry(ctx, g.key, g.batch)
+		}
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for _, i := range g.indexes {
+			failed[i] = err
 		}
 	}
-
-	return nil
+	if len(errs) == 0 {
+		return nil
+	}
+	batchErr := service.NewBatchError(batch, errors.Join(errs...))
+	for i, err := range failed {
+		batchErr.Failed(i, err)
+	}
+	return batchErr
 }
 
 // writeWithRetry writes a batch to a table with retry loop for schema evolution.
@@ -209,16 +336,14 @@ func (r *Router) writeWithRetry(ctx context.Context, key tableKey, batch service
 				continue
 			}
 
-			var schemaErr *BatchSchemaEvolutionError
-			if errors.As(err, &schemaErr) {
+			if schemaErr, ok := errors.AsType[*BatchSchemaEvolutionError](err); ok {
 				if evolveErr := r.evolveSchema(ctx, key, schemaErr, batch, entry); evolveErr != nil {
 					return fmt.Errorf("evolving schema for %s.%s: %w", key.namespace, key.table, evolveErr)
 				}
 				continue
 			}
 
-			var reqNullErr *shredder.RequiredFieldNullError
-			if errors.As(err, &reqNullErr) {
+			if reqNullErr, ok := errors.AsType[*shredder.RequiredFieldNullError](err); ok {
 				if optErr := r.makeColumnOptional(ctx, key, reqNullErr, entry); optErr != nil {
 					return fmt.Errorf("making column optional for %s.%s: %w", key.namespace, key.table, optErr)
 				}
@@ -259,7 +384,7 @@ func (r *Router) doWrite(ctx context.Context, key tableKey, entry *tableEntry, b
 			entry.mu.Unlock()
 			continue
 		}
-		w, err := r.createWriter(ctx, key)
+		w, err := r.createWriter(ctx, key, entry)
 		if err != nil {
 			entry.mu.Unlock()
 			return err
@@ -285,7 +410,7 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -310,13 +435,80 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	return nil
 }
 
+// resolveTableLocation returns the location to pass to CreateTable for a new
+// table. The result is one of:
+//   - "": the catalog assigns the location. table_location is unset, or the
+//     first message resolves it to an empty prefix.
+//   - {prefix}/{namespace}/{table}: the output sets the location.
+//   - An error: the prefix does not resolve, or the location is unsafe (see
+//     checkTableLocation).
+func (r *Router) resolveTableLocation(batch service.MessageBatch, nsParts []string, table string) (string, error) {
+	// Case: table_location is unset. The catalog assigns the location.
+	if r.schemaEvoCfg.TableLocation == nil {
+		return "", nil
+	}
+
+	// The table location is the path where the catalog, this writer and every
+	// engine that reads the table expect the data and metadata files of the
+	// table. The output sets it one time, in CreateTable, and never changes
+	// it. So the first message of the batch that creates the table sets the
+	// prefix for the life of the table, and later messages that resolve to a
+	// different prefix still go to this location. Route groups the batch by
+	// table before this call, so the first message belongs to this table.
+	prefix, err := batch.TryInterpolatedString(0, r.schemaEvoCfg.TableLocation)
+	if err != nil {
+		return "", fmt.Errorf("interpolating table location: %w", err)
+	}
+
+	// Case: the prefix is empty. The catalog assigns the location, the same as
+	// when table_location is unset. The location never changes later, so warn
+	// when interpolation gives the empty prefix: it is likely a config mistake
+	// such as `.or("")` on a missing metadata key. A static empty prefix is a
+	// choice and does not warn.
+	if prefix == "" {
+		if _, static := r.schemaEvoCfg.TableLocation.Static(); !static {
+			r.logger.Warnf("schema_evolution.table_location resolved to an empty prefix for table %s.%s, the catalog assigns the location", strings.Join(nsParts, "."), table)
+		}
+		return "", nil
+	}
+
+	// Case: the output sets the location. Check the full location, because
+	// the namespace and the table can come from message data too.
+	location := tableLocationFor(prefix, nsParts, table)
+	if err := checkTableLocation(location); err != nil {
+		return "", err
+	}
+	return location, nil
+}
+
+// checkTableLocation rejects a table location that splits the table across
+// two paths. The catalog stores the location as given, but the iceberg-go
+// location provider builds data file paths with a URL round trip. That round
+// trip escapes characters such as a space or "|" and removes empty, "." and
+// ".." segments, so the data files go to a different path than the catalog
+// location. The check asks the location provider of the writer, and not a list
+// of characters, so it agrees with the writer. createTable does not enable the
+// object storage layout, so the default provider applies and nil properties
+// select it.
+func checkTableLocation(location string) error {
+	provider, err := table.LoadLocationProvider(location, nil)
+	if err != nil {
+		return fmt.Errorf("parsing table location: %w", err)
+	}
+	// An empty file name gives the data directory itself.
+	if dataPath := provider.NewDataLocation(""); dataPath != location+"/data" {
+		return fmt.Errorf("table location %q is unsafe: the writer would put data files under %q", location, dataPath)
+	}
+	return nil
+}
+
 // createTable creates a new table with schema inferred from the first message.
 func (r *Router) createTable(ctx context.Context, key tableKey, batch service.MessageBatch, entry *tableEntry) error {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -377,10 +569,25 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	if partitionSpec != nil {
 		createOpts = append(createOpts, catalog.WithPartitionSpec(partitionSpec))
 	}
-	if r.schemaEvoCfg.TableLocation != "" {
-		location := tableLocationFor(r.schemaEvoCfg.TableLocation, nsParts, key.table)
+	// Resolve the location after the existence check above. A batch that
+	// lost the create race must not fail on a location that is never used.
+	location, err := r.resolveTableLocation(batch, nsParts, key.table)
+	if err != nil {
+		return err
+	}
+	if location != "" {
 		createOpts = append(createOpts, catalog.WithLocation(location))
 	}
+	// Pin the timestamp encoding at birth: tables created by this connector
+	// are spec-encoded from their first file, so the footer-probe bootstrap
+	// (resolveTimestampEncoding) never has to run for them.
+	// The table_properties keys go in the same call. A catalog that refuses
+	// one fails the create, and its error names the key.
+	props := iceberg.Properties{
+		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
+	}
+	maps.Copy(props, r.commitCfg.TableProperties)
+	createOpts = append(createOpts, catalog.WithProperties(props))
 
 	// Create the table
 	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
@@ -393,6 +600,11 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 		}
 		return err
 	}
+
+	// The property is stamped in the creation commit, so the resolution is
+	// already known — cache it to spare createWriter a parse.
+	entry.tsEncoding = icebergx.TimestampEncodingSpec
+	entry.tsEncodingResolved = true
 
 	r.logger.Infof("Created table: %s.%s with %d columns", key.namespace, key.table, len(schema.Fields()))
 	// Invalidate cached writer so it gets recreated with the new table
@@ -496,8 +708,14 @@ func (r *Router) buildSchemaWithResolver(record map[string]any, msg *service.Mes
 // With no identifier_fields configured the schema is created exactly as before
 // (all columns optional, no identifier-field-ids), so append-only table
 // creation is unchanged.
+//
+// Under copy-on-write (merge_strategy: copy-on-write) the identifier_fields are
+// the connector-side merge key only and are deliberately NOT registered as the
+// table's Iceberg identifier-field-ids, nor are the columns forced required:
+// this is what lets engine-backed catalogs (e.g. the Databricks Unity Catalog)
+// accept the CREATE TABLE. Merge-on-read (the default) keeps registering them.
 func (r *Router) schemaWithIdentifierFields(fields []iceberg.NestedField) (*iceberg.Schema, error) {
-	if len(r.rowOpCfg.IdentifierFields) == 0 {
+	if len(r.rowOpCfg.IdentifierFields) == 0 || r.rowOpCfg.MergeStrategy == mergeStrategyCOW {
 		return iceberg.NewSchema(0, fields...), nil
 	}
 
@@ -582,7 +800,7 @@ func (r *Router) evolveSchema(ctx context.Context, key tableKey, schemaErr *Batc
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -594,43 +812,75 @@ func (r *Router) evolveSchema(ctx context.Context, key tableKey, schemaErr *Batc
 		return fmt.Errorf("loading table: %w", err)
 	}
 
-	// Group new fields by parent path for efficient updates
-	groups := schemaErr.GroupByParentPath()
+	// Resolve every new column's type before touching the table, so a column
+	// that must not be added fails the evolution without committing the rest.
+	columns, err := r.resolveNewColumns(schemaErr, batch[0], key)
+	if err != nil {
+		return err
+	}
 
 	// Update schema with new columns
-	added := 0
 	_, err = client.UpdateSchema(ctx, tbl, r.caseSensitive, func(us *table.UpdateSchema) {
-		for _, fields := range groups {
-			for _, field := range fields {
-				// Resolve type using the three-stage pipeline
-				fieldType, err := r.resolver.resolveTypeForAddColumn(field, batch[0], key.namespace, key.table)
-				if err != nil {
-					r.logger.Warnf("Failed to resolve type for field %q: %v, using string", field.FieldName(), err)
-					fieldType = iceberg.StringType{}
-				}
-
-				// Build column path
-				path := field.FullPath()
-				colPath := make([]string, len(path))
-				for i, seg := range path {
-					colPath[i] = seg.Name
-				}
-
-				// Add column (all new columns are optional)
-				us.AddColumn(colPath, fieldType, "", false, nil)
-				added++
-			}
+		for _, col := range columns {
+			// Add column (all new columns are optional)
+			us.AddColumn(col.path, col.fieldType, "", false, nil)
 		}
 	})
 	if err != nil {
 		return fmt.Errorf("updating schema: %w", err)
 	}
 
-	r.logger.Infof("Evolved schema for %s.%s: added %d columns", key.namespace, key.table, added)
+	r.logger.Infof("Evolved schema for %s.%s: added %d columns", key.namespace, key.table, len(columns))
 
 	// Invalidate cached writer so it gets recreated with the new schema
 	r.closeWriter(entry)
 	return nil
+}
+
+// newColumn is a column to add during schema evolution with its resolved type.
+type newColumn struct {
+	path      []string
+	fieldType iceberg.Type
+}
+
+// resolveNewColumns resolves the Iceberg type of each field in schemaErr with
+// resolveTypeForAddColumn. If the type cannot be resolved, the column falls
+// back to string. Nanosecond timestamps are the exception: they return an
+// error (see errNanosecondTimestamp).
+//
+// The asymmetry with create-table (where every resolve error fails) is
+// deliberate and narrow. For the other rejected types (time-of-day with
+// nanos or UTC adjustment, BigDecimal, Union) the string fallback is
+// long-standing behavior that running pipelines can depend on, so turning it
+// into a hard failure would stall them. Nanosecond timestamps previously
+// evolved into a column every write then failed against, so no working
+// pipeline relies on them and failing loudly breaks nothing.
+func (r *Router) resolveNewColumns(schemaErr *BatchSchemaEvolutionError, msg *service.Message, key tableKey) ([]newColumn, error) {
+	// Group new fields by parent path for efficient updates
+	groups := schemaErr.GroupByParentPath()
+
+	var columns []newColumn
+	for _, fields := range groups {
+		for _, field := range fields {
+			fieldType, err := r.resolver.resolveTypeForAddColumn(field, msg, key.namespace, key.table)
+			if errors.Is(err, errNanosecondTimestamp) {
+				return nil, fmt.Errorf("resolving type for field %v: %w", field.FullPath(), err)
+			}
+			if err != nil {
+				r.logger.Warnf("Failed to resolve type for field %q: %v, using string", field.FieldName(), err)
+				fieldType = iceberg.StringType{}
+			}
+
+			// Build column path
+			path := field.FullPath()
+			colPath := make([]string, len(path))
+			for i, seg := range path {
+				colPath[i] = seg.Name
+			}
+			columns = append(columns, newColumn{path: colPath, fieldType: fieldType})
+		}
+	}
+	return columns, nil
 }
 
 // makeColumnOptional changes a required column to optional in the table schema.
@@ -639,7 +889,7 @@ func (r *Router) makeColumnOptional(ctx context.Context, key tableKey, reqNullEr
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -688,14 +938,52 @@ func (*Router) closeWriter(entry *tableEntry) {
 	}
 }
 
+// writerOptsFor returns the parquet writer options for one table: the options
+// configured on the output, plus that table's resolved compression codec.
+//
+// Compression is resolved per table because the fallback reads the table's own
+// write.parquet.compression-codec property, so two tables under one output can
+// legitimately land on different codecs.
+//
+// slices.Concat, not append: appending to r.writerOpts would hand successive
+// tables the same backing array whenever it has spare capacity, and each would
+// overwrite the previous table's codec option. Pinned by
+// TestWriterOptsForIsolatesTables.
+func (r *Router) writerOptsFor(key tableKey, props iceberg.Properties) []parquet.WriterOption {
+	codec, warning := resolveParquetCompression(r.parquetCompression, props)
+	if warning != "" {
+		r.warnCompressionOnce(key, warning)
+	}
+	return slices.Concat(r.writerOpts, []parquet.WriterOption{parquet.Compression(codec)})
+}
+
+// warnCompressionOnce logs a compression warning once per table and stays quiet
+// for that table afterwards. Writers are rebuilt whenever a write fails (see
+// closeWriter), so a retrying pipeline against a table whose property names an
+// unwritable codec would otherwise emit the same warning without bound.
+//
+// Keyed on the table as well as the message, because a router is inherently
+// multi-table — namespace and table are interpolated per message — so keying on
+// the message alone would report the first affected table and silently swallow
+// every other one. The message names the table for the same reason: otherwise
+// there is no way to tell whose data files went uncompressed.
+func (r *Router) warnCompressionOnce(key tableKey, warning string) {
+	if _, seen := r.warnedCompression.LoadOrStore(key.namespace+"\x00"+key.table+"\x00"+warning, struct{}{}); seen {
+		return
+	}
+	if r.logger != nil {
+		r.logger.Warnf("Table %s.%s: %s", key.namespace, key.table, warning)
+	}
+}
+
 // createWriter creates a new writer for a table.
-// Caller must ensure this is only called when entry.writer is nil.
-func (r *Router) createWriter(ctx context.Context, key tableKey) (*writer, error) {
+// Caller must hold entry.mu.Lock() and ensure entry.writer is nil.
+func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEntry) (*writer, error) {
 	// Parse namespace into parts
 	nsParts := strings.Split(key.namespace, ".")
 
 	// Create catalog client for this namespace
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return nil, fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -709,15 +997,24 @@ func (r *Router) createWriter(ctx context.Context, key tableKey) (*writer, error
 		return nil, err
 	}
 
-	committerTbl, err := client.LoadTable(ctx, key.table)
-	if err != nil {
-		return nil, err
+	// The standard table property commit.retry.num-retries arms iceberg-go's
+	// OWN refresh-and-replay retry loop inside every commit. That replay
+	// re-submits the ORIGINAL updates with only the ref requirement rewritten
+	// — a replayed snapshot's manifest list was built against the old base, so
+	// under concurrent writers a peer's non-conflicting commit can be dropped
+	// from the table state. This committer's retry loop already re-stages
+	// safely from a reloaded snapshot, making the inner loop pure risk here.
+	// Warn (once per table per process) rather than refuse: the property is
+	// legitimately set on tables other engines also write.
+	if n := writerTbl.Properties()[table.CommitNumRetriesKey]; n != "" && n != "0" && !entry.retryPropWarned {
+		entry.retryPropWarned = true
+		r.logger.Warnf("Table %v carries %s=%s, which arms the Iceberg library's internal commit replay; this output's own commit retry already re-stages safely, and the library-level replay can drop a concurrent writer's commit — consider unsetting the property on tables this output writes to", key.table, table.CommitNumRetriesKey, n)
 	}
 
 	// reloadTable creates a fresh catalog client and reloads the table,
 	// allowing the committer to recover from stale metadata or auth errors.
 	reloadTable := func(ctx context.Context) (*table.Table, error) {
-		rc, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+		rc, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 		if err != nil {
 			return nil, fmt.Errorf("creating catalog client for table reload: %w", err)
 		}
@@ -725,8 +1022,60 @@ func (r *Router) createWriter(ctx context.Context, key tableKey) (*writer, error
 		return rc.LoadTable(ctx, key.table)
 	}
 
-	// Create committer with its own table reference
-	comm, err := NewCommitter(committerTbl, r.commitCfg, reloadTable, r.logger)
+	// Resolve the table's timestamp encoding before any file is written, so
+	// every parquet file this writer produces matches the table's existing
+	// annotation. When the pinning property is present on the freshly loaded
+	// table it is authoritative and re-read on every writer (re)creation —
+	// this is metadata already in hand, and it means an operator who migrates
+	// a table (rewrite files, flip the property to spec) is honoured at the
+	// next writer recreation rather than being overridden by a stale cache.
+	// The entry cache (guarded by entry.mu, which we hold) only short-circuits
+	// the property-ABSENT bootstrap, so the footer probe and pinning stamp run
+	// at most once per table per process.
+	if _, propPresent := writerTbl.Properties()[icebergx.TimestampEncodingProperty]; propPresent || !entry.tsEncodingResolved {
+		// A probe-bound failure is deterministic per snapshot: serve the
+		// cached error instead of re-paying the full footer scan on every
+		// retried write (see tableEntry.tsEncodingProbeErr).
+		if !propPresent {
+			if cached := entry.cachedProbeErr(writerTbl); cached != nil {
+				return nil, cached
+			}
+		}
+		enc, stampedTbl, err := resolveTimestampEncoding(ctx, writerTbl, reloadTable, r.logger)
+		if err != nil {
+			if entry.noteProbeErr(writerTbl, err) {
+				r.logger.Warnf("Timestamp-encoding probe for table %v hit its %d-file bound; refusing writes until the %s table property is set (or new data files land) — this result is cached, so retries will not re-scan", key.table, maxProbedFiles, icebergx.TimestampEncodingProperty)
+			}
+			return nil, err
+		}
+		entry.tsEncoding = enc
+		entry.tsEncodingResolved = true
+		writerTbl = stampedTbl
+	}
+
+	committerTbl, err := client.LoadTable(ctx, key.table)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create committer with its own table reference. Copy-on-write writes only
+	// plain data files, so it works on a v1 table and must not trigger the
+	// irreversible v1->v2 upgrade the merge-on-read path needs.
+	commitCfg := r.commitCfg
+	commitCfg.SkipFormatUpgrade = r.rowOpCfg.MergeStrategy == mergeStrategyCOW
+	// Seed the committer with the entry's persistent prohibited-key set (we
+	// hold entry.mu), so property keys a catalog rejection taught a previous
+	// committer stay stripped after writer recreation instead of costing one
+	// rejected commit per writer generation.
+	if entry.prohibitedProps == nil {
+		entry.prohibitedProps = newProhibitedKeySet()
+	}
+	commitCfg.ProhibitedKeys = entry.prohibitedProps
+	if entry.maintenance == nil {
+		entry.maintenance = newTableMaintenanceState()
+	}
+	commitCfg.Maintenance = entry.maintenance
+	comm, err := NewCommitter(committerTbl, client.TableIO(), commitCfg, reloadTable, r.logger)
 	if err != nil {
 		return nil, fmt.Errorf("creating committer: %w", err)
 	}
@@ -735,7 +1084,46 @@ func (r *Router) createWriter(ctx context.Context, key tableKey) (*writer, error
 	// Create writer with its own table reference and the committer.
 	// The resolver is passed so the writer can use schema metadata to
 	// interpret numeric inputs into time-typed columns at shredding time.
-	w := NewWriter(writerTbl, comm, r.caseSensitive, r.writerOpts, r.resolver, r.schemaEvoCfg.RequireSchemaMetadata, r.rowOpCfg, r.logger)
+	// Surface copy-on-write configuration-vs-table conflicts at writer
+	// creation rather than on the first mutating batch — but ONLY for
+	// configurations that can actually mutate. A static `row_operation:
+	// insert` never touches the merge-key or delete-mode machinery, and a
+	// previously-healthy insert-only pipeline must not go down because its
+	// unused identifier_fields column has an unsupported type; mutating() is
+	// false exactly for that class. A dynamic row_operation CAN mutate, but
+	// may in practice never do so, so it gets a WARNING here and the
+	// authoritative error on the first mutating batch. A static upsert/delete
+	// gets the hard error: no batch it produces can ever succeed. Columns
+	// missing from the schema are deliberately not checked at all (the
+	// mutation paths report those with full context).
+	if r.rowOpCfg.MergeStrategy == mergeStrategyCOW && r.rowOpCfg.mutating() {
+		_, staticOp := r.rowOpCfg.Operation.Static()
+		tblSchema := writerTbl.Schema()
+		for _, name := range r.rowOpCfg.IdentifierFields {
+			if field, ok := findSchemaField(tblSchema, name, r.caseSensitive); ok {
+				if err := cowKeyTypeSupported(name, field.Type); err != nil {
+					if staticOp {
+						return nil, err
+					}
+					r.logger.Warnf("Copy-on-write merge key check: %v — every upsert/delete batch will fail until the configuration or table schema changes", err)
+				}
+			}
+		}
+		// The same fail-fast for an explicit write.delete.mode conflict: the
+		// per-commit stage check remains the backstop, but a static mutating
+		// config against a table explicitly pinned to merge-on-read deletes
+		// can never commit a mutation, and surfacing that only per attempt
+		// would nack/redeliver forever.
+		if mode := writerTbl.Properties()[table.WriteDeleteModeKey]; mode != "" && mode != table.WriteModeCopyOnWrite {
+			err := fmt.Errorf("table property %s is explicitly set to %q, which conflicts with merge_strategy: copy-on-write; unset the property (or set it to %q), or switch this output to merge_strategy: merge-on-read", table.WriteDeleteModeKey, mode, table.WriteModeCopyOnWrite)
+			if staticOp {
+				return nil, err
+			}
+			r.logger.Warnf("Copy-on-write delete-mode check: %v — every upsert/delete batch will fail until resolved", err)
+		}
+	}
+
+	w := NewWriter(writerTbl, comm, r.caseSensitive, r.writerOptsFor(key, writerTbl.Properties()), r.resolver, r.schemaEvoCfg.RequireSchemaMetadata, r.rowOpCfg, entry.tsEncoding, r.logger)
 	w.metrics = r.metrics
 	r.logger.Debugf("Created writer for table %s.%s", key.namespace, key.table)
 

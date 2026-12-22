@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,24 +36,28 @@ import (
 	"github.com/elastic/go-elasticsearch/v9"
 	"github.com/elastic/go-elasticsearch/v9/typedapi/core/bulk"
 	"github.com/elastic/go-elasticsearch/v9/typedapi/types"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types/enums/operationtype"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
+
+	"github.com/redpanda-data/connect/v4/internal/impl/elasticsearch/esoutput"
 )
 
 const (
-	esFieldURLs            = "urls"
-	esFieldID              = "id"
-	esFieldAction          = "action"
-	esFieldIndex           = "index"
-	esFieldPipeline        = "pipeline"
-	esFieldRouting         = "routing"
-	esFieldRetryOnConflict = "retry_on_conflict"
+	esFieldURLs            = esoutput.FieldURLs
+	esFieldID              = esoutput.FieldID
+	esFieldAction          = esoutput.FieldAction
+	esFieldIndex           = esoutput.FieldIndex
+	esFieldPipeline        = esoutput.FieldPipeline
+	esFieldRouting         = esoutput.FieldRouting
+	esFieldRetryOnConflict = esoutput.FieldRetryOnConflict
 	esFieldTLS             = "tls"
-	esFieldAuth            = "basic_auth"
-	esFieldAuthEnabled     = "enabled"
-	esFieldAuthUsername    = "username"
-	esFieldAuthPassword    = "password"
-	esFieldAPIKey          = "api_key"
+	esFieldAuth            = esoutput.FieldBasicAuth
+	esFieldAuthEnabled     = esoutput.FieldBasicAuthEnabled
+	esFieldAuthUsername    = esoutput.FieldBasicAuthUsername
+	esFieldAuthPassword    = esoutput.FieldBasicAuthPassword
+	esFieldAPIKey          = esoutput.FieldAPIKey
 	esFieldBatching        = "batching"
 )
 
@@ -139,54 +143,25 @@ func esConfigFromParsed(pConf *service.ParsedConfig) (*esConfig, error) {
 func elasticsearchConfigSpec() *service.ConfigSpec {
 	return service.NewConfigSpec().
 		Stable().
+		Version("4.77.0").
 		Categories("Services").
 		Summary(`Publishes messages into an Elasticsearch index. If the index does not exist then it is created with a dynamic mapping.`).
 		Description(`
 Both the `+"`id` and `index`"+` fields can be dynamically set using function interpolations described xref:configuration:interpolation.adoc#bloblang-queries[here]. When sending batched messages these interpolations are performed per message part.`+service.OutputPerformanceDocs(true, true)).
 		Fields(
-			service.NewStringListField(esFieldURLs).
-				Description("A list of URLs to connect to. If an item of the list contains commas it will be expanded into multiple URLs.").
-				Example([]string{"http://localhost:9200"}),
-			service.NewInterpolatedStringField(esFieldIndex).
-				Description("The index to place messages."),
-			service.NewInterpolatedStringField(esFieldAction).
-				Description("The action to take on the document. This field must resolve to one of the following action types: `index`, `update`, `delete`, `create` or `upsert`. See the `Updating Documents` example for more on how the `update` action works and the `Create Documents` and `Upserting Documents` examples for how to use the `create` and `upsert` actions respectively.").
-				ShortDescription("The action to take on the document: index, update, delete, create or upsert."),
-			service.NewInterpolatedStringField(esFieldID).
-				Description("The ID for indexed messages. Interpolation should be used in order to create a unique ID for each message.").
-				Example(`${!counter()}-${!timestamp_unix()}`),
-			service.NewInterpolatedStringField(esFieldPipeline).
-				Description("An optional pipeline id to preprocess incoming documents.").
-				Advanced().
-				Default(""),
-			service.NewInterpolatedStringField(esFieldRouting).
-				Description("The routing key to use for the document.").
-				Advanced().
-				Default(""),
-			service.NewIntField(esFieldRetryOnConflict).
-				Description("Specify how many times should an update operation be retried when a conflict occurs").
-				Advanced().
-				Default(0),
+			esoutput.URLsField(),
+			esoutput.IndexField("Elasticsearch"),
+			esoutput.ActionField(),
+			esoutput.IDField(),
+			esoutput.PipelineField(),
+			esoutput.RoutingField(),
+			esoutput.RetryOnConflictField(),
 			service.NewTLSToggledField(esFieldTLS),
 			service.NewOutputMaxInFlightField(),
-			service.NewStringField(esFieldAPIKey).
-				Description("An API key to authenticate with. If set, it supersedes basic authentication.").
-				Default("").Secret(),
+			esoutput.APIKeyField(),
 		).
 		Fields(
-			service.NewObjectField(esFieldAuth,
-				service.NewBoolField(esFieldAuthEnabled).
-					Description("Whether to use basic authentication in requests.").
-					Default(false),
-				service.NewStringField(esFieldAuthUsername).
-					Description("A username to authenticate as.").
-					Default(""),
-				service.NewStringField(esFieldAuthPassword).
-					Description("A password to authenticate with.").
-					Default("").Secret(),
-			).Description("Allows you to specify basic authentication.").
-				Advanced().
-				Optional(),
+			esoutput.BasicAuthField("Elasticsearch"),
 			service.NewBatchPolicyField(esFieldBatching),
 		).
 		Example("Updating Documents", "When updating documents, the request body should contain a combination of a `doc`, `upsert`, and/or `script` fields at the top level, this should be done via mapping processors. `doc` updates using a partial document, `script` performs an update using a scripting language such as the built in Painless language, and `upsert` updates an existing document or inserts a new one if it doesn’t exist. For more information on the structures and behaviors of these fields, please see the https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-update.html[Elasticsearch Update API^]", `
@@ -332,13 +307,13 @@ type esOutput struct {
 func (e *esOutput) ConnectionTest(ctx context.Context) service.ConnectionTestResults {
 	client, err := elasticsearch.NewTypedClient(e.conf.clientOpts)
 	if err != nil {
-		return service.ConnectionTestFailed(fmt.Errorf("creating client: %w", err)).AsList()
+		return service.ConnectionTestFailed(fmt.Errorf("creating client: %w", redact.Error(err, redact.Conns(e.conf.clientOpts.Addresses...)))).AsList()
 	}
 
 	// Test connection by pinging the cluster
 	_, err = client.Info().Do(ctx)
 	if err != nil {
-		return service.ConnectionTestFailed(fmt.Errorf("connecting to cluster: %w", err)).AsList()
+		return service.ConnectionTestFailed(fmt.Errorf("connecting to cluster: %w", redact.Error(err, redact.Conns(e.conf.clientOpts.Addresses...)))).AsList()
 	}
 
 	return service.ConnectionTestSucceeded().AsList()
@@ -351,7 +326,7 @@ func (e *esOutput) Connect(context.Context) error {
 
 	client, err := elasticsearch.NewTypedClient(e.conf.clientOpts)
 	if err != nil {
-		return err
+		return redact.Error(err, redact.Conns(e.conf.clientOpts.Addresses...))
 	}
 
 	e.client = client
@@ -370,23 +345,11 @@ func (e *esOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) e
 
 	result, err := bulkWriter.Do(ctx)
 	if err != nil {
-		return fmt.Errorf("sending bulk request: %w", err)
+		return fmt.Errorf("sending bulk request: %w", redact.Error(err, redact.Conns(e.conf.clientOpts.Addresses...)))
 	}
 
 	if result.Errors {
-		var batchErr *service.BatchError
-		for i, item := range result.Items {
-			for _, responseItem := range item {
-				if responseItem.Error != nil {
-					err := errors.New(*responseItem.Error.Reason)
-					if batchErr == nil {
-						batchErr = service.NewBatchError(batch, err)
-					}
-					batchErr.Failed(i, err)
-				}
-			}
-		}
-		return batchErr
+		return bulkItemErrors(batch, result.Items)
 	}
 
 	// result.Took is an int64 counting milliseconds
@@ -400,6 +363,28 @@ func (e *esOutput) WriteBatch(ctx context.Context, batch service.MessageBatch) e
 	)
 
 	return nil
+}
+
+// bulkItemErrors gives the batch error of the error items of a bulk
+// response: item i is the result of the operation of message i.
+func bulkItemErrors(batch service.MessageBatch, items []map[operationtype.OperationType]types.ResponseItem) *service.BatchError {
+	var batchErr *service.BatchError
+	for i, item := range items {
+		for _, responseItem := range item {
+			if responseItem.Error != nil {
+				reason := responseItem.Error.Type
+				if responseItem.Error.Reason != nil {
+					reason = *responseItem.Error.Reason
+				}
+				err := errors.New(reason)
+				if batchErr == nil {
+					batchErr = service.NewBatchError(batch, err)
+				}
+				batchErr.Failed(i, err)
+			}
+		}
+	}
+	return batchErr
 }
 
 func (e *esOutput) newBatchInterpolator(batch service.MessageBatch) *batchInterpolator {
