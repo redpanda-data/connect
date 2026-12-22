@@ -2657,12 +2657,13 @@ oracledb_cdc:
 	})
 }
 
-// TestIntegrationOracleDBCDCLOBWritesAcrossWindowBoundaries must not call t.Parallel().
-// The one-SCN mining window makes its duration proportional to the SCNs between the
-// pipeline's start and the end of the LOB transaction, and parallel tests on the shared
-// container advance the SCN.
+// TestIntegrationOracleDBCDCLOBWritesAcrossWindowBoundaries verifies that a LOB
+// value is delivered whole when mining window boundaries fall inside its
+// transaction.
 func TestIntegrationOracleDBCDCLOBWritesAcrossWindowBoundaries(t *testing.T) {
 	integration.CheckSkip(t)
+	// Not parallel: the one-SCN window makes the test's duration grow with the
+	// SCN, which parallel tests advance on the shared container.
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
 	const (
