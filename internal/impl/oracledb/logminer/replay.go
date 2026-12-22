@@ -82,6 +82,10 @@ type openTxn struct {
 	startedAt time.Time
 	// startSCN is the SCN of that first row.
 	startSCN uint64
+	// buffered is set once a DML row of the transaction reached the cache. A
+	// transaction that ever buffered a row is never forgotten as row-less, even
+	// if a replay reset left it without events for a moment.
+	buffered bool
 
 	// rows lists the buffered DML rows of the transaction in redo order. It
 	// lets a replay window add only the rows the buffer lacks instead of
@@ -306,6 +310,9 @@ func (r *lobReplay) warnFromSCN() (uint64, bool) {
 // built. After that it keeps its buffered rows and the window adds only the
 // rows that are missing (see processRedoEvent).
 func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
+	if err := lm.forgetOverAgeEventlessTransactions(ctx); err != nil {
+		return nil, err
+	}
 	if err := lm.discardOverAgeTransactions(ctx); err != nil {
 		return nil, err
 	}
@@ -749,6 +756,102 @@ func (lm *LogMiner) discardOverAgeTransactions(ctx context.Context) error {
 		lm.dropTxnState(id)
 	}
 	return nil
+}
+
+// forgetOverAgeEventlessTransactions forgets every open transaction that has
+// no events and is older than max_eventless_transaction_age, measured in redo
+// time. It runs before discardOverAgeTransactions, so a row-less transaction
+// over both limits is forgotten rather than discarded.
+//
+// Forgetting removes the transaction from the cache and from the reader, so it
+// is no longer replayed, no longer holds the checkpoint and no longer counts
+// towards a transaction age. It is not marked discarded. If the transaction
+// later writes a row of a monitored table, the row is buffered as for a
+// transaction whose START was before the resume position: it starts at that
+// row's SCN, and so does its checkpoint hold. The window query only returns
+// rows above the processed SCN or of replayed transactions, so the old START
+// is not read again and cannot bring the transaction back with its age reset.
+//
+// Transactions that ever buffered a row, have LOB state or have an unknown
+// age are never forgotten.
+func (lm *LogMiner) forgetOverAgeEventlessTransactions(ctx context.Context) error {
+	maxAge := lm.cfg.MaxEventlessTransactionAge
+	if maxAge <= 0 {
+		return nil
+	}
+	type candidate struct {
+		id  sqlredo.TransactionID
+		scn uint64
+		age time.Duration
+	}
+	// fn must not modify the cache, so the transactions are collected first.
+	var over []candidate
+	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
+		if st := lm.openTxns[id]; st == nil || st.buffered {
+			return
+		}
+		if _, hasLOB := lm.lobStates[id]; hasLOB {
+			return
+		}
+		if _, hasPending := lm.pendingLOBWrites[id]; hasPending {
+			return
+		}
+		if age, known := lm.transactionAge(id); known && age > maxAge {
+			over = append(over, candidate{id: id, scn: scn, age: age})
+		}
+	})
+	if len(over) == 0 {
+		return nil
+	}
+	var fromChanged bool
+	for _, c := range over {
+		forgotten, err := lm.txnCache.ForgetEventlessTransaction(ctx, c.id)
+		if err != nil {
+			return fmt.Errorf("forgetting transaction %s over %s: %w", c.id, maxEventlessTransactionAgeField, err)
+		}
+		if !forgotten {
+			continue
+		}
+		lm.log.Debugf("Transaction %s started at SCN %d has had no events for %s of redo time, over %s of %s. It is forgotten, not discarded: it is no longer re-mined and its later rows are still captured",
+			c.id, c.scn, c.age.Round(time.Second), maxEventlessTransactionAgeField, maxAge)
+		fromChanged = fromChanged || lm.lobReplay.contains(c.id)
+		delete(lm.openTxns, c.id)
+		lm.lobReplay.end(c.id)
+	}
+	if fromChanged {
+		lm.refreshReplayStart()
+	}
+	return nil
+}
+
+// refreshReplayStart moves the start of a replay left over from a failed
+// window up after transactions were forgotten from it, so the next window does
+// not re-read their old STARTs. It leaves the start alone if the START of a
+// remaining transaction is unknown, which is safe: it only reads more.
+func (lm *LogMiner) refreshReplayStart() {
+	r := lm.lobReplay
+	if len(r.txns) == 0 {
+		r.fromSCN = math.MaxUint64
+		return
+	}
+	known := lm.txnCache.OpenTransactions()
+	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
+		if _, exists := known[id]; !exists {
+			known[id] = scn
+		}
+	})
+	low := uint64(math.MaxUint64)
+	for id := range r.txns {
+		scn, exists := known[id]
+		if !exists {
+			scn = lm.openTxns[id].startSCNOrZero()
+		}
+		if scn == 0 {
+			return
+		}
+		low = min(low, scn)
+	}
+	r.fromSCN = max(r.fromSCN, low)
 }
 
 // updateOldestAgeMetric sets the gauge to the oldest open transaction's age

@@ -43,6 +43,15 @@ type TransactionCache interface {
 	// replays such a transaction from its START and holds the checkpoint
 	// below it until it ends. fn must not modify the cache.
 	RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64))
+	// ForgetEventlessTransaction drops a transaction that has no buffered
+	// events and is not held in the low watermark, as if its START had never
+	// been mined. Unlike DiscardTransaction it does not mark the transaction
+	// discarded, so a later DML row of the transaction starts it again at that
+	// row's SCN. It reports false, and changes nothing, for a transaction that
+	// is missing, discarded, has events or is held in the low watermark. If the
+	// stored state cannot be deleted it returns an error and the transaction is
+	// as it was, so the caller retries.
+	ForgetEventlessTransaction(ctx context.Context, txnID sqlredo.TransactionID) (forgotten bool, err error)
 	// IncludeInLowWatermark makes LowWatermarkSCN count an open transaction
 	// without DML events, such as one with only LOB events. LogMiner may not
 	// rebuild LOB operations if mining starts after the transaction's START.
@@ -210,6 +219,18 @@ func (tc *InMemoryCache) RangeEventless(fn func(txnID sqlredo.TransactionID, scn
 			fn(id, txn.SCN)
 		}
 	}
+}
+
+// ForgetEventlessTransaction drops an open transaction with no events that is
+// not held in the low watermark.
+func (tc *InMemoryCache) ForgetEventlessTransaction(_ context.Context, txnID sqlredo.TransactionID) (bool, error) {
+	txn, exists := tc.transactions[txnID]
+	if !exists || len(txn.Events) > 0 || txn.holdsWatermark {
+		return false, nil
+	}
+	delete(tc.transactions, txnID)
+	tc.transactionsMetric.Decr(1)
+	return true, nil
 }
 
 // OpenTransactions returns the start SCNs of the open transactions that

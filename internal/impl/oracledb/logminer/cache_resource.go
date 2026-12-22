@@ -368,6 +368,28 @@ func (c *ConnectCacheResource) RangeEventless(fn func(txnID sqlredo.TransactionI
 	}
 }
 
+// ForgetEventlessTransaction deletes the metadata key of an open transaction
+// with no events that is not held in the low watermark. The key must go: a
+// later first event would otherwise read it and start the transaction at the
+// old START SCN. Nothing in memory changes if the delete fails.
+func (c *ConnectCacheResource) ForgetEventlessTransaction(ctx context.Context, txnID sqlredo.TransactionID) (bool, error) {
+	if _, discarded := c.discarded[txnID]; discarded {
+		return false, nil
+	}
+	if _, eventless := c.eventless[txnID]; !eventless {
+		return false, nil
+	}
+	if _, held := c.startSCNs[txnID]; held {
+		return false, nil
+	}
+	if err := c.deleteTransactionKeys(ctx, txnID, 0); err != nil {
+		return false, fmt.Errorf("deleting keys of forgotten transaction %s: %w", txnID, err)
+	}
+	delete(c.eventless, txnID)
+	c.transactionsMetric.Decr(1)
+	return true, nil
+}
+
 // IncludeInLowWatermark starts tracking the start SCN of an open transaction
 // so that LowWatermarkSCN counts it even without DML events.
 func (c *ConnectCacheResource) IncludeInLowWatermark(ctx context.Context, txnID sqlredo.TransactionID) error {
