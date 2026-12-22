@@ -248,7 +248,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			ShortDescription("Maximum events buffered for a single transaction. Exceeding it discards the transaction. Set to 0 to disable.").
 			Default(logminer.DefaultMaxTransactionEvents),
 		service.NewDurationField(ociFieldMaxTransactionAge).
-			Description("The longest a transaction may stay open. A transaction open for longer is discarded. The age is measured on the database's clock, not the connector's. Set to 0 to disable. While a transaction is open, the reader re-reads redo from the start of that transaction in every mining cycle. This is because LogMiner can hold back a row of a table with a LOB column until later redo is read. It applies to every open transaction, including one that has not changed a captured table, such as a session left idle in a transaction on another table. Such a transaction also holds back the checkpoint. A long-open transaction on a busy database therefore slows the reader. One that stays open for longer than archived redo logs are retained stops the connector, because the redo from its start is no longer available. Set this below the archived log retention to prevent that.").Version("4.123.0").
+			Description("The longest a transaction may stay open. A transaction open for longer is discarded. The age is measured on the database's clock, not the connector's. Set to 0 to disable. While a transaction with LOB changes is open, the reader re-reads redo from the start of that transaction in every mining cycle. If a monitored table has a LOB or XML column, this applies to every open transaction, including one that has not changed a captured table, such as a session left idle in a transaction on another table. This is because LogMiner can hold back a row of such a table until later redo is read. At startup the input checks the catalog, and when no monitored table has a LOB or XML column it does not re-read redo for transactions without LOB changes. It starts doing so if it later finds such a column or can't check. Such a transaction also holds back the checkpoint. A long-open transaction on a busy database therefore slows the reader. One that stays open for longer than archived redo logs are retained stops the connector, because the redo from its start is no longer available. Set this below the archived log retention to prevent that.").Version("4.123.0").
 			ShortDescription("Longest a transaction may stay open before it is discarded. Set to 0 to disable.").
 			Default(logminer.DefaultMaxTransactionAge.String()).
 			Example("30m").
@@ -606,6 +606,8 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	var (
 		userTables    []replication.UserTable
 		columnLogging replication.ColumnLogging
+		lobTables     replication.LOBColumnTables
+		lobErr        error
 		cachedSCN     replication.SCN
 		isCDB         bool
 	)
@@ -705,6 +707,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 				columnLogging = replication.DetectColumnLogging(ctx, conn, userTables, o.log)
 				columnLogging.Warn(o.log)
 			}
+			lobTables, lobErr = replication.DetectLOBColumnTables(ctx, conn, userTables)
 
 			return nil
 		}(); err != nil {
@@ -718,6 +721,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			columnLogging = replication.DetectColumnLogging(ctx, o.db, userTables, o.log)
 			columnLogging.Warn(o.log)
 		}
+		lobTables, lobErr = replication.DetectLOBColumnTables(ctx, o.db, userTables)
 	}
 
 	// Validate that every table named in snapshot filters is actually being monitored.
@@ -790,6 +794,16 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		}
 		miner := logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
 		miner.SetColumnLogging(columnLogging)
+		switch {
+		case lobErr != nil:
+			o.log.Warnf("Detecting LOB and XML columns of the monitored tables failed, so open transactions stay re-mined at window boundaries: %v", lobErr)
+		case lobTables.Count == 0 && len(userTables) > 0:
+			o.log.Infof("None of the %d monitored tables has a LOB or XML column, so open transactions are not re-mined at window boundaries", len(userTables))
+			miner.SetSkipNonLOBReplay(true)
+		default:
+			o.log.Infof("%d of the %d monitored tables have a LOB or XML column (for example %s), so open transactions are re-mined at window boundaries", lobTables.Count, len(userTables), lobTables.Example)
+		}
+		schemas.setOnLOBColumn(func(_ replication.UserTable, reason string) { miner.ResumeNonLOBReplay(reason) })
 		streaming = miner
 	} else {
 		return errors.New("logminer configuration required for streaming")

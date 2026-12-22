@@ -157,12 +157,17 @@ type schemaCache struct {
 	pdbName    string // non-empty in CDB mode; triggers ALTER SESSION SET CONTAINER per refresh
 	log        *service.Logger
 	numberMode replication.UnboundedNumberMode // typing of unbounded NUMBER columns, shared by catalog refresh and snapshot seeding
+	// onLOBColumn is called, with the cache mutex held, when a catalog refresh
+	// finds a LOB-backed column on a table, or can't tell. It is set once
+	// before streaming starts and is nil until then.
+	onLOBColumn func(table replication.UserTable, reason string)
 }
 
 type cachedSchema struct {
-	schema   any                      // serialised schema.Common returned by ToAny()
-	keys     map[string]struct{}      // column names for O(1) membership checks
-	colTypes map[string]schema.Common // column name → Common for value coercion (carries decimal precision/scale)
+	schema     any                      // serialised schema.Common returned by ToAny()
+	keys       map[string]struct{}      // column names for O(1) membership checks
+	colTypes   map[string]schema.Common // column name → Common for value coercion (carries decimal precision/scale)
+	hasLOBType bool                     // a column is a CLOB, NCLOB, BLOB or XMLTYPE
 }
 
 // newSchemaCache creates a schemaCache. db is used for on-demand cache-miss refreshes.
@@ -200,6 +205,8 @@ ORDER BY COLUMN_ID`
 		children []schema.Common
 		keySet   = make(map[string]struct{})
 		colTypes = make(map[string]schema.Common)
+
+		hasLOBType bool
 	)
 	for rows.Next() {
 		var (
@@ -218,6 +225,7 @@ ORDER BY COLUMN_ID`
 		children = append(children, common)
 		keySet[colName] = struct{}{}
 		colTypes[colName] = common
+		hasLOBType = hasLOBType || replication.IsLOBBackedType(normalizeOracleTypeName(dataType))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterating column metadata: %w", err)
@@ -232,7 +240,7 @@ ORDER BY COLUMN_ID`
 		Optional: false,
 		Children: children,
 	}
-	return &cachedSchema{schema: c.ToAny(), keys: keySet, colTypes: colTypes}, nil
+	return &cachedSchema{schema: c.ToAny(), keys: keySet, colTypes: colTypes, hasLOBType: hasLOBType}, nil
 }
 
 // schemaForEvent returns the schema for the given table, refreshing the cache
@@ -298,8 +306,14 @@ func (sc *schemaCache) schemaForEvent(ctx context.Context, table replication.Use
 			}
 		}()
 		fresh, err = fetchTableSchema(ctx, conn, table, sc.numberMode)
+		if err == nil {
+			sc.checkLOBColumn(ctx, conn, table, fresh)
+		}
 	} else {
 		fresh, err = fetchTableSchema(ctx, sc.db, table, sc.numberMode)
+		if err == nil {
+			sc.checkLOBColumn(ctx, sc.db, table, fresh)
+		}
 	}
 	if err != nil {
 		if existing, exists := sc.schemas[tableKey]; exists {
@@ -311,6 +325,37 @@ func (sc *schemaCache) schemaForEvent(ctx context.Context, table replication.Use
 
 	sc.schemas[tableKey] = fresh
 	return fresh.schema, &columnTypeInfo{fresh.colTypes}, nil
+}
+
+// setOnLOBColumn sets the callback for tables found to have a LOB-backed column
+// on refresh.
+func (sc *schemaCache) setOnLOBColumn(fn func(table replication.UserTable, reason string)) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.onLOBColumn = fn
+}
+
+// checkLOBColumn tells onLOBColumn if a refreshed table has a LOB-backed
+// column. A failed ALL_LOBS query counts as a LOB column, as the reader must
+// then keep re-mining. The caller must hold sc.mu and have db in the right
+// container context.
+func (sc *schemaCache) checkLOBColumn(ctx context.Context, db replication.DBQuerier, table replication.UserTable, fresh *cachedSchema) {
+	if sc.onLOBColumn == nil {
+		return
+	}
+	if fresh.hasLOBType {
+		sc.onLOBColumn(table, fmt.Sprintf("table %s has a LOB or XML column", table.FullName()))
+		return
+	}
+	hasLOB, err := replication.TableHasLOBStorage(ctx, db, table)
+	if err != nil {
+		sc.log.Warnf("Checking %s for LOB columns failed, re-mining open transactions: %v", table.FullName(), err)
+		sc.onLOBColumn(table, fmt.Sprintf("LOB columns of table %s could not be checked", table.FullName()))
+		return
+	}
+	if hasLOB {
+		sc.onLOBColumn(table, fmt.Sprintf("table %s has LOB storage", table.FullName()))
+	}
 }
 
 // seedFromColumnMeta caches table's schema from snapshot column metadata,

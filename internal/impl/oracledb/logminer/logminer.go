@@ -17,6 +17,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -133,6 +134,13 @@ type LogMiner struct {
 	// lobReplay is the in-flight window that re-mines every open transaction.
 	// It stays set until the window succeeds, so a retry plans them again.
 	lobReplay *lobReplay
+	// skipNonLOBReplay, when set, stops planLOBReplay from re-mining open
+	// transactions that have no LOB state. LogMiner only withholds a row for a
+	// table with a LOB-backed column, so it is set only after the catalog
+	// showed there is none. Its zero value re-mines, as before detection.
+	// It is atomic as it is set at connect, cleared by the schema cache and
+	// read by the mining goroutine.
+	skipNonLOBReplay atomic.Bool
 	// openTxns is what the reader remembers about open transactions (see
 	// openTxn). Entries are removed on commit and rollback.
 	openTxns map[sqlredo.TransactionID]*openTxn
@@ -1286,6 +1294,25 @@ func (lm *LogMiner) replayDeferredLOBWrites(ctx context.Context, txnID sqlredo.T
 // key-only.
 func (lm *LogMiner) SetColumnLogging(logging replication.ColumnLogging) {
 	lm.columnLogging = logging
+}
+
+// SetSkipNonLOBReplay sets whether open transactions without LOB changes are
+// left out of the replay at window boundaries. Call it with true only when the
+// catalog confirmed that no monitored table has a LOB-backed column. It must be
+// called before streaming starts. Without it every open transaction is
+// re-mined.
+func (lm *LogMiner) SetSkipNonLOBReplay(skip bool) {
+	lm.skipNonLOBReplay.Store(skip)
+}
+
+// ResumeNonLOBReplay turns re-mining of open transactions without LOB changes
+// back on, and keeps it on until the next SetSkipNonLOBReplay(true). It is safe
+// to call from any goroutine. The reason is logged once, on the first call that
+// changes anything.
+func (lm *LogMiner) ResumeNonLOBReplay(reason string) {
+	if lm.skipNonLOBReplay.CompareAndSwap(true, false) {
+		lm.log.Infof("Open transactions are re-mined at window boundaries from now on: %s", reason)
+	}
 }
 
 func (lm *LogMiner) rowOptions() sqlredo.RowOptions {

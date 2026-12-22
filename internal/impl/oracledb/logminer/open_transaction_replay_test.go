@@ -1327,7 +1327,7 @@ func TestOldTransactionAcrossWindows(t *testing.T) {
 
 // TestReplayCycleLine checks the per-cycle DEBUG line.
 func TestReplayCycleLine(t *testing.T) {
-	format := regexp.MustCompile(`^replay cycle: replay=(true|false) txns=\d+ lob=\d+ with_events=\d+ rowless=\d+ from_scn=\d+ position=\d+ remined_scns=\d+$`)
+	format := regexp.MustCompile(`^replay cycle: replay=(true|false) txns=\d+ lob=\d+ with_events=\d+ rowless=\d+ from_scn=\d+ position=\d+ remined_scns=\d+ lob_tables=(true|false)$`)
 
 	t.Run("replay and non-replay cycles", func(t *testing.T) {
 		rows := []scriptRow{
@@ -1351,9 +1351,9 @@ func TestReplayCycleLine(t *testing.T) {
 				for _, line := range lines {
 					assert.Regexp(t, format, line)
 				}
-				assert.Equal(t, "replay cycle: replay=false txns=0 lob=0 with_events=0 rowless=0 from_scn=1000 position=1000 remined_scns=0", lines[0])
-				assert.Equal(t, "replay cycle: replay=true txns=4 lob=1 with_events=2 rowless=1 from_scn=1009 position=1100 remined_scns=91", lines[1])
-				assert.Equal(t, "replay cycle: replay=true txns=4 lob=1 with_events=2 rowless=1 from_scn=1009 position=1200 remined_scns=191", lines[2])
+				assert.Equal(t, "replay cycle: replay=false txns=0 lob=0 with_events=0 rowless=0 from_scn=1000 position=1000 remined_scns=0 lob_tables=true", lines[0])
+				assert.Equal(t, "replay cycle: replay=true txns=4 lob=1 with_events=2 rowless=1 from_scn=1009 position=1100 remined_scns=91 lob_tables=true", lines[1])
+				assert.Equal(t, "replay cycle: replay=true txns=4 lob=1 with_events=2 rowless=1 from_scn=1009 position=1200 remined_scns=191 lob_tables=true", lines[2])
 			})
 		}
 	})
@@ -1368,7 +1368,7 @@ func TestReplayCycleLine(t *testing.T) {
 		r.mustCycle(1200)
 		lines := r.logs.cycleLines()
 		require.Len(t, lines, 3)
-		want := "replay cycle: replay=true txns=1 lob=0 with_events=0 rowless=1 from_scn=1009 position=1100 remined_scns=91"
+		want := "replay cycle: replay=true txns=1 lob=0 with_events=0 rowless=1 from_scn=1009 position=1100 remined_scns=91 lob_tables=true"
 		assert.Equal(t, want, lines[1])
 		assert.Equal(t, want, lines[2])
 	})
