@@ -20,10 +20,8 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
 )
 
-// TestIntegrationOracleDBLOBColumnDetection checks the catalog queries that
-// decide whether open transactions need re-mining, against a real database.
-// XMLTYPE is not covered: the lite Oracle image has no XDB, so it can't create
-// such a column.
+// TestIntegrationOracleDBLOBColumnDetection checks the LOB detection queries
+// against a real database. XMLTYPE is not covered: the lite image has no XDB.
 func TestIntegrationOracleDBLOBColumnDetection(t *testing.T) {
 	integration.CheckSkip(t)
 	t.Parallel()

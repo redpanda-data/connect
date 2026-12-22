@@ -15,37 +15,31 @@ import (
 	"strings"
 )
 
-// maxOwnersPerLOBQuery keeps the owner IN list well under Oracle's limit of
-// 1000 elements. It is a protocol limit, not a tuning knob.
+// maxOwnersPerLOBQuery keeps the owner IN list under Oracle's 1000 limit.
 const maxOwnersPerLOBQuery = 400
 
-// lobBackedTypes are the column types whose values LogMiner can return as
-// out-of-line LOB data.
+// lobBackedTypes are the column types stored as LOBs.
 var lobBackedTypes = []string{"CLOB", "NCLOB", "BLOB", "XMLTYPE"}
 
-// IsLOBBackedType reports whether a normalised ALL_TAB_COLUMNS.DATA_TYPE is a
-// LOB or XML type.
+// IsLOBBackedType reports whether a normalised DATA_TYPE is a LOB or XML type.
 func IsLOBBackedType(dataType string) bool {
 	return slices.Contains(lobBackedTypes, dataType)
 }
 
 // LOBColumnTables describes the monitored tables that have a LOB-backed column.
 type LOBColumnTables struct {
-	// Count is the number of monitored tables with a LOB-backed column.
+	// Count is how many there are.
 	Count int
-	// Example is the full name of one such table, or empty if Count is zero.
+	// Example is the full name of one, or empty.
 	Example string
 }
 
-// DetectLOBColumnTables finds which of the tables have a LOB-backed column: a
-// CLOB, NCLOB, BLOB or XMLTYPE column, or any LOB storage in ALL_LOBS. ALL_LOBS
-// also covers hidden LOB storage such as extended VARCHAR2, JSON and varrays
-// stored as LOBs. It matches on owner and table only, as an XMLTYPE column is
-// reported there under a hidden column name.
+// DetectLOBColumnTables finds which tables have a CLOB, NCLOB, BLOB or XMLTYPE
+// column, or any LOB storage in ALL_LOBS (which also covers hidden LOBs such as
+// extended VARCHAR2 and JSON).
 //
-// The catalog is queried by the distinct owners of the tables and the result is
-// intersected with tables, so the query size does not grow with the table
-// count. The caller is responsible for the container context of db.
+// It queries by owner and intersects with tables, so the query does not grow
+// with the table count. The caller sets the container context of db.
 func DetectLOBColumnTables(ctx context.Context, db DBQuerier, tables []UserTable) (LOBColumnTables, error) {
 	var (
 		wanted = make(map[UserTable]struct{}, len(tables))
@@ -124,7 +118,7 @@ SELECT OWNER, TABLE_NAME FROM ALL_TAB_COLUMNS WHERE OWNER IN (%s) AND DATA_TYPE 
 }
 
 // TableHasLOBStorage reports whether ALL_LOBS has any row for the table. The
-// caller is responsible for the container context of db.
+// caller sets the container context of db.
 func TableHasLOBStorage(ctx context.Context, db DBQuerier, table UserTable) (bool, error) {
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_LOBS WHERE OWNER = :1 AND TABLE_NAME = :2`, table.Schema, table.Name).Scan(&count); err != nil {

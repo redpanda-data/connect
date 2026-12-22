@@ -154,8 +154,8 @@ func TestDetectLOBColumnTables(t *testing.T) {
 	}
 }
 
-// TestDetectLOBColumnTablesChunksOwners checks that more distinct owners than
-// fit in one IN list are queried in chunks, each with matching bind args.
+// TestDetectLOBColumnTablesChunksOwners checks that owners beyond one IN list
+// are queried in chunks, each with matching bind args.
 func TestDetectLOBColumnTablesChunksOwners(t *testing.T) {
 	const owners = maxOwnersPerLOBQuery*2 + 1 // three queries: 400, 400, 1
 	var tables []UserTable
@@ -193,8 +193,8 @@ func TestDetectLOBColumnTablesChunksOwners(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestDetectLOBColumnTablesChunkError checks that a failing later chunk fails
-// the whole detection.
+// TestDetectLOBColumnTablesChunkError checks that one failing chunk fails the
+// detection.
 func TestDetectLOBColumnTablesChunkError(t *testing.T) {
 	var tables []UserTable
 	for i := range maxOwnersPerLOBQuery + 1 {

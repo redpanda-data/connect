@@ -21,7 +21,7 @@ import (
 )
 
 // TestSkipNonLOBReplayPlan checks which open transactions planLOBReplay selects
-// with and without SetSkipNonLOBReplay, and that LOB state latches re-mining on.
+// with and without the skip, and that LOB state turns re-mining back on.
 func TestSkipNonLOBReplayPlan(t *testing.T) {
 	const position = uint64(500)
 	plain := planTxn{id: "1.1.1", start: 100, events: 2}
@@ -101,7 +101,7 @@ func TestSkipNonLOBReplayPlan(t *testing.T) {
 }
 
 // TestSkipNonLOBReplayKeepsOpenTransactions checks that a skipped transaction
-// keeps its buffered events and its place in the cache.
+// stays in the cache with its events.
 func TestSkipNonLOBReplayKeepsOpenTransactions(t *testing.T) {
 	ctx := t.Context()
 	lm, _, cache := newMinerWithCache(t, newTestCaches()["in memory"](0), true)
@@ -120,8 +120,8 @@ func TestSkipNonLOBReplayKeepsOpenTransactions(t *testing.T) {
 	assert.Contains(t, eventlessOf(cache), sqlredo.TransactionID("1.1.2"), "the eventless transaction stays registered")
 }
 
-// TestSkipNonLOBReplayLatch checks that once LOB state is seen, re-mining stays
-// on in later plans even though no LOB transaction remains.
+// TestSkipNonLOBReplayLatch checks that re-mining stays on after the LOB
+// transaction that turned it on has gone.
 func TestSkipNonLOBReplayLatch(t *testing.T) {
 	ctx := t.Context()
 	lm, _, cache := newMinerWithCache(t, newTestCaches()["in memory"](0), true)
@@ -139,8 +139,7 @@ func TestSkipNonLOBReplayLatch(t *testing.T) {
 	assert.Equal(t, ids("1.1.1", "1.1.2", "1.1.3"), replay.txns)
 	assert.False(t, lm.skipNonLOBReplay.Load())
 
-	// The window completes and the LOB transaction commits. Only plain
-	// transactions are left.
+	// The LOB transaction commits, leaving only plain transactions.
 	lm.lobReplay = nil
 	require.NoError(t, cache.RollbackTransaction(ctx, "1.1.3"))
 	delete(lm.lobStates, "1.1.3")
@@ -158,9 +157,8 @@ func TestSkipNonLOBReplayLatch(t *testing.T) {
 	assert.Zero(t, replay.lobTxnCount())
 }
 
-// TestSkipNonLOBReplayCarriedOver checks that a replay left over from a failed
-// window is still honoured while the flag is set, and that plain transactions
-// are not added to it.
+// TestSkipNonLOBReplayCarriedOver checks that a replay carried over from a
+// failed window is kept under the skip, without plain transactions added.
 func TestSkipNonLOBReplayCarriedOver(t *testing.T) {
 	ctx := t.Context()
 	lm, _, _ := newMinerWithCache(t, newTestCaches()["in memory"](0), true)

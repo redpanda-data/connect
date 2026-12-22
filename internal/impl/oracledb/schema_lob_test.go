@@ -32,8 +32,7 @@ type lobCall struct {
 	reason string
 }
 
-// TestSchemaRefreshLOBColumnCallback checks when a catalog refresh reports a
-// LOB-backed column to the onLOBColumn callback.
+// TestSchemaRefreshLOBColumnCallback checks when a refresh calls onLOBColumn.
 func TestSchemaRefreshLOBColumnCallback(t *testing.T) {
 	table := replication.UserTable{Schema: "S", Name: "T"}
 	cols := func(types ...string) *sqlmock.Rows {
@@ -59,8 +58,7 @@ func TestSchemaRefreshLOBColumnCallback(t *testing.T) {
 			},
 		},
 		{
-			// No ALL_LOBS expectation: the type alone fires, and an unexpected
-			// query would fail the expectations check.
+			// The type alone fires, so no ALL_LOBS query is expected.
 			name: "CLOB column fires",
 			expect: func(m sqlmock.Sqlmock) {
 				m.ExpectQuery(regexp.QuoteMeta(tabColumnsQuery)).WillReturnRows(cols("NUMBER", "CLOB"))
@@ -134,13 +132,12 @@ func TestSchemaRefreshLOBColumnCallback(t *testing.T) {
 }
 
 // TestSchemaRefreshLOBColumnNilCallback checks that a refresh without a
-// callback does not panic and does not query ALL_LOBS.
+// callback does not panic or query ALL_LOBS.
 func TestSchemaRefreshLOBColumnNilCallback(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	// Only the column query is expected: with no callback there is nobody to
-	// tell, so the ALL_LOBS query is skipped.
+	// Only the column query is expected.
 	mock.ExpectQuery(regexp.QuoteMeta(tabColumnsQuery)).WillReturnRows(
 		sqlmock.NewRows([]string{"COLUMN_NAME", "DATA_TYPE", "DATA_PRECISION", "DATA_SCALE"}).AddRow("DOC", "CLOB", nil, nil))
 
@@ -153,8 +150,8 @@ func TestSchemaRefreshLOBColumnNilCallback(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestSchemaCacheHitDoesNotCheckLOB checks that only a refresh checks the
-// catalog: a cache hit and a failed refresh do not call the callback.
+// TestSchemaCacheHitDoesNotCheckLOB checks that a cache hit and a failed
+// refresh do not call the callback.
 func TestSchemaCacheHitDoesNotCheckLOB(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -181,8 +178,7 @@ func TestSchemaCacheHitDoesNotCheckLOB(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestSchemaRefreshLOBColumnCDB checks the check runs on the PDB-scoped
-// connection in CDB mode.
+// TestSchemaRefreshLOBColumnCDB checks that CDB mode uses the PDB connection.
 func TestSchemaRefreshLOBColumnCDB(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

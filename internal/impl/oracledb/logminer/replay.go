@@ -370,8 +370,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		replay.lobFromSCN = min(replay.lobFromSCN, txn.SCN)
 		lm.log.Debugf("LOB transaction %s started at SCN %d is still open at the window boundary (SCN %d); re-mining it from its start", id, txn.SCN, replay.processedSCN)
 	}
-	// LOB state is direct evidence that a monitored table has LOB data, so
-	// the detection that allowed skipping the transactions below was wrong.
+	// LOB state proves a monitored table has LOB data, so stop skipping.
 	if len(candidates) > 0 {
 		lm.ResumeNonLOBReplay("a transaction with LOB changes was found, so a monitored table carries LOB data")
 	}
@@ -405,8 +404,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	return lm.finishLOBReplay(ctx, replay)
 }
 
-// finishLOBReplay prepares the selected transactions for the window. It returns
-// nil if there are none.
+// finishLOBReplay prepares the selected transactions, or returns nil if none.
 func (lm *LogMiner) finishLOBReplay(ctx context.Context, replay *lobReplay) (*lobReplay, error) {
 	if len(replay.txns) == 0 {
 		return nil, nil
@@ -508,9 +506,7 @@ func (lm *LogMiner) logReplayCycle(replay *lobReplay, sessionStart uint64) {
 	if replay != nil {
 		reminedSCNs = replay.processedSCN - replay.fromSCN + 1
 	}
-	// lob_tables is false only when the connector has confirmed that no
-	// monitored table has a LOB or XML column, which is when open transactions
-	// without LOB changes are not re-mined.
+	// lob_tables=false: no monitored table has a LOB or XML column.
 	lm.log.Debugf("replay cycle: replay=%t txns=%d lob=%d with_events=%d rowless=%d from_scn=%d position=%d remined_scns=%d lob_tables=%t",
 		replay != nil, replay.txnCount(), replay.lobTxnCount(), replay.withEventsCount(), len(replay.rowlessSet()),
 		sessionStart, lm.currentSCN, reminedSCNs, !lm.skipNonLOBReplay.Load())

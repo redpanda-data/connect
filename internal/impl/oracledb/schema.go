@@ -157,9 +157,8 @@ type schemaCache struct {
 	pdbName    string // non-empty in CDB mode; triggers ALTER SESSION SET CONTAINER per refresh
 	log        *service.Logger
 	numberMode replication.UnboundedNumberMode // typing of unbounded NUMBER columns, shared by catalog refresh and snapshot seeding
-	// onLOBColumn is called, with the cache mutex held, when a catalog refresh
-	// finds a LOB-backed column on a table, or can't tell. It is set once
-	// before streaming starts and is nil until then.
+	// onLOBColumn is called, with mu held, when a refresh finds a LOB-backed
+	// column on a table or can't tell.
 	onLOBColumn func(table replication.UserTable, reason string)
 }
 
@@ -327,8 +326,7 @@ func (sc *schemaCache) schemaForEvent(ctx context.Context, table replication.Use
 	return fresh.schema, &columnTypeInfo{fresh.colTypes}, nil
 }
 
-// setOnLOBColumn sets the callback for tables found to have a LOB-backed column
-// on refresh.
+// setOnLOBColumn sets the onLOBColumn callback.
 func (sc *schemaCache) setOnLOBColumn(fn func(table replication.UserTable, reason string)) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -336,9 +334,8 @@ func (sc *schemaCache) setOnLOBColumn(fn func(table replication.UserTable, reaso
 }
 
 // checkLOBColumn tells onLOBColumn if a refreshed table has a LOB-backed
-// column. A failed ALL_LOBS query counts as a LOB column, as the reader must
-// then keep re-mining. The caller must hold sc.mu and have db in the right
-// container context.
+// column. A failed check counts as one, so the reader keeps re-mining. The
+// caller holds sc.mu and sets the container context of db.
 func (sc *schemaCache) checkLOBColumn(ctx context.Context, db replication.DBQuerier, table replication.UserTable, fresh *cachedSchema) {
 	if sc.onLOBColumn == nil {
 		return
