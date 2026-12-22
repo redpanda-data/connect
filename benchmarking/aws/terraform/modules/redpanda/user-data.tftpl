@@ -17,7 +17,8 @@ runcmd:
     # polls for up to a minute in case the store's controller comes up late.
     udevadm settle --timeout=60 || true
     for i in $(seq 1 12); do
-      stores=$(lsblk -dnpo NAME,MODEL | awk '/NVMe Instance Storage/ {print $1}')
+      # || true: if lsblk fails, fall through to the diagnostic below.
+      stores=$(lsblk -dnpo NAME,MODEL | awk '/NVMe Instance Storage/ {print $1}') || true
       [ "$(echo "$stores" | grep -c .)" -eq 1 ] && break
       sleep 5
     done

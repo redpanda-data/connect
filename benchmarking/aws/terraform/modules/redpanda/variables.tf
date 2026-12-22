@@ -13,6 +13,13 @@ variable "instance_type" {
   description = "EC2 instance type per broker. Default Graviton ARM with NVMe instance store."
   type        = string
   default     = "im4gn.2xlarge"
+
+  # user-data.tftpl formats exactly one NVMe instance store; im4gn.8xlarge
+  # has 2 and 16xlarge has 4, so those would fail at boot.
+  validation {
+    condition     = contains(["im4gn.large", "im4gn.xlarge", "im4gn.2xlarge", "im4gn.4xlarge"], var.instance_type)
+    error_message = "instance_type must be an im4gn size with one NVMe instance store: im4gn.large, xlarge, 2xlarge or 4xlarge."
+  }
 }
 
 variable "vpc_id" {
