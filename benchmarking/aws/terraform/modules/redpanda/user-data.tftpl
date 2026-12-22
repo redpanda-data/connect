@@ -7,21 +7,36 @@ runcmd:
   # logging the failure and continuing.
   - |
     set -euo pipefail
-    # Format and mount the NVMe instance store (im4gn family exposes 1× /dev/nvme1n1).
-    # Something early in boot can still hold the device open: on 2026-12-18 one
-    # broker in three failed with "mkfs.xfs: cannot open /dev/nvme1n1: Device
-    # or resource busy" 6 s into boot, so the cluster never formed. Let udev
-    # finish, then retry for up to a minute before giving up.
+    # Format and mount the NVMe instance store (the im4gn family has one).
+    # Find it by model, not by name: the kernel numbers the root EBS volume
+    # and the instance store in whichever order their controllers come up, so
+    # /dev/nvme1n1 is sometimes the mounted root volume. That is what made
+    # mkfs.xfs fail with "Device or resource busy" on one broker in three
+    # (2026-12-18 and 2026-12-21).
+    # Matches "NVMe Instance Storage" rather than the full model string, and
+    # polls for up to a minute in case the store's controller comes up late.
     udevadm settle --timeout=60 || true
-    for attempt in $(seq 1 12); do
-      if mkfs.xfs -f /dev/nvme1n1; then break; fi
-      if [ "$attempt" -eq 12 ]; then echo "mkfs.xfs failed 12 times" >&2; exit 1; fi
-      echo "mkfs.xfs attempt $attempt failed; retrying in 5s" >&2
+    for i in $(seq 1 12); do
+      # || true: if lsblk fails, fall through to the diagnostic below.
+      stores=$(lsblk -dnpo NAME,MODEL | awk '/NVMe Instance Storage/ {print $1}') || true
+      [ "$(echo "$stores" | grep -c .)" -eq 1 ] && break
       sleep 5
     done
+    if [ "$(echo "$stores" | grep -c .)" -ne 1 ]; then
+      echo "want exactly 1 NVMe instance store, found: [$stores]" >&2
+      lsblk -dnpo NAME,MODEL,SIZE,MOUNTPOINT >&2
+      exit 1
+    fi
+    echo "NVMe instance store is $stores"
+    mkfs.xfs -f "$stores"
     mkdir -p /var/lib/redpanda/data
-    mount /dev/nvme1n1 /var/lib/redpanda/data
-    echo "/dev/nvme1n1 /var/lib/redpanda/data xfs defaults,noatime 0 0" >> /etc/fstab
+    mount "$stores" /var/lib/redpanda/data
+    # By UUID: the device name can change on the next boot for the same reason.
+    # -p probes the device rather than blkid's cache, which can be stale right
+    # after mkfs; an empty UUID would leave a mount that fails the next boot.
+    uuid=$(blkid -p -s UUID -o value "$stores")
+    if [ -z "$uuid" ]; then echo "no UUID for $stores after mkfs" >&2; exit 1; fi
+    echo "UUID=$uuid /var/lib/redpanda/data xfs defaults,noatime 0 0" >> /etc/fstab
 
     # Install Redpanda from the linux.pkg.redpanda.com package repository.
     curl --retry 5 --retry-delay 3 --retry-all-errors -sSL https://linux.pkg.redpanda.com/setup-redpanda.rpm.sh | bash
