@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -110,6 +111,10 @@ type scriptRow struct {
 	sql  string
 	ts   time.Time
 	hide int // the row is served from this contents query on (1 based); 0 serves it always
+	// end, if set, is the SCN of the COMMIT or ROLLBACK of the transaction. A
+	// query that reaches it is served the row in spite of hide: no redo of the
+	// row comes after it, so LogMiner has no reason to withhold it.
+	end uint64
 	// gone makes the row disappear: it is not served from this contents query
 	// on (1 based). 0 serves it always.
 	gone int
@@ -240,6 +245,9 @@ type cycleRig struct {
 	rows   []scriptRow
 	calls  []queryCall
 	faults map[int]queryFault
+	// slotXIDs serves the ROLLBACK of a transaction with only its undo slot in
+	// the XID, as Oracle does, to a query that starts after its START.
+	slotXIDs bool
 	// onQuery runs while the nth contents query is being served, before the
 	// rows are processed.
 	onQuery func(call int)
@@ -265,14 +273,20 @@ func (r *cycleRig) fail(call, after int, err error) {
 	r.faults[call] = queryFault{after: after, err: err}
 }
 
-// cycle runs one mining cycle with the database at tip.
+// cycle runs one mining cycle with the database at tip. If the window stops
+// at the COMMIT of a transaction that is due, it goes on with the next cycle,
+// as ReadChanges does.
 func (r *cycleRig) cycle(tip uint64) error {
 	r.t.Helper()
 	r.fc.setCurrentSCN(tip)
-	// The adaptive window shrinks after an uncapped cycle.
-	r.lm.windowSize = r.lm.cfg.SCNWindowSize
-	_, err := r.lm.miningCycle(r.t.Context(), r.conn)
-	return err
+	for range 10 {
+		// The adaptive window shrinks after an uncapped cycle.
+		r.lm.windowSize = r.lm.cfg.SCNWindowSize
+		if _, err := r.lm.miningCycle(r.t.Context(), r.conn); err != nil || r.lm.deferral.stopSCN == 0 {
+			return err
+		}
+	}
+	return errors.New("the windows keep stopping before a COMMIT")
 }
 
 func (r *cycleRig) mustCycle(tip uint64) {
@@ -302,12 +316,19 @@ func (r *cycleRig) serve() driver.Rows {
 	}
 
 	var out [][]driver.Value
+	started := map[string]bool{} // the transactions whose START is in the range
 	for _, row := range r.rows {
-		if row.scn <= q.lo || row.scn > q.hi || row.hide > n || (row.gone != 0 && n >= row.gone) {
+		if row.op == opStartCode && row.scn > q.lo {
+			started[row.xid] = true
+		}
+		if row.scn <= q.lo || row.scn > q.hi || (row.hide > n && (row.end == 0 || q.hi < row.end)) || (row.gone != 0 && n >= row.gone) {
 			continue
 		}
 		if q.filtered && row.scn <= q.processed && !inSet[row.xid] {
 			continue
+		}
+		if r.slotXIDs && row.op == opRollbackCode && !started[row.xid] {
+			row.xid = row.xid[:strings.LastIndex(row.xid, ".")] + unknownXIDSequence
 		}
 		q.served = append(q.served, row)
 		out = append(out, row.driverValues(r.t))

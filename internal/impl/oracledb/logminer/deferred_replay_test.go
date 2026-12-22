@@ -1,0 +1,466 @@
+// Copyright 2026 Redpanda Data, Inc.
+//
+// Licensed as a Redpanda Enterprise file under the Redpanda Community
+// License (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+// https://github.com/redpanda-data/connect/blob/main/licenses/rcl.md
+
+package logminer
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
+)
+
+// Tests of transactions that stay open for many windows, run through
+// miningCycle against the scripted LogMiner.
+
+// mineTo runs cycles with the database at tip until the position reaches it.
+// A window can stop before a COMMIT, so one cycle is not always enough.
+func (r *cycleRig) mineTo(tip uint64) {
+	r.t.Helper()
+	for range 10 {
+		r.mustCycle(tip)
+		if r.lm.currentSCN == tip {
+			return
+		}
+	}
+	require.Failf(r.t, "position did not reach the tip", "position %d, tip %d", r.lm.currentSCN, tip)
+}
+
+// readsFrom counts the contents queries that started just below start.
+func (r *cycleRig) readsFrom(start uint64) (n int) {
+	for _, q := range r.calls {
+		if q.lo == start-1 {
+			n++
+		}
+	}
+	return n
+}
+
+// TestOldTransactionIsReadOnceAtCommit covers a transaction held open for many
+// windows. Reading its redo again in every window makes each window slower
+// than the one before, also when the transaction is idle. It must be read from
+// its START while it is recent, then not until its COMMIT, which needs one more
+// read. A ROLLBACK needs none. The checkpoint stays below its START meanwhile.
+func TestOldTransactionIsReadOnceAtCommit(t *testing.T) {
+	const (
+		windows     = 15
+		recentReads = 2 // the windows in which the transaction still counts as recent
+	)
+	tests := []struct {
+		name    string
+		lobOnly bool
+		rows    []scriptRow
+		reads   int
+		want    []any
+	}{
+		{
+			name:  "idle, then COMMIT",
+			rows:  rowsOf(rowStart(1010, xidT), rowCommit(2550, xidT)),
+			reads: recentReads + 1,
+		},
+		{
+			name:  "idle, then ROLLBACK",
+			rows:  rowsOf(rowStart(1010, xidT), rowRollback(2550, xidT)),
+			reads: recentReads,
+		},
+		{
+			name: "rows in several windows, then COMMIT",
+			rows: rowsOf(
+				rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1130, xidT, "B"),
+				rsRow(1640, xidT, "C"), rsRow(2540, xidT, "D"), rowCommit(2550, xidT),
+			),
+			reads: recentReads + 1,
+			want:  []any{"A", "B", "C", "D"},
+		},
+		{
+			name: "rows in several windows, then ROLLBACK",
+			rows: rowsOf(
+				rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1640, xidT, "C"), rowRollback(2550, xidT),
+			),
+			reads: recentReads,
+		},
+		{
+			name:    "LOB written over several windows, then COMMIT",
+			lobOnly: true,
+			rows: rowsOf(
+				rowStart(1010, xidT), rowLOBInsert(1550, xidT), rowLocator(1560, xidT),
+				rowLobWrite(1590, xidT, "hello", 1), rowLobWrite(1610, xidT, "world", 6), rowCommit(2550, xidT),
+			),
+			reads: recentReads + 1,
+			want:  []any{"42"},
+		},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			if test.lobOnly && !o.lob {
+				continue
+			}
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.script(test.rows...)
+				for i := range windows {
+					r.mineTo(rigBase + uint64(i+1)*100)
+					assert.Equal(t, uint64(1009), r.checkpoint(), "after window %d", i+1)
+				}
+				assert.Empty(t, r.pub.messages)
+				assert.Equal(t, recentReads, r.readsFrom(1010), "reads from its START while it is open")
+
+				r.mineTo(2600)
+				assert.Equal(t, test.reads, r.readsFrom(1010), "reads from its START in all")
+				assert.Equal(t, test.want, r.ids())
+				assert.Equal(t, o.ideal(t, 2600, test.rows...), deliveredOf(r.pub))
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestShortTransactionsAreReadInTheNextWindow covers the common case on a busy
+// database: a transaction that is open at the end of a window and commits in
+// the next one. Its COMMIT must not cost an extra window.
+func TestShortTransactionsAreReadInTheNextWindow(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			var want []any
+			const windows = 10
+			for i := range uint64(windows) {
+				xid, id := fmt.Sprintf("3.1.%d", i+1), fmt.Sprintf("s%d", i)
+				r.script(rowStart(1080+i*100, xid), rsRow(1090+i*100, xid, id), rowCommit(1120+i*100, xid))
+				want = append(want, id)
+			}
+			for i := range uint64(windows + 1) {
+				r.mustCycle(1100 + i*100)
+				assert.Equal(t, 1100+i*100, r.lm.currentSCN, "one cycle per window")
+			}
+			assert.Equal(t, want, r.ids())
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestCommitsInOneWindowShareOneRead covers old transactions that commit in the
+// same window, whatever the order of their STARTs. One read from the oldest
+// START has the redo of all of them. They are published in commit order.
+func TestCommitsInOneWindowShareOneRead(t *testing.T) {
+	rows := rowsOf(
+		rowStart(1010, xidV), rowStart(1020, xidT), rowStart(1030, xidU),
+		rsRow(1040, xidT, "t1"), rsRow(1050, xidU, "u1"), rsRow(1060, xidV, "v1"),
+		rsRow(1510, xidT, "t2"), rsRow(1520, xidU, "u2"), rsRow(1530, xidV, "v2"),
+		rowCommit(1820, xidT),
+		rowStart(1830, xidW), rsRow(1835, xidW, "w"), rowCommit(1840, xidW),
+		rowCommit(1850, xidV), rowCommit(1860, xidU),
+	)
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rows...)
+			for tip := uint64(1100); tip <= 1800; tip += 100 {
+				r.mineTo(tip)
+			}
+			require.Empty(t, r.pub.messages)
+			before := len(r.calls)
+			r.mineTo(1900)
+			var reRead int
+			for _, q := range r.calls[before:] {
+				if q.lo < 1100 {
+					reRead++
+				}
+			}
+			assert.Equal(t, 1, reRead)
+			assert.Equal(t, []any{"t1", "t2", "w", "v1", "v2", "u1", "u2"}, r.ids())
+			// A replay can hold the checkpoint lower than one window would,
+			// never higher.
+			for i, want := range o.ideal(t, 1900, rows...) {
+				got := deliveredOf(r.pub)[i]
+				assert.LessOrEqual(t, got.checkpoint, want.checkpoint)
+				got.checkpoint = want.checkpoint
+				assert.Equal(t, want, got)
+			}
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestReadAtCommitFails covers a read at COMMIT that does not complete.
+// Nothing of the transaction may be published from what is buffered, and no
+// later COMMIT may overtake it. The checkpoint must stay below its START, and
+// the next attempt must read from the START again and publish everything once.
+func TestReadAtCommitFails(t *testing.T) {
+	rows := rowsOf(
+		rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B"), rsRow(1540, xidT, "C"),
+		rowCommit(1850, xidT),
+		rowStart(1860, xidW), rsRow(1870, xidW, "w"), rowCommit(1880, xidW),
+	)
+	tests := []struct {
+		name string
+		// served is how many rows of the read at COMMIT are returned before err.
+		served int
+		err    error
+	}{
+		{"before any row", 0, errBoom},
+		{"after some rows of the transaction", 3, errBoom},
+		{"ORA-01368 after some rows of the transaction", 3, ora01368()},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.script(rows...)
+				for tip := uint64(1100); tip <= 1800; tip += 100 {
+					r.mineTo(tip)
+				}
+				// The next query from the START is the read at COMMIT.
+				reads := r.readsFrom(1010)
+				r.onQuery = func(call int) {
+					args := r.fc.contentCalls[call-1].args
+					if reads >= 0 && args[0].(int64) == 1009 {
+						reads = -1
+						r.fail(call, test.served, test.err)
+					}
+				}
+				for range 5 {
+					err := r.cycle(1900)
+					if reads < 0 {
+						if test.err == errBoom {
+							require.ErrorIs(t, err, errBoom)
+						}
+						break
+					}
+					require.NoError(t, err)
+				}
+				require.Negative(t, reads, "the read at COMMIT was reached")
+				assert.Empty(t, r.pub.messages, "nothing is published by the failed read")
+				assert.Equal(t, uint64(1009), r.checkpoint())
+
+				before := len(r.calls)
+				r.mineTo(1900)
+				assert.Equal(t, uint64(1009), r.calls[before].lo, "the retry starts at the START")
+				assert.Equal(t, []any{"A", "B", "C", "w"}, r.ids())
+				assert.Equal(t, o.ideal(t, 1900, rows...), deliveredOf(r.pub))
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestRowWithheldInOldTransaction covers a row that LogMiner withholds until
+// more redo is read. Read from the START, the row has its own SCN. A window
+// that starts past the row returns it later with another SCN, so a reader that
+// buffers both publishes it twice, and one that uses neither loses it.
+func TestRowWithheldInOldTransaction(t *testing.T) {
+	const firstLateCall = 7
+	rows := rowsOf(
+		rowStart(1010, xidT), rsRow(1020, xidT, "A"),
+		// The same row, as read from the START and as read by window (1600,1700].
+		rsRow(1590, xidT, "B").withheldUntil(firstLateCall+1),
+		groupRow(1610, xidT, "B", "rs-moved", 0).vanishingFrom(firstLateCall+1),
+		rsRow(1720, xidT, "C"), rowCommit(1950, xidT),
+	)
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rows...)
+			for tip := uint64(1100); tip <= 2000; tip += 100 {
+				r.mineTo(tip)
+			}
+			assert.Equal(t, []any{"A", "B", "C"}, r.ids())
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestCommitOfOldTransactionInSmallWindow covers a COMMIT close to the tip of a
+// quiet database. A window under min_scn_window_size is not mined, but a
+// transaction whose COMMIT is known must not wait for more redo.
+func TestCommitOfOldTransactionInSmallWindow(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.lm.cfg.MinSCNWindowSize = 50
+			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(1890, xidT))
+			for tip := uint64(1100); tip <= 1800; tip += 100 {
+				r.mineTo(tip)
+			}
+			for range 2 {
+				r.mustCycle(1900)
+			}
+			assert.Equal(t, []any{"A"}, r.ids())
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestCommitBeforeMaxTransactionAge covers max_transaction_age and a
+// transaction that commits in the window in which it passes the limit. The
+// limit applies to transactions that are open at the start of a window, so its
+// rows are delivered. One that is still open is discarded.
+func TestCommitBeforeMaxTransactionAge(t *testing.T) {
+	tests := []struct {
+		name     string
+		commit   uint64
+		want     []any
+		discards int
+	}{
+		{"committed in the window that passes the limit", 1850, []any{"A"}, 0},
+		{"still open after that window", 1950, nil, 1},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.lm.cfg.MaxTransactionAge = 5 * time.Minute
+				r.script(
+					rowStart(1010, xidT).at(0), rsRow(1020, xidT, "A").at(0),
+					rowStart(1810, xidU).at(6*time.Minute), rowCommit(1820, xidU).at(6*time.Minute),
+					rowCommit(test.commit, xidT).at(6*time.Minute),
+				)
+				for tip := uint64(1100); tip <= 2000; tip += 100 {
+					r.mineTo(tip)
+				}
+				assert.Equal(t, test.want, r.ids())
+				assert.Len(t, r.logs.discardWarnings(), test.discards)
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestTransactionsAtTheSCNOfACommit covers a transaction that commits at the
+// same SCN as an old transaction. The window stops before that SCN and reads it
+// again, so what it already published there must not be published twice.
+func TestTransactionsAtTheSCNOfACommit(t *testing.T) {
+	rows := rowsOf(
+		rowStart(1010, xidT), rsRow(1020, xidT, "A"),
+		rowStart(1840, xidU), rsRow(1845, xidU, "u"),
+		rowCommit(1850, xidU),
+		rowCommit(1850, xidT),
+		rowStart(1850, xidV), rsRow(1850, xidV, "v"), rowCommit(1851, xidV),
+	)
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rows...)
+			for tip := uint64(1100); tip <= 1900; tip += 100 {
+				r.mineTo(tip)
+			}
+			assert.Equal(t, []any{"u", "A", "v"}, r.ids())
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestRollbackWithoutSequence covers a window that has the ROLLBACK of an old
+// transaction and not its START. LogMiner then returns the rows of the ROLLBACK
+// with only the undo slot in the XID, and 4294967295 as the sequence. The old
+// transaction must still end, or it holds the checkpoint until a restart.
+//
+// The slot is unique in one container only. If the redo of several containers
+// is mined, the ROLLBACK can be of another transaction, so the old one must not
+// be dropped because of it.
+func TestRollbackWithoutSequence(t *testing.T) {
+	const (
+		oldTxn  = "7.3.21"
+		slotRow = "7.3.4294967295"
+	)
+	// The undo of the row of the old transaction, then its ROLLBACK, as read
+	// without the START and as read from it.
+	forward := rowsOf(rowInsert(1840, slotRow, "undo"), rowRollback(1850, slotRow))
+	tests := []struct {
+		name    string
+		pdbName string
+		rows    []scriptRow
+		reads   int
+		want    []any
+	}{
+		{
+			name:    "one container",
+			pdbName: "TESTPDB",
+			rows:    rowsOf(rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"), forward[0], forward[1]),
+			reads:   2,
+			want:    []any{"s"},
+		},
+		{
+			name: "several containers, of the old transaction",
+			rows: rowsOf(
+				rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"),
+				forward[0].vanishingFrom(10), forward[1].vanishingFrom(10),
+				rowRollback(1850, oldTxn).withheldUntil(10),
+			),
+			reads: 3,
+			want:  []any{"s"},
+		},
+		{
+			name: "several containers, of another transaction",
+			rows: rowsOf(
+				rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"), forward[1], rowCommit(2050, oldTxn),
+			),
+			reads: 4,
+			want:  []any{"s", "A"},
+		},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.lm.cfg.PDBName = test.pdbName
+				r.script(test.rows...)
+				r.script(rowStart(1910, xidU), rsRow(1920, xidU, "s"), rowCommit(1930, xidU))
+				for tip := uint64(1100); tip <= 2100; tip += 100 {
+					r.mineTo(tip)
+				}
+				assert.Equal(t, test.want, r.ids())
+				assert.Equal(t, test.reads, r.readsFrom(1010), "reads from the START")
+				assert.Equal(t, uint64(2100), r.checkpoint())
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestOldTransactionHoldsCheckpoint checks that transactions that commit while
+// an old one is open are published in the meantime, with a checkpoint below the
+// START of the old one. A restart from it reads the old transaction again.
+func TestOldTransactionHoldsCheckpoint(t *testing.T) {
+	rows := []scriptRow{rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(2050, xidT)}
+	for i := range uint64(8) {
+		xid := fmt.Sprintf("3.1.%d", i+1)
+		rows = append(rows, rowStart(1210+i*100, xid), rsRow(1220+i*100, xid, fmt.Sprintf("s%d", i)), rowCommit(1230+i*100, xid))
+	}
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rows...)
+			for tip := uint64(1100); tip <= 2000; tip += 100 {
+				r.mineTo(tip)
+				assert.Equal(t, uint64(1009), r.checkpoint(), "tip %d", tip)
+			}
+			require.Len(t, r.pub.messages, 8)
+			for _, m := range r.pub.messages {
+				assert.Equal(t, uint64(1009), uint64(m.CheckpointSCN))
+			}
+			require.Contains(t, r.lm.openTxns, sqlredo.TransactionID(xidT))
+
+			// A new process resumes from the checkpoint and gets the row of T.
+			next := o.newRig(t)
+			next.script(rows...)
+			next.lm.currentSCN = r.checkpoint()
+			for tip := uint64(1100); tip <= 2100; tip += 100 {
+				next.mineTo(tip)
+			}
+			ids := next.ids()
+			require.Len(t, ids, 9)
+			assert.Equal(t, "A", ids[8], "in commit order")
+			assertClean(t, next)
+		})
+	}
+}
