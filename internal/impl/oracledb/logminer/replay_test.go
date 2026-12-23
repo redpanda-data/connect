@@ -861,6 +861,35 @@ func TestRecoveredRowLogCarriedOver(t *testing.T) {
 	}
 }
 
+// TestRecoveredRowLogRetriedRebuild checks that the retry of a window that
+// failed while rebuilding a transaction does not count the rows the first
+// pass had seen, and that a later replay still counts a row it recovers.
+func TestRecoveredRowLogRetriedRebuild(t *testing.T) {
+	for _, o := range rigVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			o, rec := metricsRig(t, o)
+			r := o.newRig(t)
+			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B").withheldUntil(4), rowCommit(1350, xidT))
+			// The second contents query fails once it served the START,
+			// after the replay reset the transaction and before it re-mined A.
+			r.fail(2, 1, errBoom)
+			r.mustCycle(1100)
+			require.ErrorIs(t, r.cycle(1200), errBoom)
+			r.mustCycle(1200)
+			assert.Empty(t, recoveredLines(r), "A was seen by the first pass")
+			for _, tip := range []uint64{1300, 1400} {
+				r.mustCycle(tip)
+			}
+			assert.Equal(t, []any{"A", "B"}, r.ids())
+			assert.Equal(t, []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 1 buffered row(s) before this re-read)",
+			}, recoveredLines(r))
+			assert.Zero(t, recoveredCount(rec, recoveredInEventless))
+			assert.Equal(t, int64(1), recoveredCount(rec, recoveredInWithRows))
+		})
+	}
+}
+
 // TestRecoveredRowLogRollbackFailure checks that a row is counted once when
 // resetting its transaction for the replay fails and the window is retried.
 func TestRecoveredRowLogRollbackFailure(t *testing.T) {

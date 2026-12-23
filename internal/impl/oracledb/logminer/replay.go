@@ -113,6 +113,10 @@ type openTxn struct {
 	// rowsAtReplayStart is the number of buffered rows when the replay window
 	// started. It is only meaningful while recovering is set.
 	rowsAtReplayStart int
+	// rebuilding is set when a reset dropped rows the first pass had seen,
+	// until a window completes. A retry of a failed window re-adds those
+	// rows, so they must not count as recovered.
+	rebuilding bool
 }
 
 // matchBuffered reports whether the row with the given key is already
@@ -434,7 +438,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 		_, rowless    = replay.rowless[id]
 	)
 	if plainTxn && st.indexed && !st.noIndex {
-		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, true
+		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, !st.rebuilding
 		st.rowsAtReplayStart = len(st.rows)
 		lm.log.Debugf("Transaction %s keeps its %d buffered row(s); re-mined rows are merged into them", id, len(st.rows))
 		return nil
@@ -444,6 +448,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	// so any row mined at or below the read position was missed.
 	st.recovering = plainTxn && rowless && !st.indexed && len(st.rows) == 0
 	st.rowsAtReplayStart = 0
+	st.rebuilding = st.rebuilding || !st.recovering
 
 	// Distrust the index until the cache is empty again, so that a rollback
 	// that fails part way gets the transaction reset on the next attempt.
@@ -493,6 +498,19 @@ func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint
 			lm.recoveredRowsMetric.Incr(1, kind, ev.SchemaName.String+"."+ev.TableName.String)
 		}
 	}
+}
+
+// finishReplay ends the replay of a completed window. Its transactions are
+// rebuilt in full, so a later replay can recover rows for them.
+func (lm *LogMiner) finishReplay() {
+	if lm.lobReplay != nil {
+		for id := range lm.lobReplay.txns {
+			if st, ok := lm.openTxns[id]; ok {
+				st.rebuilding = false
+			}
+		}
+	}
+	lm.lobReplay = nil
 }
 
 // orderedTransaction returns the buffered transaction with its events in redo

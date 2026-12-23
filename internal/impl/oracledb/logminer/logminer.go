@@ -546,7 +546,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	default:
 		lm.windowSize = adaptWindowSize(lm.windowSize, hitCap, lm.cfg.MinSCNWindowSize, lm.cfg.MaxSCNWindowSize, lm.cfg.SCNWindowSize)
 	}
-	lm.lobReplay = nil
+	lm.finishReplay()
 	lm.currentSCN = queryEnd
 	caughtUp = queryEnd >= dbCurrentSCN
 	// Redo up to queryEnd is read, which may complete a sample taken at an
