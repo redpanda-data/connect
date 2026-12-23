@@ -41,12 +41,8 @@ This input adds the following metadata fields to each message:
 
 - `+"`type`"+`: The Socket Mode event type: `+"`events_api`"+`, `+"`interactive`"+`, or `+"`slash_commands`"+`.`).
 		Fields(
-			service.NewStringField(iFieldAppToken).Description("The app-level token, which starts with `xapp-`. The input uses it to open the Socket Mode connection, so it needs the https://api.slack.com/scopes/connections:write[`connections:write` scope^].").LintRule(`
-        root = if !this.has_prefix("xapp-") { [ "field must start with xapp-" ] }
-      `),
-			service.NewStringField(iFieldBotToken).Description("The OAuth token of your Slack bot user, which starts with `xoxb-`.").LintRule(`
-        root = if !this.has_prefix("xoxb-") { [ "field must start with xoxb-" ] }
-      `),
+			service.NewStringField(iFieldAppToken).Description("The app-level token, which starts with `xapp-`. The input uses it to open the Socket Mode connection, so it needs the https://api.slack.com/scopes/connections:write[`connections:write` scope^].").LintRule(tokenLintRule("xapp-")),
+			service.NewStringField(iFieldBotToken).Description("The OAuth token of your Slack bot user, which starts with `xoxb-`.").LintRule(tokenLintRule("xoxb-")),
 			service.NewAutoRetryNacksToggleField(),
 		).
 		Example(echobotExample())

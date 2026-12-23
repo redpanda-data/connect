@@ -36,9 +36,7 @@ Raising `+"`max_in_flight`"+` can improve throughput in high-volume pipelines, b
 		Fields(
 			service.NewStringField(oFieldBotToken).
 				Description("Your Slack bot user's OAuth token, which must have the https://api.slack.com/scopes/reactions:write[`reactions:write` scope^]. The token starts with `xoxb-`.").
-				LintRule(`
-        root = if !this.has_prefix("xoxb-") { [ "field must start with xoxb-" ] }
-      `),
+				LintRule(tokenLintRule("xoxb-")),
 			service.NewInterpolatedStringField(oFieldChannelID).
 				Description("The encoded ID of the Slack channel that contains the target message."),
 			service.NewInterpolatedStringField(orFieldTimestamp).

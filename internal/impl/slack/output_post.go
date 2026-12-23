@@ -41,9 +41,7 @@ func outputSpec() *service.ConfigSpec {
 		Summary("Posts a new message to a Slack channel using the Slack API method chat.postMessage.").
 		Description(`This output calls the https://api.slack.com/methods/chat.postMessage[`+"`chat.postMessage`"+`^] Slack API method once for each message.`).
 		Fields(
-			service.NewStringField(oFieldBotToken).Description("Your Slack bot user's OAuth token, which must have the correct permissions to post messages to the target Slack channel.").LintRule(`
-        root = if !this.has_prefix("xoxb-") { [ "field must start with xoxb-" ] }
-      `),
+			service.NewStringField(oFieldBotToken).Description("Your Slack bot user's OAuth token, which must have the correct permissions to post messages to the target Slack channel.").LintRule(tokenLintRule("xoxb-")),
 			service.NewInterpolatedStringField(oFieldChannelID).Description("The encoded ID of the target Slack channel."),
 			service.NewInterpolatedStringField(oFieldThreadTS).Description("Specify the thread timestamp (`ts` value) of another message to post a reply within the same thread.").Default(slack.DEFAULT_MESSAGE_THREAD_TIMESTAMP),
 			service.NewInterpolatedStringField(oFieldText).Description(`The text content of the message.
