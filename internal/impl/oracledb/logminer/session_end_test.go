@@ -70,7 +70,7 @@ func TestMiningCycleSessionEnd(t *testing.T) {
 		assert.True(t, caughtUp)
 		assert.Equal(t, tip, lm.currentSCN)
 		assert.Equal(t, 1, fc.scnReadCount(), "no CURRENT_SCN re-read")
-		assert.Equal(t, []any{int64(start), int64(tip)}, fc.startLogMinerArgs(t), "session ENDSCN is the queried end")
+		assert.Equal(t, []any{int64(start + 1), int64(tip)}, fc.startLogMinerArgs(t), "session ENDSCN is the queried end")
 
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
@@ -91,7 +91,7 @@ func TestMiningCycleSessionEnd(t *testing.T) {
 
 		assert.False(t, caughtUp)
 		assert.Equal(t, wantQueryEnd, lm.currentSCN)
-		assert.Equal(t, []any{int64(start), int64(wantQueryEnd)}, fc.startLogMinerArgs(t))
+		assert.Equal(t, []any{int64(start + 1), int64(wantQueryEnd)}, fc.startLogMinerArgs(t))
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
 		require.Len(t, fc.contentCalls, 1)
@@ -200,7 +200,7 @@ func TestMiningCycleSessionEndRedoVolume(t *testing.T) {
 		assert.True(t, lm.redoVolume.lastCapped)
 		assert.Equal(t, queryEnd, lm.currentSCN)
 		assert.Equal(t, 1, fc.scnReadCount())
-		assert.Equal(t, []any{int64(start), int64(queryEnd)}, fc.startLogMinerArgs(t))
+		assert.Equal(t, []any{int64(start + 1), int64(queryEnd)}, fc.startLogMinerArgs(t))
 		assert.Equal(t, []string{"a.log"}, loadedNames(lm), "only the budgeted log is mined")
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
@@ -225,7 +225,62 @@ func TestMiningCycleSessionEndRedoVolume(t *testing.T) {
 		assert.False(t, lm.redoVolume.lastCapped)
 		assert.Equal(t, uint64(100_900), lm.currentSCN)
 		assert.Equal(t, 1, fc.scnReadCount())
-		assert.Equal(t, []any{int64(start), int64(100_900)}, fc.startLogMinerArgs(t))
+		assert.Equal(t, []any{int64(start + 1), int64(100_900)}, fc.startLogMinerArgs(t))
 		assert.Equal(t, []string{"a.log", "b.log"}, loadedNames(lm))
+	})
+}
+
+func TestMiningCycleSessionStartPastPosition(t *testing.T) {
+	const (
+		start = uint64(100_000)
+		tip   = uint64(101_500)
+	)
+
+	t.Run("a window without a replay starts the session past the position and queries from it", func(t *testing.T) {
+		lm, conn, fc := newSessionEndMiner(t)
+		lm.currentSCN = start
+		fc.currentSCN = tip
+
+		_, err := lm.miningCycle(t.Context(), conn)
+		require.NoError(t, err)
+
+		assert.Equal(t, []any{int64(start + 1), int64(tip)}, fc.startLogMinerArgs(t), "STARTSCN is one past the position")
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		require.Len(t, fc.contentCalls, 1)
+		assert.Equal(t, []any{int64(start), int64(tip)}, fc.contentCalls[0].args, "the query lower bound stays the position")
+		assert.Equal(t, []any{int64(start), int64(tip)}, fc.logRangeCalls[len(fc.logRangeCalls)-1], "log files are selected from the position")
+	})
+
+	t.Run("a replay window is unchanged", func(t *testing.T) {
+		lm, conn, fc := newSessionEndMiner(t)
+		lm.cfg.LOBEnabled = true
+		lm.currentSCN = start
+		fc.currentSCN = tip
+		const txnStart = uint64(99_900)
+		require.NoError(t, lm.txnCache.StartTransaction(t.Context(), "1.2.3", txnStart))
+
+		_, err := lm.miningCycle(t.Context(), conn)
+		require.NoError(t, err)
+
+		assert.Equal(t, []any{int64(txnStart - 1), int64(tip)}, fc.startLogMinerArgs(t), "STARTSCN is just before the open transaction")
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		require.Len(t, fc.contentCalls, 1)
+		assert.Equal(t, int64(txnStart-1), fc.contentCalls[0].args[0], "the query lower bound is the session start")
+	})
+
+	t.Run("a window that ends at the position keeps the session start there", func(t *testing.T) {
+		lm, conn, fc := newRedoVolumeMiner(t, 1, func(int) []*LogFile {
+			return []*LogFile{{FileName: "a.log", FirstSCN: 90_000, NextSCN: start + 1, Sequence: 1, Type: "ARCHIVED", Thread: 1, Status: logStatusArchived, SizeBytes: 100}}
+		})
+		lm.currentSCN = start
+		fc.currentSCN = tip
+
+		// NextSCN-1 == start, so the window ends at the position.
+		_, err := lm.miningCycle(t.Context(), conn)
+		require.NoError(t, err)
+
+		assert.Equal(t, []any{int64(start), int64(start)}, fc.startLogMinerArgs(t), "STARTSCN never passes ENDSCN")
 	})
 }

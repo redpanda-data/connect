@@ -444,9 +444,19 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 
 	var (
+		// queryFrom is the query's exclusive lower bound, sessionStart the
+		// session's STARTSCN.
+		queryFrom    = lm.currentSCN
 		sessionStart = lm.currentSCN
 		processEvent = lm.processRedoEvent
 	)
+	// Start one past the position. A row withheld at the position would
+	// otherwise come back with its original SCN and be dropped by the query;
+	// started past it, LogMiner returns the row at a later SCN. redo_volume
+	// can end a window at the position, where STARTSCN must not pass ENDSCN.
+	if lm.currentSCN < queryEnd {
+		sessionStart = lm.currentSCN + 1
+	}
 	replay, err := lm.planLOBReplay(ctx)
 	if err != nil {
 		return false, err
@@ -455,7 +465,8 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	lm.lobReplay = replay
 	warn, age := lm.lobWarner.observe(replay, time.Now())
 	if replay != nil {
-		sessionStart = replay.fromSCN - 1
+		queryFrom = replay.fromSCN - 1
+		sessionStart = queryFrom
 		// The preselected files start at currentSCN and may not cover fromSCN.
 		if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, sessionStart, queryEnd); err != nil {
 			return false, fmt.Errorf("collecting redo logs to re-mine open transactions: %w", err)
@@ -473,7 +484,14 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		}
 	}
 
-	lm.logReplayCycle(replay, sessionStart)
+	// Select files from the position, as before, so file reuse is unchanged.
+	if logFiles == nil {
+		if logFiles, err = lm.logCollector.GetLogsBySCNRange(ctx, conn, queryFrom, queryEnd); err != nil {
+			return false, fmt.Errorf("collecting redo logs for logminer: %w", err)
+		}
+	}
+
+	lm.logReplayCycle(replay, queryFrom)
 
 	if err := lm.prepareLogsAndStartSession(ctx, conn, sessionStart, queryEnd, logFiles); err != nil {
 		var oraErr *goora.OracleError
@@ -509,7 +527,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 				"   - This loses events between the last checkpoint and the restart. To avoid that, delete the\n"+
 				"     checkpoint and set snapshot_mode to snapshot_and_stream at the same time — snapshot_mode\n"+
 				"     alone has no effect, since a checkpoint that is still present skips snapshotting entirely.",
-				lm.currentSCN, err, lm.replayStartHint(replay, sessionStart), reduceWindowHint, lm.cfg.MiningBackoffInterval)
+				lm.currentSCN, err, lm.replayStartHint(replay, queryFrom), reduceWindowHint, lm.cfg.MiningBackoffInterval)
 		}
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeRedoLogHeaderMismatch {
 			lm.log.Debugf("ORA-01368: redo log sequence recycled before session could start (SCN range %d–%d); the log will be available as an archived log on next cycle", lm.currentSCN, queryEnd)
@@ -520,7 +538,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 
 	// Query and process redoEvents from V$LOGMNR_CONTENTS
 	// The session is already active, just query it
-	if lastSCN, err := lm.queryLogMinerContents(ctx, conn, sessionStart, queryEnd, len(logFiles), processEvent); err != nil {
+	if lastSCN, err := lm.queryLogMinerContents(ctx, conn, queryFrom, queryEnd, len(logFiles), processEvent); err != nil {
 		var oraErr *goora.OracleError
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeRedoLogHeaderMismatch {
 			// Resume just before the last processed SCN rather than from the start
