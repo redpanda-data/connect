@@ -9,8 +9,11 @@
 package oracledb
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -969,6 +972,33 @@ oracledb_cdc:
 			}
 			require.NotEmpty(t, lints)
 			assert.Contains(t, lints[0].Error(), test.lintErr)
+		})
+	}
+}
+
+// TestNextCommitReadTimeouts covers how many times the socket timeout is
+// doubled after streaming ends. After a reconnect, the long read that timed out
+// can run in a window that does not know about the COMMIT yet. If it times out
+// again there, the limit must go up, or the same read fails forever.
+func TestNextCommitReadTimeouts(t *testing.T) {
+	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	atCommit := fmt.Errorf("%w: %w", logminer.ErrReadAtCommitTimeout, timeout)
+	tests := []struct {
+		name string
+		n    int32
+		err  error
+		want int32
+	}{
+		{name: "first timeout of a read at COMMIT", n: 0, err: atCommit, want: 1},
+		{name: "second timeout of a read at COMMIT", n: 1, err: atCommit, want: 2},
+		{name: "timeout of another read", n: 0, err: timeout, want: 0},
+		{name: "timeout of another read after one at COMMIT", n: 1, err: timeout, want: 2},
+		{name: "another error", n: 2, err: errors.New("boom"), want: 0},
+		{name: "no error", n: 2, err: nil, want: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, nextCommitReadTimeouts(test.n, test.err))
 		})
 	}
 }

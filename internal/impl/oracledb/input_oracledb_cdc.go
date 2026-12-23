@@ -154,7 +154,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		LintRule(`root = if this <= 0 { [ "` + ociFieldPrefetchRows + ` must be greater than 0" ] }`),
 	).
 	Field(service.NewIntField(ociFieldSocketTimeout).
-		Description("The maximum number of seconds to wait for each network read from or write to the database, on every connection the input opens, during both snapshot and streaming. It restarts with each read or write, so it does not limit how long a whole query takes. When it's exceeded, the query fails and the input reconnects, resuming from its last checkpoint. If the read that timed out was the re-read of redo from the start of a long transaction that committed, the input doubles the value for the next connection, until that read succeeds and the input connects again. This prevents the input from hanging indefinitely if the database stops responding without closing the connection. It must exceed the longest time Oracle takes to return the first rows of any query, such as a snapshot query against a large table. Set to `0` to disable. A `TIMEOUT`, `READ TIMEOUT` or `SOCKET TIMEOUT` query parameter in `connection_string`, matched case-insensitively, takes precedence.").
+		Description("The maximum number of seconds to wait for each network read from or write to the database, on every connection the input opens, during both snapshot and streaming. It restarts with each read or write, so it does not limit how long a whole query takes. When it's exceeded, the query fails and the input reconnects, resuming from its last checkpoint. When a long transaction ends, the input re-reads redo from its start. If that read times out, the input doubles the value for the next connection, and again after each further timeout. It uses the configured value again after it reconnects for another reason. This prevents the input from hanging indefinitely if the database stops responding without closing the connection. It must exceed the longest time Oracle takes to return the first rows of any query, such as a snapshot query against a large table. Set to `0` to disable. A `TIMEOUT`, `READ TIMEOUT` or `SOCKET TIMEOUT` query parameter in `connection_string`, matched case-insensitively, takes precedence.").
 		ShortDescription("Maximum seconds to wait for each network read or write to Oracle before failing and reconnecting. Set to 0 to disable it.").
 		Default(defaultSocketTimeout).
 		LintRule(`root = if this < 0 { [ "` + ociFieldSocketTimeout + ` must be greater than or equal to 0" ] }`).
@@ -382,7 +382,8 @@ type oracleDBCDCInput struct {
 	lastPersistedSCN replication.SCN
 
 	// commitReadTimeouts counts the reads at the COMMIT of a long transaction
-	// that timed out in a row (see logminer.ErrReadAtCommitTimeout). The
+	// that timed out in a row (see logminer.ErrReadAtCommitTimeout), and the
+	// timeouts of other windows after the first (see nextCommitReadTimeouts). The
 	// connector resumes below the START of that transaction and has to do the
 	// same read again, so each reconnect doubles the socket timeout. With a
 	// fixed timeout it would repeat forever. There is no upper limit: each step
@@ -608,6 +609,17 @@ func (o *oracleDBCDCInput) rebuildPublisherIfPoisoned() (*batchPublisher, error)
 	publisher.cacheSCN = o.cacheSCN
 	o.publisher.Store(publisher)
 	return publisher, nil
+}
+
+// nextCommitReadTimeouts returns the new commitReadTimeouts after streaming
+// ended with err. After a first timeout at COMMIT, a timeout of any window
+// counts: the transaction is recent again after the reconnect, so the same long
+// read can run in a window that does not know about the COMMIT yet.
+func nextCommitReadTimeouts(n int32, err error) int32 {
+	if errors.Is(err, logminer.ErrReadAtCommitTimeout) || (n > 0 && logminer.IsSocketTimeout(err)) {
+		return n + 1
+	}
+	return 0
 }
 
 func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
@@ -886,11 +898,10 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		wg, _ := errgroup.WithContext(softCtx)
 		wg.Go(func() error {
 			err := streaming.ReadChanges(softCtx, startSCN)
-			if errors.Is(err, logminer.ErrReadAtCommitTimeout) {
-				n := o.commitReadTimeouts.Add(1)
+			n := nextCommitReadTimeouts(o.commitReadTimeouts.Load(), err)
+			o.commitReadTimeouts.Store(n)
+			if n > 0 {
 				o.log.Warnf("Re-reading redo from the start of a long transaction took longer than %s. Retrying with %d times the configured value", ociFieldSocketTimeout, 1<<n)
-			} else {
-				o.commitReadTimeouts.Store(0)
 			}
 			if err != nil {
 				return fmt.Errorf("streaming from logminer: %w", err)
