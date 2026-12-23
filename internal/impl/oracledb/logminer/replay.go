@@ -261,9 +261,6 @@ type lobReplay struct {
 	// hadNonLOB is set once the replay contains a transaction without LOB
 	// changes. Unlike nonLOB it does not shrink when that transaction ends.
 	hadNonLOB bool
-	// carried is the subset of txns taken over from an interrupted replay,
-	// which may already have recovered a row.
-	carried map[sqlredo.TransactionID]struct{}
 	// rowless is the subset of nonLOB that had no events when it was selected.
 	// It is nil when there are none.
 	rowless map[sqlredo.TransactionID]struct{}
@@ -329,10 +326,8 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	// transactions, so they may be absent from the cache until their rows are
 	// re-mined. They must stay in the set or their rows would be skipped.
 	if prev := lm.lobReplay; prev != nil {
-		replay.carried = make(map[sqlredo.TransactionID]struct{}, len(prev.txns))
 		for id := range prev.txns {
 			replay.txns[id] = struct{}{}
-			replay.carried[id] = struct{}{}
 			_, wasNonLOB := prev.nonLOB[id]
 			_, wasRowless := prev.rowless[id]
 			_, hasLOB := lm.lobStates[id]
@@ -434,7 +429,6 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 		_, hasPending = lm.pendingLOBWrites[id]
 		plainTxn      = nonLOB && !hasLOB && !hasPending
 		_, rowless    = replay.rowless[id]
-		_, carried    = replay.carried[id]
 	)
 	if plainTxn && st.indexed && !st.noIndex {
 		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, true
@@ -444,7 +438,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 
 	// A row-less transaction replayed for the first time had no buffered rows,
 	// so any row mined at or below the read position was missed.
-	st.recovering = plainTxn && rowless && !carried && !st.indexed && len(st.rows) == 0
+	st.recovering = plainTxn && rowless && !st.indexed && len(st.rows) == 0
 
 	// Distrust the index until the cache is empty again, so that a rollback
 	// that fails part way gets the transaction reset on the next attempt.
