@@ -238,6 +238,9 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 	}
 	defer func() {
 		if err != nil {
+			if engine.cancel != nil {
+				engine.cancel()
+			}
 			engine.runtime.Close(context.Background())
 		}
 	}()
@@ -270,8 +273,10 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 		engine.mod.Close(ctx)
 		return
 	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	engine.cancel = cancel
 	go func() {
-		_, err := start.Call(context.Background())
+		_, err := start.Call(runCtx)
 		if !engine.mod.IsClosed() {
 			_ = engine.mod.Close(context.Background())
 		}
@@ -286,8 +291,9 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 	select {
 	case <-engine.hostChan:
 	case <-time.After(p.cfg.timeout):
-		_ = engine.mod.Close(ctx)
-		drainChannel(engine.hostChan) // Wait for goroutine to exit
+		engine.abort(ctx)
+		err = errors.New("timed out waiting for data transform to initialise")
+		return
 	}
 	return engine, engine.procErr
 }
@@ -340,6 +346,10 @@ type dataTransformEngine struct {
 	procErr   error
 	hostChan  chan any
 	guestChan chan any
+	// cancel cancels the context the guest's _start runs under. A host
+	// function blocked waiting for the host also selects on this context,
+	// so cancelling it is the only way to unblock it after a timeout.
+	cancel context.CancelFunc
 }
 
 func (r *dataTransformEngine) newTransformMessage(message *service.Message) (tmsg transformMessage, err error) {
@@ -416,18 +426,26 @@ func (r *dataTransformEngine) Run(ctx context.Context, batch service.MessageBatc
 	select {
 	case <-r.hostChan:
 	case <-time.After(r.cfg.timeout):
-		_ = r.mod.Close(ctx)
-		drainChannel(r.hostChan)
+		r.abort(ctx)
 	}
 	return r.outputBatch, r.procErr
 }
 
 func (r *dataTransformEngine) Close(ctx context.Context) error {
 	close(r.guestChan)
-	_ = r.mod.Close(ctx)
-	drainChannel(r.hostChan) // Wait for goroutine to exit
+	r.abort(ctx)
 	err := r.runtime.Close(ctx)
 	return err
+}
+
+// abort stops the guest and waits for its goroutine to exit. The guest may be
+// parked inside a host function (such as read_batch_header) waiting on the
+// host, and closing the module alone cannot interrupt it, so the run context is
+// cancelled first to unblock it.
+func (r *dataTransformEngine) abort(ctx context.Context) {
+	r.cancel()
+	_ = r.mod.Close(ctx)
+	drainChannel(r.hostChan) // Wait for goroutine to exit
 }
 
 func drainChannel(ch <-chan any) {

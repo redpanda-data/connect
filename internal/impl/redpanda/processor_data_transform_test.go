@@ -15,6 +15,7 @@
 package redpanda
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -64,6 +65,10 @@ func TestDataTransform(t *testing.T) {
 		testDataTransformProcessorInitTimeout(t, outBytes)
 	})
 
+	t.Run("abort_parked_guest", func(t *testing.T) {
+		testDataTransformAbortParkedGuest(t, outBytes)
+	})
+
 	t.Run("oom", func(t *testing.T) {
 		testDataTransformProcessorOutOfMemory(t, outBytes)
 	})
@@ -103,6 +108,36 @@ func testDataTransformProcessorInitTimeout(t *testing.T, wasm []byte) {
 	cfg.timeout = time.Nanosecond
 	_, err := newDataTransformProcessor(wasm, cfg, service.MockResources())
 	require.Error(t, err)
+}
+
+// testDataTransformAbortParkedGuest covers a timeout that fires while the
+// guest is blocked inside read_batch_header waiting for the next batch. That
+// is the guest's state after any successful init, and closing the module alone
+// does not wake it.
+func testDataTransformAbortParkedGuest(t *testing.T, wasm []byte) {
+	proc, err := newDataTransformProcessor(wasm, defaultConfig(), service.MockResources())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, proc.Close(context.Background()))
+	})
+	// Build the engine directly rather than taking it from the pool:
+	// sync.Pool may drop entries, especially under the race detector.
+	engine, err := proc.newModule()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = engine.runtime.Close(context.Background())
+	})
+
+	done := make(chan struct{})
+	go func() {
+		engine.abort(t.Context())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("abort did not return: guest is still blocked in a host function")
+	}
 }
 
 func testDataTransformProcessorOutOfMemory(t *testing.T, wasm []byte) {
