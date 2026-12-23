@@ -106,6 +106,13 @@ type openTxn struct {
 	keep   bool
 	cursor int
 	logged bool
+	// recovering is set for a window in which a row added at or below the read
+	// position is known to be one the first pass missed. It holds in a
+	// merging window, and in the first window of a transaction that was
+	// selected with no events and no carried-over state. A transaction that is
+	// reset with an unknown number of buffered rows rebuilds every row, so
+	// there an added row says nothing and recovering stays unset.
+	recovering bool
 }
 
 // matchBuffered reports whether the row with the given key is already
@@ -257,6 +264,10 @@ type lobReplay struct {
 	// hadNonLOB is set once the replay contains a transaction without LOB
 	// changes. Unlike nonLOB it does not shrink when that transaction ends.
 	hadNonLOB bool
+	// carried is the subset of txns taken over from an interrupted replay. A
+	// failed window may have recovered a row already, so the buffered count of
+	// such a transaction is not known to be what it was at selection.
+	carried map[sqlredo.TransactionID]struct{}
 	// rowless is the subset of nonLOB that had no events when it was selected.
 	// It is nil when there are none.
 	rowless map[sqlredo.TransactionID]struct{}
@@ -310,7 +321,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		return nil, err
 	}
 	for _, st := range lm.openTxns {
-		st.keep = false
+		st.keep, st.recovering = false, false
 	}
 	replay := &lobReplay{
 		txns:         make(map[sqlredo.TransactionID]struct{}),
@@ -322,8 +333,10 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	// transactions, so they may be absent from the cache until their rows are
 	// re-mined. They must stay in the set or their rows would be skipped.
 	if prev := lm.lobReplay; prev != nil {
+		replay.carried = make(map[sqlredo.TransactionID]struct{}, len(prev.txns))
 		for id := range prev.txns {
 			replay.txns[id] = struct{}{}
+			replay.carried[id] = struct{}{}
 			_, wasNonLOB := prev.nonLOB[id]
 			_, wasRowless := prev.rowless[id]
 			_, hasLOB := lm.lobStates[id]
@@ -424,12 +437,19 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 		_, hasLOB     = lm.lobStates[id]
 		_, hasPending = lm.pendingLOBWrites[id]
 		plainTxn      = nonLOB && !hasLOB && !hasPending
+		_, rowless    = replay.rowless[id]
+		_, carried    = replay.carried[id]
 	)
 	if plainTxn && st.indexed && !st.noIndex {
-		st.keep, st.cursor, st.logged = true, 0, false
+		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, true
 		lm.log.Debugf("Transaction %s keeps its %d buffered row(s); re-mined rows are merged into them", id, len(st.rows))
 		return nil
 	}
+
+	// A row-less transaction that was never replayed before had no buffered
+	// rows, so every row this window mines at or below the read position is
+	// one the first pass missed. Any other reset gives no such guarantee.
+	st.recovering = plainTxn && rowless && !carried && !st.indexed && len(st.rows) == 0
 
 	// Distrust the index until the cache is empty again, so that a rollback
 	// that fails part way gets the transaction reset on the next attempt.
@@ -444,6 +464,42 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	// it would never be used.
 	st.indexed = plainTxn && !st.noIndex
 	return nil
+}
+
+const (
+	// recoveredRowsMetricName counts the rows a replay recovered.
+	recoveredRowsMetricName = "oracledb_cdc_logminer_replay_recovered_rows_total"
+	// recoveredRowsLabel tells a row recovered in a transaction that had no
+	// buffered rows from one recovered in a transaction that had some.
+	recoveredRowsLabel = "transaction"
+
+	recoveredInEventless = "eventless"
+	recoveredInWithRows  = "with_rows"
+)
+
+// logRecoveredRow logs and counts a DML row that a replay window adds at or below the
+// position the window started from, which LogMiner withheld from the first
+// pass. It must run before the row is added to the index. It never logs row
+// values.
+//
+// A merging window needs a row identity to tell a new row from a buffered one.
+// A transaction that is reset with rows possibly buffered is not logged, since
+// every row it rebuilds is added.
+func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint64) {
+	if !st.recovering || (st.keep && key == 0) || !lm.lobReplay.contains(ev.TransactionID) {
+		return
+	}
+	if position := lm.lobReplay.processedSCN; ev.SCN <= position {
+		lm.log.Debugf("Re-read recovered a row the first pass missed: transaction %s, %s on %s.%s at SCN %d, at or below read position %d (transaction had %d buffered row(s))",
+			ev.TransactionID, ev.Operation, ev.SchemaName.String, ev.TableName.String, ev.SCN, position, len(st.rows))
+		if lm.recoveredRowsMetric != nil {
+			kind := recoveredInWithRows
+			if len(st.rows) == 0 {
+				kind = recoveredInEventless
+			}
+			lm.recoveredRowsMetric.Incr(1, kind)
+		}
+	}
 }
 
 // orderedTransaction returns the buffered transaction with its events in redo

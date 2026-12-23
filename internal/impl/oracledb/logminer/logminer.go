@@ -157,6 +157,9 @@ type LogMiner struct {
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
 	oldestAgeMetric *service.MetricGauge
+	// recoveredRowsMetric counts the rows a replay delivered that the first
+	// pass missed, labelled by whether the transaction had buffered rows.
+	recoveredRowsMetric *service.MetricCounter
 	// lobWarner warns once when one transaction has been re-mined for too long.
 	lobWarner lobReplayWarner
 	// suppresses repeated "caught up" log lines within a single idle stretch
@@ -209,6 +212,7 @@ func NewMiner(db *sql.DB, userTables []replication.UserTable, publisher Publishe
 		tables:               userTables,
 		publisher:            publisher,
 		oldestAgeMetric:      metrics.NewGauge("oracledb_cdc_transactions_oldest_age_seconds"),
+		recoveredRowsMetric:  metrics.NewCounter(recoveredRowsMetricName, recoveredRowsLabel),
 		publishLagMetric:     metrics.NewTimer(publishLatencyMetric),
 		timeToFirstRowMetric: metrics.NewTimer(timeToFirstRowMetric),
 		log:                  logger,
@@ -832,6 +836,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 			// A row without RS_ID has no identity, so the transaction is
 			// reset in every later window.
 			st.noIndex = st.noIndex || key == 0
+			lm.logRecoveredRow(redoEvent, st, key)
 			st.addRow(key, redoEvent.SCN)
 		}
 
