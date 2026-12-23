@@ -119,6 +119,12 @@ type openTxn struct {
 	rebuilding bool
 }
 
+// ambiguous reports whether a row with this key could be one that was already
+// buffered when the window started. A row without RS_ID has no identity.
+func (st *openTxn) ambiguous(key uint64) bool {
+	return st.keep && key == 0 && st.rowsAtReplayStart > 0
+}
+
 // matchBuffered reports whether the row with the given key is already
 // buffered, and moves the cursor past it if so. Buffered rows that the window
 // did not return before it are kept, and counted in skipped: LogMiner may not
@@ -481,10 +487,9 @@ const (
 // logRecoveredRow logs and counts a DML row that a replay window adds at or
 // below the position it started from: LogMiner withheld it from the first
 // pass. Call it before the row is added to the index. Row values are never
-// logged. A merging window needs a row identity to tell a new row from a
-// buffered one, unless nothing was buffered when the window started.
+// logged.
 func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint64) {
-	if !st.recovering || (st.keep && key == 0 && st.rowsAtReplayStart > 0) || !lm.lobReplay.contains(ev.TransactionID) {
+	if !st.recovering || st.ambiguous(key) || !lm.lobReplay.contains(ev.TransactionID) {
 		return
 	}
 	if position := lm.lobReplay.processedSCN; ev.SCN <= position {
