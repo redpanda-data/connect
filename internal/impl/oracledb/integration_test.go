@@ -474,11 +474,17 @@ oracledb_cdc:
 		// Create new stream for second phase
 		streamResume := oracledbtest.StartPipeline(t, cfg, batch.Consumer(t))
 
+		// Count distinct rows. A restart can deliver rows again, because the
+		// checkpoint stays below any transaction that a parallel test had open.
+		// A plain count could then reach 2000 without any new row.
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 2000 records...", got)
+			distinct := make(map[string]struct{})
+			for _, msg := range batch.Clone() {
+				distinct[msg] = struct{}{}
+			}
+			t.Logf("Found %d of 2000 distinct records...", len(distinct))
 
-			return got == 2000
+			return len(distinct) == 2000
 		}, time.Minute*2, time.Millisecond*500)
 
 		require.NoError(t, streamResume.StopWithin(time.Second*10))
@@ -1143,10 +1149,12 @@ oracledb_cdc:
 		txnTable := db.Schema + ".txnage"
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), txnTable, "CREATE TABLE "+txnTable+" (id NUMBER PRIMARY KEY, val NUMBER)"))
 
+		// Own checkpoint table: with a shared one, this pipeline resumes from the
+		// checkpoint of the first subtest and can deliver its last deletes again.
 		cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
-  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_TXNCACHE
   snapshot_mode: none
   logminer:
     scn_window_size: 20000
