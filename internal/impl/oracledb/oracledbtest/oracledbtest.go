@@ -679,6 +679,24 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	}
 	cfg.container = container
 
+	// Each connection uses one process. The default limit is 200, and Oracle
+	// uses about 95 itself. The parallel tests can need more than the rest on a
+	// machine with many cores, and the listener then refuses connections with
+	// ORA-12516. The limit only changes with a restart, which takes about 4
+	// seconds. Oracle derives the sessions limit from it.
+	const raiseProcessLimit = `echo -e "ALTER SYSTEM SET PROCESSES=500 SCOPE=SPFILE;\nSHUTDOWN IMMEDIATE;\nSTARTUP;\nexit;" | sqlplus -S / as sysdba`
+	code, reader, err := container.Exec(ctx, []string{"bash", "-c", raiseProcessLimit}, tcexec.WithUser("oracle"), tcexec.Multiplexed())
+	if err != nil {
+		return cfg, fmt.Errorf("raising the process limit: %w", err)
+	}
+	out, err := io.ReadAll(reader)
+	if err != nil {
+		return cfg, fmt.Errorf("reading the output of the process limit change: %w", err)
+	}
+	if code != 0 || bytes.Contains(out, []byte("ORA-")) {
+		return cfg, fmt.Errorf("raising the process limit: exit code %d: %s", code, out)
+	}
+
 	port, err := container.MappedPort(ctx, "1521/tcp")
 	if err != nil {
 		return cfg, err
