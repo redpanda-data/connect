@@ -18,8 +18,11 @@ jobs:
   # the applier explicitly rather than trusting GitHub's label permission alone). The
   # review job removes the label when done, so a re-run means re-applying it.
   gate:
-    # Only react to our own label.
-    if: github.event.action != 'labeled' || github.event.label.name == 'Claude Review'
+    # Only react to our own label. The CLAUDE_REVIEW_BACKEND variable selects the reviewer: unset, this workflow
+    # reviews. Set to "adp-agent", it does not. A skipped gate also skips the review job.
+    if: >-
+      vars.CLAUDE_REVIEW_BACKEND != 'adp-agent' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'Claude Review')
     runs-on: ubuntu-latest
     permissions:
       contents: read
