@@ -859,8 +859,8 @@ func TestRowlessTransactionGetsFirstRow(t *testing.T) {
 }
 
 // TestRowlessWithheldRowAfterIdleWindows covers the shape this behaviour exists
-// for: LogMiner withholds a row of a table with a LOB column until later redo is
-// in the mined range. The row of T is at an SCN the reader mined past many
+// for: LogMiner withholds a row that Oracle writes in several pieces (a LOB or a
+// wide row) until later redo is in the mined range. The row of T is at an SCN the reader mined past many
 // windows ago, and LogMiner serves it only from a later contents query. It is
 // read only if T is still re-mined from its START then, and is delivered at
 // COMMIT.

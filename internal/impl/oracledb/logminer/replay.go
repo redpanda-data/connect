@@ -249,10 +249,12 @@ func (lm *LogMiner) minRowlessSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 //   - A window drops the rows of a deferred transaction. It starts after their
 //     START, so LogMiner can give a withheld row another SCN, and the row would
 //     be delivered twice.
-//   - A ROLLBACK ends it.
+//   - A ROLLBACK with the full XID ends it.
 //   - A COMMIT makes it due, and the window processes nothing from there on. The
 //     position stays below the COMMIT, and the next window replays the
 //     transaction and everything that follows, so the commit order is kept.
+//   - A ROLLBACK without the sequence number makes it due too. It can be a
+//     change of a transaction that is still open (see unknownXIDSequence).
 //
 // A deferred transaction stays in the transaction cache, so it holds the
 // checkpoint below its START.
@@ -300,7 +302,12 @@ func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.Transactio
 // unknownXIDSequence ends the ID of a transaction whose sequence number
 // LogMiner does not know (0xFFFFFFFF in the XID). It returns it for the
 // ROLLBACK, and for the undo of the changes, in a window without the START.
-// A COMMIT always has the full XID.
+// A row that it returns as a COMMIT always has the full XID.
+//
+// Such a ROLLBACK does not prove that the transaction rolled back. In a session
+// that starts at the SCN of a ROLLBACK TO SAVEPOINT or of a failed statement,
+// LogMiner returns the next record of the transaction as a ROLLBACK, also if it
+// is an INSERT or the COMMIT.
 const unknownXIDSequence = ".4294967295"
 
 // deferredTxns returns the deferred transactions that ev can belong to. That is
@@ -323,7 +330,7 @@ func (d *deferral) deferredTxns(ev *sqlredo.RedoEvent) (ids []sqlredo.Transactio
 }
 
 // deferRow reports whether the window must drop the row, and marks a deferred
-// transaction as due at its COMMIT.
+// transaction as due at its end.
 func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 	d := &lm.deferral
 	ids := d.deferredTxns(ev)
@@ -332,17 +339,16 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 	}
 	lm.advanceMinedAt(ev.Timestamp)
 
+	fullXID := ids[0] == ev.TransactionID
 	switch ev.Operation {
 	case sqlredo.OpCommit:
 	case sqlredo.OpRollback:
-		// An undo slot has one open transaction at a time, but each container
-		// has its own slots. So with the redo of one container the slot is
-		// enough. Otherwise the transaction is re-mined, which gives the full
-		// XID, because dropping the wrong one would lose its rows.
-		if ids[0] == ev.TransactionID || lm.cfg.PDBName != "" {
-			ev.TransactionID = ids[0]
+		if fullXID {
 			return d.stopSCN != 0
 		}
+		// Replay it from its START, which gives the full XID. Ending it here
+		// would lose its rows if it is still open.
+		lm.log.Debugf("The ROLLBACK at SCN %d has no sequence number, so open transaction(s) %v did not end for sure", ev.SCN, ids)
 	default:
 		return true
 	}
@@ -385,10 +391,11 @@ func (lm *LogMiner) isDue(id sqlredo.TransactionID) bool {
 //   - Transactions with LOB state. LogMiner cannot decode the LOB_WRITE rows
 //     of a LOB whose locator precedes the session's STARTSCN.
 //   - Transactions with events and no LOB state.
-//   - Row-less transactions. LogMiner can withhold a row on a table with a LOB
-//     column until later redo is in the mined range, and it can do so for any
-//     change of the transaction, not only the first. So the only row of a
-//     transaction can be one that no window has returned yet.
+//   - Row-less transactions. LogMiner can withhold a row until later redo is in
+//     the mined range. This affects a table with a LOB column, and a wide row
+//     of any table, because Oracle writes both in several pieces. It can do so
+//     for any change of the transaction, not only the first. So the only row of
+//     a transaction can be one that no window has returned yet.
 type lobReplay struct {
 	txns         map[sqlredo.TransactionID]struct{}
 	fromSCN      uint64 // lowest start SCN of txns

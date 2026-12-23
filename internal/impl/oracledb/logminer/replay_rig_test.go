@@ -122,6 +122,11 @@ type scriptRow struct {
 	hasRS bool
 	rs    string
 	ssn   int64
+	// misread makes a query that starts after the START of the transaction get
+	// a ROLLBACK with only the undo slot in the XID instead of this row. Oracle
+	// does this to the first change after a ROLLBACK TO SAVEPOINT, if the
+	// session starts at the SCN of that undo.
+	misread bool
 }
 
 const (
@@ -185,6 +190,12 @@ func (r scriptRow) at(d time.Duration) scriptRow {
 // withheldUntil makes LogMiner withhold the row until the nth contents query.
 func (r scriptRow) withheldUntil(call int) scriptRow {
 	r.hide = call
+	return r
+}
+
+// misreadMidway makes the row a ROLLBACK to a query without the START.
+func (r scriptRow) misreadMidway() scriptRow {
+	r.misread = true
 	return r
 }
 
@@ -327,7 +338,10 @@ func (r *cycleRig) serve() driver.Rows {
 		if q.filtered && row.scn <= q.processed && !inSet[row.xid] {
 			continue
 		}
-		if r.slotXIDs && row.op == opRollbackCode && !started[row.xid] {
+		if row.misread && !started[row.xid] {
+			row.op, row.sql = opRollbackCode, ""
+			row.xid = row.xid[:strings.LastIndex(row.xid, ".")] + unknownXIDSequence
+		} else if r.slotXIDs && row.op == opRollbackCode && !started[row.xid] {
 			row.xid = row.xid[:strings.LastIndex(row.xid, ".")] + unknownXIDSequence
 		}
 		q.served = append(q.served, row)

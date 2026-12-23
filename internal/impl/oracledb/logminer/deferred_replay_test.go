@@ -405,33 +405,25 @@ func TestTransactionsAtTheSCNOfACommit(t *testing.T) {
 // with only the undo slot in the XID, and 4294967295 as the sequence. The old
 // transaction must still end, or it holds the checkpoint until a restart.
 //
-// The slot is unique in one container only. If the redo of several containers
-// is mined, the ROLLBACK can be of another transaction, so the old one must not
-// be dropped because of it.
+// Such a ROLLBACK can also be of another transaction, in another container, or
+// a change that LogMiner misread. So the old transaction must not be dropped
+// because of it.
 func TestRollbackWithoutSequence(t *testing.T) {
 	const (
 		oldTxn  = "7.3.21"
 		slotRow = "7.3.4294967295"
 	)
 	// The undo of the row of the old transaction, then its ROLLBACK, as read
-	// without the START and as read from it.
+	// without the START.
 	forward := rowsOf(rowInsert(1840, slotRow, "undo"), rowRollback(1850, slotRow))
 	tests := []struct {
-		name    string
-		pdbName string
-		rows    []scriptRow
-		reads   int
-		want    []any
+		name  string
+		rows  []scriptRow
+		reads int
+		want  []any
 	}{
 		{
-			name:    "one container",
-			pdbName: "TESTPDB",
-			rows:    rowsOf(rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"), forward[0], forward[1]),
-			reads:   2,
-			want:    []any{"s"},
-		},
-		{
-			name: "several containers, of the old transaction",
+			name: "of the old transaction",
 			rows: rowsOf(
 				rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"),
 				forward[0].vanishingFrom(10), forward[1].vanishingFrom(10),
@@ -441,7 +433,7 @@ func TestRollbackWithoutSequence(t *testing.T) {
 			want:  []any{"s"},
 		},
 		{
-			name: "several containers, of another transaction",
+			name: "of another transaction",
 			rows: rowsOf(
 				rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"), forward[1], rowCommit(2050, oldTxn),
 			),
@@ -451,19 +443,21 @@ func TestRollbackWithoutSequence(t *testing.T) {
 	}
 	for _, test := range tests {
 		for _, o := range allVariants() {
-			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
-				r := o.newRig(t)
-				r.lm.cfg.PDBName = test.pdbName
-				r.script(test.rows...)
-				r.script(rowStart(1910, xidU), rsRow(1920, xidU, "s"), rowCommit(1930, xidU))
-				for tip := uint64(1100); tip <= 2100; tip += 100 {
-					r.mineTo(tip)
-				}
-				assert.Equal(t, test.want, r.ids())
-				assert.Equal(t, test.reads, r.readsFrom(1010), "reads from the START")
-				assert.Equal(t, uint64(2100), r.checkpoint())
-				assertClean(t, r)
-			})
+			for _, pdbName := range []string{"", "TESTPDB"} {
+				t.Run(test.name+"/"+o.name()+"/pdb="+pdbName, func(t *testing.T) {
+					r := o.newRig(t)
+					r.lm.cfg.PDBName = pdbName
+					r.script(test.rows...)
+					r.script(rowStart(1910, xidU), rsRow(1920, xidU, "s"), rowCommit(1930, xidU))
+					for tip := uint64(1100); tip <= 2100; tip += 100 {
+						r.mineTo(tip)
+					}
+					assert.Equal(t, test.want, r.ids())
+					assert.Equal(t, test.reads, r.readsFrom(1010), "reads from the START")
+					assert.Equal(t, uint64(2100), r.checkpoint())
+					assertClean(t, r)
+				})
+			}
 		}
 	}
 }
@@ -503,5 +497,37 @@ func TestOldTransactionHoldsCheckpoint(t *testing.T) {
 			assert.Equal(t, "A", ids[8], "in commit order")
 			assertClean(t, next)
 		})
+	}
+}
+
+// TestMisreadRollbackDoesNotEndTransaction covers a session that starts in the
+// middle of a transaction, at the SCN of a ROLLBACK TO SAVEPOINT. LogMiner then
+// returns the next change as a ROLLBACK without a sequence number in the XID.
+// The transaction is still open, so its rows must be delivered at its COMMIT.
+func TestMisreadRollbackDoesNotEndTransaction(t *testing.T) {
+	tests := []struct {
+		name   string
+		commit uint64
+	}{
+		{name: "COMMIT in the same window", commit: 1590},
+		{name: "COMMIT in a later window", commit: 1850},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.lm.cfg.PDBName = "PDB1"
+				rows := rowsOf(
+					rowStart(1010, xidT), rsRow(1020, xidT, "A"),
+					rsRow(1550, xidT, "B").misreadMidway(), rowCommit(test.commit, xidT),
+				)
+				r.script(rows...)
+				for tip := uint64(1100); tip <= 2000; tip += 100 {
+					r.mineTo(tip)
+				}
+				assert.Equal(t, []any{"A", "B"}, r.ids())
+				assertClean(t, r)
+			})
+		}
 	}
 }

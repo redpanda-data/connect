@@ -413,6 +413,7 @@ func createSchemas(t *testing.T, db *sql.DB, oracleScript bool, users ...string)
 	if oracleScript {
 		_, err = conn.ExecContext(ctx, `ALTER SESSION SET "_ORACLE_SCRIPT"=TRUE`)
 		require.NoError(t, err)
+		defer resetOracleScript(conn)
 	}
 	for _, user := range users {
 		require.NoError(t, dropUser(ctx, conn.ExecContext, user))
@@ -440,6 +441,7 @@ func createSchemas(t *testing.T, db *sql.DB, oracleScript bool, users ...string)
 				t.Errorf("dropping test schemas: %v", err)
 				return
 			}
+			defer resetOracleScript(conn)
 		}
 		for _, user := range users {
 			if err := dropUser(ctx, conn.ExecContext, user); err != nil {
@@ -447,6 +449,13 @@ func createSchemas(t *testing.T, db *sql.DB, oracleScript bool, users ...string)
 			}
 		}
 	})
+}
+
+// resetOracleScript clears _ORACLE_SCRIPT before conn returns to the pool. A user
+// that is created with it, such as the C##RPCN of a later test, cannot be
+// dropped by a session without it (ORA-28014).
+func resetOracleScript(conn *sql.Conn) {
+	_, _ = conn.ExecContext(context.Background(), `ALTER SESSION SET "_ORACLE_SCRIPT"=FALSE`)
 }
 
 // dropUser drops the user with CASCADE. It ignores ORA-01918 (user does not exist).

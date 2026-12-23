@@ -550,9 +550,9 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 
 	if stopSCN != 0 {
-		// Every row below the COMMIT is processed, so the next window starts
+		// Every row below stopSCN is processed, so the next window starts
 		// there. It replays the transactions that are due.
-		lm.log.Debugf("Reached the COMMIT at SCN %d of a transaction that is not re-mined in every window; re-mining it from its start next", stopSCN)
+		lm.log.Debugf("Reached the end at SCN %d of a transaction that is not re-mined in every window; re-mining it from its start next", stopSCN)
 		lm.lobReplay = nil
 		lm.currentSCN = stopSCN - 1
 		return false, nil

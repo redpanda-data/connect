@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -31,11 +32,14 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
 
-// otRow is one delivered row: its table, its ID and its DOC column.
+// otRow is one delivered row: its table, its ID, its DOC column, the operation
+// and all its columns.
 type otRow struct {
 	table string
 	id    int64
 	doc   string
+	op    string
+	data  map[string]any
 }
 
 // otRun is one pipeline over the HELD and TICK tables, with what it delivered
@@ -105,15 +109,51 @@ func (r *otRun) waitWindows(t *testing.T, scn uint64, n int) {
 type otEnv struct {
 	db   *oracledbtest.TestDB
 	conn string
+	// pdb is the pdb_name of the connector. It is empty if the tables are in the
+	// root container.
+	pdb string
+	// ckptSchema holds the checkpoint tables. It is in the root container.
+	ckptSchema string
 }
 
 func newOpenTxnEnv(t *testing.T) *otEnv {
 	t.Helper()
 	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
-	e := &otEnv{db: db, conn: connStr}
-	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".HELD",
-		"CREATE TABLE "+db.Schema+".HELD (ID NUMBER PRIMARY KEY, DOC CLOB) LOB (DOC) STORE AS SECUREFILE (DISABLE STORAGE IN ROW)"))
-	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".TICK",
+	e := &otEnv{db: db, conn: connStr, ckptSchema: db.Schema}
+	e.createTables(t, "")
+	return e
+}
+
+// newOpenTxnPDBEnv is newOpenTxnEnv with the tables in a PDB.
+func newOpenTxnPDBEnv(t *testing.T) *otEnv {
+	t.Helper()
+	connStr, db, pdb := oracledbtest.SetupCDBTestWithPDB(t)
+	e := &otEnv{db: db, conn: connStr, pdb: pdb, ckptSchema: "C##RPCN"}
+	// The default tablespace of this PDB does not accept SecureFile LOBs.
+	e.createTablespace(t, "OPEN_TXN_LOBS", "SIZE 20M REUSE AUTOEXTEND ON")
+	e.createTables(t, "TABLESPACE OPEN_TXN_LOBS")
+	return e
+}
+
+// createTablespace creates a tablespace for the test and returns the path of
+// its data file.
+func (e *otEnv) createTablespace(t *testing.T, name, options string) (file string) {
+	t.Helper()
+	require.NoError(t, e.db.QueryRowContext(t.Context(), "SELECT MIN(FILE_NAME) FROM DBA_DATA_FILES WHERE TABLESPACE_NAME = 'SYSTEM'").Scan(&file))
+	file = path.Join(path.Dir(file), strings.ToLower(name)+".dbf")
+	// One of an earlier test can only be dropped after its tables, so there is no
+	// cleanup at the end of a test.
+	e.db.MustExec("DROP TABLESPACE IF EXISTS " + name + " INCLUDING CONTENTS AND DATAFILES")
+	e.db.MustExec("CREATE TABLESPACE " + name + " DATAFILE '" + file + "' " + options)
+	return file
+}
+
+func (e *otEnv) createTables(t *testing.T, lobOptions string) {
+	t.Helper()
+	db := e.db
+	require.NoError(t, db.CreatePDBTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".HELD",
+		"CREATE TABLE "+db.Schema+".HELD (ID NUMBER PRIMARY KEY, DOC CLOB) LOB (DOC) STORE AS SECUREFILE ("+lobOptions+" DISABLE STORAGE IN ROW)"))
+	require.NoError(t, db.CreatePDBTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".TICK",
 		"CREATE TABLE "+db.Schema+".TICK (ID NUMBER PRIMARY KEY, DOC VARCHAR2(10))"))
 	db.MustExec("CREATE TABLE " + db.Schema + ".NOT_CAPTURED (ID NUMBER)")
 	// The row of an INSERT SELECT of this function is in redo secs before its
@@ -125,23 +165,35 @@ BEGIN
   FOR i IN 1..4 LOOP DBMS_LOB.WRITEAPPEND(v, 1000, RPAD(TO_CHAR(p_id), 1000, 'x')); END LOOP;
   RETURN v;
 END;`)
-	return e
 }
 
 func (e *otEnv) start(t *testing.T, ckpt string) *otRun {
 	t.Helper()
+	return e.startWith(t, ckpt, "HELD", "TICK")
+}
+
+func (e *otEnv) startWith(t *testing.T, ckpt string, tables ...string) *otRun {
+	t.Helper()
 	r := &otRun{logs: &oracledbtest.SyncBuffer{}}
+	include := make([]string, len(tables))
+	for i, table := range tables {
+		include[i] = strconv.Quote(e.db.Schema + "." + table)
+	}
+	pdbName := ""
+	if e.pdb != "" {
+		pdbName = "\n  pdb_name: " + e.pdb
+	}
 	cfg := `
 oracledb_cdc:
-  connection_string: ` + e.conn + `
-  checkpoint_cache_table_name: ` + e.db.Schema + `.` + ckpt + `
+  connection_string: ` + e.conn + pdbName + `
+  checkpoint_cache_table_name: ` + e.ckptSchema + `.` + ckpt + `
   snapshot_mode: none
   logminer:
     lob_enabled: true
     min_scn_window_size: 0
     backoff_interval: 200ms
     mining_interval: 100ms
-  include: ["` + e.db.Schema + `.HELD", "` + e.db.Schema + `.TICK"]
+  include: [` + strings.Join(include, ", ") + `]
   batching:
     count: 10
     period: 100ms`
@@ -159,8 +211,9 @@ oracledb_cdc:
 				return err
 			}
 			table, _ := msg.MetaGet("table_name")
+			op, _ := msg.MetaGet("operation")
 			doc, _ := row["DOC"].(string)
-			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc})
+			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc, op: op, data: row})
 		}
 		return nil
 	})
@@ -439,4 +492,76 @@ func TestIntegrationOracleDBCDCRestartWithOldOpenTransaction(t *testing.T) {
 	}
 	assert.Len(t, seen, int(ticks), "every other row was delivered")
 	assert.True(t, slices.IsSorted(second.ids("TICK")), "in commit order")
+}
+
+// TestIntegrationOracleDBCDCSavepointAtWindowEnd covers an open transaction
+// that undoes a change of another table with ROLLBACK TO SAVEPOINT just before a
+// window ends. A session that starts there returns its next record as a
+// ROLLBACK without a sequence number, whatever that record is: a row or the
+// COMMIT. The transaction must be delivered in full, both if it has captured
+// rows from before and if its locks cleared it.
+//
+// The undo must be at the last SCN of a window, and the next record of the
+// transaction must be after it. So several transactions take turns in undoing a
+// change, for as long as it takes to mine some windows. The test fails if no
+// window ends at an undo.
+func TestIntegrationOracleDBCDCSavepointAtWindowEnd(t *testing.T) {
+	integration.CheckSkip(t)
+	const (
+		rounds = 5
+		txns   = 8
+	)
+
+	e := newOpenTxnPDBEnv(t)
+	held, other := e.db.Schema+".HELD", e.db.Schema+".NOT_CAPTURED"
+	r := e.start(t, "CKPT")
+	stopTicks := e.startTicks(t)
+	defer stopTicks()
+	var (
+		want   []int64
+		lastID int64
+	)
+	for range rounds {
+		var (
+			open [txns]*sql.Tx
+			rows [txns][]int64
+		)
+		insert := func(i int) {
+			lastID++
+			rows[i] = append(rows[i], lastID)
+			otExec(t, open[i], "INSERT INTO "+held+" VALUES (:1, NULL)", lastID)
+		}
+		for i := range open {
+			open[i] = e.begin(t)
+			otExec(t, open[i], "INSERT INTO "+other+" VALUES (1)")
+			if i%4 == 0 { // Has a captured row from before the undone changes.
+				insert(i)
+			}
+		}
+		r.waitWindows(t, 0, 4)
+		before, _ := r.windowsPast(0)
+		for now := before; now < before+3; now, _ = r.windowsPast(0) {
+			for _, tx := range open {
+				otExec(t, tx, "SAVEPOINT a")
+				otExec(t, tx, "INSERT INTO "+other+" VALUES (2)")
+				otExec(t, tx, "ROLLBACK TO SAVEPOINT a")
+			}
+		}
+		for i, tx := range open {
+			if i%2 == 0 { // The others have no captured row.
+				insert(i)
+			}
+			require.NoError(t, tx.Commit())
+			want = append(want, rows[i]...)
+		}
+	}
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, len(r.ids("HELD")), len(want))
+	}, 30*time.Second, 100*time.Millisecond)
+	stopTicks()
+	r.stop(t)
+	assert.Equal(t, want, r.ids("HELD"), "once and in order")
+	hits := strings.Count(r.logs.String(), "has no sequence number, so open transaction(s)")
+	t.Logf("%d rows, %d times a ROLLBACK without a sequence number", len(want), hits)
+	assert.Positive(t, hits, "a window ended at an undo")
 }
