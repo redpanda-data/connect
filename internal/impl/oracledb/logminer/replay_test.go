@@ -650,9 +650,10 @@ func metricsRig(t *testing.T, o rigOpts) (rigOpts, *servicetest.MetricsRecorder)
 	return o, rec
 }
 
-// recoveredCount reads the recovered rows counter for one kind of transaction.
+// recoveredCount reads the recovered rows counter of table S.T for one kind
+// of transaction.
 func recoveredCount(rec *servicetest.MetricsRecorder, kind string) int64 {
-	return rec.Counter(recoveredRowsMetricName, kind)
+	return rec.Counter(recoveredRowsMetricName, kind, "S.T")
 }
 
 func recoveredLines(r *cycleRig) []string {

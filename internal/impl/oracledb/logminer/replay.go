@@ -460,6 +460,8 @@ const (
 	recoveredRowsMetricName = "oracledb_cdc_logminer_replay_recovered_rows_total"
 	// recoveredRowsLabel says whether the transaction had buffered rows.
 	recoveredRowsLabel = "transaction"
+	// recoveredRowsTableLabel is the table of the row, as SCHEMA.TABLE.
+	recoveredRowsTableLabel = "table"
 
 	recoveredInEventless = "eventless"
 	recoveredInWithRows  = "with_rows"
@@ -482,7 +484,7 @@ func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint
 			if len(st.rows) == 0 {
 				kind = recoveredInEventless
 			}
-			lm.recoveredRowsMetric.Incr(1, kind)
+			lm.recoveredRowsMetric.Incr(1, kind, ev.SchemaName.String+"."+ev.TableName.String)
 		}
 	}
 }

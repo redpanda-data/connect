@@ -157,8 +157,8 @@ type LogMiner struct {
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
 	oldestAgeMetric *service.MetricGauge
-	// recoveredRowsMetric counts rows a replay recovered, labelled by whether
-	// the transaction had buffered rows.
+	// recoveredRowsMetric counts rows a replay recovered, labelled by table
+	// and by whether the transaction had buffered rows.
 	recoveredRowsMetric *service.MetricCounter
 	// lobWarner warns once when one transaction has been re-mined for too long.
 	lobWarner lobReplayWarner
@@ -212,7 +212,7 @@ func NewMiner(db *sql.DB, userTables []replication.UserTable, publisher Publishe
 		tables:               userTables,
 		publisher:            publisher,
 		oldestAgeMetric:      metrics.NewGauge("oracledb_cdc_transactions_oldest_age_seconds"),
-		recoveredRowsMetric:  metrics.NewCounter(recoveredRowsMetricName, recoveredRowsLabel),
+		recoveredRowsMetric:  metrics.NewCounter(recoveredRowsMetricName, recoveredRowsLabel, recoveredRowsTableLabel),
 		publishLagMetric:     metrics.NewTimer(publishLatencyMetric),
 		timeToFirstRowMetric: metrics.NewTimer(timeToFirstRowMetric),
 		log:                  logger,
