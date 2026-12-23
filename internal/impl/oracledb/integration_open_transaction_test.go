@@ -32,13 +32,12 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
 
-// otRow is one delivered row: its table, its ID, its DOC column, the operation
-// and all its columns.
+// otRow is one delivered row: its table, its ID, its DOC column and all its
+// columns.
 type otRow struct {
 	table string
 	id    int64
 	doc   string
-	op    string
 	data  map[string]any
 }
 
@@ -141,8 +140,8 @@ func (e *otEnv) createTablespace(t *testing.T, name, options string) (file strin
 	t.Helper()
 	require.NoError(t, e.db.QueryRowContext(t.Context(), "SELECT MIN(FILE_NAME) FROM DBA_DATA_FILES WHERE TABLESPACE_NAME = 'SYSTEM'").Scan(&file))
 	file = path.Join(path.Dir(file), strings.ToLower(name)+".dbf")
-	// One of an earlier test can only be dropped after its tables, so there is no
-	// cleanup at the end of a test.
+	// One of an earlier test can only be dropped after its tables, so there is
+	// no cleanup at the end of a test.
 	e.db.MustExec("DROP TABLESPACE IF EXISTS " + name + " INCLUDING CONTENTS AND DATAFILES")
 	e.db.MustExec("CREATE TABLESPACE " + name + " DATAFILE '" + file + "' " + options)
 	return file
@@ -211,9 +210,8 @@ oracledb_cdc:
 				return err
 			}
 			table, _ := msg.MetaGet("table_name")
-			op, _ := msg.MetaGet("operation")
 			doc, _ := row["DOC"].(string)
-			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc, op: op, data: row})
+			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc, data: row})
 		}
 		return nil
 	})
@@ -485,7 +483,7 @@ func TestIntegrationOracleDBCDCRestartWithOldOpenTransaction(t *testing.T) {
 
 	assert.Equal(t, []int64{1, 2, 3, 4, 5}, second.ids("HELD"), "once and in order")
 	idx := slices.IndexFunc(second.all(), func(row otRow) bool { return row.table == "HELD" && row.id == 2 })
-	assert.Equal(t, strings.Repeat(strings.Replace(strings.Repeat("x", 1000), "x", "2", 1), 4), second.all()[idx].doc)
+	assert.Equal(t, strings.Repeat("2"+strings.Repeat("x", 999), 4), second.all()[idx].doc)
 
 	seen := map[int64]bool{}
 	for _, id := range slices.Concat(first.ids("TICK"), second.ids("TICK")) {
@@ -509,7 +507,7 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 	// Not parallel: the long open transaction would hold back the checkpoint of
 	// every pipeline in a parallel test.
 	const (
-		wantPauses  = 2
+		wantMidRow  = 2
 		maxPauses   = 15
 		columnBytes = 3900
 	)
@@ -547,7 +545,7 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 		value           = strings.Repeat("v", columnBytes)
 		pausedStatement = "SELECT COUNT(*) FROM DBA_RESUMABLE WHERE NAME = 'open_txn_wide' AND STATUS = 'SUSPENDED'"
 	)
-	for midRow < wantPauses && pauses < maxPauses {
+	for midRow < wantMidRow && pauses < maxPauses {
 		lastID++
 		before := changes()
 		inserted := make(chan error, 1)
@@ -576,7 +574,7 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 			}
 		}
 	}
-	require.Equal(t, wantPauses, midRow, "INSERTs paused between two pieces of a row")
+	require.Equal(t, wantMidRow, midRow, "INSERTs paused between two pieces of a row")
 	otExec(t, tx, "ALTER SESSION DISABLE RESUMABLE")
 	assert.Empty(t, r.ids("WIDE"), "nothing is delivered before the COMMIT")
 	require.NoError(t, tx.Commit())
@@ -603,8 +601,8 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 // that undoes a change of another table with ROLLBACK TO SAVEPOINT just before a
 // window ends. A session that starts there returns its next record as a
 // ROLLBACK without a sequence number, whatever that record is: a row or the
-// COMMIT. The transaction must be delivered in full, both if it has captured
-// rows from before and if its locks cleared it.
+// COMMIT. The transaction must be delivered in full, whether or not it has
+// captured rows from before the undo.
 //
 // The undo must be at the last SCN of a window, and the next record of the
 // transaction must be after it. So several transactions take turns in undoing a

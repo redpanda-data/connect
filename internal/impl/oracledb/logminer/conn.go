@@ -17,9 +17,9 @@ import (
 )
 
 // ErrReadAtCommitTimeout is returned with the socket timeout of a window that
-// re-mines a transaction because it committed (see deferral). Oracle sends
-// nothing while it reads redo without matching rows, so a healthy database can
-// take longer than the socket timeout. The window is mined again after a
+// re-mines a transaction because it reached its end (see deferral). Oracle
+// sends nothing while it reads redo without matching rows, so a healthy database
+// can take longer than the socket timeout. The window is mined again after a
 // reconnect, and fails again unless the caller allows more time.
 var ErrReadAtCommitTimeout = errors.New("re-reading redo from the start of a committed transaction took too long")
 

@@ -25,17 +25,14 @@ import (
 // Tests of transactions that stay open for many windows, run through
 // miningCycle against the scripted LogMiner.
 
-// mineTo runs cycles with the database at tip until the position reaches it.
-// A window can stop before a COMMIT, so one cycle is not always enough.
-func (r *cycleRig) mineTo(tip uint64) {
+// mineThrough mines windows of 100 SCNs until the position is last.
+func (r *cycleRig) mineThrough(last uint64) {
 	r.t.Helper()
-	for range 10 {
+	for r.lm.currentSCN < last {
+		tip := r.lm.currentSCN - r.lm.currentSCN%100 + 100
 		r.mustCycle(tip)
-		if r.lm.currentSCN == tip {
-			return
-		}
+		require.Equal(r.t, tip, r.lm.currentSCN)
 	}
-	require.Failf(r.t, "position did not reach the tip", "position %d, tip %d", r.lm.currentSCN, tip)
 }
 
 // readsFrom counts the contents queries that started just below start.
@@ -111,13 +108,13 @@ func TestOldTransactionIsReadOnceAtCommit(t *testing.T) {
 				r := o.newRig(t)
 				r.script(test.rows...)
 				for i := range windows {
-					r.mineTo(rigBase + uint64(i+1)*100)
+					r.mustCycle(rigBase + uint64(i+1)*100)
 					assert.Equal(t, uint64(1009), r.checkpoint(), "after window %d", i+1)
 				}
 				assert.Empty(t, r.pub.messages)
 				assert.Equal(t, recentReads, r.readsFrom(1010), "reads from its START while it is open")
 
-				r.mineTo(2600)
+				r.mustCycle(2600)
 				assert.Equal(t, test.reads, r.readsFrom(1010), "reads from its START in all")
 				assert.Equal(t, test.want, r.ids())
 				assert.Equal(t, o.ideal(t, 2600, test.rows...), deliveredOf(r.pub))
@@ -143,7 +140,7 @@ func TestShortTransactionsAreReadInTheNextWindow(t *testing.T) {
 			}
 			for i := range uint64(windows + 1) {
 				r.mustCycle(1100 + i*100)
-				assert.Equal(t, 1100+i*100, r.lm.currentSCN, "one cycle per window")
+				assert.Len(t, r.calls, int(i)+1, "one contents query per window")
 			}
 			assert.Equal(t, want, r.ids())
 			assertClean(t, r)
@@ -167,12 +164,10 @@ func TestCommitsInOneWindowShareOneRead(t *testing.T) {
 		t.Run(o.name(), func(t *testing.T) {
 			r := o.newRig(t)
 			r.script(rows...)
-			for tip := uint64(1100); tip <= 1800; tip += 100 {
-				r.mineTo(tip)
-			}
+			r.mineThrough(1800)
 			require.Empty(t, r.pub.messages)
 			before := len(r.calls)
-			r.mineTo(1900)
+			r.mustCycle(1900)
 			var reRead int
 			for _, q := range r.calls[before:] {
 				if q.lo < 1100 {
@@ -219,34 +214,21 @@ func TestReadAtCommitFails(t *testing.T) {
 			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
 				r := o.newRig(t)
 				r.script(rows...)
-				for tip := uint64(1100); tip <= 1800; tip += 100 {
-					r.mineTo(tip)
-				}
-				// The next query from the START is the read at COMMIT.
-				reads := r.readsFrom(1010)
-				r.onQuery = func(call int) {
-					args := r.fc.contentCalls[call-1].args
-					if reads >= 0 && args[0].(int64) == 1009 {
-						reads = -1
-						r.fail(call, test.served, test.err)
-					}
-				}
-				for range 5 {
-					err := r.cycle(1900)
-					if reads < 0 {
-						if test.err == errBoom {
-							require.ErrorIs(t, err, errBoom)
-						}
-						break
-					}
+				r.mineThrough(1800)
+				// The next window stops before the COMMIT, and the one after it is
+				// the read at COMMIT.
+				r.fail(len(r.calls)+2, test.served, test.err)
+				if err := r.cycle(1900); test.err == errBoom {
+					require.ErrorIs(t, err, errBoom)
+				} else {
 					require.NoError(t, err)
 				}
-				require.Negative(t, reads, "the read at COMMIT was reached")
+				require.Equal(t, uint64(1009), r.calls[len(r.calls)-1].lo, "the read at COMMIT was reached")
 				assert.Empty(t, r.pub.messages, "nothing is published by the failed read")
 				assert.Equal(t, uint64(1009), r.checkpoint())
 
 				before := len(r.calls)
-				r.mineTo(1900)
+				r.mustCycle(1900)
 				assert.Equal(t, uint64(1009), r.calls[before].lo, "the retry starts at the START")
 				assert.Equal(t, []any{"A", "B", "C", "w"}, r.ids())
 				assert.Equal(t, o.ideal(t, 1900, rows...), deliveredOf(r.pub))
@@ -264,29 +246,20 @@ func TestReadAtCommitTimesOut(t *testing.T) {
 	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	tests := []struct {
 		name string
-		tip  uint64 // the first query up to this SCN times out
+		call int // the contents query that times out, from the window with the COMMIT on
 		want bool
 	}{
-		{"window before the COMMIT", 1800, false},
-		{"read at COMMIT", 1900, true},
+		{"window that reaches the COMMIT", 1, false},
+		{"read at COMMIT", 2, true},
 	}
 	for _, test := range tests {
 		for _, o := range allVariants() {
 			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
 				r := o.newRig(t)
 				r.script(rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(1850, xidT))...)
-				for tip := uint64(1100); tip < test.tip; tip += 100 {
-					r.mineTo(tip)
-				}
-				r.onQuery = func(call int) {
-					if !test.want || r.fc.contentCalls[call-1].args[0].(int64) == 1009 {
-						r.fail(call, 0, timeout)
-					}
-				}
-				err := r.cycle(test.tip)
-				for i := 0; i < 5 && err == nil; i++ {
-					err = r.cycle(test.tip)
-				}
+				r.mineThrough(1800)
+				r.fail(len(r.calls)+test.call, 0, timeout)
+				err := r.cycle(1900)
 				require.True(t, IsSocketTimeout(err), "got %v", err)
 				assert.Equal(t, test.want, errors.Is(err, ErrReadAtCommitTimeout))
 			})
@@ -311,9 +284,7 @@ func TestRowWithheldInOldTransaction(t *testing.T) {
 		t.Run(o.name(), func(t *testing.T) {
 			r := o.newRig(t)
 			r.script(rows...)
-			for tip := uint64(1100); tip <= 2000; tip += 100 {
-				r.mineTo(tip)
-			}
+			r.mineThrough(2000)
 			assert.Equal(t, []any{"A", "B", "C"}, r.ids())
 			assertClean(t, r)
 		})
@@ -329,12 +300,8 @@ func TestCommitOfOldTransactionInSmallWindow(t *testing.T) {
 			r := o.newRig(t)
 			r.lm.cfg.MinSCNWindowSize = 50
 			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(1890, xidT))
-			for tip := uint64(1100); tip <= 1800; tip += 100 {
-				r.mineTo(tip)
-			}
-			for range 2 {
-				r.mustCycle(1900)
-			}
+			r.mineThrough(1800)
+			r.mustCycle(1900)
 			assert.Equal(t, []any{"A"}, r.ids())
 			assertClean(t, r)
 		})
@@ -365,14 +332,34 @@ func TestCommitBeforeMaxTransactionAge(t *testing.T) {
 					rowStart(1810, xidU).at(6*time.Minute), rowCommit(1820, xidU).at(6*time.Minute),
 					rowCommit(test.commit, xidT).at(6*time.Minute),
 				)
-				for tip := uint64(1100); tip <= 2000; tip += 100 {
-					r.mineTo(tip)
-				}
+				r.mineThrough(2000)
 				assert.Equal(t, test.want, r.ids())
 				assert.Len(t, r.logs.discardWarnings(), test.discards)
 				assertClean(t, r)
 			})
 		}
+	}
+}
+
+// TestLogRecycledAfterACommit covers a window that reads the COMMIT of an old
+// transaction and rows after it, and then fails with ORA-01368. The rows after
+// the COMMIT are not published yet, so the retry must read them again.
+func TestLogRecycledAfterACommit(t *testing.T) {
+	rows := rowsOf(
+		rowStart(1010, xidT), rsRow(1020, xidT, "A"), rowCommit(1850, xidT),
+		rowStart(1860, xidW), rsRow(1870, xidW, "w"), rowCommit(1880, xidW),
+	)
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rows...)
+			r.mineThrough(1800)
+			r.fail(len(r.calls)+1, 4, ora01368())
+			r.mustCycle(1900)
+			assert.Equal(t, []any{"A", "w"}, r.ids())
+			assert.Equal(t, o.ideal(t, 1900, rows...), deliveredOf(r.pub))
+			assertClean(t, r)
+		})
 	}
 }
 
@@ -391,9 +378,7 @@ func TestTransactionsAtTheSCNOfACommit(t *testing.T) {
 		t.Run(o.name(), func(t *testing.T) {
 			r := o.newRig(t)
 			r.script(rows...)
-			for tip := uint64(1100); tip <= 1900; tip += 100 {
-				r.mineTo(tip)
-			}
+			r.mineThrough(1900)
 			assert.Equal(t, []any{"u", "A", "v"}, r.ids())
 			assertClean(t, r)
 		})
@@ -410,8 +395,9 @@ func TestTransactionsAtTheSCNOfACommit(t *testing.T) {
 // because of it.
 func TestRollbackWithoutSequence(t *testing.T) {
 	const (
-		oldTxn  = "7.3.21"
-		slotRow = "7.3.4294967295"
+		oldTxn    = "7.3.21"
+		slotRow   = "7.3.4294967295"
+		readAtEnd = 10 // the contents query that reads from the START again
 	)
 	// The undo of the row of the old transaction, then its ROLLBACK, as read
 	// without the START.
@@ -426,8 +412,8 @@ func TestRollbackWithoutSequence(t *testing.T) {
 			name: "of the old transaction",
 			rows: rowsOf(
 				rowStart(1010, oldTxn), rsRow(1020, oldTxn, "A"),
-				forward[0].vanishingFrom(10), forward[1].vanishingFrom(10),
-				rowRollback(1850, oldTxn).withheldUntil(10),
+				forward[0].vanishingFrom(readAtEnd), forward[1].vanishingFrom(readAtEnd),
+				rowRollback(1850, oldTxn).withheldUntil(readAtEnd),
 			),
 			reads: 3,
 			want:  []any{"s"},
@@ -443,21 +429,16 @@ func TestRollbackWithoutSequence(t *testing.T) {
 	}
 	for _, test := range tests {
 		for _, o := range allVariants() {
-			for _, pdbName := range []string{"", "TESTPDB"} {
-				t.Run(test.name+"/"+o.name()+"/pdb="+pdbName, func(t *testing.T) {
-					r := o.newRig(t)
-					r.lm.cfg.PDBName = pdbName
-					r.script(test.rows...)
-					r.script(rowStart(1910, xidU), rsRow(1920, xidU, "s"), rowCommit(1930, xidU))
-					for tip := uint64(1100); tip <= 2100; tip += 100 {
-						r.mineTo(tip)
-					}
-					assert.Equal(t, test.want, r.ids())
-					assert.Equal(t, test.reads, r.readsFrom(1010), "reads from the START")
-					assert.Equal(t, uint64(2100), r.checkpoint())
-					assertClean(t, r)
-				})
-			}
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.script(test.rows...)
+				r.script(rowStart(1910, xidU), rsRow(1920, xidU, "s"), rowCommit(1930, xidU))
+				r.mineThrough(2100)
+				assert.Equal(t, test.want, r.ids())
+				assert.Equal(t, test.reads, r.readsFrom(1010), "reads from the START")
+				assert.Equal(t, uint64(2100), r.checkpoint())
+				assertClean(t, r)
+			})
 		}
 	}
 }
@@ -476,7 +457,7 @@ func TestOldTransactionHoldsCheckpoint(t *testing.T) {
 			r := o.newRig(t)
 			r.script(rows...)
 			for tip := uint64(1100); tip <= 2000; tip += 100 {
-				r.mineTo(tip)
+				r.mustCycle(tip)
 				assert.Equal(t, uint64(1009), r.checkpoint(), "tip %d", tip)
 			}
 			require.Len(t, r.pub.messages, 8)
@@ -489,9 +470,7 @@ func TestOldTransactionHoldsCheckpoint(t *testing.T) {
 			next := o.newRig(t)
 			next.script(rows...)
 			next.lm.currentSCN = r.checkpoint()
-			for tip := uint64(1100); tip <= 2100; tip += 100 {
-				next.mineTo(tip)
-			}
+			next.mineThrough(2100)
 			ids := next.ids()
 			require.Len(t, ids, 9)
 			assert.Equal(t, "A", ids[8], "in commit order")
@@ -516,15 +495,12 @@ func TestMisreadRollbackDoesNotEndTransaction(t *testing.T) {
 		for _, o := range allVariants() {
 			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
 				r := o.newRig(t)
-				r.lm.cfg.PDBName = "PDB1"
 				rows := rowsOf(
 					rowStart(1010, xidT), rsRow(1020, xidT, "A"),
 					rsRow(1550, xidT, "B").misreadMidway(), rowCommit(test.commit, xidT),
 				)
 				r.script(rows...)
-				for tip := uint64(1100); tip <= 2000; tip += 100 {
-					r.mineTo(tip)
-				}
+				r.mineThrough(2000)
 				assert.Equal(t, []any{"A", "B"}, r.ids())
 				assertClean(t, r)
 			})

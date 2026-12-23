@@ -284,9 +284,9 @@ func (r *cycleRig) fail(call, after int, err error) {
 	r.faults[call] = queryFault{after: after, err: err}
 }
 
-// cycle runs one mining cycle with the database at tip. If the window stops
-// at the COMMIT of a transaction that is due, it goes on with the next cycle,
-// as ReadChanges does.
+// cycle mines one window with the database at tip. If the window stops before
+// the end of a deferred transaction, it runs the next cycle too, as ReadChanges
+// does, until a window is complete.
 func (r *cycleRig) cycle(tip uint64) error {
 	r.t.Helper()
 	r.fc.setCurrentSCN(tip)
@@ -338,10 +338,8 @@ func (r *cycleRig) serve() driver.Rows {
 		if q.filtered && row.scn <= q.processed && !inSet[row.xid] {
 			continue
 		}
-		if row.misread && !started[row.xid] {
+		if !started[row.xid] && (row.misread || r.slotXIDs && row.op == opRollbackCode) {
 			row.op, row.sql = opRollbackCode, ""
-			row.xid = row.xid[:strings.LastIndex(row.xid, ".")] + unknownXIDSequence
-		} else if r.slotXIDs && row.op == opRollbackCode && !started[row.xid] {
 			row.xid = row.xid[:strings.LastIndex(row.xid, ".")] + unknownXIDSequence
 		}
 		q.served = append(q.served, row)

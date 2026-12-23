@@ -40,8 +40,9 @@ type TransactionCache interface {
 	// RangeEventless calls fn for each open, non-discarded transaction with no
 	// buffered DML events, without allocating. LogMiner can withhold a row that
 	// Oracle writes in several pieces (a LOB or a wide row) until later redo is
-	// mined, so the caller replays such a transaction from its START and holds
-	// the checkpoint below it until it ends. fn must not modify the cache.
+	// mined, so the caller holds the checkpoint below the START of such a
+	// transaction until it ends, and replays it from there (see deferral). fn
+	// must not modify the cache.
 	RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64))
 	// IncludeInLowWatermark makes LowWatermarkSCN count an open transaction
 	// without DML events, such as one with only LOB events. LogMiner may not

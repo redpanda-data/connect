@@ -412,8 +412,8 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	// small window is not deferred when the clock at this cycle's database
 	// time would put an open transaction over max_transaction_age, as mining
 	// it moves the clock there (see the end of the cycle). It is not deferred
-	// either when a transaction is known to have committed in it.
-	if lm.currentSCN >= dbCurrentSCN || (!lm.deferral.pending && !lm.wouldExpireTransaction(pos) && deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize)) {
+	// either when a transaction is due, because its end is in that window.
+	if lm.currentSCN >= dbCurrentSCN || (len(lm.deferral.due) == 0 && !lm.wouldExpireTransaction(pos) && deferMiningCycle(lm.currentSCN, dbCurrentSCN, lm.cfg.MinSCNWindowSize)) {
 		lm.endExpiredIdleSession(ctx, conn)
 		if err := lm.discardOverAgeTransactions(ctx); err != nil {
 			return false, err
@@ -473,7 +473,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		remined := replay.processedSCN - replay.fromSCN + 1
 		lm.log.Debugf("Re-mining %d open transaction(s) (%d with LOB changes, %d with events, %d without events yet) from SCN %d (%d SCNs re-mined); rows of other transactions up to SCN %d are skipped", len(replay.txns), replay.lobTxnCount(), replay.withEventsCount(), len(replay.rowless), replay.fromSCN, remined, replay.processedSCN)
 		if warnSCN, _ := replay.warnFromSCN(); warn {
-			lm.log.Warnf("An open transaction with LOB changes since SCN %d has been re-mined in every mining window for %s so its LOB data is complete (%d SCNs re-read this window). Long-running transactions with LOB changes increase mining work and can increase lag until they commit or roll back", warnSCN, age.Round(time.Second), remined)
+			lm.log.Warnf("An open transaction with LOB changes since SCN %d has been re-mined for %s so its LOB data is complete (%d SCNs re-read this window). Long-running transactions with LOB changes increase mining work and can increase lag when they commit", warnSCN, age.Round(time.Second), remined)
 		}
 	}
 
@@ -524,18 +524,18 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 
 	// Query and process redoEvents from V$LOGMNR_CONTENTS
 	// The session is already active, just query it
-	atCommit := lm.deferral.pending // the query can set it for the next window
+	atCommit := len(lm.deferral.due) > 0 // the query can set it for the next window
 	lastSCN, err := lm.queryLogMinerContents(ctx, conn, sessionStart, queryEnd, len(logFiles), processEvent)
 	stopSCN := lm.deferral.stopSCN
-	if stopSCN != 0 {
-		lastSCN = min(lastSCN, stopSCN) // the rows after it were not processed
-	}
 	if err != nil {
 		var oraErr *goora.OracleError
 		if errors.As(err, &oraErr) && oraErr.ErrCode == errCodeRedoLogHeaderMismatch {
 			// Resume just before the last processed SCN rather than from the start
 			// of the window, so each retry makes progress. Rows at lastSCN are
 			// processed again, as the query may have stopped part way through them.
+			if stopSCN != 0 {
+				lastSCN = min(lastSCN, stopSCN) // the rows after it were not processed
+			}
 			startSCN := lm.currentSCN
 			if lastSCN > startSCN {
 				lm.currentSCN = lastSCN - 1 // last row may have stopped part way through
@@ -551,13 +551,17 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 
 	if stopSCN != 0 {
 		// Every row below stopSCN is processed, so the next window starts
-		// there. It replays the transactions that are due.
+		// there. It replays the transactions that are due. The rows at stopSCN
+		// are read twice. This does not publish a transaction again that
+		// committed there, because its COMMIT has a higher SCN than its rows.
 		lm.log.Debugf("Reached the end at SCN %d of a transaction that is not re-mined in every window; re-mining it from its start next", stopSCN)
 		lm.lobReplay = nil
 		lm.currentSCN = stopSCN - 1
 		return false, nil
 	}
-	lm.endDue()
+	// A transaction that is still due did not end where it was expected, so it
+	// is an ordinary open transaction again.
+	clear(lm.deferral.due)
 
 	switch lm.cfg.WindowStrategy {
 	case WindowStrategyRedoVolume:
@@ -853,7 +857,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		}
 		if st != nil && st.indexed {
 			// A row without RS_ID has no identity, so the transaction is
-			// reset in every later window.
+			// reset in every later replay.
 			st.noIndex = st.noIndex || key == 0
 			st.addRow(key, redoEvent.SCN)
 		}

@@ -451,8 +451,8 @@ func createSchemas(t *testing.T, db *sql.DB, oracleScript bool, users ...string)
 	})
 }
 
-// resetOracleScript clears _ORACLE_SCRIPT before conn returns to the pool. A user
-// that is created with it, such as the C##RPCN of a later test, cannot be
+// resetOracleScript clears _ORACLE_SCRIPT before conn returns to the pool. A
+// user that is created with it, such as the C##RPCN of a later test, cannot be
 // dropped by a session without it (ORA-28014).
 func resetOracleScript(conn *sql.Conn) {
 	_, _ = conn.ExecContext(context.Background(), `ALTER SESSION SET "_ORACLE_SCRIPT"=FALSE`)

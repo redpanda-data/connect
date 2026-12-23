@@ -858,20 +858,14 @@ func TestRowlessTransactionGetsFirstRow(t *testing.T) {
 	})
 }
 
-// TestRowlessWithheldRowAfterIdleWindows covers the shape this behaviour exists
-// for: LogMiner withholds a row that Oracle writes in several pieces (a LOB or a
-// wide row) until later redo is in the mined range. The row of T is at an SCN the reader mined past many
-// windows ago, and LogMiner serves it only from a later contents query. It is
-// read only if T is still re-mined from its START then, and is delivered at
-// COMMIT.
-//
-// With the old limit of three replay windows for a row-less transaction, T
-// stopped being replayed after window four and the checkpoint moved past its
-// START. The withheld row was then served below the processed position and
-// skipped, so this test fails against it: the COMMIT delivers nothing.
+// TestRowlessWithheldRowAfterIdleWindows covers a row that LogMiner withholds
+// for many windows. Oracle writes such a row in several pieces (a LOB or a wide
+// row), and LogMiner returns it only when later redo is in the mined range. By
+// then the position is far past the SCN of the row. The row must still be
+// delivered once, at the COMMIT, and T must hold the checkpoint until then.
 func TestRowlessWithheldRowAfterIdleWindows(t *testing.T) {
 	const (
-		withheldUntil = 9 // contents query, well past window three
+		withheldUntil = 9 // contents query, long after T stops being recent
 		idleWindows   = 10
 	)
 	rows := []scriptRow{

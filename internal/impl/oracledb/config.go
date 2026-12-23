@@ -187,10 +187,11 @@ func parseSocketTimeoutConfig(conf *service.ParsedConfig, overrides map[string]s
 	return nil
 }
 
-// extendSocketTimeout doubles the socket timeout in connStr, which must set one,
-// for each of the timeouts. A disabled timeout stays disabled.
-func extendSocketTimeout(connStr string, timeouts int) (string, error) {
-	if timeouts == 0 {
+// extendSocketTimeout returns connStr with its socket timeout doubled the given
+// number of times. It changes nothing if connStr sets no timeout, or sets 0,
+// which disables it.
+func extendSocketTimeout(connStr string, doublings int) (string, error) {
+	if doublings == 0 {
 		return connStr, nil
 	}
 	u, err := redact.ParseURL(connStr)
@@ -207,7 +208,7 @@ func extendSocketTimeout(connStr string, timeouts int) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("parsing %s: %w", key, err)
 			}
-			vals[i] = strconv.Itoa(seconds << timeouts)
+			vals[i] = strconv.Itoa(seconds << doublings)
 		}
 	}
 	u.RawQuery = opts.Encode()

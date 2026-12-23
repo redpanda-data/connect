@@ -1054,9 +1054,6 @@ func TestKeepRandomised(t *testing.T) {
 				o.wrap = cc.wrap
 				r := o.newRig(t)
 				r.slotXIDs = true
-				if seed%2 == 0 {
-					r.lm.cfg.PDBName = "TESTPDB"
-				}
 				r.script(all...)
 				if rng.Intn(2) == 0 {
 					r.fail(2+rng.Intn(5), rng.Intn(10), errBoom)
