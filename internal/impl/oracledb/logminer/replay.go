@@ -335,7 +335,10 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 	if len(ids) == 0 {
 		return d.stopSCN != 0
 	}
-	lm.advanceMinedAt(ev.Timestamp)
+	if d.stopSCN == 0 {
+		// Rows after stopSCN are read again, so they must not move the clock.
+		lm.advanceMinedAt(ev.Timestamp)
+	}
 
 	fullXID := ids[0] == ev.TransactionID
 	switch ev.Operation {

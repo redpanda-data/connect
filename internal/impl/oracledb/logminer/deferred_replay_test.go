@@ -341,6 +341,31 @@ func TestCommitBeforeMaxTransactionAge(t *testing.T) {
 	}
 }
 
+// TestRecentTransactionBehindACommit covers a recent transaction that commits
+// after an old one, in a window whose redo spans more than
+// max_transaction_age. Its COMMIT is only read by the next window, but it was
+// open for less than the limit. So it must be delivered, not discarded.
+func TestRecentTransactionBehindACommit(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.lm.cfg.MaxTransactionAge = 5 * time.Minute
+			r.script(
+				rowStart(1010, xidT).at(0), rsRow(1020, xidT, "A").at(0),
+				rowStart(1030, xidV).at(0), rsRow(1040, xidV, "v").at(0),
+				rowStart(1810, xidU).at(time.Minute), rsRow(1820, xidU, "u").at(time.Minute),
+				rowCommit(1850, xidT).at(2*time.Minute),
+				rowCommit(1860, xidU).at(3*time.Minute),
+				rowCommit(1870, xidV).at(8*time.Minute),
+			)
+			r.mineThrough(1900)
+			assert.Equal(t, []any{"A", "u", "v"}, r.ids())
+			assert.Empty(t, r.logs.discardWarnings())
+			assertClean(t, r)
+		})
+	}
+}
+
 // TestLogRecycledAfterACommit covers a window that reads the COMMIT of an old
 // transaction and rows after it, and then fails with ORA-01368. The rows after
 // the COMMIT are not published yet, so the retry must read them again.
