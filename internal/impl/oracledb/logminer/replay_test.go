@@ -704,6 +704,16 @@ func TestRecoveredRowLog(t *testing.T) {
 			eventless: 1,
 		},
 		{
+			name: "eventless transaction whose first row has no RS_ID and is withheld for two windows",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(3), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s))",
+			},
+			eventless: 1,
+		},
+		{
 			name: "second row withheld",
 			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B").withheldUntil(3), rowCommit(1350, xidT)),
 			tips: tipsN(4),

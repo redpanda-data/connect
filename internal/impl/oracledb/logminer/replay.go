@@ -471,9 +471,9 @@ const (
 // below the position it started from: LogMiner withheld it from the first
 // pass. Call it before the row is added to the index. Row values are never
 // logged. A merging window needs a row identity to tell a new row from a
-// buffered one.
+// buffered one, unless nothing is buffered.
 func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint64) {
-	if !st.recovering || (st.keep && key == 0) || !lm.lobReplay.contains(ev.TransactionID) {
+	if !st.recovering || (st.keep && key == 0 && len(st.rows) > 0) || !lm.lobReplay.contains(ev.TransactionID) {
 		return
 	}
 	if position := lm.lobReplay.processedSCN; ev.SCN <= position {
