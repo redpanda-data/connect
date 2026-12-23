@@ -816,3 +816,60 @@ func TestRecoveredRowLogCarriedOver(t *testing.T) {
 		})
 	}
 }
+
+// TestRecoveredRowLogRollbackFailure checks that a row is counted once when
+// resetting its transaction for the replay fails and the window is retried.
+func TestRecoveredRowLogRollbackFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		row  scriptRow
+		// run fails the reset of the transaction at some point of the replay.
+		run func(t *testing.T, r *cycleRig, cache *failingRollbackCache)
+	}{
+		{
+			name: "reset fails before the row is recovered",
+			row:  rsRow(1020, xidT, "A"),
+			run: func(t *testing.T, r *cycleRig, cache *failingRollbackCache) {
+				cache.fail = true
+				require.ErrorContains(t, r.cycle(1200), "injected rollback failure")
+				cache.fail = false
+			},
+		},
+		{
+			name: "reset fails on the retry of a window that recovered the row",
+			// A row with no RS_ID gets its transaction reset in every replay.
+			row: rowInsert(1020, xidT, "A"),
+			run: func(t *testing.T, r *cycleRig, cache *failingRollbackCache) {
+				// The contents query fails once it served the START and A.
+				r.fail(2, 2, errBoom)
+				require.ErrorIs(t, r.cycle(1200), errBoom)
+				cache.fail = true
+				require.ErrorContains(t, r.cycle(1200), "injected rollback failure")
+				cache.fail = false
+			},
+		},
+	}
+	for _, tc := range tests {
+		for _, o := range rigVariants() {
+			t.Run(tc.name+"/"+o.name(), func(t *testing.T) {
+				cache := &failingRollbackCache{failID: xidT}
+				o.wrap = func(inner TransactionCache) TransactionCache {
+					cache.TransactionCache = inner
+					return cache
+				}
+				o, rec := metricsRig(t, o)
+				r := o.newRig(t)
+				r.script(rowStart(1010, xidT), tc.row.withheldUntil(2), rowCommit(1350, xidT))
+				r.mustCycle(1100)
+				tc.run(t, r, cache)
+				for _, tip := range []uint64{1200, 1300, 1400} {
+					r.mustCycle(tip)
+				}
+				assert.Equal(t, []any{"A"}, r.ids())
+				assert.Len(t, recoveredLines(r), 1)
+				assert.Equal(t, int64(1), recoveredCount(rec, recoveredInEventless))
+				assert.Zero(t, recoveredCount(rec, recoveredInWithRows))
+			})
+		}
+	}
+}
