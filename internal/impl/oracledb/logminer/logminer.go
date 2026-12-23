@@ -157,6 +157,12 @@ type LogMiner struct {
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
 	oldestAgeMetric *service.MetricGauge
+	// scnLagMetric is how many SCNs the read position trails CURRENT_SCN,
+	// split by the redo label into written and unwritten redo.
+	scnLagMetric *service.MetricGauge
+	// dbSCN and tipSCN are CURRENT_SCN and the mining tip (see cappedTip) of
+	// the latest position read. Both are zero until the first one.
+	dbSCN, tipSCN uint64
 	// lobWarner warns once when one transaction has been re-mined for too long.
 	lobWarner lobReplayWarner
 	// suppresses repeated "caught up" log lines within a single idle stretch
@@ -209,6 +215,7 @@ func NewMiner(db *sql.DB, userTables []replication.UserTable, publisher Publishe
 		tables:               userTables,
 		publisher:            publisher,
 		oldestAgeMetric:      metrics.NewGauge("oracledb_cdc_transactions_oldest_age_seconds"),
+		scnLagMetric:         metrics.NewGauge("oracledb_cdc_scn_lag", "redo"),
 		publishLagMetric:     metrics.NewTimer(publishLatencyMetric),
 		timeToFirstRowMetric: metrics.NewTimer(timeToFirstRowMetric),
 		log:                  logger,
@@ -384,6 +391,7 @@ func (lm *LogMiner) endExpiredIdleSession(ctx context.Context, conn *sql.Conn) {
 // observed at the start of the cycle (see cappedTip).
 func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp bool, err error) {
 	defer lm.updateOldestAgeMetric()
+	defer lm.updateSCNLagMetric()
 
 	// Stored before the early returns below so idle cycles keep the UTC offset
 	// current.
@@ -395,6 +403,8 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	if err != nil {
 		return false, err
 	}
+	// From one read, so the lag parts sum to the total.
+	lm.dbSCN, lm.tipSCN = pos.currentSCN, dbCurrentSCN
 
 	// Apply a sample the position has reached before taking a new one, so a
 	// quiet database, where no rows pass the filter, still moves the clock.
@@ -2068,6 +2078,36 @@ func toMessageEvent(dml *sqlredo.DMLEvent, txnFields txnEventFields, rowSeq int)
 	}
 
 	return m
+}
+
+// updateSCNLagMetric sets both redo labels of the gauge, zeros included, so
+// neither series goes stale. It does nothing until a position has been read.
+func (lm *LogMiner) updateSCNLagMetric() {
+	if lm.scnLagMetric == nil || lm.dbSCN == 0 {
+		return
+	}
+	written, unwritten := scnLagParts(lm.currentSCN, lm.tipSCN, lm.dbSCN)
+	lm.scnLagMetric.Set(written, scnLagRedoWritten)
+	lm.scnLagMetric.Set(unwritten, scnLagRedoUnwritten)
+}
+
+// Values of the redo label on the SCN lag gauge.
+const (
+	scnLagRedoWritten   = "written"
+	scnLagRedoUnwritten = "unwritten"
+)
+
+// scnLagParts splits the lag behind CURRENT_SCN in two: written is redo the
+// connector has not read yet (readSCN to the mining tip), and unwritten is
+// redo it must not mine yet (the tip to dbSCN). Neither is negative.
+func scnLagParts(readSCN, tipSCN, dbSCN uint64) (written, unwritten int64) {
+	if tipSCN > readSCN {
+		written = int64(tipSCN - readSCN)
+	}
+	if dbSCN > tipSCN {
+		unwritten = int64(dbSCN - tipSCN)
+	}
+	return written, unwritten
 }
 
 func deferMiningCycle(currentSCN, dbCurrentSCN uint64, minWindowSize int) bool {
