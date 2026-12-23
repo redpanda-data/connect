@@ -110,6 +110,9 @@ type openTxn struct {
 	// position is one the first pass missed. It stays unset for a transaction
 	// reset with an unknown number of buffered rows, as every row is then added.
 	recovering bool
+	// rowsAtReplayStart is the number of buffered rows when the replay window
+	// started. It is only meaningful while recovering is set.
+	rowsAtReplayStart int
 }
 
 // matchBuffered reports whether the row with the given key is already
@@ -432,6 +435,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	)
 	if plainTxn && st.indexed && !st.noIndex {
 		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, true
+		st.rowsAtReplayStart = len(st.rows)
 		lm.log.Debugf("Transaction %s keeps its %d buffered row(s); re-mined rows are merged into them", id, len(st.rows))
 		return nil
 	}
@@ -439,6 +443,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	// A row-less transaction replayed for the first time had no buffered rows,
 	// so any row mined at or below the read position was missed.
 	st.recovering = plainTxn && rowless && !st.indexed && len(st.rows) == 0
+	st.rowsAtReplayStart = 0
 
 	// Distrust the index until the cache is empty again, so that a rollback
 	// that fails part way gets the transaction reset on the next attempt.
@@ -458,7 +463,8 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 const (
 	// recoveredRowsMetricName counts the rows a replay recovered.
 	recoveredRowsMetricName = "oracledb_cdc_logminer_replay_recovered_rows_total"
-	// recoveredRowsLabel says whether the transaction had buffered rows.
+	// recoveredRowsLabel says whether the transaction had buffered rows when
+	// the replay window started.
 	recoveredRowsLabel = "transaction"
 	// recoveredRowsTableLabel is the table of the row, as SCHEMA.TABLE.
 	recoveredRowsTableLabel = "table"
@@ -471,17 +477,17 @@ const (
 // below the position it started from: LogMiner withheld it from the first
 // pass. Call it before the row is added to the index. Row values are never
 // logged. A merging window needs a row identity to tell a new row from a
-// buffered one, unless nothing is buffered.
+// buffered one, unless nothing was buffered when the window started.
 func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint64) {
-	if !st.recovering || (st.keep && key == 0 && len(st.rows) > 0) || !lm.lobReplay.contains(ev.TransactionID) {
+	if !st.recovering || (st.keep && key == 0 && st.rowsAtReplayStart > 0) || !lm.lobReplay.contains(ev.TransactionID) {
 		return
 	}
 	if position := lm.lobReplay.processedSCN; ev.SCN <= position {
-		lm.log.Debugf("Re-read recovered a row the first pass missed: transaction %s, %s on %s.%s at SCN %d, at or below read position %d (transaction had %d buffered row(s))",
-			ev.TransactionID, ev.Operation, ev.SchemaName.String, ev.TableName.String, ev.SCN, position, len(st.rows))
+		lm.log.Debugf("Re-read recovered a row the first pass missed: transaction %s, %s on %s.%s at SCN %d, at or below read position %d (transaction had %d buffered row(s) before this re-read)",
+			ev.TransactionID, ev.Operation, ev.SchemaName.String, ev.TableName.String, ev.SCN, position, st.rowsAtReplayStart)
 		if lm.recoveredRowsMetric != nil {
 			kind := recoveredInWithRows
-			if len(st.rows) == 0 {
+			if st.rowsAtReplayStart == 0 {
 				kind = recoveredInEventless
 			}
 			lm.recoveredRowsMetric.Incr(1, kind, ev.SchemaName.String+"."+ev.TableName.String)

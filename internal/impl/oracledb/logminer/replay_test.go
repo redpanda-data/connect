@@ -679,7 +679,7 @@ func TestRecoveredRowLog(t *testing.T) {
 			tips: tipsN(4),
 			want: []any{"A"},
 			logged: []string{
-				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s))",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
 			},
 			eventless: 1,
 		},
@@ -689,7 +689,7 @@ func TestRecoveredRowLog(t *testing.T) {
 			tips: tipsN(4),
 			want: []any{"A"},
 			logged: []string{
-				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s))",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
 			},
 			eventless: 1,
 		},
@@ -699,7 +699,7 @@ func TestRecoveredRowLog(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A"},
 			logged: []string{
-				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s))",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
 			},
 			eventless: 1,
 		},
@@ -709,9 +709,42 @@ func TestRecoveredRowLog(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A"},
 			logged: []string{
-				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s))",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
 			},
 			eventless: 1,
+		},
+		{
+			name: "eventless transaction with two rows withheld",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(2), rsRow(1030, xidT, "B").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
+		},
+		{
+			name: "eventless transaction with two rows without RS_ID withheld",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(2), rowInsert(1030, xidT, "B").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
+		},
+		{
+			name: "eventless transaction with two rows without RS_ID withheld for two windows",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(3), rowInsert(1030, xidT, "B").withheldUntil(3), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
 		},
 		{
 			name: "second row withheld",
@@ -719,7 +752,7 @@ func TestRecoveredRowLog(t *testing.T) {
 			tips: tipsN(4),
 			want: []any{"A", "B"},
 			logged: []string{
-				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 1 buffered row(s))",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 1 buffered row(s) before this re-read)",
 			},
 			withRows: 1,
 		},
