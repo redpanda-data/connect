@@ -157,8 +157,8 @@ type LogMiner struct {
 	// oldestAgeMetric is the age, in seconds of redo time, of the oldest open
 	// transaction that is replayed or holds the checkpoint.
 	oldestAgeMetric *service.MetricGauge
-	// recoveredRowsMetric counts the rows a replay delivered that the first
-	// pass missed, labelled by whether the transaction had buffered rows.
+	// recoveredRowsMetric counts rows a replay recovered, labelled by whether
+	// the transaction had buffered rows.
 	recoveredRowsMetric *service.MetricCounter
 	// lobWarner warns once when one transaction has been re-mined for too long.
 	lobWarner lobReplayWarner

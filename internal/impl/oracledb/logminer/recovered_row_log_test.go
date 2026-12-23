@@ -42,9 +42,8 @@ func recoveredLines(r *cycleRig) []string {
 	return r.logs.lines(slog.LevelDebug, recoveredRowLine)
 }
 
-// TestRecoveredRowLog checks which rows of a replay are logged as recovered:
-// those that a window adds at or below the position it started from, to a
-// transaction whose buffered rows are known.
+// TestRecoveredRowLog checks that a replay logs a row as recovered only when
+// it adds the row at or below its starting position.
 func TestRecoveredRowLog(t *testing.T) {
 	scenarios := []struct {
 		name string
@@ -161,8 +160,9 @@ func TestRecoveredRowLogAfterRestart(t *testing.T) {
 			checkpoint := r.checkpoint()
 			require.Equal(t, uint64(1009), checkpoint)
 
-			// A new reader over the same cache, resuming from the checkpoint.
-			restarted := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, r.pub, r.lm.cfg, r.lm.txnCache, service.MockResources().Metrics(), r.logs.logger())
+			// A new reader over the same cache and metrics, resuming from the
+			// checkpoint.
+			restarted := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, r.pub, r.lm.cfg, r.lm.txnCache, o.metrics, r.logs.logger())
 			restarted.lobColTypes = r.lm.lobColTypes
 			restarted.currentSCN = checkpoint
 			t.Cleanup(func() { _ = restarted.Close() })
