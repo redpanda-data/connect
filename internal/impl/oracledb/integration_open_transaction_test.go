@@ -295,11 +295,10 @@ func otSeq(n int64) []int64 {
 // for a row that LogMiner withholds over several windows until its LOB data is
 // in redo, for a LOB written piece by piece, and for a transaction with no row
 // on a captured table.
-//
-// It is not parallel. All tests share the redo of one database, so an open
-// transaction of another test would change which windows read redo again.
 func TestIntegrationOracleDBCDCOldOpenTransaction(t *testing.T) {
 	integration.CheckSkip(t)
+	// Not parallel: all tests share the redo of one database, so an open
+	// transaction of another test would change which windows read redo again.
 
 	const (
 		heldWindows = 6
@@ -451,6 +450,8 @@ END;`, strconv.Itoa(i))
 // committed in the meantime may be delivered again, but none may be missing.
 func TestIntegrationOracleDBCDCRestartWithOldOpenTransaction(t *testing.T) {
 	integration.CheckSkip(t)
+	// Not parallel: the long open transaction would hold back the checkpoint of
+	// every pipeline in a parallel test.
 
 	e := newOpenTxnEnv(t)
 	held := e.db.Schema + ".HELD"
@@ -494,6 +495,110 @@ func TestIntegrationOracleDBCDCRestartWithOldOpenTransaction(t *testing.T) {
 	assert.True(t, slices.IsSorted(second.ids("TICK")), "in commit order")
 }
 
+// TestIntegrationOracleDBCDCWideRowInOldTransaction covers a row that is larger
+// than one block, in a table without a LOB column. Oracle writes such a row in
+// pieces. A session that ends between two pieces does not return the row, and
+// one that starts there returns it without some of its columns. The row must be
+// delivered once and with all its columns, also if windows end between its
+// pieces while the transaction has been open for many windows.
+//
+// The pause between two pieces is a resumable statement: it waits when its
+// tablespace is full, and continues when the data file grows.
+func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
+	integration.CheckSkip(t)
+	// Not parallel: the long open transaction would hold back the checkpoint of
+	// every pipeline in a parallel test.
+	const (
+		wantPauses  = 2
+		maxPauses   = 15
+		columnBytes = 3900
+	)
+
+	e := newOpenTxnEnv(t)
+	wide := e.db.Schema + ".WIDE"
+	sizeKiB := 6144 // Oracle does not accept much less.
+	file := e.createTablespace(t, "OPEN_TXN_WIDE", fmt.Sprintf("SIZE %dK REUSE AUTOEXTEND OFF UNIFORM SIZE 40K", sizeKiB))
+	require.NoError(t, e.db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), wide,
+		"CREATE TABLE "+wide+" (ID NUMBER, A VARCHAR2(4000), B VARCHAR2(4000), C VARCHAR2(4000), D VARCHAR2(4000), E VARCHAR2(4000)) TABLESPACE OPEN_TXN_WIDE"))
+	r := e.startWith(t, "CKPT", "WIDE", "TICK")
+	stopTicks := e.startTicks(t)
+	defer stopTicks()
+
+	tx := e.begin(t)
+	otExec(t, tx, "ALTER SESSION ENABLE RESUMABLE TIMEOUT 300 NAME 'open_txn_wide'")
+	var sid int
+	require.NoError(t, tx.QueryRowContext(t.Context(), "SELECT SYS_CONTEXT('USERENV', 'SID') FROM DUAL").Scan(&sid))
+	count := func(q string, args ...any) (n int) {
+		require.NoError(t, e.db.QueryRowContext(t.Context(), q, args...).Scan(&n))
+		return n
+	}
+	// changes grows with each block change of the transaction, so a paused
+	// INSERT with more of them than before has written a piece of its row.
+	changes := func() int {
+		return count("SELECT NVL(MAX(t.USED_UREC), 0) FROM V$SESSION s JOIN V$TRANSACTION t ON t.ADDR = s.TADDR WHERE s.SID = :1", sid)
+	}
+
+	otExec(t, tx, "INSERT INTO "+e.db.Schema+".NOT_CAPTURED VALUES (1)")
+	scn := e.scn(t)
+	r.waitWindows(t, scn, 6)
+	var (
+		lastID          int64
+		pauses, midRow  int
+		value           = strings.Repeat("v", columnBytes)
+		pausedStatement = "SELECT COUNT(*) FROM DBA_RESUMABLE WHERE NAME = 'open_txn_wide' AND STATUS = 'SUSPENDED'"
+	)
+	for midRow < wantPauses && pauses < maxPauses {
+		lastID++
+		before := changes()
+		inserted := make(chan error, 1)
+		go func() {
+			_, err := tx.ExecContext(context.Background(), "INSERT INTO "+wide+" VALUES (:1, :2, :3, :4, :5, :6)", lastID, value, value, value, value, value)
+			inserted <- err
+		}()
+		for done := false; !done; {
+			select {
+			case err := <-inserted:
+				require.NoError(t, err)
+				done = true
+			case <-time.After(50 * time.Millisecond):
+				if count(pausedStatement) == 0 {
+					continue
+				}
+				pauses++
+				if changes() > before {
+					midRow++
+					r.waitWindows(t, scn, 3)
+				}
+				sizeKiB += 80
+				e.db.MustExec(fmt.Sprintf("ALTER DATABASE DATAFILE '%s' RESIZE %dK", file, sizeKiB))
+				require.NoError(t, <-inserted)
+				done = true
+			}
+		}
+	}
+	require.Equal(t, wantPauses, midRow, "INSERTs paused between two pieces of a row")
+	otExec(t, tx, "ALTER SESSION DISABLE RESUMABLE")
+	assert.Empty(t, r.ids("WIDE"), "nothing is delivered before the COMMIT")
+	require.NoError(t, tx.Commit())
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, len(r.ids("WIDE")), int(lastID))
+	}, time.Minute, 100*time.Millisecond)
+	stopTicks()
+	r.stop(t)
+
+	t.Logf("%d rows, %d pauses, %d of them between two pieces of a row", lastID, pauses, midRow)
+	assert.Equal(t, otSeq(lastID), r.ids("WIDE"), "once and in order")
+	for _, row := range r.all() {
+		if row.table != "WIDE" {
+			continue
+		}
+		for _, column := range []string{"A", "B", "C", "D", "E"} {
+			complete := row.data[column] == value
+			assert.Truef(t, complete, "row %d: column %s is not complete", row.id, column)
+		}
+	}
+}
+
 // TestIntegrationOracleDBCDCSavepointAtWindowEnd covers an open transaction
 // that undoes a change of another table with ROLLBACK TO SAVEPOINT just before a
 // window ends. A session that starts there returns its next record as a
@@ -507,6 +612,8 @@ func TestIntegrationOracleDBCDCRestartWithOldOpenTransaction(t *testing.T) {
 // window ends at an undo.
 func TestIntegrationOracleDBCDCSavepointAtWindowEnd(t *testing.T) {
 	integration.CheckSkip(t)
+	// Not parallel: its open transactions would hold back the checkpoint of
+	// every pipeline in a parallel test.
 	const (
 		rounds = 5
 		txns   = 8
