@@ -17,3 +17,8 @@ output "broker_sg_id" {
   description = "Broker security group ID — for downstream ingress rules from new client SGs."
   value       = aws_security_group.broker.id
 }
+
+output "broker_instance_ids" {
+  description = "Comma-separated broker instance IDs, in node_id order: the runner reads their console output when the cluster never becomes healthy."
+  value       = join(",", aws_instance.broker[*].id)
+}

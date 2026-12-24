@@ -3,6 +3,39 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.124.0 - 2026-12-17
+
+### Added
+
+- iceberg: Added iceberg_commits_total counter with outcome labels (success, conflict, rejected, stage_failed, unknown_state) to track commit transaction results and failure rates. ([@Leward](https://github.com/Leward), [#5375](https://github.com/redpanda-data/connect/pull/5375))
+- iceberg: Added table_properties configuration to set Iceberg table properties on new tables, with startup validation for connector and reserved keys. ([@Leward](https://github.com/Leward), [#5380](https://github.com/redpanda-data/connect/pull/5380))
+- iceberg: Extended table_properties to apply to existing Iceberg tables through a maintenance pass that stages new properties in separate commits. ([@Leward](https://github.com/Leward), [#5381](https://github.com/redpanda-data/connect/pull/5381))
+- 
+### Fixed
+
+- beanstalkd: Fixed beanstalkd input to reject invalid job body sizes instead of crashing, and improved job ack handling to match replies with commands. ([@squiidz](https://github.com/squiidz), [#5401](https://github.com/redpanda-data/connect/pull/5401))
+- javascript: Fixed null argument parsing to return an error instead of panicking. ([@squiidz](https://github.com/squiidz), [#5399](https://github.com/redpanda-data/connect/pull/5399))
+- kafka: Fixed checkpointer registration of unordered reader batches to register them in flush order instead of read order. ([@squiidz](https://github.com/squiidz), [#5390](https://github.com/redpanda-data/connect/pull/5390))
+- oracledb_cdc: Improved golden file testing for Oracle CDC schema types to properly validate timestamp conversions and ensure all published columns are present in the schema. ([@josephwoodward](https://github.com/josephwoodward), [#5047](https://github.com/redpanda-data/connect/pull/5047))
+- oracledb_cdc: Fixed corruption of multibyte CLOBs and NCLOBs spanning multiple LOB_WRITE chunks by assembling fragments using character offsets instead of UTF-8 byte offsets. ([@josephwoodward](https://github.com/josephwoodward), [#5208](https://github.com/redpanda-data/connect/pull/5208))
+- oracledb_cdc: Fixed LOB value delivery to ensure the last value written to a row is delivered instead of stale or incorrect values when LOBs are rewritten, trimmed, or moved between rows in a transaction. ([@josephwoodward](https://github.com/josephwoodward), [#5360](https://github.com/redpanda-data/connect/pull/5360))
+- oracledb_cdc: Fixed discard log matching in streaming tests to match by transaction ID instead of any discard message, preventing false matches from other transactions. ([@josephwoodward](https://github.com/josephwoodward), [#5392](https://github.com/redpanda-data/connect/pull/5392))
+- postgres_cdc: Fixed WAL position confirmation to stamp and confirm each change's WALStart instead of WALStart plus payload length, preventing transaction skips on restart. ([@Leward](https://github.com/Leward), [#5403](https://github.com/redpanda-data/connect/pull/5403))
+- prometheus: Fixed metric label value handling to replace invalid UTF-8 instead of panicking. ([@squiidz](https://github.com/squiidz), [#5398](https://github.com/redpanda-data/connect/pull/5398))
+- prometheus: Fixed metric registration to skip metrics with conflicting types instead of panicking when a _ns timer conflicts with an existing _seconds metric. ([@squiidz](https://github.com/squiidz), [#5409](https://github.com/redpanda-data/connect/pull/5409))
+- salesforce_cdc: Fixed snapshot cursor handling to remain on the current page until the last row is flushed before advancing. ([@squiidz](https://github.com/squiidz), [#5388](https://github.com/redpanda-data/connect/pull/5388))
+- salesforce_cdc: Fixed checkpoint handling to prevent late acknowledgements from erasing replay IDs when executors are replaced. ([@squiidz](https://github.com/squiidz), [#5389](https://github.com/redpanda-data/connect/pull/5389))
+- salesforce_cdc: Fixed snapshot cursor resumption to track by sObject name instead of list position, and handle sObjects that disappear or fail during describe. ([@squiidz](https://github.com/squiidz), [#5395](https://github.com/redpanda-data/connect/pull/5395))
+- snowflake_streaming: Fixed schema evolution to properly quote column names when dropping NOT NULL constraints. ([@squiidz](https://github.com/squiidz), [#5387](https://github.com/redpanda-data/connect/pull/5387))
+- mysql_cdc: Take snapshot DECIMAL precision from the declared column type. ([@josephwoodward](https://github.com/josephwoodward), [#5421](https://github.com/redpanda-data/connect/pull/5421))
+
+### Changed
+
+- aws_dynamodb_cdc: Added Enterprise licence requirement check to AWS DynamoDB CDC input to enforce licensing at component creation. ([@josephwoodward](https://github.com/josephwoodward), [#5405](https://github.com/redpanda-data/connect/pull/5405))
+- mongodb_cdc: Simplified MongoDB CDC stream start logic by having loadIncSnapshotState return only progress instead of also returning the resume token. ([@Leward](https://github.com/Leward), [#5376](https://github.com/redpanda-data/connect/pull/5376))
+- mongodb_cdc: Consolidated MongoDB CDC stream start decision into a single planStreamStart function to make the stream position logic more explicit and testable. ([@Leward](https://github.com/Leward), [#5378](https://github.com/redpanda-data/connect/pull/5378))
+- postgres_cdc: Refactored PostgreSQL CDC WAL position confirmation logic into a single confirmLedger to centralize the confirmation rule. ([@Leward](https://github.com/Leward), [#5402](https://github.com/redpanda-data/connect/pull/5402))
+
 ## 4.123.0 - 2026-12-11
 
 ### Added

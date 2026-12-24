@@ -424,6 +424,8 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 
 	var batch oracledbtest.Batch
 
+	// The period sends the last batch when it has fewer than 500 rows. That
+	// happens when a restart delivers only a part of the first 1000 rows again.
 	cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
@@ -435,7 +437,8 @@ oracledb_cdc:
     backoff_interval: 1s
   include: ["` + db.Schema + `.FOO"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 	t.Log("Launching component to stream initial data...")
 	{
@@ -474,11 +477,17 @@ oracledb_cdc:
 		// Create new stream for second phase
 		streamResume := oracledbtest.StartPipeline(t, cfg, batch.Consumer(t))
 
+		// Count distinct rows. A restart can deliver rows again, because the
+		// checkpoint stays below any transaction that a parallel test had open.
+		// A plain count could then reach 2000 without any new row.
 		assert.Eventually(t, func() bool {
-			got := batch.Count()
-			t.Logf("Found %d of 2000 records...", got)
+			distinct := make(map[string]struct{})
+			for _, msg := range batch.Clone() {
+				distinct[msg] = struct{}{}
+			}
+			t.Logf("Found %d of 2000 distinct records...", len(distinct))
 
-			return got == 2000
+			return len(distinct) == 2000
 		}, time.Minute*2, time.Millisecond*500)
 
 		require.NoError(t, streamResume.StopWithin(time.Second*10))
@@ -1143,10 +1152,12 @@ oracledb_cdc:
 		txnTable := db.Schema + ".txnage"
 		require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), txnTable, "CREATE TABLE "+txnTable+" (id NUMBER PRIMARY KEY, val NUMBER)"))
 
+		// Own checkpoint table: with a shared one, this pipeline resumes from the
+		// checkpoint of the first subtest and can deliver its last deletes again.
 		cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
-  checkpoint_cache_table_name: ` + db.CheckpointTable() + `
+  checkpoint_cache_table_name: ` + db.Schema + `.ckpt_TXNCACHE
   snapshot_mode: none
   logminer:
     scn_window_size: 20000
@@ -2652,54 +2663,67 @@ oracledb_cdc:
 		require.NoError(t, stream.StopWithin(time.Second*10))
 	})
 
-	t.Run("Preserves writes across window boundaries", func(t *testing.T) {
-		const (
-			chunks    = 100
-			chunkSize = 500
-		)
-		// Deterministic, non-repeating bytes so truncation or reordering is detectable.
-		var (
-			want   []byte
-			writes strings.Builder
-		)
-		for i := range chunks {
-			chunk := make([]byte, chunkSize)
-			for j := range chunk {
-				chunk[j] = byte(i*31 + j*7 + i*j)
-			}
-			want = append(want, chunk...)
-			fmt.Fprintf(&writes, "DBMS_LOB.WRITEAPPEND(loc, %d, HEXTORAW('%X')); %s.lobwindow_bump_scn;\n", chunkSize, chunk, db.Schema)
+	t.Run("LOB values", func(t *testing.T) {
+		runLOBValuesScenarios(t, connStr, db)
+	})
+}
+
+// TestIntegrationOracleDBCDCLOBWritesAcrossWindowBoundaries verifies that a LOB
+// value is delivered whole when mining window boundaries fall inside its
+// transaction.
+func TestIntegrationOracleDBCDCLOBWritesAcrossWindowBoundaries(t *testing.T) {
+	integration.CheckSkip(t)
+	// Not parallel: the one-SCN window makes the test's duration grow with the
+	// SCN, which parallel tests advance on the shared container.
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
+
+	const (
+		chunks    = 100
+		chunkSize = 500
+	)
+	// Deterministic, non-repeating bytes so truncation or reordering is detectable.
+	var (
+		want   []byte
+		writes strings.Builder
+	)
+	for i := range chunks {
+		chunk := make([]byte, chunkSize)
+		for j := range chunk {
+			chunk[j] = byte(i*31 + j*7 + i*j)
 		}
+		want = append(want, chunk...)
+		fmt.Fprintf(&writes, "DBMS_LOB.WRITEAPPEND(loc, %d, HEXTORAW('%X')); %s.lobwindow_bump_scn;\n", chunkSize, chunk, db.Schema)
+	}
 
-		for _, test := range []struct {
-			name string
-			pk   string
-		}{
-			{name: "with primary key", pk: " PRIMARY KEY"},
-			{name: "without primary key"},
-		} {
-			t.Run(test.name, func(t *testing.T) {
-				table := db.Schema + ".lobwindow"
-				scratch := db.Schema + ".lobscratch"
-				if test.pk == "" {
-					table += "nopk"
-				}
-				include := strings.ToUpper(strings.TrimPrefix(table, db.Schema+"."))
+	for _, test := range []struct {
+		name string
+		pk   string
+	}{
+		{name: "with primary key", pk: " PRIMARY KEY"},
+		{name: "without primary key"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			table := db.Schema + ".lobwindow"
+			scratch := db.Schema + ".lobscratch"
+			if test.pk == "" {
+				table += "nopk"
+			}
+			include := strings.ToUpper(strings.TrimPrefix(table, db.Schema+"."))
 
-				// SECUREFILE with DISABLE STORAGE IN ROW makes every write produce LOB_WRITE redo.
-				require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), table,
-					`CREATE TABLE `+table+` (id NUMBER`+test.pk+`, note VARCHAR2(20), payload BLOB)
-				LOB(payload) STORE AS SECUREFILE (DISABLE STORAGE IN ROW)`))
-				// lobwindow_bump_scn commits in its own transaction, advancing the SCN without ending the LOB transaction.
-				db.MustExec(`CREATE TABLE ` + scratch + `_` + include + ` (n NUMBER)`)
-				db.MustExec(`CREATE OR REPLACE PROCEDURE ` + db.Schema + `.lobwindow_bump_scn IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN
-				INSERT INTO ` + scratch + `_` + include + ` VALUES (1); COMMIT; END;`)
-				db.MustExec("INSERT INTO " + table + " (id, note, payload) VALUES (1, 'seed', HEXTORAW('00'))")
-				db.MustExec("INSERT INTO " + table + " (id, note, payload) VALUES (2, 'barrier', HEXTORAW('00'))")
+			// SECUREFILE with DISABLE STORAGE IN ROW makes every write produce LOB_WRITE redo.
+			require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), table,
+				`CREATE TABLE `+table+` (id NUMBER`+test.pk+`, note VARCHAR2(20), payload BLOB)
+			LOB(payload) STORE AS SECUREFILE (DISABLE STORAGE IN ROW)`))
+			// lobwindow_bump_scn commits in its own transaction, advancing the SCN without ending the LOB transaction.
+			db.MustExec(`CREATE TABLE ` + scratch + `_` + include + ` (n NUMBER)`)
+			db.MustExec(`CREATE OR REPLACE PROCEDURE ` + db.Schema + `.lobwindow_bump_scn IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN
+			INSERT INTO ` + scratch + `_` + include + ` VALUES (1); COMMIT; END;`)
+			db.MustExec("INSERT INTO " + table + " (id, note, payload) VALUES (1, 'seed', HEXTORAW('00'))")
+			db.MustExec("INSERT INTO " + table + " (id, note, payload) VALUES (2, 'barrier', HEXTORAW('00'))")
 
-				// Own checkpoint table per subtest: a shared one would resume the second pipeline from the first one's SCN.
-				// A fixed one-SCN window puts a boundary at every SCN of the transaction, whatever the timing.
-				cfg := `
+			// Own checkpoint table per subtest: a shared one would resume the second pipeline from the first one's SCN.
+			// A fixed one-SCN window puts a boundary at every SCN of the transaction, whatever the timing.
+			cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
   checkpoint_cache_table_name: ` + db.Schema + `.ckpt_` + include + `
@@ -2713,60 +2737,55 @@ oracledb_cdc:
     backoff_interval: 100ms
   include: ["` + db.Schema + `.` + include + `"]`
 
-				var (
-					batch  oracledbtest.Batch
-					logBuf oracledbtest.SyncBuffer
-				)
-				logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logBuf), &slog.HandlerOptions{Level: slog.LevelDebug}))
-				stream := oracledbtest.StartPipelineWithLogger(t, cfg, logger, batch.Consumer(t))
-				oracledbtest.WaitForStreaming(t, &logBuf)
+			var (
+				batch  oracledbtest.Batch
+				logBuf oracledbtest.SyncBuffer
+			)
+			logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, &logBuf), &slog.HandlerOptions{Level: slog.LevelDebug}))
+			stream := oracledbtest.StartPipelineWithLogger(t, cfg, logger, batch.Consumer(t))
+			oracledbtest.WaitForStreaming(t, &logBuf)
 
-				db.MustExec(`DECLARE loc BLOB; BEGIN
-				SELECT payload INTO loc FROM ` + table + ` WHERE id = 1 FOR UPDATE;
-				DBMS_LOB.TRIM(loc, 0);
-				` + writes.String() + `
-				UPDATE ` + table + ` SET note = 'rewritten' WHERE id = 1;
-				COMMIT; END;`)
-				// Later transaction, so its message arrives after every message of the LOB transaction.
-				db.MustExec("UPDATE " + table + " SET note = 'done' WHERE id = 2")
+			db.MustExec(`DECLARE loc BLOB; BEGIN
+			SELECT payload INTO loc FROM ` + table + ` WHERE id = 1 FOR UPDATE;
+			DBMS_LOB.TRIM(loc, 0);
+			` + writes.String() + `
+			UPDATE ` + table + ` SET note = 'rewritten' WHERE id = 1;
+			COMMIT; END;`)
+			// Later transaction, so its message arrives after every message of the LOB transaction.
+			db.MustExec("UPDATE " + table + " SET note = 'done' WHERE id = 2")
 
-				type row struct {
-					ID      json.Number `json:"ID"`
-					Payload string      `json:"PAYLOAD"`
-				}
-				var rows []row
-				require.Eventually(t, func() bool {
-					for _, m := range batch.Clone() {
-						var r row
-						if json.Unmarshal([]byte(m), &r) == nil && r.ID == "2" {
-							return true
-						}
-					}
-					return false
-				}, 5*time.Minute, 500*time.Millisecond, "timed out waiting for the barrier change")
+			type row struct {
+				ID      json.Number `json:"ID"`
+				Payload string      `json:"PAYLOAD"`
+			}
+			var rows []row
+			require.Eventually(t, func() bool {
 				for _, m := range batch.Clone() {
 					var r row
-					require.NoError(t, json.Unmarshal([]byte(m), &r))
-					if r.ID == "1" {
-						rows = append(rows, r)
+					if json.Unmarshal([]byte(m), &r) == nil && r.ID == "2" {
+						return true
 					}
 				}
+				return false
+			}, 5*time.Minute, 500*time.Millisecond, "timed out waiting for the barrier change")
+			for _, m := range batch.Clone() {
+				var r row
+				require.NoError(t, json.Unmarshal([]byte(m), &r))
+				if r.ID == "1" {
+					rows = append(rows, r)
+				}
+			}
 
-				// Exactly one message for the row, not an extra UPDATE ... AND ROWID emitted for INTERNAL rows.
-				require.Len(t, rows, 1, "expected one message for the rewritten row")
-				got, err := base64.StdEncoding.DecodeString(rows[0].Payload)
-				require.NoError(t, err)
-				assert.Truef(t, bytes.Equal(want, got), "BLOB mismatch: want %d bytes, got %d bytes", len(want), len(got))
+			// Exactly one message for the row, not an extra UPDATE ... AND ROWID emitted for INTERNAL rows.
+			require.Len(t, rows, 1, "expected one message for the rewritten row")
+			got, err := base64.StdEncoding.DecodeString(rows[0].Payload)
+			require.NoError(t, err)
+			assert.Truef(t, bytes.Equal(want, got), "BLOB mismatch: want %d bytes, got %d bytes", len(want), len(got))
 
-				assert.Contains(t, logBuf.String(), "Re-mining", "no mining window boundary fell inside the open LOB transaction")
-				require.NoError(t, stream.StopWithin(time.Second*10))
-			})
-		}
-	})
-
-	t.Run("LOB values", func(t *testing.T) {
-		runLOBValuesScenarios(t, connStr, db)
-	})
+			assert.Contains(t, logBuf.String(), "Re-mining", "no mining window boundary fell inside the open LOB transaction")
+			require.NoError(t, stream.StopWithin(time.Second*10))
+		})
+	}
 }
 
 // TestIntegrationOracleDBCDCLOBUpdateSurvivesRestart verifies that a LOB update
@@ -3212,11 +3231,16 @@ oracledb_cdc:
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = kolkataDB.Close() })
 
+		// This opens its own connection to the shared container, which can be
+		// briefly out of processes while the rest of the suite runs in parallel
+		// (ORA-12516), so retry until the listener accepts it.
 		var gotDate, gotTS time.Time
-		require.NoError(t, kolkataDB.QueryRowContext(t.Context(), `SELECT
-			TO_DATE('2026-01-15 10:30:00', 'YYYY-MM-DD HH24:MI:SS'),
-			TO_TIMESTAMP('2026-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')
-			FROM DUAL`).Scan(&gotDate, &gotTS))
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, kolkataDB.QueryRowContext(t.Context(), `SELECT
+				TO_DATE('2026-01-15 10:30:00', 'YYYY-MM-DD HH24:MI:SS'),
+				TO_TIMESTAMP('2026-01-15 10:30:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')
+				FROM DUAL`).Scan(&gotDate, &gotTS))
+		}, time.Minute, 500*time.Millisecond, "could not query over the SERVER LOCATION connection")
 
 		const msg = "go-ora now applies the server time zone to DATE/TIMESTAMP values (see sijms/go-ora#686). " +
 			"Pin the driver to UTC (go-ora option \"SERVER LOCATION=UTC\") in the oracledb_cdc connection string overrides so column values and " +

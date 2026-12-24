@@ -366,6 +366,8 @@ type rigOpts struct {
 	lob       bool
 	// maxEvents is max_transaction_events of the cache, 0 for no limit.
 	maxEvents int
+	// metrics, when set, is what the miner registers its metrics on.
+	metrics *service.Metrics
 	// wrap, when set, wraps the cache the miner runs on.
 	wrap func(TransactionCache) TransactionCache
 }
@@ -420,7 +422,11 @@ func (o rigOpts) newRig(t *testing.T) *cycleRig {
 	if o.wrap != nil {
 		cache = o.wrap(cache)
 	}
-	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, pub, cfg, cache, service.MockResources().Metrics(), logs.logger())
+	metrics := o.metrics
+	if metrics == nil {
+		metrics = service.MockResources().Metrics()
+	}
+	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, pub, cfg, cache, metrics, logs.logger())
 	lm.lobColTypes = map[string]string{"S.T.DOC": "CLOB"}
 	lm.currentSCN = rigBase
 	t.Cleanup(func() { _ = lm.Close() })

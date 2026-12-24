@@ -387,7 +387,8 @@ func TestIntegrationMySQLCDCAllTypes(t *testing.T) {
     mediumint_col MEDIUMINT,
     int_col INT,
     bigint_col BIGINT,
-    decimal_col DECIMAL(38, 2),
+    -- UNSIGNED: the driver gives the snapshot one digit too few (CON-714).
+    decimal_col DECIMAL(38, 2) UNSIGNED,
     numeric_col NUMERIC(10, 2),
     float_col FLOAT,
     double_col DOUBLE,
@@ -1044,6 +1045,206 @@ mysql_cdc:
 			assert.EventuallyWithT(t, func(c *assert.CollectT) {
 				checkOutput(c, append(slices.Clone(snapshot), streamed...))
 			}, 30*time.Second, 100*time.Millisecond)
+		})
+	}
+}
+
+// TestIntegrationMySQLCDCUnsignedDecimal checks that the snapshot and the
+// stream give the same value for full-width DECIMAL and NUMERIC columns,
+// including UNSIGNED and ZEROFILL ones (CON-714). The driver reports one digit
+// too few for an UNSIGNED column, and MySQL pads a ZEROFILL value with zeros
+// in query results but not in the binlog.
+func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
+	integration.CheckSkip(t)
+	for _, version := range []string{"8.0", "8.4"} {
+		t.Run(version, func(t *testing.T) {
+			dsn, db := setupTestWithMySQLVersion(t, version)
+			db.Exec(`CREATE TABLE unsigned_decimals (
+        id INT PRIMARY KEY,
+        u_3_1 DECIMAL(3,1) UNSIGNED,
+        u_3_0 DECIMAL(3,0) UNSIGNED,
+        u_5_2 NUMERIC(5,2) UNSIGNED,
+        u_38_2 DECIMAL(38,2) UNSIGNED,
+        u_bare DECIMAL UNSIGNED,
+        z_5_2 DECIMAL(5,2) UNSIGNED ZEROFILL,
+        z_3_0 DECIMAL(3,0) ZEROFILL,
+        z_bare DECIMAL ZEROFILL,
+        s_3_1 DECIMAL(3,1),
+        s_3_0 DECIMAL(3)
+      )`)
+			db.Exec(`INSERT INTO unsigned_decimals VALUES
+        (1, 9.5, 5, 1.5, 0, 1, 1.5, 5, 7, 9.5, 5),
+        (2, 15.0, 150, 150.00, 123456789012345678901234567890123456.78, 1234567890, 150.00, 150, 1234567890, 15.0, 150),
+        (3, 99.9, 999, 999.99, 999999999999999999999999999999999999.99, 9999999999, 999.99, 999, 9999999999, -99.9, -999),
+        (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
+
+			streamOutBuilder := service.NewStreamBuilder()
+			require.NoError(t, streamOutBuilder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+			require.NoError(t, streamOutBuilder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - unsigned_decimals
+`, dsn)))
+
+			var outBatches []string
+			var outBatchMut sync.Mutex
+			require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+				for _, msg := range mb {
+					msgBytes, err := msg.AsBytes()
+					require.NoError(t, err)
+					outBatchMut.Lock()
+					outBatches = append(outBatches, string(msgBytes))
+					outBatchMut.Unlock()
+				}
+				return nil
+			}))
+
+			streamOut, err := streamOutBuilder.Build()
+			require.NoError(t, err)
+			license.InjectTestService(streamOut.Resources())
+
+			go func() {
+				if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			}()
+			t.Cleanup(func() {
+				require.NoError(t, streamOut.StopWithin(10*time.Second))
+			})
+
+			rows := func(idOffset int) []string {
+				return []string{
+					fmt.Sprintf(`{"id": %d, "u_3_1": "9.5", "u_3_0": "5", "u_5_2": "1.50", "u_38_2": "0.00", "u_bare": "1", "z_5_2": "1.50", "z_3_0": "5", "z_bare": "7", "s_3_1": "9.5", "s_3_0": "5"}`, idOffset+1),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "15.0", "u_3_0": "150", "u_5_2": "150.00", "u_38_2": "123456789012345678901234567890123456.78", "u_bare": "1234567890", "z_5_2": "150.00", "z_3_0": "150", "z_bare": "1234567890", "s_3_1": "15.0", "s_3_0": "150"}`, idOffset+2),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "99.9", "u_3_0": "999", "u_5_2": "999.99", "u_38_2": "999999999999999999999999999999999999.99", "u_bare": "9999999999", "z_5_2": "999.99", "z_3_0": "999", "z_bare": "9999999999", "s_3_1": "-99.9", "s_3_0": "-999"}`, idOffset+3),
+					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "z_5_2": null, "z_3_0": null, "z_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
+				}
+			}
+			// checkOutput checks the messages so far against want, in any
+			// order. Extra messages fail at once: a snapshot that restarts
+			// repeats rows.
+			checkOutput := func(c *assert.CollectT, want []string) {
+				outBatchMut.Lock()
+				defer outBatchMut.Unlock()
+				require.LessOrEqual(c, len(outBatches), len(want))
+				require.Len(c, outBatches, len(want))
+				var got, wantNorm []any
+				for i := range want {
+					var g, w any
+					require.NoError(c, json.Unmarshal([]byte(outBatches[i]), &g))
+					require.NoError(c, json.Unmarshal([]byte(want[i]), &w))
+					got = append(got, g)
+					wantNorm = append(wantNorm, w)
+				}
+				assert.ElementsMatch(c, wantNorm, got)
+			}
+			snapshot := rows(0)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, snapshot)
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// Streaming starts only after the snapshot ends. The copied rows
+			// hold the same values, so the stream must give what the
+			// snapshot gave.
+			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, z_5_2, z_3_0, z_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// The snapshot must look up a DECIMAL column's declared type by
+			// the name its own connection gives. With charset=latin1 that
+			// name is in latin1, and the canal's table definition gives it
+			// in UTF-8, so a lookup there would miss.
+			t.Run("latin1 column name", func(t *testing.T) {
+				db.Exec("CREATE TABLE latin1_decimals (id INT PRIMARY KEY, `Ünï` DECIMAL(3,1) UNSIGNED)")
+				// The NULL rows come first: a failure at the first value
+				// would restart the snapshot and repeat them.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (1, NULL), (2, NULL), (3, 15.0)`)
+
+				builder := service.NewStreamBuilder()
+				require.NoError(t, builder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+				require.NoError(t, builder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s&charset=latin1
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - latin1_decimals
+`, dsn)))
+
+				// got holds, for each message, the id and the value of the
+				// DECIMAL column. The column name is not checked: the
+				// snapshot gives it in latin1 and the stream in UTF-8.
+				type row struct {
+					id  any
+					val any
+				}
+				var got []row
+				var gotMut sync.Mutex
+				require.NoError(t, builder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+					for _, msg := range mb {
+						structured, err := msg.AsStructured()
+						require.NoError(t, err)
+						fields, ok := structured.(map[string]any)
+						require.True(t, ok)
+						require.Len(t, fields, 2)
+						r := row{id: fields["id"]}
+						for k, v := range fields {
+							if k != "id" {
+								r.val = v
+							}
+						}
+						gotMut.Lock()
+						got = append(got, r)
+						gotMut.Unlock()
+					}
+					return nil
+				}))
+
+				stream, err := builder.Build()
+				require.NoError(t, err)
+				license.InjectTestService(stream.Resources())
+				go func() {
+					if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+						t.Error(err)
+					}
+				}()
+				t.Cleanup(func() {
+					require.NoError(t, stream.StopWithin(10*time.Second))
+				})
+
+				check := func(c *assert.CollectT, want []row) {
+					gotMut.Lock()
+					defer gotMut.Unlock()
+					require.Len(c, got, len(want))
+					for i := range got {
+						assert.EqualValues(c, want[i].id, got[i].id)
+						assert.Equal(c, want[i].val, got[i].val)
+					}
+				}
+				want := []row{{1, nil}, {2, nil}, {3, "15.0"}}
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+
+				// A row from the stream shows the snapshot ended.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (4, 99.9)`)
+				want = append(want, row{4, "99.9"})
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+			})
 		})
 	}
 }

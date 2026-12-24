@@ -25,8 +25,6 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/asyncroutine"
 )
@@ -96,8 +94,7 @@ type CommitConfig struct {
 	// false: their equality-delete path requires v2.
 	SkipFormatUpgrade bool
 	// DisableCleanupOnFailure turns off every post-failed-commit file cleanup
-	// this output performs (writer.cleanupFilesAfterCommitErr and
-	// commitOverwrite's authorship-tracked orphan sweep). It is the negation of
+	// this output performs (see mayRemoveWritten). It is the negation of
 	// the positively-named `commit.cleanup_on_failure` config field so that the
 	// Go zero value keeps cleanup ENABLED — the safe, default behaviour — for
 	// every caller that constructs a CommitConfig literal.
@@ -144,6 +141,32 @@ type StaleSchemaError struct {
 func (e *StaleSchemaError) Error() string {
 	return fmt.Sprintf("stale schema: data written with schema %d but table is at schema %d",
 		e.WriterSchemaID, e.CurrentSchemaID)
+}
+
+// landedState is the verdict of commitLocked on whether a commit landed in
+// the table. The committer reads it to decide whether it may delete the
+// files that the commit wrote. The zero value is landedUnknown, so a path
+// that does not set the verdict keeps the files and never deletes them.
+type landedState int
+
+const (
+	// landedUnknown: an attempt may have landed, or may still land.
+	landedUnknown landedState = iota
+	// landedNo: commitLocked proved that no attempt landed or can still
+	// land, so nothing in the table references the files the commit wrote.
+	landedNo
+	// landedYes: the commit landed.
+	landedYes
+)
+
+// commitResult is what commitLocked tells its callers next to the error.
+type commitResult struct {
+	// retried is true when more than one attempt ran, so stage may have
+	// written data files that the final snapshot does not reference.
+	retried bool
+	// landed is the verdict on the commit. It is landedYes if and only if
+	// the error is nil.
+	landed landedState
 }
 
 // committer batches data file commits for a single table.
@@ -257,18 +280,20 @@ func NewCommitter(tbl *table.Table, cat table.CatalogIO, cfg CommitConfig, reloa
 // keyed batches into a single snapshot would leave same-key duplicates.
 func (c *committer) Commit(ctx context.Context, input CommitInput) error {
 	if len(input.DeleteFiles) > 0 {
-		return c.commitRowDelta(ctx, input)
+		return c.commitOrRemove(ctx, slices.Concat(input.Files, input.DeleteFiles), func() (landedState, error) {
+			return c.commitRowDeltaLocked(ctx, input)
+		})
 	}
 	_, err := c.batcher.Submit(ctx, input)
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		// The batcher runs commits on its own background context, so Submit
 		// returning the CALLER's context error does not stop the request:
-		// still queued or mid-flight, it may yet commit these files. That is
-		// an ambiguous outcome exactly like a lost commit response — mark it
-		// with the unknown-state sentinel so the writer's cleanup gate (and
-		// every other errors.Is(err, rest.ErrCommitStateUnknown) check)
-		// leaves the written files alone instead of deleting files a
-		// still-landing snapshot may reference.
+		// still queued or mid-flight, it may yet commit these files. For the
+		// caller that is an ambiguous outcome exactly like a lost commit
+		// response, so mark it with the unknown-state sentinel. The sentinel
+		// is for the caller's retry and log only. Never gate a deletion on
+		// it: doCommit removes the files when the commit fails and
+		// commitLocked proves that no attempt landed.
 		return fmt.Errorf("%w: %w", rest.ErrCommitStateUnknown, err)
 	}
 	return err
@@ -276,16 +301,28 @@ func (c *committer) Commit(ctx context.Context, input CommitInput) error {
 
 // doCommit processes a batch of append-only commit inputs (the batcher path).
 func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struct{}, error) {
-	c.commitMu.Lock()
-	defer c.commitMu.Unlock()
-
-	currentSchemaID := c.currentSchemaID()
+	// Collect the files of every input before the schema check, so that a
+	// stale input also removes the files of the inputs after it.
 	var allFiles []iceberg.DataFile
 	for _, input := range inputs {
-		if input.SchemaID != currentSchemaID {
-			return nil, &StaleSchemaError{WriterSchemaID: input.SchemaID, CurrentSchemaID: currentSchemaID}
-		}
 		allFiles = append(allFiles, input.Files...)
+	}
+	if err := c.commitOrRemove(ctx, allFiles, func() (landedState, error) {
+		return c.doCommitLocked(ctx, inputs, allFiles)
+	}); err != nil {
+		return nil, err
+	}
+	return make([]struct{}, len(inputs)), nil
+}
+
+// doCommitLocked commits allFiles, the data files of inputs, as one append
+// snapshot. Callers must hold c.commitMu.
+func (c *committer) doCommitLocked(ctx context.Context, inputs []CommitInput, allFiles []iceberg.DataFile) (landedState, error) {
+	currentSchemaID := c.currentSchemaID()
+	for _, input := range inputs {
+		if input.SchemaID != currentSchemaID {
+			return landedNo, &StaleSchemaError{WriterSchemaID: input.SchemaID, CurrentSchemaID: currentSchemaID}
+		}
 	}
 
 	// The append path carries BOTH idempotency mechanisms across a reload:
@@ -302,7 +339,7 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 	// c.table. dropAlreadyCommitted uses it to find the manifests that existed
 	// before this commit started.
 	startMeta := c.table.Metadata()
-	_, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error {
+	res, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error {
 		files := allFiles
 		if reloaded {
 			// A prior attempt can land server-side yet report failure (a lost
@@ -329,22 +366,19 @@ func (c *committer) doCommit(ctx context.Context, inputs []CommitInput) ([]struc
 	})
 	c.maintainAfterCommitLocked(ctx, err)
 	if err != nil {
-		return nil, err
+		return res.landed, err
 	}
 	c.logger.Debugf("Committed %d data files", len(allFiles))
-	return make([]struct{}, len(inputs)), nil
+	return res.landed, nil
 }
 
-// commitRowDelta applies a single input's inserts and equality deletes as one
-// atomic snapshot, outside the batcher so it is never coalesced with another
-// keyed commit.
-func (c *committer) commitRowDelta(ctx context.Context, input CommitInput) error {
-	c.commitMu.Lock()
-	defer c.commitMu.Unlock()
-
+// commitRowDeltaLocked applies a single input's inserts and equality deletes
+// as one atomic snapshot, outside the batcher so it is never coalesced with
+// another keyed commit. Callers must hold c.commitMu.
+func (c *committer) commitRowDeltaLocked(ctx context.Context, input CommitInput) (landedState, error) {
 	currentSchemaID := c.currentSchemaID()
 	if input.SchemaID != currentSchemaID {
-		return &StaleSchemaError{WriterSchemaID: input.SchemaID, CurrentSchemaID: currentSchemaID}
+		return landedNo, &StaleSchemaError{WriterSchemaID: input.SchemaID, CurrentSchemaID: currentSchemaID}
 	}
 	// A stable commit-id, generated once before the retry loop, makes this
 	// merge-on-read commit idempotent across a reload: commitLocked stamps it into
@@ -354,7 +388,7 @@ func (c *committer) commitRowDelta(ctx context.Context, input CommitInput) error
 	// of applying the RowDelta (and its equality deletes) a second time. That is
 	// why retryOnUnknownState is safe to enable here.
 	commitID := uuid.NewString()
-	_, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
+	res, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
 		// RowDelta derives the snapshot operation automatically
 		// (append/delete/overwrite).
 		rd := txn.NewRowDelta(props)
@@ -366,10 +400,10 @@ func (c *committer) commitRowDelta(ctx context.Context, input CommitInput) error
 	})
 	c.maintainAfterCommitLocked(ctx, err)
 	if err != nil {
-		return err
+		return res.landed, err
 	}
 	c.logger.Debugf("Committed row delta: %d data files, %d delete files", len(input.Files), len(input.DeleteFiles))
-	return nil
+	return res.landed, nil
 }
 
 // commitOverwrite applies a copy-on-write mutation as one atomic snapshot,
@@ -418,7 +452,7 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// of re-applying the overwrite. That is why retryOnUnknownState is safe to
 	// enable here.
 	commitID := uuid.NewString()
-	retried, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
+	res, err := c.commitLocked(ctx, commitID, true, func(txn *table.Transaction, props iceberg.Properties, _ bool) error {
 		// txn.Delete branches on the table's write.delete.mode; the library
 		// default is already copy-on-write, but set it explicitly for safety so
 		// the delete-only path can never fall into merge-on-read. txn.Overwrite
@@ -473,31 +507,19 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// the landed attempt's files on a retried success. Safety argument in one
 	// line: authored-by-us AND not-referenced ⇒ orphan of a losing attempt.
 	//
-	// Three further guards:
-	//   - Cleanup on failure runs ONLY when err does not carry
-	//     rest.ErrCommitStateUnknown, that is, when commitLocked proved that
-	//     no attempt landed or can still land (see its defer). Otherwise the
-	//     files stay for Iceberg orphan-file maintenance: deleting them and
-	//     having the attempt land afterwards would leave a committed snapshot
-	//     that references deleted files.
+	// Two further guards:
+	//   - mayRemoveWritten: no sweep when the verdict is landedUnknown or
+	//     `commit.cleanup_on_failure: false` is set.
 	//   - On SUCCESS we only clean when the commit was retried: a first-attempt
 	//     success wrote exactly the files it committed, so there is nothing to
 	//     reclaim and the reference scan is skipped.
-	//   - `commit.cleanup_on_failure: false` (DisableCleanupOnFailure) switches
-	//     the whole sweep off as an incident escape hatch. Skipping it only ever
-	//     leaks storage — the recorded files are left for Iceberg orphan-file
-	//     maintenance — so it can never corrupt the table.
 	//
 	// Cleanup is best-effort: failures are logged, never returned. It also
 	// fails closed: if the reference scan cannot be completed, cleanup deletes
 	// nothing at all (see cleanupOrphanedOverwriteFiles).
-	if written := c.writes.snapshot(); len(written) > 0 &&
-		!errors.Is(err, rest.ErrCommitStateUnknown) && (err != nil || retried) {
-		if c.cfg.DisableCleanupOnFailure {
-			c.logger.Debugf("Skipping copy-on-write orphan cleanup of %d recorded files: %s is disabled; leaving them for Iceberg orphan-file maintenance", len(written), ioFieldCleanupOnFailure)
-		} else {
-			c.cleanupOrphanedOverwriteFiles(ctx, written, startSnapshotID)
-		}
+	if written := c.writes.snapshot(); len(written) > 0 && (res.landed != landedYes || res.retried) &&
+		c.mayRemoveWritten(res.landed, len(written)) {
+		c.cleanupOrphanedOverwriteFiles(ctx, written, startSnapshotID)
 	}
 	// After the orphan sweep, so the sweep's reference scan runs against
 	// exactly the table the data commit produced.
@@ -507,131 +529,6 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	}
 	c.logger.Debugf("Committed copy-on-write mutation (delete-only=%t)", input.NewReader == nil)
 	return nil
-}
-
-// cleanupOrphanedOverwriteFiles removes the data files a copy-on-write commit
-// left orphaned: those in `written` — the paths THIS committer's stage attempts
-// recorded writing (see writeRecorder) — that are not referenced by c.table's
-// current snapshot. It runs after the commit resolves whether it succeeded or
-// failed: a retried commit re-writes files on each attempt, so even a
-// successful commit can leave an earlier attempt's files behind. Because the
-// candidate set is authored-by-us by construction (never a directory listing),
-// a concurrent committer's in-flight files can never be deleted here; the
-// reference check against the current snapshot is the remaining guard that
-// keeps the landed attempt's files safe on a retried success. Best-effort —
-// errors are logged, not returned. The caller must have established that the
-// commit did not terminate in an ambiguous (possibly-landed) state, since
-// deleting a possibly-committed file would corrupt the table.
-//
-// Cleanup fails closed: if the reference scan cannot be completed
-// (referencedCandidatePaths errors), it deletes NOTHING and leaves every
-// recorded file for Iceberg orphan-file maintenance. An incomplete scan
-// cannot tell a losing attempt's orphan from a file the landed snapshot
-// references — on a retried success both attempts' files are in `written`,
-// and treating a still-referenced file as an orphan would delete data the
-// committed snapshot depends on. Deleting nothing is always safe; deleting on
-// an incomplete scan is not.
-func (c *committer) cleanupOrphanedOverwriteFiles(ctx context.Context, written map[string]struct{}, sinceSnapshotID int64) {
-	fsys, err := c.table.FS(ctx)
-	if err != nil {
-		c.logger.Warnf("Skipping copy-on-write orphan cleanup: could not resolve the table filesystem; leaving %d recorded files for Iceberg orphan-file maintenance: %v", len(written), err)
-		return
-	}
-	referenced, err := c.referencedCandidatePaths(ctx, written, sinceSnapshotID)
-	if err != nil {
-		c.logger.Warnf("Skipping copy-on-write orphan cleanup: could not verify which files committed snapshots reference; leaving %d recorded files for Iceberg orphan-file maintenance: %v", len(written), err)
-		return
-	}
-	// Deletes run with bounded concurrency: this sweep executes under commitMu
-	// on the write path, and a scattered copy-on-write batch can orphan
-	// thousands of files — serial per-object round trips against object
-	// storage would stall the batch ack and every queued commit for the table.
-	// The bound keeps the burst polite to object-store rate limits while still
-	// collapsing the sweep's wall clock by roughly its factor.
-	const orphanDeleteConcurrency = 8
-	var wg errgroup.Group
-	wg.SetLimit(orphanDeleteConcurrency)
-	for p := range written {
-		if _, ref := referenced[p]; ref {
-			continue
-		}
-		wg.Go(func() error {
-			if rmErr := fsys.Remove(p); rmErr != nil {
-				c.logger.Warnf("Failed to remove orphaned copy-on-write file %s: %v", p, rmErr)
-			} else {
-				c.logger.Debugf("Removed orphaned copy-on-write file %s", p)
-			}
-			return nil
-		})
-	}
-	_ = wg.Wait()
-}
-
-// referencedCandidatePaths returns the subset of candidates referenced by any
-// snapshot committed SINCE the given start marker (the snapshot that was
-// current when the commit call began; -1 when the table had none), the current
-// snapshot included. Used to guard orphan cleanup:
-//
-//   - Scanning snapshots-since-start rather than only the current snapshot
-//     protects a file our own landed-but-superseded attempt committed: an
-//     external rewriter (compaction, another copy-on-write writer) can replace
-//     the current snapshot within the retry window, removing our landed files
-//     from it while its historical snapshot still references them.
-//   - Candidate paths are uuid-stamped at write time, so snapshots from BEFORE
-//     the start marker cannot reference them — scanning those would be pure
-//     waste. When nothing landed since the start marker, no manifest is read
-//     at all.
-//   - Only candidate membership is recorded (never the full path set of the
-//     table), so memory is O(candidates) regardless of table size, and the
-//     scan stops early once every candidate is accounted for.
-//
-// It fails closed: every failure to read a snapshot's manifests is propagated
-// rather than accumulated past — a partial result would make cleanup mistake a
-// still-referenced file for an orphan and delete data a committed snapshot
-// depends on.
-func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map[string]struct{}, sinceSnapshotID int64) (map[string]struct{}, error) {
-	refs := make(map[string]struct{}, len(candidates))
-	if len(candidates) == 0 {
-		return refs, nil
-	}
-	// Snapshots() is oldest-first; walk backward and stop at the start marker,
-	// mirroring committedSnapshotHasID.
-	var scan []table.Snapshot
-	for _, s := range slices.Backward(c.table.Metadata().Snapshots()) {
-		if s.SnapshotID == sinceSnapshotID {
-			break
-		}
-		scan = append(scan, s)
-	}
-	if len(scan) == 0 {
-		return refs, nil
-	}
-	fsys, err := c.table.FS(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("resolving table filesystem: %w", err)
-	}
-	for _, snap := range scan {
-		manifests, err := snap.Manifests(fsys)
-		if err != nil {
-			return nil, fmt.Errorf("loading snapshot %d manifests: %w", snap.SnapshotID, err)
-		}
-		for _, m := range manifests {
-			for entry, err := range m.Entries(fsys, true) {
-				if err != nil {
-					return nil, fmt.Errorf("reading manifest entries: %w", err)
-				}
-				p := entry.DataFile().FilePath()
-				if _, ok := candidates[p]; !ok {
-					continue
-				}
-				refs[p] = struct{}{}
-				if len(refs) == len(candidates) {
-					return refs, nil
-				}
-			}
-		}
-	}
-	return refs, nil
 }
 
 // commitLocked stages a transaction via stage and commits it. After a failed
@@ -647,16 +544,14 @@ func (c *committer) referencedCandidatePaths(ctx context.Context, candidates map
 // reload. Every path passes a commitID, and the append path also drops files
 // that the reloaded snapshot references (dropAlreadyCommitted).
 //
-// retried is true when more than one attempt ran, so stage may have written
-// data files that the final snapshot does not reference. commitOverwrite uses
-// it to decide whether to sweep orphans after a success.
-//
-// An error return carries rest.ErrCommitStateUnknown unless commitLocked can
-// prove that no attempt landed or can still land (see the defer below).
-// Callers delete written files only when it does not.
+// The result says whether more than one attempt ran and whether the commit
+// landed (see commitResult). The landed verdict is landedNo only when
+// commitLocked can prove that no attempt landed or can still land (see the
+// defer below). Callers delete written files only on landedNo. An error
+// return with any other verdict carries rest.ErrCommitStateUnknown.
 //
 // Callers must hold c.commitMu.
-func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (retried bool, err error) {
+func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUnknownState bool, stage func(txn *table.Transaction, props iceberg.Properties, reloaded bool) error) (res commitResult, err error) {
 	// A failed commit is definitive, so callers may delete the files it
 	// wrote, only when neither of these is set:
 	//   - ambiguousErr: an attempt got no definitive rejection
@@ -678,12 +573,27 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 	//         both fail every time, for example because the principal lost
 	//         access, each retry of the batch leaves its files for orphan-file
 	//         maintenance.
-	// The defer joins the set marker into an error that does not carry the
-	// sentinel yet, and the commit metrics record the final error.
+	// The defer fills in res, so every return below passes res as it is. It
+	// sets the landed verdict of every sent commit. It also joins
+	// the set marker into an error that does not carry the sentinel yet, and
+	// the commit metrics record the final error.
 	var ambiguousErr, uncheckedErr error
+	attempt := 0
 	defer func() {
-		if unknown := cmp.Or(ambiguousErr, uncheckedErr); err != nil && unknown != nil && !errors.Is(err, rest.ErrCommitStateUnknown) {
+		res.retried = attempt > 1
+		unknown := cmp.Or(ambiguousErr, uncheckedErr)
+		switch {
+		case err == nil:
+			res.landed = landedYes
+		case errors.Is(err, rest.ErrCommitStateUnknown):
+			// No marker is set, but a library error from stage wraps the
+			// sentinel. Keep the files on that doubt: the cost is a leak.
+			res.landed = landedUnknown
+		case unknown != nil:
+			res.landed = landedUnknown
 			err = errors.Join(err, unknown)
+		default:
+			res.landed = landedNo
 		}
 		c.metrics.recordCommit(err)
 	}()
@@ -706,7 +616,6 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 	var commitErr error
 	// budget is cfg.MaxRetries plus one per learn-and-strip retry.
 	budget := c.cfg.MaxRetries
-	attempt := 0
 	reloaded := false
 	for attempt < budget {
 		attempt++
@@ -716,19 +625,19 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 				c.logger.Warnf("Upgrading iceberg table to format version %d to support row-level deletes; this change is irreversible", CurrentIcebergVersion)
 			})
 			if err := txn.UpgradeFormatVersion(CurrentIcebergVersion); err != nil {
-				return attempt > 1, fmt.Errorf("upgrading version: %w", &stageError{err: err})
+				return res, fmt.Errorf("upgrading version: %w", &stageError{err: err})
 			}
 		}
 		if err := stage(txn, props, reloaded); err != nil {
 			// stageError keeps stage failures apart from catalog rejections in
 			// the commit metrics: staging also reads and writes manifests in
 			// object storage, and that can fail for a short time.
-			return attempt > 1, &stageError{err: err}
+			return res, &stageError{err: err}
 		}
 		tbl, err := txn.Commit(ctx)
 		if err == nil {
 			c.table = tbl
-			return attempt > 1, nil
+			return res, nil
 		}
 
 		ambiguous := !isDefinitiveCommitRejection(err)
@@ -771,7 +680,7 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 			c.table, reloaded, uncheckedErr = fresh, true, nil
 			if commitID != "" && c.committedSnapshotHasID(commitID, startSnapshotID) {
 				c.logger.Debugf("Commit %s already landed (found in the table reloaded after attempt %d); treating it as success", commitID, attempt)
-				return attempt > 1, nil
+				return res, nil
 			}
 		}
 
@@ -783,16 +692,16 @@ func (c *committer) commitLocked(ctx context.Context, commitID string, retryOnUn
 			commitErr = err
 			continue
 		}
-		return attempt > 1, fmt.Errorf("committing transaction: %w", err)
+		return res, fmt.Errorf("committing transaction: %w", err)
 	}
-	return attempt > 1, fmt.Errorf("committing transaction after %d attempts: %w", attempt, commitErr)
+	return res, fmt.Errorf("committing transaction after %d attempts: %w", attempt, commitErr)
 }
 
 // isDefinitiveCommitRejection reports whether a txn.Commit error is a
 // definitive server-side verdict that the commit did NOT apply. Only such
 // errors may skip commitLocked's ambiguity marker: the destructive follow-up
-// work gated on that marker (commitOverwrite's orphan cleanup) requires proof
-// of non-application, and absence of proof of application is not that.
+// work gated on the landed verdict (see mayRemoveWritten) requires proof of
+// non-application, and absence of proof of application is not that.
 //
 // The allowlist mirrors iceberg-go's rest catalog error mapping (catalog/rest
 // handleNon200 plus updateTable's per-status overrides):
