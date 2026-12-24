@@ -19,6 +19,7 @@ Every suite is run the same way. This is the **suite contract**, and it is what 
 task bench:list                               # every suite, what it needs, its scenarios
 task bench:start SUITE=aws_dynamodb_cdc       # up, load, reset, run, down; writes result.json
 task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow ROWS=10000
+task bench:start SUITE=postgres_cdc BIN=/path/to/redpanda-connect   # measure another version
 task bench:check                              # suites follow the contract
 ```
 
@@ -322,6 +323,9 @@ For CDC connectors, benchmark **both modes separately** — they have very diffe
 - **Streaming mode** — Reads change events from a log (CDC tables, LogMiner, DynamoDB Streams, etc.). Often single-threaded per table and constrained by the source system's change capture mechanism. This is the mode that matters most for production workloads.
 
 Report both numbers. Snapshot throughput establishes a ceiling; streaming throughput is what customers will actually experience.
+
+Throughput does not show how long a committed change takes to arrive.
+A suite can add its own metrics, such as latency, to the result: see [Metrics of the suite itself](../cmd/tools/bench/README.md#metrics-of-the-suite-itself).
 
 ## Data Retention and Timing
 

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -104,6 +105,22 @@ func preflight(ctx context.Context, req Requires, skipPorts bool, env preflightE
 	return missing
 }
 
+// checkBinary fails when path is set and is not an executable that a pipeline
+// can start. The pipeline runs in the directory of its suite, so a relative
+// path would not mean what the caller wrote.
+func checkBinary(path string) error {
+	if path == "" {
+		return nil
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("the binary to measure must be an absolute path, not %q", path)
+	}
+	if _, err := exec.LookPath(path); err != nil {
+		return fmt.Errorf("the binary to measure cannot run: %w", err)
+	}
+	return nil
+}
+
 // runPreflight checks that the suite ref can run the scenario: it honours the
 // contract, the scenario exists, and the host has what the manifest requires.
 // Each missing prerequisite is printed on its own line.
@@ -139,9 +156,13 @@ func cmdPreflight(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
 	scenario := fs.String("scenario", "", "Scenario that will run (default: the first one of the suite)")
 	skipPorts := fs.Bool("skip-ports", false, "Do not require the suite's ports to be free: it is already up")
+	binary := fs.String("binary", "", "Connect binary that will be measured, when it is not a build of this checkout")
 	_ = fs.Parse(args)
 	if fs.NArg() != 1 {
-		return errors.New("usage: bench preflight [--scenario NAME] [--skip-ports] <suite-or-dir>")
+		return errors.New("usage: bench preflight [--scenario NAME] [--skip-ports] [--binary PATH] <suite-or-dir>")
+	}
+	if err := checkBinary(*binary); err != nil {
+		return err
 	}
 	root, suites, err := loadSuites()
 	if err != nil {

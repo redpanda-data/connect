@@ -16,7 +16,7 @@ tasks:
       - go run ./cmd/tools/bench check
 
   start:
-    desc: 'Run a whole benchmark and tear down: task bench:start SUITE=<name> [SCENARIO= ROWS= ROW_BYTES= CORES= KEEP=1]'
+    desc: 'Run a whole benchmark and tear down: task bench:start SUITE=<name> [SCENARIO= ROWS= ROW_BYTES= CORES= BIN= KEEP=1]'
     requires:
       vars: [SUITE]
     cmds:
@@ -53,6 +53,7 @@ tasks:
           {{if .ROWS}}ROWS='{{.ROWS}}'{{end}} \
           {{if .ROW_BYTES}}ROW_BYTES='{{.ROW_BYTES}}'{{end}} \
           {{if .CORES}}CORES='{{.CORES}}'{{end}} \
+          {{if .BIN}}BIN={{shellQuote .BIN}}{{end}} \
           {{if .IDLE_TIMEOUT}}IDLE_TIMEOUT='{{.IDLE_TIMEOUT}}'{{end}} \
           {{if .KEEP}}KEEP='{{.KEEP}}'{{end}} \
           {{.CLI_ARGS}}
