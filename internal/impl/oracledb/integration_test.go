@@ -3098,6 +3098,19 @@ oracledb_cdc:
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT SEQUENCE# FROM V$LOG WHERE STATUS = 'CURRENT'").Scan(&onlineSeq))
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM V$LOG").Scan(&groups))
 
+	// The connector does not mine past LAST_REDO_CHANGE#, which Oracle refreshes
+	// only every few seconds. If the value is still below the online log, the
+	// first window ends in the archived log, and the paused query never reads the
+	// log that is reused below.
+	t.Log("Waiting until Oracle reports the online rows as written redo...")
+	var onlineSCN int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT CURRENT_SCN FROM V$DATABASE").Scan(&onlineSCN))
+	require.Eventually(t, func() bool {
+		var writtenSCN int64
+		err := db.QueryRowContext(ctx, "SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN'").Scan(&writtenSCN)
+		return err == nil && writtenSCN > onlineSCN
+	}, 30*time.Second, 200*time.Millisecond, "LAST_REDO_CHANGE# did not pass the online rows")
+
 	t.Log("Relaunching component with a consumer that blocks mid-window...")
 	outMu.Lock()
 	gate = true
