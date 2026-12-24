@@ -2998,8 +2998,13 @@ oracledb_cdc:
 		blocked   = make(chan struct{})
 		release   = make(chan struct{})
 	)
-	gate := false // when true, the consumer blocks on its first batch until release is closed
+	gate := false // when true, the consumer blocks on its first batch of test data until release is closed
 	consume := func(ctx context.Context, mb service.MessageBatch) error {
+		// The warmup row can be delivered again after the restart, because a
+		// background transaction of Oracle can hold the checkpoint below it.
+		// Blocking on that batch would pause the query too early, before it
+		// has started on the test data.
+		hasTestData := false
 		outMu.Lock()
 		for _, msg := range mb {
 			b, err := msg.AsBytes()
@@ -3008,8 +3013,9 @@ oracledb_cdc:
 			require.NoError(t, json.Unmarshal(b, &row))
 			ids[fmt.Sprint(row["ID"])]++
 			total++
+			hasTestData = hasTestData || row["NOTE"] != "warmup"
 		}
-		shouldBlock := gate
+		shouldBlock := gate && hasTestData
 		outMu.Unlock()
 
 		if shouldBlock {
