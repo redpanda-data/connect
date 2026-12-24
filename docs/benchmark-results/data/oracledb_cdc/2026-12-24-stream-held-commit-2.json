@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "suite": "oracledb_cdc",
+  "component": "oracledb_cdc",
+  "scenario": "stream-held-commit",
+  "status": "ok",
+  "connect_version": "v4.124.0",
+  "build_sha": "1cefe1395c7118bba04315746a23f82253bd0169",
+  "git_dirty": false,
+  "started_at": "2026-12-24T05:08:28.712522Z",
+  "finished_at": "2026-12-24T05:09:33.595922Z",
+  "duration_seconds": 64.8834,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 15,
+    "go_version": "go1.27.5"
+  },
+  "env": {
+    "gomaxprocs": 15
+  },
+  "vars": {
+    "hold": "45",
+    "idle_timeout": "30s",
+    "redo": "40"
+  },
+  "messages": 5983,
+  "metrics": {
+    "performance": {
+      "latency_seconds": {
+        "rows": 5684,
+        "p50": 4.866286209,
+        "p99": 9.650349458,
+        "max": 9.949601833
+      },
+      "held_latency_seconds": {
+        "rows": 2,
+        "p50": 7.743205375,
+        "p99": 7.743205375,
+        "max": 7.743205375
+      },
+      "latency_p99_per_5s": [
+        5.260236709,
+        5.046070333,
+        5.707604334,
+        6.478269,
+        6.764095917,
+        9.000306125,
+        9.910778292,
+        8.811423792,
+        9.866525875,
+        7.746763458,
+        4.514311333,
+        4.294210125
+      ],
+      "load": {
+        "rows_per_sec": 99.63827259113123,
+        "redo_mb_per_sec": 39.717739995055595
+      },
+      "mining": {
+        "windows": 19,
+        "redo_read_mb": 14937.043353470659,
+        "redo_read_again_mb": 12715.489102789054,
+        "longest_gap_seconds": 4.721490875
+      }
+    },
+    "correctness": {
+      "committed": 5983,
+      "delivered": 5983,
+      "lost": 0,
+      "wrong": 0,
+      "not_committed": 0,
+      "duplicates": 0,
+      "unreadable": 0
+    }
+  },
+  "summary": {
+    "samples": 61,
+    "median_mb_s": 0,
+    "p5_mb_s": 0,
+    "p95_mb_s": 0.0929648,
+    "peak_mb_s": 0.133866,
+    "mean_mb_s": 0.02175604918032787,
+    "median_msg_s": 0,
+    "p5_msg_s": 0,
+    "p95_msg_s": 419.79999999999995,
+    "peak_msg_s": 603,
+    "mean_msg_s": 98.08196721311475
+  },
+  "total": {
+    "msg_per_sec": 92.62378719252516,
+    "mb_per_sec": 0.020545343111341596
+  }
+}
