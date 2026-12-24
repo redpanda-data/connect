@@ -11,6 +11,7 @@ package cdc
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
@@ -332,6 +333,7 @@ Schema metadata is discovered using a two-tier strategy:
 				Default("").
 				Secret(),
 			mongodb.AWSIAMAuthField(awsSessionDurationSnapshotNote),
+			tlsField(),
 			service.NewStringListField(fieldCollections).
 				Description("A list of collections to stream changes from. Specify each collection name as a separate item."),
 			service.NewStringAnnotatedEnumField(fieldStreamScope, map[string]string{
@@ -475,6 +477,11 @@ func newMongoCDC(conf *service.ParsedConfig, res *service.Resources) (i service.
 		logger:            res.Logger(),
 		metrics:           res.Metrics(),
 		collectionSchemas: make(map[string]*cachedSchema),
+	}
+	// Before the url is parsed, which opens any tlsCAFile it names, so that a
+	// url with TLS options reports the conflict with the tls block.
+	if cdc.tlsConf, err = tlsConfigFromParsed(conf); err != nil {
+		return
 	}
 	if cdc.cc, err = mongodb.ClientConfigFromParsed(conf, res.Logger()); err != nil {
 		return
@@ -688,6 +695,8 @@ const (
 
 type mongoCDC struct {
 	cc *mongodb.ClientConfig
+	// tlsConf is the tls block, or nil when it is disabled.
+	tlsConf *tls.Config
 	// client and db are established lazily on Connect so that any credentials
 	// are resolved fresh on every (re)connection attempt.
 	client      *mongo.Client
@@ -983,6 +992,9 @@ type cachedSchema struct {
 func (m *mongoCDC) clientOptions(o *options.ClientOptions) {
 	bsonOpts := clientBSONOptions
 	o.SetBSONOptions(&bsonOpts)
+	if m.tlsConf != nil {
+		o.SetTLSConfig(m.tlsConf)
+	}
 	if !m.collectionScope {
 		return
 	}
