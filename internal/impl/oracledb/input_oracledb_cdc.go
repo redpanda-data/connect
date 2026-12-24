@@ -153,7 +153,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		string(SnapshotModeNone),
 		string(SnapshotModeSnapshotOnly),
 		string(SnapshotModeSnapshotAndStream)).
-		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming.").
+		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming. Snapshot rows arrive in no guaranteed order.").
 		ShortDescription("Controls snapshot behaviour, from skipping it entirely to a full snapshot before streaming.").
 		Optional().
 		Version("4.99.0"),
@@ -170,7 +170,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField()).
 	Field(service.NewIntField(ociFieldSnapshotMaxBatchSize).
-		Description("The maximum number of rows fetched per query when taking a snapshot of a table with a `" + ociFieldSnapshotFilters + "` entry configured. Tables without one are streamed through a single unordered cursor, where this value only paces how often a cancellation is checked.").
+		Description("Paces how often a cancellation is checked while a table is snapshotted. Every table, including those with a `" + ociFieldSnapshotFilters + "` entry, is streamed through a single unordered cursor, so this value does not limit the number of rows fetched per query.").
 		Default(1000),
 	).
 	// logminer config
@@ -249,7 +249,7 @@ This cache is designed for low-latency stores with cheap per-operation cost. Red
 	Field(service.NewStringMapField(ociFieldSnapshotFilters).
 		Description(`A map of fully-qualified table names (for example ` + "`" + `SCHEMA.TABLE` + "`" + `) to SQL ` + "`" + `SELECT` + "`" + ` queries that override the default snapshot query for each table. Use this to filter or shape the rows captured during the initial snapshot.
 
-Each query must project every column of the table's primary key (all columns of a composite key), even if it otherwise selects only a subset of columns. During a snapshot, Redpanda Connect pages through a table's rows by filtering and sorting on the full primary key against the query's own result set. If a primary key column isn't projected, the snapshot fails part-way through, after the first batch of rows is read.`).Version("4.101.0").
+Each query runs once, as written apart from surrounding whitespace and a trailing semicolon, which are removed. Its rows are then streamed through a single cursor in one ` + "`" + `READ ONLY` + "`" + ` transaction. Rows arrive in no guaranteed order. An ` + "`" + `ORDER BY` + "`" + ` in the query still applies, and Oracle may have to sort the result before it returns the first row. The query doesn't need to project the primary key columns, and the table doesn't need a primary key. Stopping the pipeline does not interrupt a query that is waiting for its next batch of rows. The query runs on until Oracle returns rows.`).Version("4.101.0").
 		ShortDescription("A map of fully-qualified table names to SELECT queries, overriding the default snapshot query per table.").
 		Example(map[string]any{
 			"TESTDB.USERS":    "SELECT * FROM TESTDB.USERS",

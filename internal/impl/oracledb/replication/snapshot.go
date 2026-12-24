@@ -14,10 +14,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
-	goora "github.com/sijms/go-ora/v2/network"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/redpanda-data/benthos/v4/public/schema"
@@ -25,11 +23,6 @@ import (
 
 	"github.com/redpanda-data/connect/v4/internal/sqlutil"
 )
-
-// errCodeInvalidIdentifier is Oracle's ORA-00904, raised when a query references a
-// column that doesn't exist in its source. Used to detect a custom snapshot filter
-// that doesn't project all of a table's primary key columns - see querySnapshotTable.
-const errCodeInvalidIdentifier = 904
 
 // Snapshot is responsible for creating snapshots of existing tables based on the Tables
 // configuration value.
@@ -141,9 +134,13 @@ func (s *Snapshot) snapshotTable(ctx context.Context, table UserTable, maxBatchS
 			tableName = table.FullName()
 		)
 		l := s.log.With("src_table", tableName)
-		customQuery, hasFilter := s.filters[tableName]
-		if hasFilter {
-			l.Infof("Launching snapshot of table '%s' with snapshot filter", tableName)
+		// A filter query runs once, as written, and a table without one is read in full. Either
+		// way the rows come from a single cursor with no order added, so Oracle never has to
+		// sort them and is free to read an unfiltered table with sequential multiblock I/O.
+		query := fmt.Sprintf(`SELECT * FROM "%s"."%s"`, table.Schema, table.Name)
+		if customQuery, hasFilter := s.filters[tableName]; hasFilter {
+			l.Infof("Launching snapshot of table '%s' with snapshot filter through a single unordered cursor", tableName)
+			query = trimFilterQuery(customQuery)
 		} else {
 			l.Infof("Launching snapshot of table '%s'", tableName)
 		}
@@ -201,43 +198,8 @@ func (s *Snapshot) snapshotTable(ctx context.Context, table UserTable, maxBatchS
 		}()
 
 		var numRowsProcessed int
-		if hasFilter {
-			// Custom filters may join or aggregate, so a physical-order scan can't safely
-			// assume every row maps to a stable ROWID/heap position; keep the PK-keyset
-			// pagination path for these.
-			var tablePks []string
-			if tablePks, err = getTablePrimaryKeys(ctx, tx, table); err != nil {
-				return err
-			}
-
-			l.Debugf("Found primary keys for table '%s': %v", table, tablePks)
-			lastSeenPksValues := map[string]any{}
-			for _, pk := range tablePks {
-				lastSeenPksValues[pk] = nil
-			}
-
-			var batchCount int
-			for {
-				var pksForQuery map[string]any
-				if numRowsProcessed > 0 {
-					pksForQuery = lastSeenPksValues
-				}
-				batchCount, err = s.processBatch(ctx, tx, table, tablePks, pksForQuery, lastSeenPksValues, maxBatchSize, tableName, customQuery)
-				if err != nil {
-					return fmt.Errorf("processing snapshot batch: %w", err)
-				}
-
-				numRowsProcessed += batchCount
-				if batchCount < maxBatchSize {
-					break
-				}
-			}
-		} else {
-			// No Filter: whole table scan through single unordered cursor is faster due to no
-			// random i/o that ORDER BY forces
-			if numRowsProcessed, err = s.snapshotTableFullScan(ctx, tx, table, maxBatchSize, tableName); err != nil {
-				return fmt.Errorf("processing snapshot table scan: %w", err)
-			}
+		if numRowsProcessed, err = s.snapshotTableFullScan(ctx, tx, table, query, maxBatchSize); err != nil {
+			return fmt.Errorf("processing snapshot table scan of '%s': %w", tableName, err)
 		}
 
 		if err := tx.Rollback(); err != nil {
@@ -250,55 +212,7 @@ func (s *Snapshot) snapshotTable(ctx context.Context, table UserTable, maxBatchS
 	}
 }
 
-// processBatch queries and processes a single page of rows from a snapshot table.
-// pksForQuery is passed to querySnapshotTable for cursor-based pagination (nil on first batch).
-// lastSeenPksValues is mutated in place with the PK values from the last row of the batch,
-// so the caller can pass it as pksForQuery on the next iteration.
-func (s *Snapshot) processBatch(ctx context.Context, tx *sql.Tx, table UserTable, tablePks []string, pksForQuery map[string]any, lastSeenPksValues map[string]any, maxBatchSize int, tableName, customQuery string) (batchCount int, err error) {
-	batchRows, err := querySnapshotTable(ctx, tx, table, tablePks, pksForQuery, maxBatchSize, customQuery)
-	if err != nil {
-		return 0, fmt.Errorf("execute snapshot table query: %w", err)
-	}
-	defer func() {
-		if closeErr := batchRows.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("closing snapshot rows: %w", closeErr)
-		}
-	}()
-
-	types, err := batchRows.ColumnTypes()
-	if err != nil {
-		return 0, fmt.Errorf("fetch column types: %w", err)
-	}
-
-	values, mappers := prepSnapshotScannerAndMappers(types, s.unboundedNumbers)
-
-	columns, err := batchRows.Columns()
-	if err != nil {
-		return 0, fmt.Errorf("fetch columns: %w", err)
-	}
-
-	colMeta := buildColumnMeta(types)
-
-	for batchRows.Next() {
-		batchCount++
-
-		if err := batchRows.Scan(values...); err != nil {
-			return 0, err
-		}
-
-		if err := s.publishRow(ctx, table, columns, types, values, mappers, colMeta, lastSeenPksValues); err != nil {
-			return 0, err
-		}
-	}
-
-	if err = batchRows.Err(); err != nil {
-		return 0, fmt.Errorf("iterating snapshot table row: %w", err)
-	}
-	s.snapshotRowsTotalMetric.Incr(int64(batchCount), tableName)
-	return batchCount, nil
-}
-
-func (s *Snapshot) publishRow(ctx context.Context, table UserTable, columns []string, types []*sql.ColumnType, values []any, mappers []func(any) (any, error), colMeta []ColumnMeta, lastSeenPksValues map[string]any) error {
+func (s *Snapshot) publishRow(ctx context.Context, table UserTable, columns []string, types []*sql.ColumnType, values []any, mappers []func(any) (any, error), colMeta []ColumnMeta) error {
 	row := map[string]any{}
 	for idx, value := range values {
 		v, err := mappers[idx](value)
@@ -309,9 +223,6 @@ func (s *Snapshot) publishRow(ctx context.Context, table UserTable, columns []st
 			v = nil
 		}
 		row[columns[idx]] = v
-		if _, ok := lastSeenPksValues[columns[idx]]; ok {
-			lastSeenPksValues[columns[idx]] = value
-		}
 	}
 
 	m := MessageEvent{
@@ -334,11 +245,12 @@ func (s *Snapshot) publishRow(ctx context.Context, table UserTable, columns []st
 	return nil
 }
 
-// snapshotTableFullScan performs a single, full unordered scan so Oracle's optimizer
-// picks a full table scan (sequential multiblock reads) over random disk I/O when ordered.
-func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table UserTable, maxBatchSize int, tableName string) (numRowsProcessed int, err error) {
-	q := fmt.Sprintf(`SELECT * FROM "%s"."%s"`, table.Schema, table.Name)
-	rows, err := tx.QueryContext(ctx, q)
+// snapshotTableFullScan publishes every row that query returns for table from one cursor,
+// adding no order of its own, so Oracle is free to read an unfiltered table with fast
+// sequential multiblock I/O.
+func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table UserTable, query string, maxBatchSize int) (numRowsProcessed int, err error) {
+	tableName := table.FullName()
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("execute snapshot table scan: %w", err)
 	}
@@ -368,7 +280,7 @@ func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table 
 			return numRowsProcessed, err
 		}
 
-		if err = s.publishRow(ctx, table, columns, types, values, mappers, colMeta, nil); err != nil {
+		if err = s.publishRow(ctx, table, columns, types, values, mappers, colMeta); err != nil {
 			return numRowsProcessed, err
 		}
 
@@ -389,123 +301,6 @@ func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table 
 	}
 
 	return numRowsProcessed, nil
-}
-
-func getTablePrimaryKeys(ctx context.Context, tx *sql.Tx, table UserTable) ([]string, error) {
-	// ALL_CONSTRAINTS/ALL_CONS_COLUMNS work in any container context after ALTER SESSION SET CONTAINER.
-	pkSQL := `
-	SELECT acc.column_name
-	FROM all_constraints ac
-	JOIN all_cons_columns acc
-		ON ac.constraint_name = acc.constraint_name
-		AND ac.owner = acc.owner
-	WHERE ac.constraint_type = 'P'
-		AND UPPER(ac.table_name) = UPPER(:1)
-		AND UPPER(ac.owner) = UPPER(:2)
-	ORDER BY acc.position`
-	pkArgs := []any{table.Name, table.Schema}
-
-	rows, err := tx.QueryContext(ctx, pkSQL, pkArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("get primary key: %w", err)
-	}
-	defer rows.Close()
-
-	var pks []string
-	for rows.Next() {
-		var pk string
-		if err := rows.Scan(&pk); err != nil {
-			return nil, err
-		}
-		pks = append(pks, pk)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("discovering primary keys for table '%s': %w", table.FullName(), err)
-	}
-	if len(pks) == 0 {
-		return nil, fmt.Errorf("can't find a primary key for table '%s', does it exist and have one set?", table.FullName())
-	}
-
-	return pks, nil
-}
-
-func querySnapshotTable(ctx context.Context, tx *sql.Tx, table UserTable, pk []string, lastSeenPkVal map[string]any, limit int, customQuery string) (*sql.Rows, error) {
-	// Oracle uses FETCH FIRST instead of TOP, and it comes at the end
-	if lastSeenPkVal == nil {
-		// No cursor: use custom query directly to avoid a redundant wrapping subquery.
-		var base string
-		if customQuery != "" {
-			base = customQuery
-		} else {
-			base = fmt.Sprintf(`SELECT * FROM "%s"."%s"`, table.Schema, table.Name)
-		}
-		q := strings.Join([]string{base, buildOrderByClause(pk), fmt.Sprintf("FETCH FIRST %d ROWS ONLY", limit)}, " ")
-		return tx.QueryContext(ctx, q)
-	}
-
-	// Cursor pagination requires a WHERE clause; wrap the custom query in a subquery so the
-	// added WHERE does not conflict with any WHERE already present in customQuery.
-	var tableSource string
-	if customQuery != "" {
-		tableSource = fmt.Sprintf("(%s) t", customQuery)
-	} else {
-		tableSource = fmt.Sprintf(`"%s"."%s"`, table.Schema, table.Name)
-	}
-	snapshotQueryParts := []string{
-		"SELECT * FROM " + tableSource,
-	}
-
-	// Build lexicographic comparison for composite keys
-	// For pk [col1, col2, col3], generates:
-	// WHERE (col1 > ?) OR (col1 = ? AND col2 > ?) OR (col1 = ? AND col2 = ? AND col3 > ?)
-	// Oracle uses positional parameters (:1, :2, etc.) or named parameters
-	var (
-		lastSeenPkVals []any
-		paramIdx       int
-		where          strings.Builder
-	)
-
-	where.WriteString("WHERE ")
-	for i := range pk {
-		if i > 0 {
-			where.WriteString(" OR ")
-		}
-		where.WriteString("(")
-		// Add equality conditions for all previous columns
-		for j := range i {
-			if j > 0 {
-				where.WriteString(" AND ")
-			}
-			paramIdx++
-			fmt.Fprintf(&where, `"%s" = :%d`, pk[j], paramIdx)
-			lastSeenPkVals = append(lastSeenPkVals, lastSeenPkVal[pk[j]])
-		}
-		// Add greater-than condition for current column
-		if i > 0 {
-			where.WriteString(" AND ")
-		}
-		paramIdx++
-		fmt.Fprintf(&where, `"%s" > :%d`, pk[i], paramIdx)
-		lastSeenPkVals = append(lastSeenPkVals, lastSeenPkVal[pk[i]])
-		where.WriteString(")")
-	}
-
-	snapshotQueryParts = append(snapshotQueryParts, where.String())
-	snapshotQueryParts = append(snapshotQueryParts, buildOrderByClause(pk))
-	snapshotQueryParts = append(snapshotQueryParts, fmt.Sprintf("FETCH FIRST %d ROWS ONLY", limit))
-	q := strings.Join(snapshotQueryParts, " ")
-	rows, err := tx.QueryContext(ctx, q, lastSeenPkVals...)
-	if err != nil {
-		var oraErr *goora.OracleError
-		if customQuery != "" && errors.As(err, &oraErr) && oraErr.ErrCode == errCodeInvalidIdentifier {
-			return nil, fmt.Errorf("%w\n\nThis usually means the snapshot filter for table '%s' doesn't project all of its primary key columns (%s). "+
-				"Cursor-based pagination filters and sorts on the full primary key against the filter's own result set, "+
-				"so every primary key column must be included in the filter's SELECT list even if it otherwise selects only a subset of columns",
-				err, table.FullName(), strings.Join(pk, ", "))
-		}
-		return nil, err
-	}
-	return rows, nil
 }
 
 // Close safely closes all open connections opened for the snapshotting process.
@@ -605,14 +400,6 @@ func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDec
 		// Default to string for VARCHAR2, CHAR, NVARCHAR2, NCHAR, etc.
 		return new(sql.Null[string]), snapshotValueMapper[string]
 	}
-}
-
-func buildOrderByClause(pk []string) string {
-	quoted := make([]string, len(pk))
-	for i, col := range pk {
-		quoted[i] = `"` + col + `"`
-	}
-	return "ORDER BY " + strings.Join(quoted, ", ")
 }
 
 // buildColumnMeta extracts lightweight type metadata from sql.ColumnType values
