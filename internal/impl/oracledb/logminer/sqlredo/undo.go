@@ -38,6 +38,9 @@ type rowAddress struct {
 // An undo row that does not match for certain removes nothing. It stays in the
 // result and is counted in unmatched.
 //
+// events can hold a row twice (see findCopies). A copy is kept or removed
+// together with the first one.
+//
 // LogMiner returns no undo row for some changes, which are still delivered:
 //
 //   - A change to an index-organized table.
@@ -62,8 +65,13 @@ func DropUndone(events []*DMLEvent) (kept []*DMLEvent, unmatched int) {
 		dropped = make(map[*DMLEvent]struct{}, 2*undoRows)
 		// changes holds the changes of each row that are not undone so far.
 		changes = make(map[rowAddress][]*DMLEvent)
+		sorted  = inRedoOrder(events)
+		copyOf  = findCopies(sorted)
 	)
-	for _, ev := range inRedoOrder(events) {
+	for _, ev := range sorted {
+		if copyOf[ev] != nil {
+			continue
+		}
 		row := rowAddress{ev.Schema, ev.Table, ev.RowID}
 		ofRow := changes[row]
 		if !ev.Undo {
@@ -84,7 +92,7 @@ func DropUndone(events []*DMLEvent) (kept []*DMLEvent, unmatched int) {
 
 	kept = make([]*DMLEvent, 0, len(events)-len(dropped))
 	for _, ev := range events {
-		if _, drop := dropped[ev]; !drop {
+		if _, drop := dropped[cmp.Or(copyOf[ev], ev)]; !drop {
 			kept = append(kept, ev)
 		}
 	}
@@ -103,6 +111,29 @@ func inRedoOrder(events []*DMLEvent) []*DMLEvent {
 	sorted := slices.Clone(events)
 	slices.SortStableFunc(sorted, byPosition)
 	return sorted
+}
+
+// findCopies returns the events that are copies of an earlier event in sorted,
+// each with the first copy. sorted is in redo order.
+//
+// A durable transaction cache keeps the rows of an open transaction over a
+// restart. The connector then reads these rows again and adds them once more.
+func findCopies(sorted []*DMLEvent) map[*DMLEvent]*DMLEvent {
+	copyOf := make(map[*DMLEvent]*DMLEvent)
+	for i, ev := range sorted {
+		for _, prev := range slices.Backward(sorted[:i]) {
+			if prev.RSID != ev.RSID || prev.SSN != ev.SSN {
+				break
+			}
+			// The rows of a bulk DELETE differ only in their ROW_ID. Rows with an
+			// unknown ROW_ID were always seen to differ in position or SQL.
+			if prev.RowID == ev.RowID && prev.SQLRedo == ev.SQLRedo {
+				copyOf[ev] = cmp.Or(copyOf[prev], prev)
+				break
+			}
+		}
+	}
+	return copyOf
 }
 
 // inverse gives the operation that undoes an operation.

@@ -212,6 +212,62 @@ func TestDropUndoneOutOfOrder(t *testing.T) {
 	assert.Zero(t, unmatched)
 }
 
+// TestDropUndoneReadTwice covers rows that are in the transaction twice. A
+// durable transaction cache keeps the rows of an open transaction over a
+// restart, and the connector then reads them again. An undo row undoes a change,
+// so every copy of the change must go.
+func TestDropUndoneReadTwice(t *testing.T) {
+	rows := []undoRow{
+		{rowID: rowA, sql: tagAtoB},
+		{rowID: rowA, sql: tagBtoC},
+		{rowID: rowA, sql: tagToB, undo: true},
+		{rowID: rowB, sql: insert2},
+	}
+	tests := []struct {
+		name string
+		// cached is the number of rows read before the restart.
+		cached int
+		want   []string
+	}{
+		{name: "the committed change", cached: 1, want: []string{tagAtoB, tagAtoB, insert2}},
+		{name: "the undone change", cached: 2, want: []string{tagAtoB, tagAtoB, insert2}},
+		{name: "the undo row", cached: 3, want: []string{tagAtoB, tagAtoB, insert2}},
+		{name: "all rows", cached: 4, want: []string{tagAtoB, insert2, tagAtoB, insert2}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []*DMLEvent
+			for i, row := range rows[:tc.cached] {
+				events = append(events, row.event(t, i))
+			}
+			for i, row := range rows {
+				events = append(events, row.event(t, i))
+			}
+
+			kept, unmatched := DropUndone(events)
+
+			assert.Equal(t, tc.want, redoOf(kept))
+			assert.Zero(t, unmatched)
+		})
+	}
+}
+
+// TestDropUndoneBulkDelete checks that rows of one redo record are not taken for
+// copies of each other. The rows of a bulk DELETE have the same position and, in
+// a table without a key, can have the same SQL.
+func TestDropUndoneBulkDelete(t *testing.T) {
+	events := []*DMLEvent{
+		undoRow{rowID: rowA, sql: delete1}.event(t, 1),
+		undoRow{rowID: rowB, sql: delete1}.event(t, 1),
+		undoRow{rowID: rowB, sql: insert1, undo: true}.event(t, 2),
+	}
+
+	kept, unmatched := DropUndone(events)
+
+	assert.Equal(t, events[:1], kept)
+	assert.Zero(t, unmatched)
+}
+
 // TestDropUndoneUnknownPosition checks that nothing is removed when an event
 // has no RS_ID, as the redo order is then not known.
 func TestDropUndoneUnknownPosition(t *testing.T) {

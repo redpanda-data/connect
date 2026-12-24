@@ -9,6 +9,7 @@
 package logminer
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,4 +65,42 @@ func TestUndoneChangeOfLOBTable(t *testing.T) {
 	r.script(undoneInsertRows()...)
 	r.mustCycle(1100)
 	assert.Equal(t, []any{"1", "2", nil, "3"}, r.ids())
+}
+
+// TestUndoneChangeIsNotDeliveredAfterRestart covers a restart while the
+// transaction is open, with a transaction cache that keeps its rows. The new
+// process reads them again, so the cache holds them twice.
+func TestUndoneChangeIsNotDeliveredAfterRestart(t *testing.T) {
+	tests := []struct {
+		name string
+		tip  uint64
+	}{
+		{name: "before the undone change", tip: 1015},
+		{name: "between the change and its undo", tip: 1025},
+		{name: "after the undo", tip: 1035},
+	}
+	for _, opts := range rigVariants() {
+		opts.cacheName = "durable cache"
+		for _, tc := range tests {
+			t.Run(opts.name()+"/"+tc.name, func(t *testing.T) {
+				res, _ := newFlakyCacheResources(t)
+				opts.newCache = func(int) TransactionCache { return newConnectCacheOver(res) }
+				before := opts.newRig(t)
+				before.lm.lobColTypes = nil
+				before.script(undoneInsertRows()...)
+				before.mustCycle(tc.tip)
+
+				after := opts.newRig(t)
+				after.lm.lobColTypes = nil
+				after.script(undoneInsertRows()...)
+				after.lm.currentSCN = before.checkpoint()
+				after.mustCycle(1100)
+
+				assert.Empty(t, before.ids(), "the transaction is still open")
+				// Row 1 can be delivered twice, as delivery is at least once.
+				ids := slices.Compact(after.ids())
+				assert.Equal(t, []any{"1", "3"}, ids)
+			})
+		}
+	}
 }
