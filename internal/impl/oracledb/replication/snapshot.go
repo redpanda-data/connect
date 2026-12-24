@@ -203,7 +203,7 @@ func (s *Snapshot) planTableTasks(ctx context.Context, table UserTable, maxWorke
 	if hasFilter {
 		l.Infof("Launching snapshot of table '%s' with snapshot filter through a single unordered cursor", tableName)
 		tracker := newTableCompletionTracker(s, table, 1)
-		return []func(context.Context) error{s.snapshotTableFullScanTask(table, customQuery, maxBatchSize, tracker)}, nil
+		return []func(context.Context) error{s.snapshotTableFullScanTask(table, trimFilterQuery(customQuery), maxBatchSize, tracker)}, nil
 	}
 
 	// fullScan is the single-task fallback for tables that can't be chunked (1 worker config, no pks etc)

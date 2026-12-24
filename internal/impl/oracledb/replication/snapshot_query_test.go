@@ -147,20 +147,56 @@ func newMockFilteredSnapshot(t *testing.T, filter string) (*Snapshot, sqlmock.Sq
 }
 
 func TestSnapshotReadFilteredTableRunsFilterOnce(t *testing.T) {
-	const filter = `SELECT ID FROM S.T WHERE ID > 1`
-	s, mock, publisher := newMockFilteredSnapshot(t, filter)
+	const sent = `SELECT ID FROM S.T WHERE ID > 1`
+	tests := []struct {
+		name   string
+		filter string
+	}{
+		{name: "as written", filter: sent},
+		// Oracle before 23ai rejects a trailing semicolon.
+		{name: "trailing semicolon", filter: sent + ";"},
+		{name: "surrounding whitespace and semicolon", filter: "  " + sent + " ;  \n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, mock, publisher := newMockFilteredSnapshot(t, tt.filter)
 
-	// Anchored, so an appended ORDER BY or FETCH FIRST fails. sqlmock also fails any query
-	// it doesn't expect, such as a primary key lookup or a second run of the filter.
-	mock.ExpectQuery(`^` + regexp.QuoteMeta(filter) + `$`).
-		WillReturnRows(sqlmock.NewRows([]string{"ID"}).AddRow("2").AddRow("3"))
-	mock.ExpectRollback()
+			// Anchored, so an appended ORDER BY or FETCH FIRST fails, as does a semicolon or
+			// whitespace left on the filter. sqlmock also fails any query it doesn't expect,
+			// such as a primary key lookup or a second run of the filter.
+			mock.ExpectQuery(`^` + regexp.QuoteMeta(sent) + `$`).
+				WillReturnRows(sqlmock.NewRows([]string{"ID"}).AddRow("2").AddRow("3"))
+			mock.ExpectRollback()
 
-	// Several workers must not make a filtered table look up its key to chunk it.
-	require.NoError(t, s.Read(t.Context(), 4, 10))
+			// Several workers must not make a filtered table look up its key to chunk it.
+			require.NoError(t, s.Read(t.Context(), 4, 10))
 
-	require.NoError(t, mock.ExpectationsWereMet())
-	assert.Len(t, publisher.events, 2)
+			require.NoError(t, mock.ExpectationsWereMet())
+			assert.Len(t, publisher.events, 2)
+		})
+	}
+}
+
+func TestTrimFilterQuery(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{name: "nothing to trim", query: "SELECT * FROM S.T", want: "SELECT * FROM S.T"},
+		{name: "trailing semicolon", query: "SELECT * FROM S.T;", want: "SELECT * FROM S.T"},
+		{name: "repeated semicolons", query: "SELECT * FROM S.T;;", want: "SELECT * FROM S.T"},
+		{name: "semicolons separated by whitespace", query: "SELECT * FROM S.T ; \n ;", want: "SELECT * FROM S.T"},
+		{name: "surrounding whitespace", query: " \t\r\n SELECT * FROM S.T \t\r\n ", want: "SELECT * FROM S.T"},
+		{name: "semicolon in a string literal", query: "SELECT * FROM S.T WHERE C = ';' AND ID > 1;", want: "SELECT * FROM S.T WHERE C = ';' AND ID > 1"},
+		{name: "string literal holding a semicolon at the end", query: "SELECT * FROM S.T WHERE C = ';'", want: "SELECT * FROM S.T WHERE C = ';'"},
+		{name: "empty", query: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, trimFilterQuery(tt.query))
+		})
+	}
 }
 
 func TestSnapshotReadFilterQueryErrorNamesTable(t *testing.T) {

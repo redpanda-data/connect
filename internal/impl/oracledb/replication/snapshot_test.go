@@ -264,7 +264,8 @@ func TestIntegrationSnapshotFilters(t *testing.T) {
 	})
 
 	t.Run("FilterWithTrailingSemicolon", func(t *testing.T) {
-		// Config validation accepts a trailing semicolon, so the query must run too.
+		// Config validation accepts a trailing semicolon, so the snapshot must run too. The
+		// semicolon is stripped before the query is sent, as Oracle before 23ai rejects it.
 		rows, err := read(t, "FILTERED_TEST", filterQuery("data", "filtered_test", "col1", minCol1)+";")
 		require.NoError(t, err)
 		assert.ElementsMatch(t, wantData(minN), dataValues(rows))
