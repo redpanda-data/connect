@@ -52,18 +52,27 @@ tasks:
       BENCH_ROW_BYTES: '{{.ROW_BYTES}}'
       BENCH_CORES: '{{.CORES}}'
       BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
+      # The binary under test, for a CMD that starts Connect itself.
+      BENCH_CONNECT_BIN: '{{.BIN | default .BENCH_CONNECT_BIN}}'
     cmds:
-      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}}{{if .VERIFY}} --verify {{shellQuote .VERIFY}}{{end}} -- {{.CMD}}'
+      - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}}{{if .BIN}} --binary {{shellQuote .BIN}}{{end}}{{if .VERIFY}} --verify {{shellQuote .VERIFY}}{{end}} -- {{.CMD}}'
+
+  # Builds Redpanda Connect from this checkout, unless BIN names the binary to
+  # measure. It is not part of the measured run: on a cold build cache the build
+  # takes minutes, and CORES must limit the pipeline, not the compiler.
+  bench:build-connect:
+    internal: true
+    status:
+      - '[ -n "{{.BIN}}" ]'
+    cmd: go build -o "{{.BENCH_CONNECT_BIN}}" "{{.BENCH_REPO}}/cmd/redpanda-connect"
 
   # Runs Redpanda Connect on CONFIG, with the optional ARGS, under the helper.
-  # Connect is built first, outside the measured run: on a cold build cache the
-  # build takes minutes, and CORES must limit the pipeline, not the compiler.
   bench:connect:
     internal: true
     requires:
       vars: [CONFIG]
     cmds:
-      - go build -o "{{.BENCH_CONNECT_BIN}}" "{{.BENCH_REPO}}/cmd/redpanda-connect"
+      - task: bench:build-connect
       - task: bench:measure
         vars:
-          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'
+          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BIN | default .BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'

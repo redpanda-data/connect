@@ -471,3 +471,52 @@ func TestMeasureVerifyTimesOut(t *testing.T) {
 	require.Len(t, res.Warnings, 1)
 	assert.Contains(t, res.Warnings[0], "could not count what the pipeline delivered")
 }
+
+func TestMeasureNamesTheBinaryThatRan(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy)
+	opts.Binary = writeScript(t, `echo "Version: 4.115.7"`)
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, "v4.115.7", res.ConnectVersion)
+	assert.Empty(t, res.BuildSHA)
+	assert.Empty(t, res.Warnings)
+}
+
+// A result that does not say what ran must not be recorded, and a warning is
+// what keeps it out.
+func TestMeasureWarnsWhenTheBinaryIsUnknown(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy)
+	opts.Binary = writeScript(t, "exit 1")
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Equal(t, statusOK, res.Status)
+	require.Len(t, res.Warnings, 1)
+	assert.Contains(t, res.Warnings[0], "does not say which version it is")
+}
+
+// The helper and the pipeline run in different directories, so a relative
+// path would name two files.
+func TestMeasureRejectsARelativeBinary(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy)
+	opts.Binary = "bin/connect"
+	_, err := measure(t.Context(), root, opts)
+	require.ErrorContains(t, err, "absolute path")
+}
+
+func TestMeasureKeepsTheMetricsOfTheSuite(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy+`; echo '{"latency": {"p99": 5.1}, "lost": 0}' > "$BENCH_OUT_DIR/metrics.json"`)
+	_, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	res := readResult(t, opts)
+	assert.JSONEq(t, `{"latency": {"p99": 5.1}, "lost": 0}`, string(res.Metrics))
+	assert.Empty(t, res.Warnings)
+}
+
+func TestMeasureWarnsAboutUnreadableMetrics(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy+`; echo 'p99=5.1' > "$BENCH_OUT_DIR/metrics.json"`)
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Empty(t, res.Metrics)
+	require.Len(t, res.Warnings, 1)
+	assert.Contains(t, res.Warnings[0], "metrics.json")
+}

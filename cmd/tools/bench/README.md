@@ -7,6 +7,7 @@ task bench:list                               # every suite, what it needs, its 
 task bench:list -- postgres_cdc               # one suite: its scenarios with their sizes, its notes
 task bench:start SUITE=aws_dynamodb_cdc       # run a whole benchmark, writes result.json
 task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow ROWS=10000
+task bench:start SUITE=postgres_cdc BIN=/path/to/redpanda-connect   # measure another version
 task bench:check                              # suites follow the contract
 ```
 
@@ -45,12 +46,13 @@ The suite writes the first five. All five exist in every suite, as a no-op when 
 
 ### The shared include
 
-Each suite includes [`taskfiles/bench-suite.yml`](../../../taskfiles/bench-suite.yml) with `flatten: true`. It defines `bench:start` and `bench:rerun` once, and two internal tasks a suite's `bench:run` calls:
+Each suite includes [`taskfiles/bench-suite.yml`](../../../taskfiles/bench-suite.yml) with `flatten: true`. It defines `bench:start` and `bench:rerun` once, and three internal tasks a suite's `bench:run` calls:
 
 | Task | Variables | Does |
 |---|---|---|
-| `bench:connect` | `CONFIG`, optional `ARGS` | Builds Redpanda Connect from this checkout into `target/bench/bin/`, then runs it on the config, under the helper. The build is not part of the measured run, and `CORES` limits the pipeline only. |
-| `bench:measure` | `CMD` | Runs any command that logs `benchmark` processor stats, under the helper. |
+| `bench:connect` | `CONFIG`, optional `ARGS` | Runs `bench:build-connect`, then runs the binary on the config, under the helper. The build is not part of the measured run, and `CORES` limits the pipeline only. |
+| `bench:build-connect` | none | Builds Redpanda Connect from this checkout into `target/bench/bin/`. Does nothing when `BIN` is set. |
+| `bench:measure` | `CMD` | Runs any command that logs `benchmark` processor stats, under the helper. A command that starts Connect itself finds the binary in `BENCH_CONNECT_BIN`. |
 
 A minimal suite Taskfile:
 
@@ -91,6 +93,7 @@ Every suite accepts these, and ignores the ones that do not apply to it.
 | `ROWS` | Rows to load: the scenario's total across its tables. Default: the scenario's own number. |
 | `ROW_BYTES` | Approximate size of a row. Default: the scenario's own number. |
 | `CORES` | Sets `GOMAXPROCS` for the pipeline. Default: unset. |
+| `BIN` | Absolute path of the Redpanda Connect binary to measure. Default: a build of this checkout. |
 | `IDLE_TIMEOUT` | How long without a message ends the run. Default `30s`. |
 | `KEEP` | When set, `bench:start` skips the teardown. |
 
@@ -107,6 +110,20 @@ task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow CORES=4 -- BATCH=50
 ```
 
 Inside the suite's directory everything is a plain variable: `task bench:start CORES=4 BATCH=5000`.
+
+### Measuring another version
+
+`BIN` runs a binary that was built or downloaded elsewhere, so a suite can measure a version that does not contain it.
+The version must know every field of the suite's pipeline config.
+
+The result then names that binary in `connect_version` and `build_sha`.
+A local build has its commit in its build information.
+A released binary has only its version, so its `build_sha` is empty.
+A binary that says neither gives a warning, and its result cannot be recorded.
+
+One run measures one binary.
+To compare two versions, load once, run each version several times with `bench:rerun`, change which one goes first, and compare the medians with their ranges.
+Results from two machines do not compare.
 
 ### How a run stops
 
@@ -131,6 +148,15 @@ Every pipeline has a [`benchmark` processor](https://docs.redpanda.com/redpanda-
 A suite that writes somewhere (an output, or a pipeline into Kafka) counts what reached the destination as well, since the `benchmark` processor only sees what the pipeline processed. It sets `VERIFY`, a top-level variable of its Taskfile, to a shell command that prints that count, for example `VERIFY: 'docker exec mysql mysql -N -e "SELECT COUNT(*) FROM bench_events"'`. After an `ok` run the helper runs it in the suite's directory, records the count as `delivered`, and warns when it is not `messages`, the number the pipeline processed. When the pipeline drained its source, `messages` is itself checked against `dataset.rows` (see `warnings`), so a run that stopped at `max_duration` is compared with what it processed, not with what was loaded. `bench:reset` must then also empty the destination.
 
 A scenario that must write while the pipeline reads (CDC streaming where the pipeline starts first) starts its writer from inside `bench:run`. The contract only asks that `bench:run` exits by itself and logs its stats.
+
+### Metrics of the suite itself
+
+Throughput is not the point of every suite.
+A suite that measures something else, such as latency, writes it as JSON to `metrics.json` in the directory `BENCH_OUT_DIR`, before its `bench:run` command exits.
+The helper copies it into the result as `metrics`, so `bench:record` keeps it.
+The suite owns the shape and describes it in its README.
+
+The pipeline still needs the `benchmark` processor: a run without samples is not a measurement.
 
 ### The manifest
 
@@ -197,14 +223,15 @@ The values above are an illustration of the shape, not a measurement.
 |---|---|
 | `status` | `ok`: messages were measured. `no_samples`: the run logged no sample with messages. `failed`: the pipeline failed or the run was interrupted, see `error`. |
 | `stop_reason` | Why the run ended: `exited` (the pipeline stopped by itself), `idle`, `max_duration` or `interrupted`. |
-| `connect_version`, `build_sha`, `git_dirty` | The tree that was measured: `git describe`, the commit, and whether tracked files had uncommitted changes. |
-| `warnings` | Present when an `ok` result may not mean what its labels say. There are three: the pipeline drained its source but `messages` is not `dataset.rows`, which happens when a run is given another `SCENARIO` or `ROWS` than the load; the `VERIFY` count is not `messages`; or that count could not be read. A result with a warning cannot be recorded. |
+| `connect_version`, `build_sha`, `git_dirty` | The tree that was measured: `git describe`, the commit, and whether tracked files had uncommitted changes. With `BIN`, the version and the commit of that binary, and `git_dirty` is set when the binary or this checkout had uncommitted changes. |
+| `warnings` | Present when an `ok` result may not mean what its labels say. There are five: the pipeline drained its source but `messages` is not `dataset.rows`, which happens when a run is given another `SCENARIO` or `ROWS` than the load; the `VERIFY` count is not `messages`; that count could not be read; the binary in `BIN` does not say which version it is; or the `metrics.json` of the suite could not be read. A result with a warning cannot be recorded. |
 | `started_at`, `finished_at`, `duration_seconds` | The run of the pipeline only, without setup, the build of Connect, and teardown. It includes the idle timeout at the end. |
 | `dataset` | The effective `ROWS` and `ROW_BYTES` of the run. Left out for a suite that has neither. |
 | `env` | `gomaxprocs` (from `CORES`, else `GOMAXPROCS`, else the CPU count) and `gomemlimit` when `GOMEMLIMIT` is set. |
 | `vars` | The suite's own knobs, from its `BENCH_VAR_*` exports, with `cores` and `idle_timeout`. |
 | `messages` | The sum of the one-second samples: the number of messages the pipeline processed. |
 | `delivered` | What the suite's `VERIFY` command counted at the destination after the run. Left out for a suite without one, and when the count failed. |
+| `metrics` | What the suite measured itself, from its `metrics.json`. Left out for a suite that writes none. |
 | `samples` | One entry per `rolling stats` line. `t` is the index of the sample, which is seconds with the required `interval: 1s`. |
 | `summary` | Aggregates over the **active window**: the samples from the first to the last one that saw messages. Warm-up and the idle tail are left out, a stall in the middle is not. `samples` is the size of that window. |
 | `total` | The lifetime average the processor logs at shutdown. It includes warm-up and the idle timeout, so it is much lower than the summary. Absent when the pipeline was killed before it logged it. |
@@ -213,7 +240,7 @@ All `mb` figures are decimal megabytes (1 MB = 1,000,000 bytes), the unit the `b
 
 Adding a field does not change `schema_version`. Renaming or removing one does.
 
-Compare `summary.median_msg_s` between runs, not `peak` or `total`. A run with a `summary.samples` of a few seconds is too short to compare: load more data with `ROWS`.
+Compare `summary.median_msg_s` between runs, not `peak` or `total`, unless the suite has `metrics` and says to compare those. A run with a `summary.samples` of a few seconds is too short to compare: load more data with `ROWS`.
 
 ### Keeping a result in git
 
@@ -244,7 +271,7 @@ The tasks above call these. They can be run directly with `go run ./cmd/tools/be
 | `check` | Fails when a suite with a manifest does not follow the contract. |
 | `dir <suite>` | Prints the directory of a suite. |
 | `preflight [--scenario NAME] [--skip-ports] <suite-or-dir>` | Checks the suite, the scenario and the prerequisites. |
-| `measure --suite DIR [--scenario NAME] [--out DIR] [--max-duration D] [--idle-samples N] -- <command>` | Runs the command in the suite's directory and writes `result.json` and `run.log`. |
+| `measure --suite DIR [--scenario NAME] [--out DIR] [--max-duration D] [--idle-samples N] [--binary PATH] -- <command>` | Runs the command in the suite's directory and writes `result.json` and `run.log`. |
 | `save [--scenario NAME] [--allow-dirty] <suite>` | Records the latest ok result under `docs/benchmark-results/data`. |
 | `parse [--samples]` | Reads a Connect log on stdin and prints its throughput as JSON, for a log captured by hand. |
 

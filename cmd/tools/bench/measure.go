@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +39,9 @@ const (
 	resultsDir = "target/bench"
 	resultFile = "result.json"
 	logFile    = "run.log"
+	// metricsFile is where the pipeline of a suite can leave metrics of its
+	// own, as JSON, for the result document.
+	metricsFile = "metrics.json"
 
 	// stopGrace is how long an interrupted pipeline gets to shut down and log
 	// its total stats before it is killed.
@@ -63,6 +67,9 @@ type measureOptions struct {
 	// Command is the pipeline, run in Dir with Environ.
 	Command []string
 	Dir     string
+	// Binary is the Connect binary that Command runs, when it is not a build
+	// of this checkout. The result then names its version.
+	Binary string
 	// Verify, when set, is a shell command run in Dir with Environ after an ok
 	// run. It prints how many messages reached the destination, which the
 	// result records as delivered.
@@ -88,6 +95,9 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 	if opts.Stderr == nil {
 		opts.Stderr = io.Discard
 	}
+	if opts.Binary != "" && !filepath.IsAbs(opts.Binary) {
+		return nil, fmt.Errorf("the binary to measure must be an absolute path, not %q", opts.Binary)
+	}
 	maxDuration := opts.MaxDuration
 	if maxDuration <= 0 {
 		maxDuration = opts.Scenario.maxDuration()
@@ -97,9 +107,15 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		outDir = filepath.Join(root, filepath.FromSlash(resultsDir), opts.Suite.Name, opts.Scenario.Name,
 			time.Now().UTC().Format("20060102T150405Z"))
 	}
+	// The pipeline gets this path too, and runs in another directory.
+	outDir, err := filepath.Abs(outDir)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}
+	opts.Environ = append(slices.Clone(opts.Environ), envOutDir+"="+outDir)
 	logPath := filepath.Join(outDir, logFile)
 	resultPath := filepath.Join(outDir, resultFile)
 	logW, err := os.Create(logPath)
@@ -117,7 +133,16 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		ResultPath:    relPath(root, resultPath),
 		LogPath:       relPath(root, logPath),
 	}
-	res.ConnectVersion, res.BuildSHA, res.GitDirty = gitInfo(root)
+	tree := gitInfo(root)
+	if opts.Binary != "" {
+		suiteDirty := tree.dirty
+		tree = binaryInfo(ctx, opts.Binary)
+		tree.dirty = tree.dirty || suiteDirty
+		if tree.version == "" && tree.sha == "" {
+			res.Warnings = append(res.Warnings, opts.Binary+" does not say which version it is")
+		}
+	}
+	res.ConnectVersion, res.BuildSHA, res.GitDirty = tree.version, tree.sha, tree.dirty
 	res.applyEnviron(opts.Environ)
 
 	stats, reason, runErr := runPipeline(ctx, opts, maxDuration, io.MultiWriter(opts.Stderr, logW), res)
@@ -148,6 +173,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 				res.Messages, res.Dataset.Rows))
 		}
 		verifyDelivered(ctx, opts, res)
+		readMetrics(filepath.Join(outDir, metricsFile), res)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(opts.Stderr, "warning: "+w)
@@ -203,6 +229,22 @@ func verifyDelivered(ctx context.Context, opts measureOptions, res *Result) {
 			"the destination holds %d messages after the run, not the %d the pipeline processed: the pipeline lost or duplicated messages, or the destination was not empty",
 			*res.Delivered, res.Messages))
 	}
+}
+
+// readMetrics adds the metrics that the pipeline left at path, if any.
+func readMetrics(path string, res *Result) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err == nil && !json.Valid(raw) {
+		err = errors.New("not valid JSON")
+	}
+	if err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not read the %s of the suite: %s", metricsFile, err))
+		return
+	}
+	res.Metrics = raw
 }
 
 // runPipeline runs the command and feeds its output to the stats collector.
@@ -349,6 +391,7 @@ func cmdMeasure(args []string, stdout, stderr io.Writer) error {
 	outDir := fs.String("out", "", "Directory for result.json and run.log (default: target/bench/<suite>/<scenario>/<timestamp>)")
 	maxDuration := fs.Duration("max-duration", 0, "Interrupt the pipeline after this long (default: the scenario's max_duration, or 10m)")
 	verify := fs.String("verify", "", "Shell command, run in the suite's directory after an ok run, that prints how many messages reached the destination")
+	binary := fs.String("binary", "", "Absolute path of the Connect binary that the command runs, when it is not a build of this checkout: the result then names its version")
 	idleSamples := fs.Int("idle-samples", 0, "Interrupt the pipeline after this many samples in a row without a message, once messages have flowed (0: the pipeline stops by itself)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: bench measure --suite DIR [flags] -- <command> [args...]")
@@ -389,6 +432,7 @@ func cmdMeasure(args []string, stdout, stderr io.Writer) error {
 		IdleSamples: *idleSamples,
 		Verify:      *verify,
 		Command:     fs.Args(),
+		Binary:      *binary,
 		// The helper is started from the repository root; the pipeline's
 		// paths are relative to its suite.
 		Dir:    suite.abs,

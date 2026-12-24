@@ -15,6 +15,9 @@
 package main
 
 import (
+	"context"
+	"debug/buildinfo"
+	"encoding/json"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -50,6 +53,8 @@ const (
 	envRowBytes    = "BENCH_ROW_BYTES"
 	envCores       = "BENCH_CORES"
 	envIdleTimeout = "BENCH_IDLE_TIMEOUT"
+	// envOutDir tells the pipeline where the files of the run go.
+	envOutDir = "BENCH_OUT_DIR"
 	// envVarPrefix marks a knob of the suite to record with the result.
 	envVarPrefix = "BENCH_VAR_"
 )
@@ -67,10 +72,15 @@ type Result struct {
 	// Warnings say why an ok result may not mean what its labels say.
 	Warnings []string `json:"warnings,omitempty"`
 
-	// ConnectVersion is the git describe output of the measured tree.
+	// ConnectVersion is the git describe output of the measured tree, or the
+	// version of the binary when the run was given one.
 	ConnectVersion string `json:"connect_version"`
-	BuildSHA       string `json:"build_sha"`
-	// GitDirty is set when tracked files had uncommitted changes.
+	// BuildSHA is the commit of the measured tree or binary. It is empty for
+	// a released binary, which has only its version.
+	BuildSHA string `json:"build_sha"`
+	// GitDirty is set when tracked files had uncommitted changes, or when the
+	// binary was built from a tree with some. The first counts for a binary
+	// from elsewhere too, because the suite itself comes from this tree.
 	GitDirty bool `json:"git_dirty"`
 
 	// StartedAt and FinishedAt bound the run of the pipeline, without setup
@@ -98,6 +108,9 @@ type Result struct {
 	// in the table, the records in the topic. Nil when the suite has no
 	// verify command or the count failed.
 	Delivered *int64 `json:"delivered,omitempty"`
+	// Metrics is what the suite measured itself, for a suite where throughput
+	// is not the point. The suite owns its shape. Nil when it wrote none.
+	Metrics json.RawMessage `json:"metrics,omitempty"`
 	// Summary aggregates the active window of the run.
 	Summary Summary `json:"summary"`
 	// Total is the lifetime average the benchmark processor logs at shutdown.
@@ -133,9 +146,18 @@ func hostInfo() ResultHost {
 	return ResultHost{OS: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), GoVersion: runtime.Version()}
 }
 
+// treeInfo says which source code was measured.
+type treeInfo struct {
+	version string
+	sha     string
+	// dirty means that sha does not say everything: there were uncommitted
+	// changes on top of it.
+	dirty bool
+}
+
 // gitInfo describes the tree at root. Every value is empty outside a git
 // checkout.
-func gitInfo(root string) (version, sha string, dirty bool) {
+func gitInfo(root string) treeInfo {
 	git := func(args ...string) string {
 		out, err := exec.Command("git", append([]string{"-C", root}, args...)...).Output()
 		if err != nil {
@@ -143,14 +165,47 @@ func gitInfo(root string) (version, sha string, dirty bool) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	sha = git("rev-parse", "HEAD")
+	sha := git("rev-parse", "HEAD")
 	if sha == "" {
-		return "", "", false
+		return treeInfo{}
 	}
-	// Only release tags: the repository also tags its Go submodules
-	// (public/bundle/enterprise/v4.x.y), which can be the nearest tag.
-	version = git("describe", "--tags", "--match", "v[0-9]*", "--always")
-	return version, sha, git("status", "--porcelain", "--untracked-files=no") != ""
+	return treeInfo{
+		// Only release tags: the repository also tags its Go submodules
+		// (public/bundle/enterprise/v4.x.y), which can be the nearest tag.
+		version: git("describe", "--tags", "--match", "v[0-9]*", "--always"),
+		sha:     sha,
+		dirty:   git("status", "--porcelain", "--untracked-files=no") != "",
+	}
+}
+
+// binaryInfo describes the tree that a Connect binary was built from. A local
+// build has its commit in its build information. A release does not, and
+// prints its version instead. Every value is empty when neither says.
+func binaryInfo(ctx context.Context, path string) treeInfo {
+	var t treeInfo
+	if info, err := buildinfo.ReadFile(path); err == nil {
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				t.sha = s.Value
+			case "vcs.modified":
+				t.dirty = s.Value == "true"
+			}
+		}
+		if t.sha != "" {
+			t.version = info.Main.Version
+			return t
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, path, "--version").Output()
+	for line := range strings.Lines(string(out)) {
+		if v, ok := strings.CutPrefix(line, "Version:"); ok && strings.TrimSpace(v) != "" {
+			t.version = "v" + strings.TrimPrefix(strings.TrimSpace(v), "v")
+		}
+	}
+	return t
 }
 
 // applyEnviron fills the parts of a result that come from the environment
