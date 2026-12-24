@@ -124,6 +124,62 @@ func TestOldTransactionIsReadOnceAtCommit(t *testing.T) {
 	}
 }
 
+// TestRecoveredRowsOfOldTransaction checks which rows of an old transaction
+// count as recovered. The connector drops its rows until the COMMIT, so such a
+// row was not missed. A row that no window returned before was.
+func TestRecoveredRowsOfOldTransaction(t *testing.T) {
+	tests := []struct {
+		name      string
+		rows      []scriptRow
+		want      []any
+		eventless int64
+		withRows  int64
+	}{
+		{
+			name: "rows dropped until the COMMIT",
+			rows: rowsOf(
+				rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1640, xidT, "B"),
+				rsRow(1740, xidT, "C"), rowCommit(2550, xidT),
+			),
+			want: []any{"A", "B", "C"},
+		},
+		{
+			name: "rows dropped until the COMMIT, none before",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1640, xidT, "A"), rowCommit(2550, xidT)),
+			want: []any{"A"},
+		},
+		{
+			name: "row withheld until the read at the COMMIT",
+			rows: rowsOf(
+				rowStart(1010, xidT), rsRow(1020, xidT, "A"),
+				rsRow(1640, xidT, "B").withheldUntil(17), rowCommit(2550, xidT),
+			),
+			want:     []any{"A", "B"},
+			withRows: 1,
+		},
+		{
+			name:      "only row withheld until the read at the COMMIT",
+			rows:      rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(17), rowCommit(2550, xidT)),
+			want:      []any{"A"},
+			eventless: 1,
+		},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				o, rec := metricsRig(t, o)
+				r := o.newRig(t)
+				r.script(test.rows...)
+				r.mineThrough(2600)
+				assert.Equal(t, test.want, r.ids())
+				assert.Equal(t, test.eventless, recoveredCount(rec, recoveredInEventless))
+				assert.Equal(t, test.withRows, recoveredCount(rec, recoveredInWithRows))
+				assert.Len(t, recoveredLines(r), int(test.eventless+test.withRows))
+			})
+		}
+	}
+}
+
 // TestShortTransactionsAreReadInTheNextWindow covers the common case on a busy
 // database: a transaction that is open at the end of a window and commits in
 // the next one. Its COMMIT must not cost an extra window.

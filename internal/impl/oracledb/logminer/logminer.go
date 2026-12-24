@@ -559,7 +559,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		// are read twice. This does not publish a transaction again that
 		// committed there, because its COMMIT has a higher SCN than its rows.
 		lm.log.Debugf("Reached the end at SCN %d of a transaction that is not re-mined in every window; re-mining it from its start next", stopSCN)
-		lm.lobReplay = nil
+		lm.finishReplay()
 		lm.currentSCN = stopSCN - 1
 		return false, nil
 	}

@@ -113,9 +113,10 @@ type openTxn struct {
 	// rowsAtReplayStart is the number of buffered rows when the replay window
 	// started. It is only meaningful while recovering is set.
 	rowsAtReplayStart int
-	// rebuilding is set when a reset dropped rows the first pass had seen,
-	// until a window completes. A retry of a failed window re-adds those
-	// rows, so they must not count as recovered.
+	// rebuilding is set when rows the first pass had seen were dropped, by a
+	// reset or because the transaction is deferred, until a window that
+	// replays the transaction completes. The replay re-adds those rows, so
+	// they must not count as recovered.
 	rebuilding bool
 }
 
@@ -370,6 +371,11 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 		// would lose its rows if it is still open.
 		lm.log.Debugf("The ROLLBACK at SCN %d has no sequence number, so open transaction(s) %v may not have ended", ev.SCN, ids)
 	default:
+		// The first pass saw this row, so the replay at the COMMIT does not
+		// recover it.
+		for _, id := range ids {
+			lm.txnState(id).rebuilding = true
+		}
 		return true
 	}
 	if d.due == nil {
