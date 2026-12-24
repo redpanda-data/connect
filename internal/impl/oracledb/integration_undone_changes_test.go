@@ -163,19 +163,20 @@ oracledb_cdc:
 
 	// The last row shows that every transaction before it was read.
 	db.MustExec("INSERT INTO " + rows + " VALUES (999, 1)")
-	byTxn := make(map[string][]string)
 	require.Eventually(t, func() bool {
-		clear(byTxn)
-		var last bool
-		for _, m := range batch.Clone() {
-			txn, _ := m.MetaGet("transaction_id")
-			change := describeChange(t, m)
-			byTxn[txn] = append(byTxn[txn], change)
-			last = last || change == "insert ID=999 V=1"
-		}
-		return last
+		return slices.ContainsFunc(batch.Clone(), func(m *service.Message) bool {
+			change, err := describeChange(m)
+			return err == nil && change == "insert ID=999 V=1"
+		})
 	}, 2*time.Minute, time.Second)
 
+	byTxn := make(map[string][]string)
+	for _, m := range batch.Clone() {
+		txn, _ := m.MetaGet("transaction_id")
+		change, err := describeChange(m)
+		require.NoError(t, err)
+		byTxn[txn] = append(byTxn[txn], change)
+	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, byTxn[xids[i]])
@@ -186,12 +187,15 @@ oracledb_cdc:
 // describeChange prints a delivered change as its operation and its columns by
 // name. A value over 100 characters is printed as its first character and its
 // length.
-func describeChange(t *testing.T, m *service.Message) string {
-	t.Helper()
+func describeChange(m *service.Message) (string, error) {
 	b, err := m.AsBytes()
-	require.NoError(t, err)
+	if err != nil {
+		return "", err
+	}
 	var row map[string]any
-	require.NoError(t, json.Unmarshal(b, &row))
+	if err := json.Unmarshal(b, &row); err != nil {
+		return "", err
+	}
 
 	op, _ := m.MetaGet("operation")
 	parts := []string{op}
@@ -202,5 +206,5 @@ func describeChange(t *testing.T, m *service.Message) string {
 		}
 		parts = append(parts, col+"="+val)
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, " "), nil
 }
