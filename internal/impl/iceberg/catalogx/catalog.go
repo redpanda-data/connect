@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -104,11 +105,13 @@ func NewClient(ctx context.Context, load Loader, namespace []string) (*Client, e
 // RESTLoader returns a Loader that creates a new REST catalog from cfg on each
 // call. A cfg with an unsupported auth type gives a Loader that always fails.
 func RESTLoader(cfg Config) Loader {
-	opts, err := restOptions(cfg)
-	if err != nil {
-		return func(context.Context) (catalog.Catalog, error) { return nil, err }
-	}
 	return func(ctx context.Context) (catalog.Catalog, error) {
+		// Build the options on each call. Clients of different tables call the
+		// Loader at the same time, and iceberg-go changes the values it gets.
+		opts, err := restOptions(cfg)
+		if err != nil {
+			return nil, err
+		}
 		restCatalog, err := rest.NewCatalog(ctx, "rest", cfg.URL, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("creating REST catalog: %w", redact.Error(err, redact.Conns(cfg.URL)))
@@ -117,7 +120,8 @@ func RESTLoader(cfg Config) Loader {
 	}
 }
 
-// restOptions converts cfg to the options of the iceberg-go REST catalog.
+// restOptions converts cfg to the options of the iceberg-go REST catalog. Use
+// the result for one catalog only.
 func restOptions(cfg Config) ([]rest.Option, error) {
 	var opts []rest.Option
 
@@ -156,7 +160,8 @@ func restOptions(cfg Config) ([]rest.Option, error) {
 		opts = append(opts, rest.WithPrefix(cfg.Prefix))
 	}
 	if cfg.AdditionalProps != nil {
-		opts = append(opts, rest.WithAdditionalProps(cfg.AdditionalProps))
+		// iceberg-go keeps this map and writes the merged catalog config into it.
+		opts = append(opts, rest.WithAdditionalProps(maps.Clone(cfg.AdditionalProps)))
 	}
 
 	// Configure custom headers
