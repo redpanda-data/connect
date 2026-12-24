@@ -3023,8 +3023,13 @@ oracledb_cdc:
 		blocked   = make(chan struct{})
 		release   = make(chan struct{})
 	)
-	gate := false // when true, the consumer blocks on its first batch until release is closed
+	gate := false // when true, the consumer blocks on its first batch of test data until release is closed
 	consume := func(ctx context.Context, mb service.MessageBatch) error {
+		// The warmup row can be delivered again after the restart, because a
+		// background transaction of Oracle can hold the checkpoint below it.
+		// Blocking on that batch would pause the query too early, before it
+		// has started on the test data.
+		hasTestData := false
 		outMu.Lock()
 		for _, msg := range mb {
 			b, err := msg.AsBytes()
@@ -3033,8 +3038,9 @@ oracledb_cdc:
 			require.NoError(t, json.Unmarshal(b, &row))
 			ids[fmt.Sprint(row["ID"])]++
 			total++
+			hasTestData = hasTestData || row["NOTE"] != "warmup"
 		}
-		shouldBlock := gate
+		shouldBlock := gate && hasTestData
 		outMu.Unlock()
 
 		if shouldBlock {
@@ -3116,6 +3122,19 @@ oracledb_cdc:
 	var onlineSeq, groups int64
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT SEQUENCE# FROM V$LOG WHERE STATUS = 'CURRENT'").Scan(&onlineSeq))
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM V$LOG").Scan(&groups))
+
+	// The connector does not mine past LAST_REDO_CHANGE#, which Oracle refreshes
+	// only every few seconds. If the value is still below the online log, the
+	// first window ends in the archived log, and the paused query never reads the
+	// log that is reused below.
+	t.Log("Waiting until Oracle reports the online rows as written redo...")
+	var onlineSCN int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT CURRENT_SCN FROM V$DATABASE").Scan(&onlineSCN))
+	require.Eventually(t, func() bool {
+		var writtenSCN int64
+		err := db.QueryRowContext(ctx, "SELECT MIN(LAST_REDO_CHANGE#) FROM V$THREAD WHERE STATUS = 'OPEN'").Scan(&writtenSCN)
+		return err == nil && writtenSCN > onlineSCN
+	}, 30*time.Second, 200*time.Millisecond, "LAST_REDO_CHANGE# did not pass the online rows")
 
 	t.Log("Relaunching component with a consumer that blocks mid-window...")
 	outMu.Lock()
