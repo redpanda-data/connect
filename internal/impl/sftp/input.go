@@ -259,7 +259,21 @@ func (s *sftpReader) Connect(ctx context.Context) error {
 	}
 	s.sshClosed = watchSSHClose(s.sshClient)
 
+	// Open an SFTP session before reporting success. A server that accepts
+	// SSH but refuses SFTP sessions then fails Connect, and benthos backs off
+	// between attempts. Otherwise Connect would succeed, the next read would
+	// fail with service.ErrNotConnected, and the input would redial about
+	// ten times a second. The session goes back to the pool for the reads.
+	client, err := s.sftpClientPool.Acquire(ctx)
+	if err != nil {
+		// Drop the connection, so that the next Connect starts over instead
+		// of reporting success with no paths expanded.
+		s.closeConnLocked(ctx)
+		return err
+	}
+
 	if s.watcherEnabled && s.pathProvider == nil {
+		s.sftpClientPool.Release(client)
 		s.pathProvider = &watcherPathProvider{
 			clientPool:   s.sftpClientPool,
 			mgr:          s.mgr,
@@ -278,15 +292,8 @@ func (s *sftpReader) Connect(ctx context.Context) error {
 		// ones not read yet (including any file a lost connection
 		// interrupted) are still queued. Expanding them again would read
 		// every file a second time.
+		s.sftpClientPool.Release(client)
 		return nil
-	}
-
-	client, err := s.sftpClientPool.Acquire(ctx)
-	if err != nil {
-		// Drop the connection, so that the next Connect starts over instead
-		// of reporting success with no paths expanded.
-		s.closeConnLocked(ctx)
-		return err
 	}
 
 	var expanded []string

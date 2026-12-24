@@ -315,3 +315,32 @@ func TestSFTPInputWatcherConnectionDropDuringFirstPoll(t *testing.T) {
 	require.NoError(t, ackSecond(ctx, nil))
 	assert.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, got)
 }
+
+// A server that accepts SSH but always refuses SFTP sessions must fail
+// Connect, so that benthos backs off between attempts. If Connect succeeded,
+// every read would fail with service.ErrNotConnected, and benthos would redial
+// after only 100ms, forever.
+func TestSFTPInputConnectFailsWhenSFTPSessionsAreRefused(t *testing.T) {
+	for _, watcher := range []bool{false, true} {
+		t.Run(fmt.Sprintf("watcher=%t", watcher), func(t *testing.T) {
+			srv := startTestSFTPServer(t)
+			srv.writeFile(t, "a.txt", "a")
+
+			// The first connection works, and every later one refuses SFTP
+			// sessions.
+			srv.setHooks(testSFTPServerHooks{refuseSFTP: func(conn int) bool { return conn > 0 }})
+
+			r := newTestSFTPReader(t, srv, watcher)
+			connectLikeInput(t, r)
+			srv.dropConnections()
+			waitForSSHClose(t, r)
+
+			ctx := t.Context()
+			_, _, err := r.ReadBatch(ctx)
+			require.ErrorIs(t, err, service.ErrNotConnected)
+			for range 3 {
+				require.Error(t, r.Connect(ctx))
+			}
+		})
+	}
+}
