@@ -171,7 +171,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		string(SnapshotModeNone),
 		string(SnapshotModeSnapshotOnly),
 		string(SnapshotModeSnapshotAndStream)).
-		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming. Only tables with a `" + ociFieldSnapshotFilters + "` entry are snapshotted in primary key order. Rows of other tables arrive in no guaranteed order.").
+		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming. Snapshot rows arrive in no guaranteed order.").
 		ShortDescription("Controls snapshot behaviour, from skipping it entirely to a full snapshot before streaming.").
 		Optional().
 		Version("4.99.0"),
@@ -190,7 +190,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		LintRule(`root = if this <= 0 { [ "` + ociFieldMaxParallelSnapshotTables + ` must be greater than 0" ] }`),
 	).
 	Field(service.NewIntField(ociFieldSnapshotMaxBatchSize).
-		Description("The maximum number of rows fetched per query when taking a snapshot of a table that is paged by primary key. This applies to tables with a `" + ociFieldSnapshotFilters + "` entry configured. It also applies to tables with a primary key that are split into parallel range chunks, which happens only when `" + ociFieldMaxParallelSnapshotTables + "` is greater than 1. All other tables are streamed through a single unordered cursor, where this value only paces how often a cancellation is checked.").
+		Description("The maximum number of rows fetched per query when taking a snapshot of a table that is paged by primary key. Only tables split into parallel range chunks are paged, which happens only when `" + ociFieldMaxParallelSnapshotTables + "` is greater than 1. All other tables, including those with a `" + ociFieldSnapshotFilters + "` entry, are streamed through a single unordered cursor, where this value only paces how often a cancellation is checked.").
 		Default(1000).
 		LintRule(`root = if this <= 0 { [ "` + ociFieldSnapshotMaxBatchSize + ` must be greater than 0" ] }`),
 	).
@@ -282,9 +282,9 @@ This cache is designed for low-latency stores with cheap per-operation cost. Red
 	Field(service.NewStringMapField(ociFieldSnapshotFilters).
 		Description(`A map of fully-qualified table names (for example ` + "`" + `SCHEMA.TABLE` + "`" + `) to SQL ` + "`" + `SELECT` + "`" + ` queries that override the default snapshot query for each table. Use this to filter or shape the rows captured during the initial snapshot.
 
-Each query must project every column of the table's primary key (all columns of a composite key), even if it otherwise selects only a subset of columns. During a snapshot, Redpanda Connect pages through a table's rows by filtering and sorting on the full primary key against the query's own result set. If a primary key column isn't projected, the snapshot fails part-way through, after the first batch of rows is read.
+Each query is run once, exactly as written, and its rows are streamed through a single cursor in one ` + "`READ ONLY`" + ` transaction. Rows arrive in no guaranteed order. An ` + "`ORDER BY`" + ` in the query still applies, and Oracle may have to sort the result before it returns the first row. The query doesn't need to project the primary key columns, and the table doesn't need a primary key. The time the query takes to return its first row must stay under ` + "`" + ociFieldSocketTimeout + "`" + `. Before version 4.125.0, these tables were paged in primary key order.
 
-A table with a query here is never split into parallel chunks, whatever ` + "`" + ociFieldMaxParallelSnapshotTables + "`" + ` is set to. A single reader pages through it in one ` + "`READ ONLY`" + ` transaction. It is also read without flashback queries (` + "`AS OF SCN`" + `), so it reflects the table when that transaction starts rather than the SCN captured at the start of the snapshot.`).Version("4.101.0").
+A table with a query here is never split into parallel chunks, whatever ` + "`" + ociFieldMaxParallelSnapshotTables + "`" + ` is set to. It is also read without flashback queries (` + "`AS OF SCN`" + `), so it reflects the table when its transaction starts rather than the SCN captured at the start of the snapshot.`).Version("4.101.0").
 		ShortDescription("A map of fully-qualified table names to SELECT queries, overriding the default snapshot query per table.").
 		Example(map[string]any{
 			"TESTDB.USERS":    "SELECT * FROM TESTDB.USERS",

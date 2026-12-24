@@ -18,13 +18,9 @@ import (
 )
 
 func TestBuildKeysetPageQuery(t *testing.T) {
-	const (
-		baseTableRef = `"S"."T" AS OF SCN 42`
-		customQuery  = `SELECT "ID", "NAME" FROM "S"."T" WHERE "ACTIVE" = 1`
-	)
+	const baseTableRef = `"S"."T" AS OF SCN 42`
 	tests := []struct {
 		name         string
-		customQuery  string
 		pk           []string
 		lastSeen     map[string]any
 		maxInclusive map[string]any
@@ -66,23 +62,16 @@ func TestBuildKeysetPageQuery(t *testing.T) {
 			wantArgs:  []any{1, 1, 2},
 		},
 		{
-			name:        "custom query first page is not wrapped",
-			customQuery: customQuery,
-			pk:          []string{"ID"},
-			wantQuery:   customQuery + ` ORDER BY "ID" FETCH FIRST 10 ROWS ONLY`,
-		},
-		{
-			name:        "custom query with a bound is wrapped",
-			customQuery: customQuery,
-			pk:          []string{"ID"},
-			lastSeen:    map[string]any{"ID": 5},
-			wantQuery:   `SELECT * FROM (` + customQuery + `) t WHERE (("ID" > :1)) ORDER BY "ID" FETCH FIRST 10 ROWS ONLY`,
-			wantArgs:    []any{5},
+			name:      "three column composite key lower bound",
+			pk:        []string{"A", "B", "C"},
+			lastSeen:  map[string]any{"A": 1, "B": 2, "C": 3},
+			wantQuery: `SELECT * FROM "S"."T" AS OF SCN 42 WHERE (("A" > :1) OR ("A" = :2 AND "B" > :3) OR ("A" = :4 AND "B" = :5 AND "C" > :6)) ORDER BY "A", "B", "C" FETCH FIRST 10 ROWS ONLY`,
+			wantArgs:  []any{1, 1, 2, 1, 2, 3},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			query, args := buildKeysetPageQuery(baseTableRef, tt.customQuery, tt.pk, tt.lastSeen, tt.maxInclusive, 10)
+			query, args := buildKeysetPageQuery(baseTableRef, tt.pk, tt.lastSeen, tt.maxInclusive, 10)
 
 			assert.Equal(t, tt.wantQuery, query)
 			assert.Equal(t, tt.wantArgs, args)

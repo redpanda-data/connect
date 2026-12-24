@@ -124,47 +124,6 @@ func TestIntegrationSnapshot(t *testing.T) {
 		}
 	})
 
-	t.Run("TwoColumnCompositeKey_WithFilterPagination", func(t *testing.T) {
-		// Offset col1 so these rows occupy a disjoint key range from
-		// TwoColumnCompositeKey_FullScan, which shares this table and is never
-		// truncated between subtests.
-		const col1Offset = 100
-
-		var totalRows int
-		for i := range 10 {
-			for j := range 5 {
-				totalRows++
-				db.MustExec("INSERT INTO "+db.Schema+".composite_key_test (col1, col2, data) VALUES (:1, :2, :3)", col1Offset+i, j, "test-data")
-			}
-		}
-
-		publisher := &publisherStub{}
-		tables := []replication.UserTable{
-			{Schema: db.Schema, Name: "COMPOSITE_KEY_TEST"},
-		}
-		filters := map[string]string{
-			db.Schema + ".COMPOSITE_KEY_TEST": fmt.Sprintf("SELECT col1, col2, data FROM "+db.Schema+".COMPOSITE_KEY_TEST WHERE col1 >= %d", col1Offset),
-		}
-
-		snapshot, err := replication.NewSnapshot(t.Context(), connStr, tables, filters, publisher, false, replication.UnboundedNumberPrecise, "", nil, service.NewLoggerFromSlog(log), service.MockResources().Metrics())
-		require.NoError(t, err)
-		defer snapshot.Close()
-
-		scn, err := snapshot.Prepare(t.Context())
-		require.NoError(t, err)
-		require.NotZero(t, scn)
-
-		// A snapshot filter forces the PK-keyset pagination path, exercising the
-		// composite-key lexicographic WHERE/ORDER BY construction in querySnapshotTable.
-		err = snapshot.Read(t.Context(), 1, 10)
-		require.NoError(t, err)
-
-		assert.Equalf(t, totalRows, publisher.count(), "Expected all %d rows to be captured during snapshot", totalRows)
-		for i, msg := range publisher.messagesCopy() {
-			assert.Equalf(t, scn, msg.SCN, "Expected snapshot message[%d] to carry the captured SCN", i)
-		}
-	})
-
 	t.Run("ThreeColumnCompositeKey_FullScan", func(t *testing.T) {
 		var totalRows int
 		for i := range 5 {
@@ -199,48 +158,126 @@ func TestIntegrationSnapshot(t *testing.T) {
 			assert.Equalf(t, scn, msg.SCN, "Expected snapshot message[%d] to carry the captured SCN", i)
 		}
 	})
+}
 
-	t.Run("ThreeColumnCompositeKey_WithFilterPagination", func(t *testing.T) {
-		// Offset col1 so these rows occupy a disjoint key range from
-		// ThreeColumnCompositeKey_FullScan, which shares this table and is never
-		// truncated between subtests.
-		const col1Offset = 100
+func TestIntegrationSnapshotFilters(t *testing.T) {
+	integration.CheckSkip(t)
 
-		var totalRows int
-		for i := range 5 {
-			for j := range 3 {
-				for k := range 4 {
-					totalRows++
-					db.MustExec("INSERT INTO "+db.Schema+".three_col_key_test (col1, col2, col3, data) VALUES (:1, :2, :3, :4)", col1Offset+i, j, k, "test-data")
-				}
-			}
-		}
+	connStr, db := oracledbtest.SetupTestWithOracleDBVersion(t)
 
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".filtered_test", `
+		CREATE TABLE `+db.Schema+`.filtered_test (
+			col1 NUMBER(10) NOT NULL,
+			col2 NUMBER(10) NOT NULL,
+			data NVARCHAR2(100),
+			CONSTRAINT filtered_test_pk PRIMARY KEY (col1, col2)
+		)`))
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), db.Schema+".filtered_no_pk_test", `
+		CREATE TABLE `+db.Schema+`.filtered_no_pk_test (
+			id   NUMBER(10) NOT NULL,
+			data NVARCHAR2(100)
+		)`))
+
+	const (
+		totalRows = 250
+		minCol1   = 10
+		batchSize = 7
+	)
+	// 101 is coprime with totalRows, so n visits every value in [0, totalRows) once.
+	for i := range totalRows {
+		n := (i * 101) % totalRows
+		db.MustExec("INSERT INTO "+db.Schema+".filtered_test (col1, col2, data) VALUES (:1, :2, :3)", n/5, n%5, fmt.Sprintf("row-%03d", n))
+		db.MustExec("INSERT INTO "+db.Schema+".filtered_no_pk_test (id, data) VALUES (:1, :2)", n, fmt.Sprintf("row-%03d", n))
+	}
+	// The filters keep the rows from minN up, which is many times batchSize.
+	const minN = minCol1 * 5
+
+	// Wait for DDL changes to settle before taking snapshots (ORA-01466).
+	time.Sleep(2 * time.Second)
+
+	// read snapshots one filtered table, returning the published rows in publish order.
+	read := func(t *testing.T, table, query string) ([]any, error) {
+		t.Helper()
 		publisher := &publisherStub{}
-		tables := []replication.UserTable{
-			{Schema: db.Schema, Name: "THREE_COL_KEY_TEST"},
-		}
-		filters := map[string]string{
-			db.Schema + ".THREE_COL_KEY_TEST": fmt.Sprintf("SELECT col1, col2, col3, data FROM "+db.Schema+".THREE_COL_KEY_TEST WHERE col1 >= %d", col1Offset),
-		}
+		userTable := replication.UserTable{Schema: db.Schema, Name: table}
 
-		snapshot, err := replication.NewSnapshot(t.Context(), connStr, tables, filters, publisher, false, replication.UnboundedNumberPrecise, "", nil, service.NewLoggerFromSlog(log), service.MockResources().Metrics())
+		snapshot, err := replication.NewSnapshot(t.Context(), connStr, []replication.UserTable{userTable},
+			map[string]string{userTable.FullName(): query}, publisher, false,
+			replication.UnboundedNumberPrecise, "", nil, service.MockResources().Logger(), service.MockResources().Metrics())
 		require.NoError(t, err)
 		defer snapshot.Close()
 
 		scn, err := snapshot.Prepare(t.Context())
 		require.NoError(t, err)
-		require.NotZero(t, scn)
 
-		// A snapshot filter forces the PK-keyset pagination path, exercising the
-		// composite-key lexicographic WHERE/ORDER BY construction in querySnapshotTable.
-		err = snapshot.Read(t.Context(), 1, 8)
-		require.NoError(t, err)
+		// Several workers, which a filtered table must not be split between.
+		if err := snapshot.Read(t.Context(), 4, batchSize); err != nil {
+			return nil, err
+		}
 
-		assert.Equalf(t, totalRows, publisher.count(), "Expected all %d rows to be captured during snapshot", totalRows)
+		var rows []any
 		for i, msg := range publisher.messagesCopy() {
 			assert.Equalf(t, scn, msg.SCN, "Expected snapshot message[%d] to carry the captured SCN", i)
+			assert.Equalf(t, replication.MessageOperationRead, msg.Operation, "Expected snapshot message[%d] to be a read", i)
+			rows = append(rows, msg.Data)
 		}
+		return rows, nil
+	}
+
+	filterQuery := func(columns, table, column string, lowest int) string {
+		return fmt.Sprintf("SELECT %s FROM %s.%s WHERE %s >= %d", columns, db.Schema, table, column, lowest)
+	}
+	dataValues := func(rows []any) []string {
+		values := make([]string, 0, len(rows))
+		for _, row := range rows {
+			m, ok := row.(map[string]any)
+			require.Truef(t, ok, "Expected message data to be a map[string]any, got %T", row)
+			values = append(values, fmt.Sprint(m["DATA"]))
+		}
+		return values
+	}
+	// wantData is the data column of the rows n in [from, totalRows).
+	wantData := func(from int) []string {
+		var values []string
+		for n := from; n < totalRows; n++ {
+			values = append(values, fmt.Sprintf("row-%03d", n))
+		}
+		return values
+	}
+
+	t.Run("CompositePrimaryKeyTable", func(t *testing.T) {
+		rows, err := read(t, "FILTERED_TEST", filterQuery("col1, col2, data", "filtered_test", "col1", minCol1))
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantData(minN), dataValues(rows))
+	})
+
+	t.Run("FilterWithoutPrimaryKeyColumns", func(t *testing.T) {
+		rows, err := read(t, "FILTERED_TEST", filterQuery("data", "filtered_test", "col1", minCol1))
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantData(minN), dataValues(rows))
+	})
+
+	t.Run("TableWithoutPrimaryKey", func(t *testing.T) {
+		rows, err := read(t, "FILTERED_NO_PK_TEST", filterQuery("id, data", "filtered_no_pk_test", "id", minN))
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantData(minN), dataValues(rows))
+	})
+
+	t.Run("FilterWithTrailingSemicolon", func(t *testing.T) {
+		// Config validation accepts a trailing semicolon, so the query must run too.
+		rows, err := read(t, "FILTERED_TEST", filterQuery("data", "filtered_test", "col1", minCol1)+";")
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantData(minN), dataValues(rows))
+	})
+
+	t.Run("FilterWithOrderBy", func(t *testing.T) {
+		// Descending, so the order can't come from the primary key or from how rows were inserted.
+		rows, err := read(t, "FILTERED_TEST", filterQuery("data", "filtered_test", "col1", minCol1)+" ORDER BY data DESC")
+		require.NoError(t, err)
+
+		want := wantData(minN)
+		slices.Reverse(want)
+		assert.Equal(t, want, dataValues(rows))
 	})
 }
 
