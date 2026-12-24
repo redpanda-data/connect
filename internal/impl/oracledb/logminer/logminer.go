@@ -322,6 +322,11 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}
 }
 
+// MinedSCN returns the position that mining has reached. Before the first window
+// is mined, that is the start position. It is not synchronized, so call it only
+// after ReadChanges returned.
+func (lm *LogMiner) MinedSCN() uint64 { return lm.currentSCN }
+
 // Close releases all statements prepared over the lifetime of a ReadChanges
 // call, along with those owned by the session manager and log file
 // collector. It must only be called once the dedicated connection those
@@ -1580,7 +1585,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	rows, err := stmt.QueryContext(ctx, queryArgs...) //nolint:rowserrcheck
 	if err != nil {
-		return lastSCN, fmt.Errorf("querying logminer: %w", err)
+		return lastSCN, fmt.Errorf("querying logminer: %w", lm.windowTimeout(err, endSCN))
 	}
 
 	// The reader owns rows and closes it before closing batches, so once
@@ -1612,7 +1617,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	// batches is closed, so the reader has finished writing readErr.
 	if readErr != nil {
-		return lastSCN, fmt.Errorf("reading rows from logminer: %w", readErr)
+		return lastSCN, fmt.Errorf("reading rows from logminer: %w", lm.windowTimeout(readErr, endSCN))
 	}
 
 	return lastSCN, nil
