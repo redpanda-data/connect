@@ -434,15 +434,12 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// through this committer, so nothing else records concurrently).
 	c.writes.reset()
 
-	// The snapshot current at entry bounds the post-commit orphan scan: only
-	// snapshots landed after this marker can reference the files this call
-	// writes (paths are uuid-stamped), and among them may be our OWN
+	// The metadata at entry bounds the post-commit orphan scan: only
+	// snapshots landed after its current snapshot can reference the files
+	// this call writes (paths are uuid-stamped), and among them may be our OWN
 	// landed-but-superseded attempt, whose files must survive cleanup even
 	// when an external rewriter has already replaced the current snapshot.
-	startSnapshotID := int64(-1)
-	if snap := c.table.CurrentSnapshot(); snap != nil {
-		startSnapshotID = snap.SnapshotID
-	}
+	startMeta := c.table.Metadata()
 
 	// A stable commit-id, generated once before the retry loop, makes this
 	// copy-on-write commit idempotent across a reload: commitLocked stamps it into
@@ -519,7 +516,7 @@ func (c *committer) commitOverwrite(ctx context.Context, input OverwriteInput) e
 	// nothing at all (see cleanupOrphanedOverwriteFiles).
 	if written := c.writes.snapshot(); len(written) > 0 && (res.landed != landedYes || res.retried) &&
 		c.mayRemoveWritten(res.landed, len(written)) {
-		c.cleanupOrphanedOverwriteFiles(ctx, written, startSnapshotID)
+		c.cleanupOrphanedOverwriteFiles(ctx, written, startMeta)
 	}
 	// After the orphan sweep, so the sweep's reference scan runs against
 	// exactly the table the data commit produced.
