@@ -221,7 +221,13 @@ func newSFTPReaderFromParsed(conf *service.ParsedConfig, mgr *service.Resources)
 
 		client, err := sftp.NewClient(s.sshClient)
 		if err != nil {
-			return nil, fmt.Errorf("creating SFTP client: %w", err)
+			// The SSH connection may still be up but unable to open SFTP
+			// sessions (e.g. the server's per-connection session limit is
+			// used up). Report it as not connected, so that the input drops
+			// this connection and starts on a fresh one, as the output does.
+			// Otherwise every read would fail on the same connection forever.
+			s.log.With("error", err).Warnf("Failed to open an SFTP session on %s, reconnecting", s.address)
+			return nil, fmt.Errorf("creating SFTP client: %w: %w", service.ErrNotConnected, err)
 		}
 
 		return client, nil
@@ -282,20 +288,28 @@ func (s *sftpReader) Connect(ctx context.Context) error {
 		s.closeConnLocked(ctx)
 		return err
 	}
-	defer s.sftpClientPool.Release(client)
 
-	spp := new(staticPathProvider)
-	s.pathProvider = spp
-
+	var expanded []string
 	for _, path := range s.paths {
 		expandedPaths, err := client.Glob(path)
 		if err != nil {
 			s.log.Warnf("Failed to scan files from path %v: %s", path, err)
 			continue
 		}
-		spp.expandedPaths = append(spp.expandedPaths, expandedPaths...)
+		expanded = append(expanded, expandedPaths...)
+	}
+	err = checkGlobConn(client)
+	s.sftpClientPool.Release(client)
+	if err != nil {
+		// Reconnecting does not expand the paths again, so the paths a lost
+		// connection kept from being expanded would never be read. Drop the
+		// connection and leave the path provider unset, so that the next
+		// Connect expands every path.
+		s.closeConnLocked(ctx)
+		return err
 	}
 
+	s.pathProvider = &staticPathProvider{expandedPaths: expanded}
 	return nil
 }
 
@@ -758,6 +772,12 @@ type watcherPathProvider struct {
 	expandedPaths []fileInfo
 	nextPoll      time.Time
 	followUpPoll  bool
+	// firstPollQueued holds the paths queued by a first poll that a lost
+	// connection cut short. The next poll is a first poll again, so that the
+	// pending markers it did not reach are recovered, but the pending
+	// markers of these paths are this process's own and must not queue them
+	// a second time.
+	firstPollQueued map[string]struct{}
 }
 
 func (w *watcherPathProvider) Next(ctx context.Context) (fileInfo, bool, error) {
@@ -781,6 +801,7 @@ func (w *watcherPathProvider) Next(ctx context.Context) (fileInfo, bool, error) 
 			return fileInfo{}, false, fmt.Errorf("expanding new paths: %w", err)
 		}
 		w.followUpPoll = true
+		w.firstPollQueued = nil
 	}
 }
 
@@ -859,9 +880,20 @@ func (w *watcherPathProvider) findNewPaths(ctx context.Context) error {
 					continue
 				}
 
-				switch decideWatcherAction(v, found, w.followUpPoll, w.cacheMode, info.ModTime()) {
+				followUp := w.followUpPoll
+				if _, ok := w.firstPollQueued[path]; ok {
+					followUp = true
+				}
+
+				switch decideWatcherAction(v, found, followUp, w.cacheMode, info.ModTime()) {
 				case watcherProcess:
 					w.expandedPaths = append(w.expandedPaths, fileInfo{path: path, modTime: info.ModTime()})
+					if !w.followUpPoll {
+						if w.firstPollQueued == nil {
+							w.firstPollQueued = map[string]struct{}{}
+						}
+						w.firstPollQueued[path] = struct{}{}
+					}
 					if err = cache.Set(ctx, path, w.pendingMarker(info.ModTime()), nil); err != nil {
 						// Mark the file target as pending so that we do not reprocess it
 						w.mgr.Logger().With("error", err, "path", path).Warn("Failed to mark path as pending")
@@ -874,6 +906,9 @@ func (w *watcherPathProvider) findNewPaths(ctx context.Context) error {
 				}
 			}
 		}
+		// Without this check, a poll whose globs lost the connection finds
+		// no files, and the watcher keeps polling the dead connection.
+		connErr = checkGlobConn(client)
 	}); cerr != nil {
 		return fmt.Errorf("error obtaining cache: %v", cerr)
 	}

@@ -17,6 +17,8 @@ package sftp
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,8 +39,29 @@ type testSFTPServer struct {
 	hostKey string
 	dir     string
 
-	mu    sync.Mutex
-	conns []net.Conn
+	mu       sync.Mutex
+	conns    []net.Conn
+	accepted int
+	hooks    testSFTPServerHooks
+}
+
+// testSFTPServerHooks let a test fail the server at exact points. Each hook
+// gets the index of the connection, counting from 0 in the order accepted.
+type testSFTPServerHooks struct {
+	// refuseSFTP refuses the sftp subsystem on a connection, as a server
+	// whose per-connection session limit is used up does.
+	refuseSFTP func(conn int) bool
+	// onPacket is called with the type of each SFTP request before the
+	// server handles it. It can call dropConnections, so that the request
+	// fails with a lost connection.
+	onPacket func(conn int, packetType byte)
+}
+
+// setHooks sets the hooks used by connections accepted from now on.
+func (s *testSFTPServer) setHooks(h testSFTPServerHooks) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hooks = h
 }
 
 func startTestSFTPServer(t *testing.T) *testSFTPServer {
@@ -77,14 +100,16 @@ func startTestSFTPServer(t *testing.T) *testSFTPServer {
 			}
 			srv.mu.Lock()
 			srv.conns = append(srv.conns, conn)
+			idx, hooks := srv.accepted, srv.hooks
+			srv.accepted++
 			srv.mu.Unlock()
-			go srv.serve(conn, conf)
+			go srv.serve(conn, conf, idx, hooks)
 		}
 	}()
 	return srv
 }
 
-func (s *testSFTPServer) serve(conn net.Conn, conf *ssh.ServerConfig) {
+func (s *testSFTPServer) serve(conn net.Conn, conf *ssh.ServerConfig, idx int, hooks testSFTPServerHooks) {
 	_, chans, reqs, err := ssh.NewServerConn(conn, conf)
 	if err != nil {
 		conn.Close()
@@ -104,10 +129,17 @@ func (s *testSFTPServer) serve(conn net.Conn, conf *ssh.ServerConfig) {
 		go func() {
 			for req := range chReqs {
 				ok := req.Type == "subsystem" && len(req.Payload) > 4 && string(req.Payload[4:]) == "sftp"
+				if ok && hooks.refuseSFTP != nil && hooks.refuseSFTP(idx) {
+					ok = false
+				}
 				_ = req.Reply(ok, nil)
 				if ok {
 					go func() {
-						srv, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(s.dir))
+						var rwc io.ReadWriteCloser = ch
+						if hooks.onPacket != nil {
+							rwc = &packetWatcher{Channel: ch, onPacket: func(t byte) { hooks.onPacket(idx, t) }}
+						}
+						srv, err := sftp.NewServer(rwc, sftp.WithServerWorkingDirectory(s.dir))
 						if err != nil {
 							ch.Close()
 							return
@@ -119,6 +151,35 @@ func (s *testSFTPServer) serve(conn net.Conn, conf *ssh.ServerConfig) {
 			}
 		}()
 	}
+}
+
+// SFTP request packet types, from draft-ietf-secsh-filexfer-02.
+const (
+	sftpPacketOpenDir byte = 11
+	sftpPacketStat    byte = 17
+)
+
+// packetWatcher calls onPacket with the type of each SFTP packet read from
+// the channel, before the server reads the packet. Each packet is a 4-byte
+// length, then the type byte.
+type packetWatcher struct {
+	ssh.Channel
+	onPacket func(packetType byte)
+	buf      []byte
+}
+
+func (w *packetWatcher) Read(p []byte) (int, error) {
+	n, err := w.Channel.Read(p)
+	w.buf = append(w.buf, p[:n]...)
+	for len(w.buf) >= 5 {
+		size := int(binary.BigEndian.Uint32(w.buf))
+		if len(w.buf) < 4+size {
+			break
+		}
+		w.onPacket(w.buf[4])
+		w.buf = w.buf[4+size:]
+	}
+	return n, err
 }
 
 // dropConnections closes every connection the server has accepted, as an

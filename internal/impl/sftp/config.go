@@ -319,6 +319,17 @@ func watchSSHClose(client *ssh.Client) <-chan struct{} {
 	return closed
 }
 
+// checkGlobConn reports an error if client's connection was lost while it
+// expanded glob patterns. Glob ignores I/O errors, as filepath.Glob does, so a
+// lost connection looks like a pattern that matched nothing. A request after
+// the globs fails if the connection was lost.
+func checkGlobConn(client *sftp.Client) error {
+	if _, err := client.Getwd(); err != nil && isConnLostErr(err) {
+		return fmt.Errorf("checking the connection after expanding paths: %w", err)
+	}
+	return nil
+}
+
 // isClosed reports whether ch has been closed. A nil channel is never closed.
 func isClosed(ch <-chan struct{}) bool {
 	select {
