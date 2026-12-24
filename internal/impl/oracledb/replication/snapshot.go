@@ -488,7 +488,7 @@ func (s *Snapshot) snapshotTableFullScanTask(table UserTable, query string, maxB
 			return err
 		})
 		if err != nil {
-			return fmt.Errorf("processing snapshot table scan: %w", err)
+			return fmt.Errorf("processing snapshot table scan of '%s': %w", table.FullName(), err)
 		}
 		tracker.done(numRowsProcessed)
 		return nil

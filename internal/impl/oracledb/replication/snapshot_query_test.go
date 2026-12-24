@@ -115,8 +115,11 @@ func (p *recordingPublisher) Publish(_ context.Context, msg *MessageEvent) error
 
 func (*recordingPublisher) Close() {}
 
-func TestSnapshotReadFilteredTableRunsFilterOnce(t *testing.T) {
-	const filter = `SELECT ID FROM S.T WHERE ID > 1`
+// newMockFilteredSnapshot returns a Snapshot of one table with filter as its snapshot
+// filter. The mock expects the session setup and the start of the READ ONLY transaction,
+// so the caller adds what happens inside it.
+func newMockFilteredSnapshot(t *testing.T, filter string) (*Snapshot, sqlmock.Sqlmock, *recordingPublisher) {
+	t.Helper()
 
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -128,16 +131,11 @@ func TestSnapshotReadFilteredTableRunsFilterOnce(t *testing.T) {
 	}
 	mock.ExpectBegin()
 	mock.ExpectExec(`^SET TRANSACTION READ ONLY$`).WillReturnResult(sqlmock.NewResult(0, 0))
-	// Anchored, so an appended ORDER BY or FETCH FIRST fails. sqlmock also fails any query
-	// it doesn't expect, such as a primary key lookup or a second run of the filter.
-	mock.ExpectQuery(`^` + regexp.QuoteMeta(filter) + `$`).
-		WillReturnRows(sqlmock.NewRows([]string{"ID"}).AddRow("2").AddRow("3"))
-	mock.ExpectRollback()
 
 	resources := service.MockResources()
 	publisher := &recordingPublisher{}
 	table := UserTable{Schema: "S", Name: "T"}
-	s := &Snapshot{
+	return &Snapshot{
 		db:                      &snapshotDB{pool: db, backoff: *DefaultSnapshotConnBackoff(), log: resources.Logger()},
 		tables:                  []UserTable{table},
 		filters:                 map[string]string{table.FullName(): filter},
@@ -145,11 +143,39 @@ func TestSnapshotReadFilteredTableRunsFilterOnce(t *testing.T) {
 		log:                     resources.Logger(),
 		snapshotStatusMetric:    resources.Metrics().NewGauge("status", "table"),
 		snapshotRowsTotalMetric: resources.Metrics().NewCounter("rows", "table"),
-	}
+	}, mock, publisher
+}
+
+func TestSnapshotReadFilteredTableRunsFilterOnce(t *testing.T) {
+	const filter = `SELECT ID FROM S.T WHERE ID > 1`
+	s, mock, publisher := newMockFilteredSnapshot(t, filter)
+
+	// Anchored, so an appended ORDER BY or FETCH FIRST fails. sqlmock also fails any query
+	// it doesn't expect, such as a primary key lookup or a second run of the filter.
+	mock.ExpectQuery(`^` + regexp.QuoteMeta(filter) + `$`).
+		WillReturnRows(sqlmock.NewRows([]string{"ID"}).AddRow("2").AddRow("3"))
+	mock.ExpectRollback()
 
 	// Several workers must not make a filtered table look up its key to chunk it.
 	require.NoError(t, s.Read(t.Context(), 4, 10))
 
 	require.NoError(t, mock.ExpectationsWereMet())
 	assert.Len(t, publisher.events, 2)
+}
+
+func TestSnapshotReadFilterQueryErrorNamesTable(t *testing.T) {
+	const filter = `SELECT NOPE FROM S.T`
+	s, mock, publisher := newMockFilteredSnapshot(t, filter)
+
+	queryErr := goora.NewOracleError(904)
+	mock.ExpectQuery(`^` + regexp.QuoteMeta(filter) + `$`).WillReturnError(queryErr)
+	mock.ExpectRollback()
+
+	err := s.Read(t.Context(), 1, 10)
+
+	// The filter is user-written SQL, so the error must say which table's filter failed.
+	require.ErrorContains(t, err, "'S.T'")
+	require.ErrorIs(t, err, queryErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+	assert.Empty(t, publisher.events)
 }
