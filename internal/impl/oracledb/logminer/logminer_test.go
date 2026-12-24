@@ -623,8 +623,8 @@ func TestLowWatermarkSCN(t *testing.T) {
 		excludeTxnID sqlredo.TransactionID
 		// dmlTxns gives the start SCN of each open transaction. Each one has one DML event.
 		dmlTxns map[sqlredo.TransactionID]uint64
-		// lobTxns gives the start SCN of each open transaction that has no DML events
-		// and is marked with IncludeInLowWatermark.
+		// lobTxns gives the start SCN of each open transaction that has no DML
+		// events, as one with only LOB changes.
 		lobTxns map[sqlredo.TransactionID]uint64
 		want    uint64
 	}{
@@ -655,7 +655,6 @@ func TestLowWatermarkSCN(t *testing.T) {
 			}
 			for txnID, scn := range tt.lobTxns {
 				require.NoError(t, cache.StartTransaction(t.Context(), txnID, scn))
-				require.NoError(t, cache.IncludeInLowWatermark(t.Context(), txnID))
 			}
 
 			assert.Equal(t, tt.want, cache.LowWatermarkSCN(tt.excludeTxnID))
@@ -764,9 +763,9 @@ func TestCommitCheckpointStaysBelowOpenLOBTransaction(t *testing.T) {
 	}
 }
 
-// TestLOBTransactionReleasesCheckpointOnEnd verifies that a transaction held by
-// IncludeInLowWatermark no longer holds back the checkpoint after it commits or
-// rolls back.
+// TestLOBTransactionReleasesCheckpointOnEnd verifies that a transaction with
+// only LOB events no longer holds back the checkpoint after it commits or rolls
+// back.
 func TestLOBTransactionReleasesCheckpointOnEnd(t *testing.T) {
 	for _, end := range []sqlredo.Operation{sqlredo.OpRollback, sqlredo.OpCommit} {
 		t.Run(end.String(), func(t *testing.T) {
@@ -863,118 +862,115 @@ func (p *publisherStub) CheckpointWindow(_ context.Context, scn replication.SCN)
 
 func (*publisherStub) Close() {}
 
-// TestIncludeInLowWatermark verifies IncludeInLowWatermark on each transaction
-// cache implementation. A discarded transaction is one that exceeded the max
-// event buffer of 1.
-func TestIncludeInLowWatermark(t *testing.T) {
+// TestResetTransaction verifies ResetTransaction on each transaction cache
+// implementation. A reset transaction has no events but stays open at its start
+// SCN, and the low watermark counts it until it commits.
+func TestResetTransaction(t *testing.T) {
 	ctx := t.Context()
-	dml := &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}
-
-	caches := map[string]func(maxEvents int) TransactionCache{
-		"in memory": func(maxEvents int) TransactionCache {
-			return NewInMemoryCache(maxEvents, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
-		},
-		"connect cache resource": func(maxEvents int) TransactionCache {
-			res := service.MockResources(service.MockResourcesOptAddCache("txn_cache"))
-			cfg := TransactionCacheConfig{CacheName: "txn_cache", CacheKey: "oracledb_cdc", MaxEvents: maxEvents}
-			return NewConnectCacheResource(res, cfg, res.Metrics(), service.NewLoggerFromSlog(slog.Default()))
-		},
-	}
+	oldRow := &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "OLD"}
+	newRow := &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "NEW"}
 
 	tests := []struct {
-		name         string
-		maxEvents    int
-		excludeTxnID sqlredo.TransactionID
-		setup        func(t *testing.T, c TransactionCache)
-		want         uint64
+		name             string
+		maxEvents        int
+		setup            func(t *testing.T, c TransactionCache)
+		wantInCache      bool
+		wantTables       []string
+		wantLowWatermark uint64
 	}{
 		{
-			name: "marked transaction without events is counted at its start SCN",
+			name: "reset drops the events and keeps the start SCN",
 			setup: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, oldRow))
+				require.NoError(t, c.AddEvent(ctx, "txA", 102, oldRow))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
 			},
-			want: 100,
+			wantInCache:      true,
+			wantTables:       []string{},
+			wantLowWatermark: 100,
 		},
 		{
-			name: "unmarked transaction without events is not counted",
+			name: "events after a reset replace the old events",
 			setup: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, oldRow))
+				require.NoError(t, c.AddEvent(ctx, "txA", 102, oldRow))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, newRow))
 			},
-			want: math.MaxUint64,
+			wantInCache:      true,
+			wantTables:       []string{"NEW"},
+			wantLowWatermark: 100,
 		},
 		{
-			name: "marking is idempotent",
+			name: "a START mined again after a reset keeps the start SCN",
 			setup: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
-			},
-			want: 100,
-		},
-		{
-			name: "a later event does not change the start SCN",
-			setup: func(t *testing.T, c TransactionCache) {
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, oldRow))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
-				require.NoError(t, c.AddEvent(ctx, "txA", 150, dml))
 			},
-			want: 100,
+			wantInCache:      true,
+			wantTables:       []string{},
+			wantLowWatermark: 100,
 		},
 		{
-			name: "marking a missing transaction does nothing",
+			name: "reset of a missing transaction does nothing",
 			setup: func(t *testing.T, c TransactionCache) {
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "missing"))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
 			},
-			want: math.MaxUint64,
+			wantInCache:      false,
+			wantLowWatermark: math.MaxUint64,
 		},
 		{
-			name:      "marking a discarded transaction does nothing",
+			// The event after the reset shows that the transaction stays
+			// discarded. If the reset cleared the discarded mark, AddEvent would
+			// open the transaction again.
+			name:      "reset of a discarded transaction does nothing",
 			maxEvents: 1,
 			setup: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.AddEvent(ctx, "txA", 101, dml))
-				require.NoError(t, c.AddEvent(ctx, "txA", 102, dml))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, oldRow))
+				require.NoError(t, c.AddEvent(ctx, "txA", 102, oldRow))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
+				require.NoError(t, c.AddEvent(ctx, "txA", 103, newRow))
 			},
-			want: math.MaxUint64,
+			wantInCache:      false,
+			wantLowWatermark: math.MaxUint64,
 		},
 		{
-			name:         "excluded transaction is not counted",
-			excludeTxnID: "txA",
+			name: "committed transaction is no longer counted after a reset",
 			setup: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
-				require.NoError(t, c.StartTransaction(ctx, "txB", 200))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txB"))
-			},
-			want: 200,
-		},
-		{
-			name: "committed transaction is no longer counted",
-			setup: func(t *testing.T, c TransactionCache) {
-				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
+				require.NoError(t, c.AddEvent(ctx, "txA", 101, oldRow))
+				require.NoError(t, c.ResetTransaction(ctx, "txA"))
 				require.NoError(t, c.CommitTransaction(ctx, "txA"))
 			},
-			want: math.MaxUint64,
-		},
-		{
-			name: "rolled back transaction is no longer counted",
-			setup: func(t *testing.T, c TransactionCache) {
-				require.NoError(t, c.StartTransaction(ctx, "txA", 100))
-				require.NoError(t, c.IncludeInLowWatermark(ctx, "txA"))
-				require.NoError(t, c.RollbackTransaction(ctx, "txA"))
-			},
-			want: math.MaxUint64,
+			wantInCache:      false,
+			wantLowWatermark: math.MaxUint64,
 		},
 	}
-	for cacheName, newCache := range caches {
+	for cacheName, newCache := range newTestCaches() {
 		for _, test := range tests {
 			t.Run(cacheName+"/"+test.name, func(t *testing.T) {
 				c := newCache(test.maxEvents)
 				test.setup(t, c)
-				assert.Equal(t, test.want, c.LowWatermarkSCN(test.excludeTxnID))
+
+				txn, err := c.GetTransaction(ctx, "txA")
+				require.NoError(t, err)
+				if !test.wantInCache {
+					assert.Nil(t, txn)
+				} else {
+					require.NotNil(t, txn)
+					assert.Equal(t, uint64(100), txn.SCN)
+					tables := []string{}
+					for _, ev := range txn.Events {
+						tables = append(tables, ev.Table)
+					}
+					assert.Equal(t, test.wantTables, tables)
+				}
+				assert.Equal(t, test.wantLowWatermark, c.LowWatermarkSCN(""))
 			})
 		}
 	}

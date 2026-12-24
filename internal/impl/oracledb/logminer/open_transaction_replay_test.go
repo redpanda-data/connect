@@ -123,9 +123,7 @@ func TestReplaySetComposition(t *testing.T) {
 
 					// Selected transactions are reset.
 					for _, txn := range test.txns {
-						got, err := cache.GetTransaction(ctx, txn.id)
-						require.NoError(t, err)
-						assert.Nil(t, got, txn.id)
+						requireReset(t, cache, txn.id, txn.start)
 					}
 				})
 			}
@@ -217,11 +215,8 @@ func TestOpenTxnBookkeeping(t *testing.T) {
 			replay, err := lm.planLOBReplay(ctx)
 			require.NoError(t, err)
 			require.NotNil(t, replay)
-			for _, id := range []sqlredo.TransactionID{"1.1.1", "1.1.2"} {
-				txn, err := cache.GetTransaction(ctx, id)
-				require.NoError(t, err)
-				require.Nil(t, txn, "reset")
-			}
+			requireReset(t, cache, "1.1.1", 10)
+			requireReset(t, cache, "1.1.2", 20)
 			require.Len(t, lm.openTxns, 2)
 			assert.Equal(t, t0.Add(time.Second), lm.openTxns["1.1.1"].startedAt)
 			assert.Equal(t, t0.Add(2*time.Second), lm.openTxns["1.1.2"].startedAt, "the row-less transaction keeps its entry")
@@ -295,8 +290,7 @@ func TestOpenTxnBookkeeping(t *testing.T) {
 			assert.Empty(t, lm.lobStates)
 			assert.Empty(t, lm.pendingLOBWrites)
 			assert.Empty(t, cache.OpenTransactions())
-			assert.Empty(t, eventlessOf(cache))
-			assert.Equal(t, uint64(math.MaxUint64), lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(math.MaxUint64), lm.txnCache.LowWatermarkSCN(""))
 		})
 	}
 }
@@ -332,17 +326,11 @@ func TestRowlessAlwaysReplayed(t *testing.T) {
 						assert.Equal(t, ids("T"), replay.rowless, "window %d", window)
 						assert.Equal(t, start, replay.fromSCN, "window %d", window)
 						assert.Equal(t, ids("T"), replay.txns, "in the replay set, window %d", window)
-						// Only the first replay resets a transaction (its START
-						// is fed again below); later windows find it as it was.
-						if window == 0 {
-							assert.NotContains(t, eventlessOf(cache), sqlredo.TransactionID("T"), "reset for the first replay")
-						} else {
-							assert.Contains(t, eventlessOf(cache), sqlredo.TransactionID("T"), "still tracked as row-less, window %d", window)
-						}
+						assert.Contains(t, eventlessOf(cache), sqlredo.TransactionID("T"), "still tracked as row-less, window %d", window)
 
 						feedThroughReplay(t, lm, replay, startEv(start, "T"))
 						lm.lobReplay = nil
-						assert.Equal(t, start, lm.lowWatermarkSCN(""), "window %d", window)
+						assert.Equal(t, start, lm.txnCache.LowWatermarkSCN(""), "window %d", window)
 					}
 				})
 			}
@@ -401,7 +389,7 @@ func TestRowlessReplayedAtEveryPosition(t *testing.T) {
 					require.NoError(t, err)
 					if s.nothing {
 						assert.Nil(t, replay, "step %d: nothing is open", i)
-						assert.Equal(t, uint64(math.MaxUint64), lm.lowWatermarkSCN(""), "step %d", i)
+						assert.Equal(t, uint64(math.MaxUint64), lm.txnCache.LowWatermarkSCN(""), "step %d", i)
 						continue
 					}
 					require.NotNil(t, replay, "step %d", i)
@@ -410,7 +398,7 @@ func TestRowlessReplayedAtEveryPosition(t *testing.T) {
 						feedThroughReplay(t, lm, replay, startEv(lm.openTxns[id].startSCN, id))
 					}
 					lm.lobReplay = nil
-					assert.NotEqual(t, uint64(math.MaxUint64), lm.lowWatermarkSCN(""), "step %d: it holds the checkpoint", i)
+					assert.NotEqual(t, uint64(math.MaxUint64), lm.txnCache.LowWatermarkSCN(""), "step %d: it holds the checkpoint", i)
 				}
 			})
 		}
@@ -458,16 +446,6 @@ func TestRowlessHoldsCheckpoint(t *testing.T) {
 			})
 		}
 	}
-
-	t.Run("replay transactions and row-less ones both count, minus the excluded one", func(t *testing.T) {
-		ctx := t.Context()
-		lm, _, cache := newMinerWithCache(t, newTestCaches()["in memory"](0), true)
-		lm.currentSCN = 1000
-		lm.lobReplay = &lobReplay{txns: ids("lob"), fromSCN: 700, processedSCN: 1000}
-		require.NoError(t, cache.StartTransaction(ctx, "txB", 910))
-		assert.Equal(t, uint64(700), lm.lowWatermarkSCN(""))
-		assert.Equal(t, uint64(910), lm.lowWatermarkSCN("lob"))
-	})
 }
 
 // TestStartOnlyCarriedOverReplay checks the replay carried over from a failed
@@ -498,10 +476,10 @@ func TestStartOnlyCarriedOverReplay(t *testing.T) {
 		assert.Equal(t, uint64(150), replay.processedSCN)
 	})
 
-	t.Run("a rollback failure part way carries row-less transactions over", func(t *testing.T) {
+	t.Run("a reset failure part way carries row-less transactions over", func(t *testing.T) {
 		ctx := t.Context()
 		lm, _, inner := newMinerWithCache(t, newTestCaches()["in memory"](0), true)
-		cache := &failingRollbackCache{TransactionCache: inner, failID: "t2", fail: true}
+		cache := &failingResetCache{TransactionCache: inner, failID: "t2", fail: true}
 		lm.txnCache = cache
 		lm.currentSCN = 100
 		for id, scn := range map[sqlredo.TransactionID]uint64{"t1": 90, "t2": 80} {
@@ -599,7 +577,7 @@ func TestRowlessReplayedEveryWindow(t *testing.T) {
 
 			// The low watermark as seen while each contents query is served.
 			lowDuring := map[int]uint64{}
-			r.onQuery = func(call int) { lowDuring[call] = r.lm.lowWatermarkSCN("") }
+			r.onQuery = func(call int) { lowDuring[call] = r.lm.txnCache.LowWatermarkSCN("") }
 
 			for cycle := 1; cycle <= cycles; cycle++ {
 				r.mustCycle(rigBase + uint64(cycle)*100)
@@ -712,7 +690,7 @@ func TestRowlessReplayAfterFailure(t *testing.T) {
 				}
 				require.NotNil(t, r.lm.lobReplay, "the replay is kept for the retry")
 				assert.Equal(t, ids(xidT), r.lm.lobReplay.rowless, "T is carried over as row-less")
-				assert.Equal(t, uint64(1009), r.checkpoint(), "the transaction is out of the cache, the replay holds the checkpoint")
+				assert.Equal(t, uint64(1009), r.checkpoint(), "the reset transaction holds the checkpoint")
 
 				// The retry replays it again.
 				r.mustCycle(1200)
@@ -942,7 +920,7 @@ func TestRowlessEnd(t *testing.T) {
 						assert.Equal(t, []any{"u"}, r.ids())
 					} else {
 						assert.Equal(t, r.lm.currentSCN, r.checkpoint(), "nothing holds the checkpoint")
-						assert.Equal(t, uint64(math.MaxUint64), r.lm.lowWatermarkSCN(""))
+						assert.Equal(t, uint64(math.MaxUint64), r.lm.txnCache.LowWatermarkSCN(""))
 						assert.Nil(t, r.lm.lobReplay)
 
 						// The next window is an ordinary one.
@@ -1666,7 +1644,7 @@ func TestMaxTransactionAgeCheckpoint(t *testing.T) {
 			replay, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
 			assert.Nil(t, replay)
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""))
 			assert.Equal(t, uint64(500), minedCheckpointSCNOf(m.lm), "the checkpoint is the position")
 		})
 	})
@@ -1682,7 +1660,7 @@ func TestMaxTransactionAgeCheckpoint(t *testing.T) {
 			replay, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
 			require.NotNil(t, replay)
-			assert.Equal(t, uint64(200), m.lm.lowWatermarkSCN(""), "the replayed transaction holds the checkpoint")
+			assert.Equal(t, uint64(200), m.lm.txnCache.LowWatermarkSCN(""), "the replayed transaction holds the checkpoint")
 
 			feedThroughReplay(t, m.lm, replay,
 				stamped(startEv(200, "1.1.2"), 9*time.Minute), stamped(ckptInsert(201, "1.1.2", "x"), 9*time.Minute),
@@ -1743,7 +1721,7 @@ func TestMaxTransactionAgeRowlessThenEvents(t *testing.T) {
 		require.Len(t, m.logs.discardWarnings(), 1)
 		assert.Contains(t, m.warningFor("1.1.1"), "20m0s", "its age is that of its START")
 		requireDiscarded(t, m, "1.1.1")
-		assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""))
+		assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""))
 	})
 }
 
@@ -1758,7 +1736,7 @@ func TestMaxTransactionAgeRowless(t *testing.T) {
 		openPlanTxns(t, m.lm, planTxn{id: id, start: 100})
 		advanceClock(t, m.lm, 10*time.Minute)
 		m.lm.currentSCN = 500
-		require.Equal(t, uint64(100), m.lm.lowWatermarkSCN(""), "setup: it holds the checkpoint")
+		require.Equal(t, uint64(100), m.lm.txnCache.LowWatermarkSCN(""), "setup: it holds the checkpoint")
 		require.Equal(t, 10*time.Minute, m.lm.oldestTransactionAge(), "setup: it is counted")
 	}
 	discard := func(t *testing.T, m *ageMiner) {
@@ -1782,7 +1760,7 @@ func TestMaxTransactionAgeRowless(t *testing.T) {
 			requireDiscarded(t, m, id)
 			assert.Empty(t, eventlessOf(m.cache))
 			assert.Nil(t, m.lm.lobReplay)
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""))
 			assert.Equal(t, uint64(500), minedCheckpointSCNOf(m.lm), "the checkpoint is the position")
 			assert.Zero(t, m.lm.oldestTransactionAge())
 		})
@@ -1802,7 +1780,7 @@ func TestMaxTransactionAgeRowless(t *testing.T) {
 			}
 			requireDiscarded(t, m, id)
 			assert.Empty(t, eventlessOf(m.cache), "a re-mined START does not track it again")
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""))
 			assert.Len(t, m.logs.discardWarnings(), 1, "no second warning")
 			assert.Zero(t, m.lm.oldestTransactionAge())
 
@@ -1907,7 +1885,7 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 	requireNoState := func(t *testing.T, m *ageMiner) {
 		t.Helper()
 		requireDiscarded(t, m, "1.1.1")
-		assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""), "the checkpoint is not held")
+		assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""), "the checkpoint is not held")
 		assert.Empty(t, m.pub.messages)
 	}
 
@@ -1953,7 +1931,7 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 			feedLateRows(t, m, 11*time.Minute)
 			requireDiscarded(t, m, "1.1.1")
 			assert.Equal(t, 3*time.Minute, m.lm.oldestTransactionAge(), "aged to the discarded transaction's later redo time")
-			assert.Equal(t, uint64(300), m.lm.lowWatermarkSCN(""), "the real transaction holds the checkpoint")
+			assert.Equal(t, uint64(300), m.lm.txnCache.LowWatermarkSCN(""), "the real transaction holds the checkpoint")
 
 			// A skipped row of an older timestamp does not move it back.
 			require.NoError(t, m.lm.processRedoEvent(t.Context(), stamped(ckptInsert(531, "1.1.1", "y"), 9*time.Minute)))
@@ -1983,7 +1961,7 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 
 				require.NoError(t, m.lm.processRedoEvent(ctx, stamped(startEv(600, "1.1.1"), 13*time.Minute)))
 				require.NoError(t, m.lm.processRedoEvent(ctx, stamped(ckptInsert(601, "1.1.1", "reused"), 13*time.Minute)))
-				assert.Equal(t, uint64(600), m.lm.lowWatermarkSCN(""))
+				assert.Equal(t, uint64(600), m.lm.txnCache.LowWatermarkSCN(""))
 				require.NoError(t, m.lm.processRedoEvent(ctx, stamped(commitEv(610, "1.1.1"), 13*time.Minute)))
 				require.Len(t, m.pub.messages, 1)
 				assert.Equal(t, "reused", m.pub.messages[0].Data.(map[string]any)["ID"])
@@ -1994,8 +1972,8 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 }
 
 // TestMaxTransactionAgeCarriedOverReplay checks an over-age transaction
-// carried over from a failed replay window. The failed attempt reset it out of
-// the cache, so it is discarded only once the retry has re-mined it.
+// carried over from a failed replay window. It is discarded on the retry, whether
+// or not the failed attempt mined it again.
 func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 	twoTxns := func(t *testing.T, m *ageMiner) *lobReplay {
 		openPlanTxns(t, m.lm,
@@ -2010,31 +1988,18 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 		return first
 	}
 
-	t.Run("reset out of the cache", func(t *testing.T) {
+	t.Run("not re-mined", func(t *testing.T) {
 		forEachAgeMiner(t, false, testMaxAge, func(t *testing.T, m *ageMiner) {
 			twoTxns(t, m)
 			advanceClock(t, m.lm, 7*time.Minute) // the window fails, and 1.1.1 is over age
+
 			retry, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
 			require.NotNil(t, retry)
-			assert.Equal(t, ids("1.1.1", "1.1.2"), retry.txns, "it is carried over, not discarded")
-			assert.Equal(t, uint64(100), retry.fromSCN)
-			assert.Empty(t, m.logs.discardWarnings())
-			assert.Equal(t, uint64(100), m.lm.lowWatermarkSCN(""))
-
-			feedThroughReplay(t, m.lm, retry,
-				stamped(startEv(100, "1.1.1"), 0), stamped(ckptInsert(101, "1.1.1", "a"), 0),
-				stamped(startEv(200, "1.1.2"), 3*time.Minute), stamped(ckptInsert(201, "1.1.2", "b"), 3*time.Minute))
-			m.lm.lobReplay = nil
-
-			m.lm.currentSCN = 600
-			next, err := m.lm.planLOBReplay(t.Context())
-			require.NoError(t, err)
-			require.NotNil(t, next)
-			assert.Equal(t, ids("1.1.2"), next.txns)
-			assert.Equal(t, uint64(200), next.fromSCN, "it no longer starts at the discarded START")
-			require.Len(t, m.logs.discardWarnings(), 1)
+			assert.Equal(t, ids("1.1.2"), retry.txns, "the discarded transaction is not re-mined")
 			requireDiscarded(t, m, "1.1.1")
+			require.Len(t, m.logs.discardWarnings(), 1)
+			assert.Equal(t, uint64(200), m.lm.txnCache.LowWatermarkSCN(""), "it no longer holds the checkpoint")
 		})
 	})
 
@@ -2054,7 +2019,7 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 		})
 	})
 
-	t.Run("a row-less transaction reset out of the cache", func(t *testing.T) {
+	t.Run("a row-less transaction, not re-mined", func(t *testing.T) {
 		forEachAgeMiner(t, false, testMaxAge, func(t *testing.T, m *ageMiner) {
 			openPlanTxns(t, m.lm, planTxn{id: "1.1.1", start: 100})
 			advanceClock(t, m.lm, 4*time.Minute) // under the limit
@@ -2062,29 +2027,16 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 			first, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
 			require.NotNil(t, first)
-			requireNoTransactions(t, m.cache, "1.1.1") // reset for the replay
-			advanceClock(t, m.lm, 7*time.Minute)       // the window fails, and it is over age
+			assert.Equal(t, uint64(100), m.lm.txnCache.LowWatermarkSCN(""), "it holds the checkpoint")
+			advanceClock(t, m.lm, 7*time.Minute) // the window fails, and it is over age
+			assert.Equal(t, 7*time.Minute, m.lm.oldestTransactionAge(), "the gauge counts it")
 
 			retry, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
-			require.NotNil(t, retry)
-			assert.Equal(t, ids("1.1.1"), retry.txns, "it is carried over, not discarded")
-			assert.Equal(t, ids("1.1.1"), retry.rowless, "still as a row-less transaction")
-			assert.Empty(t, m.logs.discardWarnings())
-			assert.Equal(t, uint64(100), m.lm.lowWatermarkSCN(""), "it holds the checkpoint")
-			assert.Equal(t, 7*time.Minute, m.lm.oldestTransactionAge(), "and the gauge counts it")
-
-			// The retry re-mines its START, so it is in the cache again, and the
-			// next plan discards it.
-			feedThroughReplay(t, m.lm, retry, stamped(startEv(100, "1.1.1"), 0))
-			m.lm.lobReplay = nil
-			m.lm.currentSCN = 600
-			next, err := m.lm.planLOBReplay(t.Context())
-			require.NoError(t, err)
-			assert.Nil(t, next)
+			assert.Nil(t, retry, "nothing is left to replay")
 			require.Len(t, m.logs.discardWarnings(), 1)
 			requireDiscarded(t, m, "1.1.1")
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""), "the checkpoint is released")
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""), "the checkpoint is released")
 			assert.Zero(t, m.lm.oldestTransactionAge())
 		})
 	})
@@ -2104,7 +2056,7 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 			require.NoError(t, err)
 			assert.Nil(t, retry, "nothing is left to replay")
 			requireDiscarded(t, m, "1.1.1")
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""), "the replay no longer holds the checkpoint")
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""), "the replay no longer holds the checkpoint")
 		})
 	})
 }
@@ -2133,7 +2085,7 @@ func TestMaxTransactionEventsThroughReader(t *testing.T) {
 			require.True(t, m.cache.IsDiscarded(id))
 			requireDiscarded(t, m, id)
 			assert.Equal(t, 2*time.Minute, m.lm.oldestTransactionAge(), "only the other transaction is counted")
-			assert.Equal(t, uint64(50), m.lm.lowWatermarkSCN(""), "only the other transaction holds the checkpoint")
+			assert.Equal(t, uint64(50), m.lm.txnCache.LowWatermarkSCN(""), "only the other transaction holds the checkpoint")
 
 			feedLateRows(t, m, 3*time.Minute)
 			requireDiscarded(t, m, id)
@@ -2142,7 +2094,7 @@ func TestMaxTransactionEventsThroughReader(t *testing.T) {
 			require.NoError(t, m.lm.processRedoEvent(ctx, stamped(commitEv(120, id), 4*time.Minute)))
 			assert.Empty(t, m.pub.messages, "nothing is emitted")
 			assert.False(t, m.cache.IsDiscarded(id), "the commit clears the mark")
-			assert.Equal(t, uint64(50), m.lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(50), m.lm.txnCache.LowWatermarkSCN(""))
 		})
 	})
 
@@ -2153,7 +2105,7 @@ func TestMaxTransactionEventsThroughReader(t *testing.T) {
 			require.NoError(t, m.lm.processRedoEvent(ctx, stamped(ckptInsert(102, id, "2"), 0)))
 			require.True(t, m.cache.IsDiscarded(id))
 			requireDiscarded(t, m, id)
-			assert.Equal(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""))
+			assert.Equal(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""))
 		})
 	})
 
@@ -2242,9 +2194,9 @@ func TestOldestAgeGauge(t *testing.T) {
 			replay, err := m.lm.planLOBReplay(t.Context())
 			require.NoError(t, err)
 			require.Len(t, replay.txns, 2)
-			requireNoTransactions(t, m.cache, "1.1.1") // reset for the replay
+			requireReset(t, m.cache, "1.1.1", 100)
+			requireReset(t, m.cache, "1.1.2", 50)
 			assert.Equal(t, 63*time.Minute, m.lm.oldestTransactionAge(), "the row-less one started an hour before the clock's start")
-			requireNoTransactions(t, m.cache, "1.1.2") // reset for the replay too
 		})
 	})
 
@@ -2311,7 +2263,7 @@ func TestOldestAgeGauge(t *testing.T) {
 					}
 					advanceClock(t, m.lm, 7*time.Minute)
 					assert.Contains(t, m.cache.OpenTransactions(), id)
-					assert.NotEqual(t, uint64(math.MaxUint64), m.lm.lowWatermarkSCN(""), "it holds the checkpoint")
+					assert.NotEqual(t, uint64(math.MaxUint64), m.lm.txnCache.LowWatermarkSCN(""), "it holds the checkpoint")
 					assert.Equal(t, 7*time.Minute, m.lm.oldestTransactionAge())
 				})
 			})

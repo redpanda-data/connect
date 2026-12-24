@@ -251,13 +251,11 @@ func TestRowlessLowWatermark(t *testing.T) {
 	tests := []struct {
 		name    string
 		exclude sqlredo.TransactionID
-		want    uint64 // minRowlessSCN
+		want    uint64
 	}{
-		{"nothing excluded", "", 100},
-		{"lowest excluded", "1.1.1", 200},
-		{"a middle one excluded", "1.1.2", 100},
-		{"highest excluded", "1.1.4", 100},
-		{"unknown transaction excluded", "9.9.9", 100},
+		{"nothing excluded", "", 50},
+		{"row-less transaction excluded", "1.1.1", 50},
+		{"unknown transaction excluded", "9.9.9", 50},
 		{"transaction with events excluded", "1.1.5", 100},
 	}
 	for cacheName, newCache := range newTestCaches() {
@@ -267,36 +265,26 @@ func TestRowlessLowWatermark(t *testing.T) {
 				eventlessFixture(t, lm)
 
 				assert.Equal(t, map[sqlredo.TransactionID]uint64{"1.1.1": 100, "1.1.2": 200, "1.1.3": 300, "1.1.4": 400}, eventlessOf(lm.txnCache), "every row-less transaction is tracked")
-				assert.Equal(t, test.want, lm.minRowlessSCN(test.exclude))
-
-				// The lowest of the row-less set and the transaction with events holds the checkpoint.
-				wantLow := test.want
-				if test.exclude != "1.1.5" {
-					wantLow = min(wantLow, 50)
-				}
-				assert.Equal(t, wantLow, lm.lowWatermarkSCN(test.exclude))
+				assert.Equal(t, test.want, lm.txnCache.LowWatermarkSCN(test.exclude))
 			})
 		}
 
 		t.Run(cacheName+"/the last row-less transaction still counts until it ends", func(t *testing.T) {
 			lm, _, _ := newMinerWithCache(t, newCache(0), false)
 			eventlessFixture(t, lm)
-			for _, id := range []sqlredo.TransactionID{"1.1.1", "1.1.2", "1.1.3"} {
+			for _, id := range []sqlredo.TransactionID{"1.1.1", "1.1.2", "1.1.3", "1.1.5"} {
 				require.NoError(t, lm.txnCache.RollbackTransaction(t.Context(), id))
 			}
-			assert.Equal(t, uint64(400), lm.minRowlessSCN(""), "the last row-less transaction still counts")
+			assert.Equal(t, uint64(400), lm.txnCache.LowWatermarkSCN(""), "the last row-less transaction still counts")
 			require.NoError(t, lm.txnCache.RollbackTransaction(t.Context(), "1.1.4"))
-			assert.Equal(t, uint64(math.MaxUint64), lm.minRowlessSCN(""), "none left")
+			assert.Equal(t, uint64(math.MaxUint64), lm.txnCache.LowWatermarkSCN(""), "none left")
 		})
 
 		t.Run(cacheName+"/no allocations per call", func(t *testing.T) {
 			lm, _, _ := newMinerWithCache(t, newCache(0), false)
 			eventlessFixture(t, lm)
-			lm.lobReplay = replayOf("1.1.1", "1.1.2")
-			lm.lobReplay.fromSCN = 100
-			lm.lowWatermarkSCN("1.1.2") // bind the visitor once
 			var got uint64
-			allocs := testing.AllocsPerRun(100, func() { got = lm.lowWatermarkSCN("1.1.2") })
+			allocs := testing.AllocsPerRun(100, func() { got = lm.txnCache.LowWatermarkSCN("1.1.2") })
 			assert.Equal(t, uint64(50), got)
 			assert.Zero(t, allocs)
 		})
