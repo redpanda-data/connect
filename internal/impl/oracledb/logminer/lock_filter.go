@@ -144,14 +144,40 @@ func (lm *LogMiner) takeLockChecks() {
 	}
 	// The position does not move back, so an older check is of no use anymore.
 	maps.DeleteFunc(lm.clearBelow, func(_ sqlredo.TransactionID, below uint64) bool { return below <= lm.currentSCN })
+	lm.lockChecks = slices.DeleteFunc(lm.lockChecks, func(check uint64) bool { return check <= lm.currentSCN })
 	if lm.clearBelow == nil {
 		lm.clearBelow = make(map[sqlredo.TransactionID]uint64)
 	}
 	for _, c := range lm.newLockChecks() {
+		lm.lockChecks = append(lm.lockChecks, c.scn)
 		for _, id := range c.clear {
 			lm.clearBelow[id] = c.scn
 		}
 	}
+}
+
+// endAtLastCheck returns end, or a lower SCN for a window to end at. If a
+// cleared transaction was last seen by a check below end, it can commit before
+// the next check. The next window would then have the COMMIT and no check to
+// use. So this window ends just below the last check in its range.
+//
+// It gives up at most half of the window for this, or a reader that lags could
+// not catch up. The transaction can then cost a re-read, which is always safe.
+func (lm *LogMiner) endAtLastCheck(end uint64) uint64 {
+	covered := true
+	for id := range lm.clearTransactions(lm.txnCache.OpenTransactions()) {
+		covered = covered && lm.clearBelow[id] > end
+	}
+	if covered {
+		return end
+	}
+	lowest := end - (end-lm.currentSCN)/2 // above the position
+	for _, scn := range slices.Backward(lm.lockChecks) {
+		if last := scn - 1; last <= end && last >= lowest {
+			return last
+		}
+	}
+	return end
 }
 
 // clearTransactions returns the open transactions that have no change of a
