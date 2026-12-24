@@ -654,7 +654,25 @@ func TerminateShared() error {
 // CDB$ROOT and FREEPDB1, and enables the database-level supplemental logging
 // that CDC needs. On error, it stops the container.
 func startContainer(ctx context.Context) (cfg containerCfg, err error) {
+	// Each connection uses one process. The default limit is 200, and Oracle
+	// uses about 95 itself. The parallel tests can need more than the rest on a
+	// machine with many cores, and the listener then refuses connections with
+	// ORA-12516. Oracle derives the sessions limit from it.
+	//
+	// Oracle reads the limit only when it starts, and the image has no variable
+	// for it. Oracle looks for spfileFREE.ora first and then for initFREE.ora,
+	// so rename the first (a binary file) and include it from the second. The
+	// image keeps these files in tmp_oradata, and its start script moves them to
+	// oradata and unpacks them.
+	const startWithProcessLimit = `set -e
+cd /opt/oracle/tmp_oradata/dbconfig/FREE/dbs
+mv spfileFREE.ora.gz spfileBase.ora.gz
+echo "spfile=/opt/oracle/oradata/dbconfig/FREE/dbs/spfileBase.ora" > initFREE.ora
+echo "processes=500" >> initFREE.ora
+exec /opt/oracle/runOracle_lite.sh`
+
 	container, err := testcontainers.Run(ctx, "container-registry.oracle.com/database/free:latest-lite",
+		testcontainers.WithCmd("bash", "-c", startWithProcessLimit),
 		testcontainers.WithExposedPorts("1521/tcp"),
 		testcontainers.WithEnv(map[string]string{
 			"ORACLE_PWD": "YourPassword123",
@@ -678,24 +696,6 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 		return cfg, err
 	}
 	cfg.container = container
-
-	// Each connection uses one process. The default limit is 200, and Oracle
-	// uses about 95 itself. The parallel tests can need more than the rest on a
-	// machine with many cores, and the listener then refuses connections with
-	// ORA-12516. The limit only changes with a restart, which takes about 4
-	// seconds. Oracle derives the sessions limit from it.
-	const raiseProcessLimit = `echo -e "ALTER SYSTEM SET PROCESSES=500 SCOPE=SPFILE;\nSHUTDOWN IMMEDIATE;\nSTARTUP;\nexit;" | sqlplus -S / as sysdba`
-	code, reader, err := container.Exec(ctx, []string{"bash", "-c", raiseProcessLimit}, tcexec.WithUser("oracle"), tcexec.Multiplexed())
-	if err != nil {
-		return cfg, fmt.Errorf("raising the process limit: %w", err)
-	}
-	out, err := io.ReadAll(reader)
-	if err != nil {
-		return cfg, fmt.Errorf("reading the output of the process limit change: %w", err)
-	}
-	if code != 0 || bytes.Contains(out, []byte("ORA-")) {
-		return cfg, fmt.Errorf("raising the process limit: exit code %d: %s", code, out)
-	}
 
 	port, err := container.MappedPort(ctx, "1521/tcp")
 	if err != nil {
