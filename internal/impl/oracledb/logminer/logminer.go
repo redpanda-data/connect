@@ -749,11 +749,10 @@ func capBelowOpenTxn(scn, lowWatermark uint64) uint64 {
 // processRedoEvent buffers emitted events until a commit or rollback event is processed at which
 // point the buffer can be flushed to the Connect pipeline or dropped.
 func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.RedoEvent) error {
-	// AddEvent creates a missing transaction only for a DML event. After a
-	// restart past its START, a transaction with only LOB events is not in the
-	// cache. Then the commit finds no transaction and drops the LOB data. To
-	// prevent this, start the transaction on its first LOB event. If the START was
-	// not mined, the SCN of this event is the start SCN.
+	// AddEvent creates a missing transaction only for a DML event. If the START
+	// was not mined, a transaction with only LOB events is not in the cache. Then
+	// the commit finds no transaction and drops the LOB data. To prevent this,
+	// start the transaction on its first LOB event, at the SCN of that event.
 	// StartTransaction does nothing if the transaction exists or was discarded.
 	// This check is before the switch because each LOB case has early returns,
 	// and it must run before the case creates the LOB state.
@@ -765,8 +764,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		return nil
 	}
 	isLOBEvent := op == sqlredo.OpSelectLobLocator || op == sqlredo.OpLobTrim || op == sqlredo.OpLobWrite
-	_, hasState := lm.lobStates[redoEvent.TransactionID]
-	if lm.cfg.LOBEnabled && isLOBEvent && !hasState && len(lm.pendingLOBWrites[redoEvent.TransactionID]) == 0 {
+	if lm.cfg.LOBEnabled && isLOBEvent && !lm.hasLOBState(redoEvent.TransactionID) {
 		if err := lm.txnCache.StartTransaction(ctx, redoEvent.TransactionID, redoEvent.SCN); err != nil {
 			return fmt.Errorf("starting transaction %s on LOB event: %w", redoEvent.TransactionID, err)
 		}

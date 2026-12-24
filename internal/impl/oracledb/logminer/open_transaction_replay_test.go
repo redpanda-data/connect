@@ -144,7 +144,6 @@ func TestOpenTxnStartedAt(t *testing.T) {
 		lm := newMiner(t)
 		require.NoError(t, lm.processRedoEvent(ctx, stamped(ckptInsert(100, "1.1.1", "1"), 6*time.Minute)))
 		assert.Equal(t, t0.Add(6*time.Minute), lm.openTxns["1.1.1"].startedAt)
-		assert.Equal(t, uint64(100), lm.openTxns["1.1.1"].startSCN)
 		advanceClock(t, lm, 10*time.Minute)
 		age, known := lm.transactionAge("1.1.1")
 		assert.True(t, known)
@@ -396,7 +395,7 @@ func TestRowlessReplayedAtEveryPosition(t *testing.T) {
 					require.NotNil(t, replay, "step %d", i)
 					for id := range replay.txns {
 						// A completed window re-mines the START of each transaction.
-						feedThroughReplay(t, lm, replay, startEv(lm.openTxns[id].startSCN, id))
+						feedThroughReplay(t, lm, replay, startEv(lm.txnCache.OpenTransactions()[id].StartSCN, id))
 					}
 					lm.lobReplay = nil
 					assert.NotEqual(t, uint64(math.MaxUint64), lm.txnCache.LowWatermarkSCN(""), "step %d: it holds the checkpoint", i)
@@ -1406,10 +1405,10 @@ func TestRowlessReplayAfterOra01368(t *testing.T) {
 	}
 }
 
-// TestReplayRollbackFailureIsRetried checks that a cache that cannot delete a
+// TestReplayResetFailureIsRetried checks that a cache that cannot delete a
 // replayed transaction's keys fails the cycle, and the next cycle replays the
 // same set with nothing lost or duplicated at the COMMIT.
-func TestReplayRollbackFailureIsRetried(t *testing.T) {
+func TestReplayResetFailureIsRetried(t *testing.T) {
 	res, fc := newFlakyCacheResources(t)
 	o := rigOpts{
 		cacheName: "connect cache resource", strategy: WindowStrategySCNWindow,
@@ -1973,8 +1972,8 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 }
 
 // TestMaxTransactionAgeCarriedOverReplay checks an over-age transaction
-// carried over from a failed replay window. It is discarded on the retry, whether
-// or not the failed attempt mined it again.
+// carried over from a failed replay window. It is discarded on the retry,
+// whether or not the failed attempt mined it again.
 func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 	twoTxns := func(t *testing.T, m *ageMiner) *lobReplay {
 		openPlanTxns(t, m.lm,
@@ -2016,7 +2015,7 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 			requireDiscarded(t, m, "1.1.1")
 			require.Len(t, m.logs.discardWarnings(), 1)
 			assert.Equal(t, ids("1.1.2"), retry.txns, "the discarded transaction is not re-mined")
-			assert.Equal(t, uint64(100), retry.fromSCN, "this window still starts at its START, which only delays the checkpoint")
+			assert.Equal(t, uint64(100), retry.fromSCN, "this window still starts at its START, which only re-reads more redo")
 		})
 	})
 

@@ -80,8 +80,6 @@ type openTxn struct {
 	// startedAt is the redo timestamp of the first row of the transaction this
 	// process mined. It is zero if unknown.
 	startedAt time.Time
-	// startSCN is the SCN of that first row.
-	startSCN uint64
 
 	// rows lists the buffered DML rows of the transaction in redo order. It
 	// lets a replay window add only the rows the buffer lacks instead of
@@ -188,7 +186,6 @@ func (lm *LogMiner) trackTxnRow(ev *sqlredo.RedoEvent) {
 	lm.advanceMinedAt(ev.Timestamp)
 	if st := lm.txnState(ev.TransactionID); st.startedAt.IsZero() {
 		st.startedAt = ev.Timestamp
-		st.startSCN = ev.SCN
 	}
 }
 
@@ -238,8 +235,11 @@ func (lm *LogMiner) endTxn(id sqlredo.TransactionID) {
 //     transaction is re-mined from its START until it commits, rolls back or
 //     is discarded, even if it has not changed a captured table so far.
 type lobReplay struct {
-	txns         map[sqlredo.TransactionID]struct{}
-	fromSCN      uint64 // lowest start SCN of txns
+	txns map[sqlredo.TransactionID]struct{}
+	// fromSCN is where the window starts to re-mine: the lowest start SCN of txns
+	// when they were selected. It does not go up when a transaction ends, so it
+	// can be lower than needed. That only re-mines more redo.
+	fromSCN      uint64
 	processedSCN uint64 // rows of other transactions at or below this SCN were already processed
 
 	// nonLOB is the subset of txns with no LOB changes, which the
@@ -309,8 +309,9 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		lobFromSCN:   math.MaxUint64,
 		processedSCN: lm.currentSCN,
 	}
-	// A replay left over from a failed attempt already reset its transactions,
-	// so what they held before is only known from it.
+	// A failed attempt already reset its transactions, so the cache no longer
+	// shows which of them had events or LOB changes. Only the replay left over
+	// from that attempt does.
 	if prev := lm.lobReplay; prev != nil {
 		for id := range prev.txns {
 			replay.txns[id] = struct{}{}
@@ -352,7 +353,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		return nil, nil
 	}
 
-	// Record the set before resetting it, so a rollback that fails part way
+	// Record the set before resetting it, so a reset that fails part way
 	// leaves the reset transactions carried over to the next attempt.
 	lm.lobReplay = replay
 	for id := range replay.txns {
@@ -398,7 +399,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	st.rowsAtReplayStart = 0
 	st.rebuilding = st.rebuilding || !st.recovering
 
-	// Distrust the index until the cache is empty again, so that a rollback
+	// Distrust the index until the cache is empty again, so that a reset
 	// that fails part way gets the transaction reset on the next attempt.
 	st.indexed, st.keep, st.reordered = false, false, false
 	st.rows, st.cursor = st.rows[:0], 0
@@ -686,16 +687,14 @@ func (lm *LogMiner) updateOldestAgeMetric() {
 }
 
 // oldestTransactionAge returns the age, in redo time, of the oldest open
-// transaction that is replayed or holds the checkpoint, or 0 if there is none.
-// That includes row-less transactions, which do both while they are open.
+// transaction, or 0 if there is none.
 func (lm *LogMiner) oldestTransactionAge() time.Duration {
 	oldest, _ := lm.oldestKnownTransactionAge()
 	return oldest
 }
 
 // oldestKnownTransactionAge is oldestTransactionAge that also reports whether
-// any such transaction has a known age, which discardOverAgeTransactions needs
-// to act on one.
+// any open transaction has a known age.
 func (lm *LogMiner) oldestKnownTransactionAge() (oldest time.Duration, known bool) {
 	for id := range lm.txnCache.OpenTransactions() {
 		if age, ok := lm.transactionAge(id); ok {
@@ -716,9 +715,9 @@ func (lm *LogMiner) replayStartHint(replay *lobReplay, sessionStart uint64) stri
 		oldestID  sqlredo.TransactionID
 		oldestSCN = uint64(math.MaxUint64)
 	)
-	for id := range replay.txns {
-		if st, exists := lm.openTxns[id]; exists && st.startSCN != 0 && st.startSCN < oldestSCN {
-			oldestID, oldestSCN = id, st.startSCN
+	for id, txn := range lm.txnCache.OpenTransactions() {
+		if replay.contains(id) && txn.StartSCN < oldestSCN {
+			oldestID, oldestSCN = id, txn.StartSCN
 		}
 	}
 	who := fmt.Sprintf("an open transaction started at SCN %d", replay.fromSCN)

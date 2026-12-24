@@ -621,44 +621,55 @@ func TestLowWatermarkSCN(t *testing.T) {
 	tests := []struct {
 		name         string
 		excludeTxnID sqlredo.TransactionID
-		// dmlTxns gives the start SCN of each open transaction. Each one has one DML event.
-		dmlTxns map[sqlredo.TransactionID]uint64
-		// lobTxns gives the start SCN of each open transaction that has no DML
-		// events, as one with only LOB changes.
-		lobTxns map[sqlredo.TransactionID]uint64
-		want    uint64
+		// withEvents and eventless give the start SCN of each open transaction.
+		withEvents map[sqlredo.TransactionID]uint64
+		eventless  map[sqlredo.TransactionID]uint64
+		want       uint64
 	}{
 		{
-			name: "no open state",
+			name: "nothing open",
 			want: math.MaxUint64,
 		},
 		{
-			name:    "lowest of DML and LOB transactions",
-			dmlTxns: map[sqlredo.TransactionID]uint64{"txB": 900},
-			lobTxns: map[sqlredo.TransactionID]uint64{"txC": 800, "txD": 850},
-			want:    800,
+			name:       "lowest is a transaction without events",
+			withEvents: map[sqlredo.TransactionID]uint64{"txB": 900},
+			eventless:  map[sqlredo.TransactionID]uint64{"txC": 800, "txD": 850},
+			want:       800,
 		},
 		{
-			name:         "committing transaction is excluded",
+			name:         "excluded transaction is not counted",
 			excludeTxnID: "txA",
-			dmlTxns:      map[sqlredo.TransactionID]uint64{"txA": 700},
-			lobTxns:      map[sqlredo.TransactionID]uint64{"txA": 710, "txB": 900},
+			withEvents:   map[sqlredo.TransactionID]uint64{"txA": 700},
+			eventless:    map[sqlredo.TransactionID]uint64{"txB": 900},
 			want:         900,
 		},
+		{
+			name:         "excluded transaction without events is not counted",
+			excludeTxnID: "txA",
+			eventless:    map[sqlredo.TransactionID]uint64{"txA": 700, "txB": 900},
+			want:         900,
+		},
+		{
+			name:         "unknown excluded transaction changes nothing",
+			excludeTxnID: "txZ",
+			withEvents:   map[sqlredo.TransactionID]uint64{"txA": 700},
+			want:         700,
+		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cache := NewInMemoryCache(0, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
-			for txnID, scn := range tt.dmlTxns {
-				require.NoError(t, cache.StartTransaction(t.Context(), txnID, scn))
-				require.NoError(t, cache.AddEvent(t.Context(), txnID, scn, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
-			}
-			for txnID, scn := range tt.lobTxns {
-				require.NoError(t, cache.StartTransaction(t.Context(), txnID, scn))
-			}
-
-			assert.Equal(t, tt.want, cache.LowWatermarkSCN(tt.excludeTxnID))
-		})
+	for cacheName, newCache := range newTestCaches() {
+		for _, tt := range tests {
+			t.Run(cacheName+"/"+tt.name, func(t *testing.T) {
+				cache := newCache(0)
+				for id, scn := range tt.withEvents {
+					require.NoError(t, cache.StartTransaction(t.Context(), id, scn))
+					require.NoError(t, cache.AddEvent(t.Context(), id, scn, testDML))
+				}
+				for id, scn := range tt.eventless {
+					require.NoError(t, cache.StartTransaction(t.Context(), id, scn))
+				}
+				assert.Equal(t, tt.want, cache.LowWatermarkSCN(tt.excludeTxnID))
+			})
+		}
 	}
 }
 

@@ -38,7 +38,8 @@ type TransactionCache interface {
 	// OpenTransactions returns every transaction that has not committed, rolled
 	// back or been discarded. That includes one without buffered events: LogMiner
 	// can withhold a row until later redo is mined, so its first row can still
-	// come.
+	// come. The result is a copy, so the caller can change the cache while it
+	// iterates.
 	OpenTransactions() map[sqlredo.TransactionID]OpenTransaction
 	// DiscardTransaction drops the buffered events of a transaction and ignores
 	// its later events until it commits or rolls back. The transaction no
@@ -132,7 +133,9 @@ func (tc *InMemoryCache) AddEvent(_ context.Context, txnID sqlredo.TransactionID
 		}
 	} else {
 		// The first run starts at the current SCN, which can be past the START
-		// of an open transaction.
+		// of an open transaction. After a restart, the checkpoint can be past
+		// the START of a transaction that was discarded, because the discard
+		// is only remembered in memory.
 		tc.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
 		t := &Transaction{
 			ID:     txnID,

@@ -113,7 +113,7 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 	}
 
 	if m == nil {
-		// Expected after a restart (see InMemoryCache.AddEvent).
+		// The START was not mined (see InMemoryCache.AddEvent).
 		c.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
 		m = &serializedTransactionMetadata{ID: txnID, SCN: scn, EventCount: 0}
 		c.open[txnID] = OpenTransaction{StartSCN: scn}
@@ -322,14 +322,14 @@ func (c *ConnectCacheResource) OpenTransactions() map[sqlredo.TransactionID]Open
 // event count back at 0. The metadata has the old count until the last write,
 // so after an error a retry deletes the same keys.
 func (c *ConnectCacheResource) ResetTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
-	if c.IsDiscarded(txnID) {
-		return nil
-	}
 	m, err := c.readMetadata(ctx, txnID)
 	if err != nil {
 		return fmt.Errorf("reading metadata for resetting transaction %s: %w", txnID, err)
 	}
 	if m == nil {
+		// It is missing or discarded, or its metadata expired in the cache. In
+		// that last case it stays in c.open, so it still holds the checkpoint
+		// until its START is mined again.
 		return nil
 	}
 	var delErr error
