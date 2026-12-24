@@ -441,6 +441,46 @@ END;`, strconv.Itoa(i))
 	}
 }
 
+// TestIntegrationOracleDBCDCOverlappingTransactions opens several transactions
+// at once and commits them one after the other, each in a later window. A
+// window that stops at such a COMMIT leaves the redo after it to the next one,
+// which reads it a second time. That must not happen for every COMMIT.
+func TestIntegrationOracleDBCDCOverlappingTransactions(t *testing.T) {
+	integration.CheckSkip(t)
+	// Not parallel, see TestIntegrationOracleDBCDCOldOpenTransaction.
+	const (
+		txns     = 5
+		maxStops = 1 // Oracle can still show a transaction just after its COMMIT
+	)
+	e := newOpenTxnEnv(t)
+	r := e.start(t, "CKPT_OVERLAP")
+	stopTicks := e.startTicks(t)
+	t.Cleanup(func() { stopTicks() })
+
+	open := make([]*sql.Tx, txns)
+	for i := range open {
+		open[i] = e.begin(t)
+		otExec(t, open[i], "INSERT INTO "+e.db.Schema+".HELD VALUES (:1, 'doc')", i+1)
+	}
+	scn := e.scn(t)
+	r.waitWindows(t, scn, 4) // they are not recent anymore
+	for _, tx := range open {
+		require.NoError(t, tx.Commit())
+		r.waitWindows(t, scn, 1)
+	}
+	ticks := stopTicks()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, len(r.ids("TICK")), int(ticks))
+		assert.GreaterOrEqual(c, len(r.ids("HELD")), txns)
+	}, time.Minute, 100*time.Millisecond)
+	r.stop(t)
+
+	assert.Equal(t, otSeq(txns), r.ids("HELD"), "once and in order")
+	assert.Equal(t, otSeq(ticks), r.ids("TICK"), "once and in order")
+	stops := strings.Count(r.logs.String(), "re-mining it from its start next")
+	assert.LessOrEqual(t, stops, maxStops, "windows that stopped at a COMMIT")
+}
+
 // TestIntegrationOracleDBCDCRestartWithOldOpenTransaction stops the connector
 // while a transaction that has been open for many windows is still open. The
 // checkpoint must be below its START, so that the next run reads the whole
