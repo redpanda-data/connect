@@ -224,7 +224,13 @@ func (e *EmbeddedRedpandaCluster) TopicConfig(topic, key string) *string {
 func (e *EmbeddedRedpandaCluster) Produce(topic string, value []byte, opts ...func(*kgo.Record)) {
 	e.t.Helper()
 
-	ctx, cancel := context.WithTimeout(e.t.Context(), redpandaTestOpTimeout)
+	// A produce to a newly created topic waits for the client's next
+	// metadata update. dst.Client consumes migratorTestTopic, which many
+	// tests never create on the destination, so each of its updates has an
+	// inner error. Since franz-go v1.22.5 the wait before the next update
+	// then backs off up to MetadataMinAge, which is longer than
+	// redpandaTestOpTimeout.
+	ctx, cancel := context.WithTimeout(e.t.Context(), redpandaTestWaitTimeout)
 	defer cancel()
 
 	record := &kgo.Record{
