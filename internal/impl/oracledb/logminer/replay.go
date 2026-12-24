@@ -106,6 +106,23 @@ type openTxn struct {
 	keep   bool
 	cursor int
 	logged bool
+	// recovering marks a window in which a row added at or below the read
+	// position is one the first pass missed. It stays unset for a transaction
+	// reset with an unknown number of buffered rows, as every row is then added.
+	recovering bool
+	// rowsAtReplayStart is the number of buffered rows when the replay window
+	// started. It is only meaningful while recovering is set.
+	rowsAtReplayStart int
+	// rebuilding is set when a reset dropped rows the first pass had seen,
+	// until a window completes. A retry of a failed window re-adds those
+	// rows, so they must not count as recovered.
+	rebuilding bool
+}
+
+// ambiguous reports whether a row with this key could be one that was already
+// buffered when the window started. A row without RS_ID has no identity.
+func (st *openTxn) ambiguous(key uint64) bool {
+	return st.keep && key == 0 && st.rowsAtReplayStart > 0
 }
 
 // matchBuffered reports whether the row with the given key is already
@@ -450,7 +467,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		return nil, err
 	}
 	for _, st := range lm.openTxns {
-		st.keep = false
+		st.keep, st.recovering = false, false
 	}
 	replay := &lobReplay{
 		txns:         make(map[sqlredo.TransactionID]struct{}),
@@ -573,12 +590,20 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 		_, hasLOB     = lm.lobStates[id]
 		_, hasPending = lm.pendingLOBWrites[id]
 		plainTxn      = nonLOB && !hasLOB && !hasPending
+		_, rowless    = replay.rowless[id]
 	)
 	if plainTxn && st.indexed && !st.noIndex {
-		st.keep, st.cursor, st.logged = true, 0, false
+		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, !st.rebuilding
+		st.rowsAtReplayStart = len(st.rows)
 		lm.log.Debugf("Transaction %s keeps its %d buffered row(s); re-mined rows are merged into them", id, len(st.rows))
 		return nil
 	}
+
+	// A row-less transaction replayed for the first time had no buffered rows,
+	// so any row mined at or below the read position was missed.
+	st.recovering = plainTxn && rowless && !st.indexed && len(st.rows) == 0
+	st.rowsAtReplayStart = 0
+	st.rebuilding = st.rebuilding || !st.recovering
 
 	// Distrust the index until the cache is empty again, so that a rollback
 	// that fails part way gets the transaction reset on the next attempt.
@@ -593,6 +618,53 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	// it would never be used.
 	st.indexed = plainTxn && !st.noIndex
 	return nil
+}
+
+const (
+	// recoveredRowsMetricName counts the rows a replay recovered.
+	recoveredRowsMetricName = "oracledb_cdc_logminer_replay_recovered_rows_total"
+	// recoveredRowsLabel says whether the transaction had buffered rows when
+	// the replay window started.
+	recoveredRowsLabel = "transaction"
+	// recoveredRowsTableLabel is the table of the row, as SCHEMA.TABLE.
+	recoveredRowsTableLabel = "table"
+
+	recoveredInEventless = "eventless"
+	recoveredInWithRows  = "with_rows"
+)
+
+// logRecoveredRow logs and counts a DML row that a replay window adds at or
+// below the position it started from: LogMiner withheld it from the first
+// pass. Call it before the row is added to the index. Row values are never
+// logged.
+func (lm *LogMiner) logRecoveredRow(ev *sqlredo.RedoEvent, st *openTxn, key uint64) {
+	if !st.recovering || st.ambiguous(key) || !lm.lobReplay.contains(ev.TransactionID) {
+		return
+	}
+	if position := lm.lobReplay.processedSCN; ev.SCN <= position {
+		lm.log.Debugf("Re-read recovered a row the first pass missed: transaction %s, %s on %s.%s at SCN %d, at or below read position %d (transaction had %d buffered row(s) before this re-read)",
+			ev.TransactionID, ev.Operation, ev.SchemaName.String, ev.TableName.String, ev.SCN, position, st.rowsAtReplayStart)
+		if lm.recoveredRowsMetric != nil {
+			kind := recoveredInWithRows
+			if st.rowsAtReplayStart == 0 {
+				kind = recoveredInEventless
+			}
+			lm.recoveredRowsMetric.Incr(1, kind, ev.SchemaName.String+"."+ev.TableName.String)
+		}
+	}
+}
+
+// finishReplay ends the replay of a completed window. Its transactions are
+// rebuilt in full, so a later replay can recover rows for them.
+func (lm *LogMiner) finishReplay() {
+	if lm.lobReplay != nil {
+		for id := range lm.lobReplay.txns {
+			if st, ok := lm.openTxns[id]; ok {
+				st.rebuilding = false
+			}
+		}
+	}
+	lm.lobReplay = nil
 }
 
 // orderedTransaction returns the buffered transaction with its events in redo
