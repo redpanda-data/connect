@@ -7,8 +7,9 @@ version: '3'
 vars:
   BENCH_REPO: '{{.TASKFILE_DIR}}/..'
   BENCH_TOOL: 'go -C {{.TASKFILE_DIR}}/.. run ./cmd/tools/bench'
-  # Where bench:connect builds Redpanda Connect. It is git-ignored.
-  BENCH_CONNECT_BIN: '{{.TASKFILE_DIR}}/../target/bench/bin/redpanda-connect'
+  # The Redpanda Connect binary to measure: BIN, or the one that
+  # bench:build-connect builds in a git-ignored directory.
+  BENCH_CONNECT_BIN: '{{.BIN | default (printf "%s/../target/bench/bin/redpanda-connect" .TASKFILE_DIR)}}'
   # IDLE_TIMEOUT (default 30s) and IDLE_SAMPLES (default 0) are not declared
   # here on purpose: a variable of this file would win over the one a suite
   # declares in its own Taskfile, and a suite must be able to set its default.
@@ -20,7 +21,7 @@ tasks:
     desc: Run the whole benchmark (up, load, reset, run), write result.json, and tear down. KEEP=1 skips the teardown.
     cmds:
       - task: bench:down
-      - '{{.BENCH_TOOL}} preflight --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - '{{.BENCH_TOOL}} preflight --scenario "{{.SCENARIO}}"{{if .BIN}} --binary {{shellQuote .BIN}}{{end}} "{{.ROOT_DIR}}"'
       - defer: {task: bench:teardown}
       - task: bench:up
       - task: bench:load
@@ -30,7 +31,7 @@ tasks:
   bench:rerun:
     desc: Reset and run again on a suite that is already up and loaded
     cmds:
-      - '{{.BENCH_TOOL}} preflight --skip-ports --scenario "{{.SCENARIO}}" "{{.ROOT_DIR}}"'
+      - '{{.BENCH_TOOL}} preflight --skip-ports --scenario "{{.SCENARIO}}"{{if .BIN}} --binary {{shellQuote .BIN}}{{end}} "{{.ROOT_DIR}}"'
       - task: bench:reset
       - task: bench:run
 
@@ -52,8 +53,8 @@ tasks:
       BENCH_ROW_BYTES: '{{.ROW_BYTES}}'
       BENCH_CORES: '{{.CORES}}'
       BENCH_IDLE_TIMEOUT: '{{.IDLE_TIMEOUT | default "30s"}}'
-      # The binary under test, for a CMD that starts Connect itself.
-      BENCH_CONNECT_BIN: '{{.BIN | default .BENCH_CONNECT_BIN}}'
+      # For a CMD that starts Connect itself.
+      BENCH_CONNECT_BIN: '{{.BENCH_CONNECT_BIN}}'
     cmds:
       - '{{.BENCH_TOOL}} measure --suite "{{.ROOT_DIR}}" --scenario "{{.SCENARIO}}" --idle-samples {{.IDLE_SAMPLES | default "0"}}{{if .BIN}} --binary {{shellQuote .BIN}}{{end}}{{if .VERIFY}} --verify {{shellQuote .VERIFY}}{{end}} -- {{.CMD}}'
 
@@ -75,4 +76,4 @@ tasks:
       - task: bench:build-connect
       - task: bench:measure
         vars:
-          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BIN | default .BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'
+          CMD: '{{if .CORES}}env GOMAXPROCS={{.CORES}} {{end}}"{{.BENCH_CONNECT_BIN}}" run {{.ARGS}} {{.CONFIG}}'

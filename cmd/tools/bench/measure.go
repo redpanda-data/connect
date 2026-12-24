@@ -95,8 +95,8 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 	if opts.Stderr == nil {
 		opts.Stderr = io.Discard
 	}
-	if opts.Binary != "" && !filepath.IsAbs(opts.Binary) {
-		return nil, fmt.Errorf("the binary to measure must be an absolute path, not %q", opts.Binary)
+	if err := checkBinary(opts.Binary); err != nil {
+		return nil, err
 	}
 	maxDuration := opts.MaxDuration
 	if maxDuration <= 0 {
@@ -113,6 +113,12 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		return nil, err
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	// An output directory can be used twice, and metrics of an earlier run
+	// must not end up in this result.
+	metricsPath := filepath.Join(outDir, metricsFile)
+	if err := os.Remove(metricsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	opts.Environ = append(slices.Clone(opts.Environ), envOutDir+"="+outDir)
@@ -133,16 +139,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 		ResultPath:    relPath(root, resultPath),
 		LogPath:       relPath(root, logPath),
 	}
-	tree := gitInfo(root)
-	if opts.Binary != "" {
-		suiteDirty := tree.dirty
-		tree = binaryInfo(ctx, opts.Binary)
-		tree.dirty = tree.dirty || suiteDirty
-		if tree.version == "" && tree.sha == "" {
-			res.Warnings = append(res.Warnings, opts.Binary+" does not say which version it is")
-		}
-	}
-	res.ConnectVersion, res.BuildSHA, res.GitDirty = tree.version, tree.sha, tree.dirty
+	res.applyVersion(ctx, root, opts.Binary)
 	res.applyEnviron(opts.Environ)
 
 	stats, reason, runErr := runPipeline(ctx, opts, maxDuration, io.MultiWriter(opts.Stderr, logW), res)
@@ -173,7 +170,7 @@ func measure(ctx context.Context, root string, opts measureOptions) (*Result, er
 				res.Messages, res.Dataset.Rows))
 		}
 		verifyDelivered(ctx, opts, res)
-		readMetrics(filepath.Join(outDir, metricsFile), res)
+		readMetrics(metricsPath, res)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(opts.Stderr, "warning: "+w)

@@ -301,6 +301,16 @@ echo "args: $*, binary: $BENCH_CONNECT_BIN"
 	assert.Empty(t, res.Warnings)
 }
 
+func TestSharedIncludeBadBin(t *testing.T) {
+	f := newE2EFixture(t, "e2e_bad_bin", fakeOK)
+
+	out, err := runTaskIn(t, f.dir, "bench:start", "BIN="+filepath.Join(f.dir, "missing"))
+	require.Error(t, err, out)
+	assert.Contains(t, out, "the binary to measure cannot run")
+	// Nothing was started.
+	assert.Equal(t, "down", f.steps(t))
+}
+
 func TestSharedIncludeInterrupt(t *testing.T) {
 	f := newE2EFixture(t, "e2e_interrupt", fakeForever)
 

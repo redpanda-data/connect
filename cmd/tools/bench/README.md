@@ -52,7 +52,7 @@ Each suite includes [`taskfiles/bench-suite.yml`](../../../taskfiles/bench-suite
 |---|---|---|
 | `bench:connect` | `CONFIG`, optional `ARGS` | Runs `bench:build-connect`, then runs the binary on the config, under the helper. The build is not part of the measured run, and `CORES` limits the pipeline only. |
 | `bench:build-connect` | none | Builds Redpanda Connect from this checkout into `target/bench/bin/`. Does nothing when `BIN` is set. |
-| `bench:measure` | `CMD` | Runs any command that logs `benchmark` processor stats, under the helper. A command that starts Connect itself finds the binary in `BENCH_CONNECT_BIN`. |
+| `bench:measure` | `CMD` | Runs any command that logs `benchmark` processor stats, under the helper. A command that starts Connect itself finds the binary in `BENCH_CONNECT_BIN`, and must set `GOMAXPROCS` to `BENCH_CORES` for it when that is not empty. |
 
 A minimal suite Taskfile:
 
@@ -154,6 +154,7 @@ A scenario that must write while the pipeline reads (CDC streaming where the pip
 Throughput is not the point of every suite.
 A suite that measures something else, such as latency, writes it as JSON to `metrics.json` in the directory `BENCH_OUT_DIR`, before its `bench:run` command exits.
 The helper copies it into the result as `metrics`, so `bench:record` keeps it.
+A suite can create the file empty when it starts. A run that is stopped before the metrics are written then has a warning.
 The suite owns the shape and describes it in its README.
 
 The pipeline still needs the `benchmark` processor: a run without samples is not a measurement.
@@ -270,7 +271,7 @@ The tasks above call these. They can be run directly with `go run ./cmd/tools/be
 | `list [--json] [suite]` | Lists every suite: the ones that follow the contract, the comparison suites, and the ones still to migrate with what they lack. With a suite, prints its summary, what it needs, its notes, and each scenario with its description. |
 | `check` | Fails when a suite with a manifest does not follow the contract. |
 | `dir <suite>` | Prints the directory of a suite. |
-| `preflight [--scenario NAME] [--skip-ports] <suite-or-dir>` | Checks the suite, the scenario and the prerequisites. |
+| `preflight [--scenario NAME] [--skip-ports] [--binary PATH] <suite-or-dir>` | Checks the suite, the scenario, the prerequisites and the binary to measure. |
 | `measure --suite DIR [--scenario NAME] [--out DIR] [--max-duration D] [--idle-samples N] [--binary PATH] -- <command>` | Runs the command in the suite's directory and writes `result.json` and `run.log`. |
 | `save [--scenario NAME] [--allow-dirty] <suite>` | Records the latest ok result under `docs/benchmark-results/data`. |
 | `parse [--samples]` | Reads a Connect log on stdin and prints its throughput as JSON, for a log captured by hand. |

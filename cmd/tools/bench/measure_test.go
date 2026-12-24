@@ -512,6 +512,17 @@ func TestMeasureKeepsTheMetricsOfTheSuite(t *testing.T) {
 	assert.Empty(t, res.Warnings)
 }
 
+// The output directory can be one that an earlier run used.
+func TestMeasureIgnoresTheMetricsOfAnEarlierRun(t *testing.T) {
+	root, opts := measureFixture(t, echoBusy)
+	require.NoError(t, os.MkdirAll(opts.OutDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(opts.OutDir, metricsFile), []byte(`{"lost": 9}`), 0o644))
+	res, err := measure(t.Context(), root, opts)
+	require.NoError(t, err)
+	assert.Empty(t, res.Metrics)
+	assert.Empty(t, res.Warnings)
+}
+
 func TestMeasureWarnsAboutUnreadableMetrics(t *testing.T) {
 	root, opts := measureFixture(t, echoBusy+`; echo 'p99=5.1' > "$BENCH_OUT_DIR/metrics.json"`)
 	res, err := measure(t.Context(), root, opts)

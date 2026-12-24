@@ -29,6 +29,10 @@ import (
 // Adding a field does not change it.
 const resultSchemaVersion = 1
 
+// versionTimeout bounds the --version call of a binary. That call does not
+// depend on the workload, so it is not a flag.
+const versionTimeout = 30 * time.Second
+
 // Statuses of a result.
 const (
 	// statusOK: messages were measured.
@@ -178,6 +182,22 @@ func gitInfo(root string) treeInfo {
 	}
 }
 
+// applyVersion records which version of Connect is measured: binary, or a build
+// of the checkout at root when binary is empty. The suite always comes from the
+// checkout, so uncommitted changes there count for a binary too.
+func (r *Result) applyVersion(ctx context.Context, root, binary string) {
+	tree := gitInfo(root)
+	if binary != "" {
+		suiteDirty := tree.dirty
+		tree = binaryInfo(ctx, binary)
+		tree.dirty = tree.dirty || suiteDirty
+		if tree.version == "" && tree.sha == "" {
+			r.Warnings = append(r.Warnings, binary+" does not say which version it is")
+		}
+	}
+	r.ConnectVersion, r.BuildSHA, r.GitDirty = tree.version, tree.sha, tree.dirty
+}
+
 // binaryInfo describes the tree that a Connect binary was built from. A local
 // build has its commit in its build information. A release does not, and
 // prints its version instead. Every value is empty when neither says.
@@ -197,7 +217,7 @@ func binaryInfo(ctx context.Context, path string) treeInfo {
 			return t
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, versionTimeout)
 	defer cancel()
 	out, _ := exec.CommandContext(ctx, path, "--version").Output()
 	for line := range strings.Lines(string(out)) {
