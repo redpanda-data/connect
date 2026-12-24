@@ -110,8 +110,19 @@ type dataTransformEnginePool struct {
 	log           *service.Logger
 	wasmBinary    wazero.CompiledModule
 	runtimeConfig wazero.RuntimeConfig
-	modulePool    sync.Pool
 	cfg           dataTransformConfig
+
+	mu sync.Mutex
+	// idleEngines holds the engines that wait for a batch. It never holds more
+	// engines than the peak number of concurrent ProcessBatch calls.
+	//
+	// Do not use a sync.Pool here. The garbage collector drops pool items without
+	// a call to Close, and the guest goroutine of a dropped engine then keeps the
+	// engine and its Wasm memory alive forever.
+	idleEngines []*dataTransformEngine
+	// closed makes releaseEngine close an engine instead of keeping it, because
+	// Close has already emptied idleEngines.
+	closed bool
 }
 
 func newDataTransformProcessorFromConfig(conf *service.ParsedConfig, mgr *service.Resources) (*dataTransformEnginePool, error) {
@@ -210,7 +221,6 @@ func newDataTransformProcessor(wasmBinary []byte, cfg dataTransformConfig, mgr *
 	}
 	proc := &dataTransformEnginePool{
 		log:           mgr.Logger(),
-		modulePool:    sync.Pool{},
 		runtimeConfig: runtimeCfg,
 		wasmBinary:    cm,
 		cfg:           cfg,
@@ -221,7 +231,7 @@ func newDataTransformProcessor(wasmBinary []byte, cfg dataTransformConfig, mgr *
 		return nil, err
 	}
 
-	proc.modulePool.Put(modRunner)
+	proc.idleEngines = append(proc.idleEngines, modRunner)
 	return proc, nil
 }
 
@@ -292,15 +302,38 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 	return engine, engine.procErr
 }
 
+// acquireEngine returns an idle engine, or a new one if all engines are busy.
+func (p *dataTransformEnginePool) acquireEngine() (*dataTransformEngine, error) {
+	p.mu.Lock()
+	if n := len(p.idleEngines); n > 0 {
+		engine := p.idleEngines[n-1]
+		p.idleEngines[n-1] = nil
+		p.idleEngines = p.idleEngines[:n-1]
+		p.mu.Unlock()
+		return engine, nil
+	}
+	p.mu.Unlock()
+	return p.newModule()
+}
+
+// releaseEngine makes the engine available to the next batch, or closes it if
+// the processor is closed.
+func (p *dataTransformEnginePool) releaseEngine(ctx context.Context, engine *dataTransformEngine) {
+	p.mu.Lock()
+	closed := p.closed
+	if !closed {
+		p.idleEngines = append(p.idleEngines, engine)
+	}
+	p.mu.Unlock()
+	if closed {
+		_ = engine.Close(ctx)
+	}
+}
+
 func (p *dataTransformEnginePool) ProcessBatch(ctx context.Context, batch service.MessageBatch) ([]service.MessageBatch, error) {
-	var modRunner *dataTransformEngine
-	var err error
-	if modRunnerPtr := p.modulePool.Get(); modRunnerPtr != nil {
-		modRunner = modRunnerPtr.(*dataTransformEngine)
-	} else {
-		if modRunner, err = p.newModule(); err != nil {
-			return nil, err
-		}
+	modRunner, err := p.acquireEngine()
+	if err != nil {
+		return nil, err
 	}
 
 	res, err := modRunner.Run(ctx, batch)
@@ -308,20 +341,23 @@ func (p *dataTransformEnginePool) ProcessBatch(ctx context.Context, batch servic
 		_ = modRunner.Close(ctx)
 		return nil, err
 	}
-	p.modulePool.Put(modRunner)
+	p.releaseEngine(ctx, modRunner)
 	return []service.MessageBatch{res}, nil
 }
 
 func (p *dataTransformEnginePool) Close(ctx context.Context) error {
-	for {
-		mr := p.modulePool.Get()
-		if mr == nil {
-			return p.wasmBinary.Close(ctx)
-		}
-		if err := mr.(*dataTransformEngine).Close(ctx); err != nil {
-			return err
-		}
+	p.mu.Lock()
+	engines := p.idleEngines
+	p.idleEngines = nil
+	p.closed = true
+	p.mu.Unlock()
+
+	var errs []error
+	for _, engine := range engines {
+		errs = append(errs, engine.Close(ctx))
 	}
+	errs = append(errs, p.wasmBinary.Close(ctx))
+	return errors.Join(errs...)
 }
 
 //------------------------------------------------------------------------------

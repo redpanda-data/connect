@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -74,6 +75,14 @@ func TestDataTransform(t *testing.T) {
 
 	t.Run("parallel", func(t *testing.T) {
 		testDataTransformProcessorParallel(t, outBytes)
+	})
+
+	t.Run("idle_engine_survives_gc", func(t *testing.T) {
+		testDataTransformProcessorIdleEngineSurvivesGC(t, outBytes)
+	})
+
+	t.Run("engine_released_after_close", func(t *testing.T) {
+		testDataTransformProcessorEngineReleasedAfterClose(t, outBytes)
 	})
 }
 
@@ -162,6 +171,61 @@ func testDataTransformProcessorParallel(t *testing.T, wasm []byte) {
 		}(j)
 	}
 	wg.Wait()
+}
+
+// An engine owns a goroutine and Wasm memory that only its Close releases. The
+// garbage collector must not make the processor lose an idle engine.
+func testDataTransformProcessorIdleEngineSurvivesGC(t *testing.T, wasm []byte) {
+	engines := recordEngines(t)
+
+	proc, err := newDataTransformProcessor(wasm, defaultConfig(), service.MockResources())
+	require.NoError(t, err)
+	for range 5 {
+		_, err := proc.ProcessBatch(t.Context(), service.MessageBatch{service.NewMessage([]byte("hello world"))})
+		require.NoError(t, err)
+		// A sync.Pool drops an unused item on the second collection.
+		runtime.GC()
+		runtime.GC()
+	}
+	require.NoError(t, proc.Close(t.Context()))
+
+	assert.Len(t, *engines, 1, "serial batches must reuse one engine")
+	for i, engine := range *engines {
+		assert.True(t, engine.mod.IsClosed(), "engine %d is still open after Close", i)
+	}
+}
+
+// A batch can still use an engine when the processor closes. The engine must
+// close when the batch releases it.
+func testDataTransformProcessorEngineReleasedAfterClose(t *testing.T, wasm []byte) {
+	proc, err := newDataTransformProcessor(wasm, defaultConfig(), service.MockResources())
+	require.NoError(t, err)
+	engine, err := proc.acquireEngine()
+	require.NoError(t, err)
+
+	require.NoError(t, proc.Close(t.Context()))
+	require.False(t, engine.mod.IsClosed(), "Close must not stop an engine that is in use")
+
+	proc.releaseEngine(t.Context(), engine)
+	assert.True(t, engine.mod.IsClosed())
+	assert.Empty(t, proc.idleEngines)
+}
+
+// recordEngines returns a list that gets each engine created during the test.
+// The list is not safe for concurrent engine creation.
+func recordEngines(t *testing.T) *[]*dataTransformEngine {
+	t.Helper()
+
+	const name = "check_abi_version_1"
+	original := transformHostFunctions[name]
+	t.Cleanup(func() { transformHostFunctions[name] = original })
+
+	var engines []*dataTransformEngine
+	transformHostFunctions[name] = func(r *dataTransformEngine) any {
+		engines = append(engines, r)
+		return original(r)
+	}
+	return &engines
 }
 
 func BenchmarkRedpandaDataTransforms(b *testing.B) {
