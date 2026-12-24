@@ -3,6 +3,30 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.125.0 - 2026-12-24
+
+### Added
+
+- bench: Bench Bot now notifies users when a benchmark run starts and ensures completion messages arrive after start notifications by using blocking message sends. ([@prakhargarg105](https://github.com/prakhargarg105), [#5429](https://github.com/redpanda-data/connect/pull/5429))
+- oracledb_cdc: Oracle CDC now logs and counts rows recovered during transaction re-reads, providing visibility into how often late-arriving rows are captured. ([@josephwoodward](https://github.com/josephwoodward), [#5451](https://github.com/redpanda-data/connect/pull/5451))
+
+### Fixed
+
+- beanstalkd: Beanstalkd connector now properly maintains a live connection and replaces it when the server becomes unavailable, preventing stale acknowledgments and connection errors. ([@squiidz](https://github.com/squiidz), [#5410](https://github.com/redpanda-data/connect/pull/5410))
+- bench: Bench infrastructure now survives busy broker disks at boot and verifies cluster formation before running tests, with improved diagnostics and health checks. ([@prakhargarg105](https://github.com/prakhargarg105), [#5441](https://github.com/redpanda-data/connect/pull/5441))
+- bench: Broker boot script now reliably finds the instance store device by NVMe model instead of assuming a fixed device name, preventing mkfs failures. ([@prakhargarg105](https://github.com/prakhargarg105), [#5443](https://github.com/redpanda-data/connect/pull/5443))
+- oracledb_cdc: Oracle CDC connector now retries the SERVER LOCATION tripwire query when the listener is temporarily busy, improving test reliability. ([@josephwoodward](https://github.com/josephwoodward), [#5439](https://github.com/redpanda-data/connect/pull/5439))
+- oracledb_cdc: Oracle CDC LOB window boundary test now runs sequentially to avoid timeout when parallel tests advance SCNs too far. ([@josephwoodward](https://github.com/josephwoodward), [#5447](https://github.com/redpanda-data/connect/pull/5447))
+- oracledb_cdc: Oracle CDC restart tests now use independent checkpoints and count distinct rows, preventing interference from parallel tests holding back progress. ([@Leward](https://github.com/Leward), [#5454](https://github.com/redpanda-data/connect/pull/5454))
+- oracledb_cdc: Oracle CDC test container now starts with proper process limits and correct startup scripts, preventing listener connection failures under parallel test loads. ([@Leward](https://github.com/Leward), [#5458](https://github.com/redpanda-data/connect/pull/5458))
+- oracledb_cdc: Oracle CDC resume from checkpoint test now sends the final partial batch, ensuring all resumed rows are properly delivered. ([@Leward](https://github.com/Leward), [#5460](https://github.com/redpanda-data/connect/pull/5460))
+
+### Changed
+
+- bench: CDC writer benchmark tests now record and report achieved throughput rates, judge workload limits against actual performance, and allow configurable load generator instance sizing. ([@prakhargarg105](https://github.com/prakhargarg105), [#5434](https://github.com/redpanda-data/connect/pull/5434))
+- iceberg: Iceberg committer now decides file cleanup policy with a landed verdict, allowing failed commits to preserve files and improving consistency across producers and readers. ([@Leward](https://github.com/Leward), [#5419](https://github.com/redpanda-data/connect/pull/5419))
+- oracledb_cdc: Oracle CDC snapshot reads for filtered tables now use a single unordered cursor instead of paging by primary key, dramatically improving performance on large tables. ([@josephwoodward](https://github.com/josephwoodward), [#5459](https://github.com/redpanda-data/connect/pull/5459))
+
 ## 4.124.0 - 2026-12-17
 
 ### Added
