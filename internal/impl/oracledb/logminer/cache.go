@@ -37,9 +37,9 @@ type TransactionCache interface {
 	LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64
 	// OpenTransactions returns every transaction that has not committed, rolled
 	// back or been discarded. That includes one without buffered events: LogMiner
-	// can withhold a row until later redo is mined, so its first row can still
-	// come. The result is a copy, so the caller can change the cache while it
-	// iterates.
+	// can withhold a row that Oracle writes in several pieces (a LOB or a wide
+	// row) until later redo is mined, so its first row can still come. The result
+	// is a copy, so the caller can change the cache while it iterates.
 	OpenTransactions() map[sqlredo.TransactionID]OpenTransaction
 	// DiscardTransaction drops the buffered events of a transaction and ignores
 	// its later events until it commits or rolls back. The transaction no
