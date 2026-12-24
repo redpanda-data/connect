@@ -322,6 +322,10 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}
 }
 
+// MinedSCN returns the end of the last window that was mined. Call it only
+// after ReadChanges returned.
+func (lm *LogMiner) MinedSCN() uint64 { return lm.currentSCN }
+
 // Close releases all statements prepared over the lifetime of a ReadChanges
 // call, along with those owned by the session manager and log file
 // collector. It must only be called once the dedicated connection those
@@ -536,6 +540,9 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			}
 			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, queryEnd, lm.currentSCN)
 			return false, nil
+		}
+		if replay != nil && IsSocketTimeout(err) {
+			err = &ReplayTimeoutError{EndSCN: queryEnd, Err: err}
 		}
 		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, queryEnd, err)
 	}

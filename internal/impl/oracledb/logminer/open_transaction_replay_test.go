@@ -10,8 +10,11 @@ package logminer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"net"
+	"os"
 	"regexp"
 	"slices"
 	"testing"
@@ -2675,4 +2678,40 @@ func TestReadChangesClearsClockSample(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
 	assert.Nil(t, lm.clockSample, "the unknown database time takes no new sample")
+}
+
+// TestReplayTimesOut covers a window that takes longer than the socket timeout.
+// If it re-reads open transactions, the same read runs again after a reconnect,
+// so the caller must be able to tell it from a database that does not respond,
+// and allow more time.
+func TestReplayTimesOut(t *testing.T) {
+	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	tests := []struct {
+		name   string
+		openAt uint64 // START of a transaction that stays open
+		want   bool
+	}{
+		{name: "window that re-reads an open transaction", openAt: 1010, want: true},
+		{name: "window without an open transaction", openAt: 1110, want: false},
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.script(rowStart(test.openAt, xidT))
+				r.mustCycle(1100)
+				mined := r.lm.MinedSCN()
+				r.fail(len(r.calls)+1, 0, timeout)
+
+				err := r.cycle(1200)
+				require.True(t, IsSocketTimeout(err), "got %v", err)
+				var replayErr *ReplayTimeoutError
+				require.Equal(t, test.want, errors.As(err, &replayErr))
+				if test.want {
+					assert.Equal(t, uint64(1200), replayErr.EndSCN)
+				}
+				assert.Equal(t, mined, r.lm.MinedSCN(), "the window is not mined")
+			})
+		}
+	}
 }
