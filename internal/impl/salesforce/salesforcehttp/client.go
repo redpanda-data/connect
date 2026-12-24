@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -253,13 +254,87 @@ func (s *Client) doSalesforceQueryRequest(ctx context.Context, u *url.URL) ([]by
 type SObjectInfo struct {
 	Name   string
 	Fields []string // Cached field names
+	// DescribeFailed marks an sObject whose describe call failed on this
+	// start. It stays in the list so that a resumed cursor still finds it by
+	// name, but it has no fields and is never queried.
+	DescribeFailed bool
 }
 
 // Cursor represents the current position in the batch processing.
 // Slots drives parallel fetching; each slot independently tracks its pagination state.
+//
+// NextAssign and ParallelSlot.SObjectIndex are positions in the sObject list
+// of the process that wrote the cursor. The list is rebuilt on every start and
+// can differ from one start to the next (an sObject added to or removed from
+// the org or from rest_objects), so a resumed cursor is located by
+// name: LastAssigned for the assignment position, SObjectName for each slot.
+// The positions are still written so that an older version can read the
+// checkpoint.
 type Cursor struct {
 	Slots      []ParallelSlot `json:"slots,omitempty"`
 	NextAssign int            `json:"next_assign"`
+	// LastAssigned is the name of the sObject most recently handed to a slot,
+	// that is the one at NextAssign-1 when the cursor was written. Empty on a
+	// fresh cursor and on checkpoints written before the field existed.
+	LastAssigned string `json:"last_assigned,omitempty"`
+}
+
+// assignNext hands the next unassigned sObject to a new slot.
+func (c *Cursor) assignNext(sobjectList []SObjectInfo) {
+	next := sobjectList[c.NextAssign]
+	c.Slots = append(c.Slots, ParallelSlot{
+		SObjectIndex: c.NextAssign,
+		SObjectName:  next.Name,
+	})
+	c.LastAssigned = next.Name
+	c.NextAssign++
+}
+
+// realignCursor maps a cursor onto the current sObject list by name, so that a
+// list that changed since the cursor was written neither skips an sObject nor
+// repeats one. It relies on the list keeping its relative order, which holds
+// for sObjects that appear or disappear.
+func (s *Client) realignCursor(cursor Cursor, sobjectList []SObjectInfo, sobjectIndex map[string]int) Cursor {
+	if cursor.LastAssigned == "" {
+		// A checkpoint written before LastAssigned existed. The most recently
+		// assigned sObject keeps its slot until it is done and a finished slot
+		// is refilled at once, so unless the list was exhausted its slot is
+		// still there and names it.
+		for _, slot := range cursor.Slots {
+			if slot.SObjectIndex == cursor.NextAssign-1 {
+				cursor.LastAssigned = slot.SObjectName
+				break
+			}
+		}
+	}
+
+	// The caller keeps the cursor it passed in as the checkpoint of the page
+	// being fetched: do not write through to its slots.
+	cursor.Slots = slices.Clone(cursor.Slots)
+	for i := range cursor.Slots {
+		if idx, ok := sobjectIndex[cursor.Slots[i].SObjectName]; ok {
+			cursor.Slots[i].SObjectIndex = idx
+		}
+	}
+
+	if cursor.LastAssigned == "" {
+		// Nothing assigned yet, or an old checkpoint with no slot to name the
+		// position: the stored position is all there is.
+		return cursor
+	}
+	if n := cursor.NextAssign; n >= 1 && n <= len(sobjectList) && sobjectList[n-1].Name == cursor.LastAssigned {
+		return cursor
+	}
+	if idx, ok := sobjectIndex[cursor.LastAssigned]; ok {
+		s.log.Warnf("SObject list changed since the snapshot checkpoint was written: %s moved from position %d to %d, resuming after it.", cursor.LastAssigned, cursor.NextAssign-1, idx)
+		cursor.NextAssign = idx + 1
+		return cursor
+	}
+	// The sObject that marks the position is gone, so there is no telling
+	// which of the remaining ones were already assigned. Reading them all
+	// again repeats rows; guessing a position could skip an sObject.
+	s.log.Warnf("SObject %s, the last one assigned by the snapshot checkpoint, is no longer in the SObject list. Resetting cursor to restart snapshot.", cursor.LastAssigned)
+	return Cursor{}
 }
 
 // Client is the implementation of Salesforce API queries. It holds the client state and orchestrates calls into the salesforcehttp package.
@@ -283,6 +358,7 @@ type Client struct {
 	// sobjectListErr holds any error from the load so it can be re-returned on subsequent calls.
 	sobjectListMu     sync.Mutex
 	sobjectList       []SObjectInfo
+	sobjectIndex      map[string]int // sObject name to its position in sobjectList
 	sobjectListLoaded bool
 	sobjectListErr    error
 
@@ -564,16 +640,14 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 	// Capture a local snapshot so goroutines use a consistent view even if the field
 	// is ever replaced in a future call.
 	sobjectList := s.sobjectList
+	sobjectIndex := s.sobjectIndex
 	s.sobjectListMu.Unlock()
+
+	cursor = s.realignCursor(cursor, sobjectList, sobjectIndex)
 
 	// Fill any empty slot capacity with the next unassigned SObjects
 	for len(cursor.Slots) < parallelFetch && cursor.NextAssign < len(sobjectList) {
-		next := sobjectList[cursor.NextAssign]
-		cursor.Slots = append(cursor.Slots, ParallelSlot{
-			SObjectIndex: cursor.NextAssign,
-			SObjectName:  next.Name,
-		})
-		cursor.NextAssign++
+		cursor.assignNext(sobjectList)
 	}
 
 	if len(cursor.Slots) == 0 {
@@ -585,16 +659,10 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 		// reset the cursor so the snapshot restarts cleanly instead of silently completing.
 		if cursor.NextAssign > len(sobjectList) && len(sobjectList) > 0 {
 			s.log.Warnf("Checkpoint NextAssign=%d exceeds current SObject list length=%d — SObject list likely changed. Resetting cursor to restart snapshot.", cursor.NextAssign, len(sobjectList))
-			cursor.NextAssign = 0
-			cursor.Slots = nil
+			cursor = Cursor{}
 			// Re-fill slots with the reset cursor
 			for len(cursor.Slots) < parallelFetch && cursor.NextAssign < len(sobjectList) {
-				next := sobjectList[cursor.NextAssign]
-				cursor.Slots = append(cursor.Slots, ParallelSlot{
-					SObjectIndex: cursor.NextAssign,
-					SObjectName:  next.Name,
-				})
-				cursor.NextAssign++
+				cursor.assignNext(sobjectList)
 			}
 		}
 		if len(cursor.Slots) == 0 {
@@ -638,13 +706,24 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 				return
 			}
 
+			// A slot restored from a checkpoint can name an sObject this start
+			// no longer lists. Skip it even mid-pagination: it was removed from
+			// the org or from rest_objects.
+			idx, listed := sobjectIndex[slot.SObjectName]
+			if !listed {
+				s.log.Warnf("SObject %s is no longer in the SObject list (%d items), skipping it", slot.SObjectName, len(sobjectList))
+				results[i] = slotResult{slotIdx: i, done: true, skipped: true}
+				return
+			}
+			info := sobjectList[idx]
+
 			// Use GraphQL for SObjects whose REST URL is too large (read from snapshot — safe)
 			if _, useGraphQL := graphqlFallbackSnap[slot.SObjectName]; useGraphQL {
-				if slot.SObjectIndex >= len(sobjectList) {
+				if info.DescribeFailed {
 					results[i] = slotResult{slotIdx: i, done: true, skipped: true}
 					return
 				}
-				gqlQuery := buildSObjectGraphQLQuery(slot.SObjectName, sobjectList[slot.SObjectIndex].Fields, slot.GraphQLCursor, s.queryBatchSize)
+				gqlQuery := buildSObjectGraphQLQuery(slot.SObjectName, info.Fields, slot.GraphQLCursor, s.queryBatchSize)
 				raw, err := s.GraphQL(ctx, gqlQuery)
 				if err != nil {
 					s.log.Warnf("Skipping SObject %s permanently: GraphQL fallback failed: %v", slot.SObjectName, err)
@@ -695,12 +774,14 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 					return
 				}
 			} else {
-				if slot.SObjectIndex >= len(sobjectList) {
-					s.log.Warnf("Slot index %d out of range (list has %d items), skipping %s", slot.SObjectIndex, len(sobjectList), slot.SObjectName)
+				// Its describe failed on this start, so there are no fields to
+				// query. A page already in progress continues above: the next
+				// records URL carries the query.
+				if info.DescribeFailed {
 					results[i] = slotResult{slotIdx: i, done: true, skipped: true}
 					return
 				}
-				soql := buildSOQL(slot.SObjectName, sobjectList[slot.SObjectIndex].Fields)
+				soql := buildSOQL(slot.SObjectName, info.Fields)
 				raw, err = s.GetSObjectData(ctx, soql)
 				if err != nil {
 					var httpErr *HTTPError
@@ -785,6 +866,7 @@ func (s *Client) GetNextBatchParallel(ctx context.Context, cursor Cursor, parall
 					SObjectIndex: cursor.NextAssign,
 					SObjectName:  next.Name,
 				})
+				cursor.LastAssigned = next.Name
 				cursor.NextAssign++
 			}
 			if !res.skipped && len(res.records) > 0 {
@@ -947,13 +1029,13 @@ func (s *Client) loadSObjectList(ctx context.Context) error {
 			cancel()
 			if err != nil {
 				s.log.Warnf("Skipping SObject %s: describe: %v", name, err)
-				results[pos] = describeResult{pos: pos, failed: true}
+				results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, DescribeFailed: true}, failed: true}
 				return
 			}
 			fields, err := extractFieldNames(describeJSON)
 			if err != nil {
 				s.log.Warnf("Skipping SObject %s: extract fields: %v", name, err)
-				results[pos] = describeResult{pos: pos, failed: true}
+				results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, DescribeFailed: true}, failed: true}
 				return
 			}
 			results[pos] = describeResult{pos: pos, info: SObjectInfo{Name: name, Fields: fields}}
@@ -961,17 +1043,26 @@ func (s *Client) loadSObjectList(ctx context.Context) error {
 	}
 	wg.Wait()
 
+	// SObjects whose describe failed stay in the list, flagged, so that a
+	// resumed snapshot cursor can still find them by name: dropping one would
+	// look like a removal and restart the snapshot.
 	sobjectList := make([]SObjectInfo, 0, len(candidates))
+	described := 0
 	for _, res := range results {
+		sobjectList = append(sobjectList, res.info)
 		if !res.failed {
-			sobjectList = append(sobjectList, res.info)
+			described++
 		}
 	}
 	s.sobjectList = sobjectList
+	s.sobjectIndex = make(map[string]int, len(sobjectList))
+	for i, info := range sobjectList {
+		s.sobjectIndex[info.Name] = i
+	}
 
-	s.log.Infof("Loaded %d queryable SObjects for batching", len(s.sobjectList))
+	s.log.Infof("Loaded %d queryable SObjects for batching", described)
 
-	if len(s.sobjectList) == 0 {
+	if described == 0 {
 		if len(s.restObjects) > 0 {
 			// Report the status of each requested object specifically.
 			apiObjects := make(map[string]bool, len(list.Sobjects)) // name → queryable

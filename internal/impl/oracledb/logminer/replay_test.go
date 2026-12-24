@@ -24,6 +24,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/replication"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 func TestLOBReplayQueryFilter(t *testing.T) {
@@ -36,19 +37,19 @@ func TestLOBReplayQueryFilter(t *testing.T) {
 		{
 			name:   "one txn",
 			txns:   []sqlredo.TransactionID{"1.2.3"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4)))",
 			wantOK: true,
 		},
 		{
 			name:   "two txns sorted",
 			txns:   []sqlredo.TransactionID{"9.8.7", "10.2.30", "1.2.3"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000'), HEXTORAW('0A0002001E000000'), HEXTORAW('0900080007000000')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4), HEXTORAW(:5), HEXTORAW(:6), HEXTORAW(:7)))",
 			wantOK: true,
 		},
 		{
 			name:   "max values",
 			txns:   []sqlredo.TransactionID{"65535.65535.4294967295"},
-			want:   " AND (SCN > :3 OR XID IN (HEXTORAW('FFFFFFFFFFFFFFFF')))",
+			want:   " AND (SCN > :3 OR XID IN (HEXTORAW(:4)))",
 			wantOK: true,
 		},
 		{name: "usn beyond uint16", txns: []sqlredo.TransactionID{"4294967295.0.1"}},
@@ -69,7 +70,7 @@ func TestLOBReplayQueryFilter(t *testing.T) {
 			}
 			// Repeat so a map-order dependent result would surface.
 			for range 20 {
-				pred, ok := r.queryFilter()
+				pred, _, ok := r.queryFilter()
 				assert.Equal(t, test.wantOK, ok)
 				assert.Equal(t, test.want, pred)
 			}
@@ -91,8 +92,8 @@ func TestQueryLogMinerContentsLOBReplayFilter(t *testing.T) {
 				txns:         map[sqlredo.TransactionID]struct{}{"2.1.1": {}, "1.2.3": {}},
 				processedSCN: 15,
 			},
-			wantArgs: []any{int64(10), int64(20), int64(15)},
-			wantPred: " AND (SCN > :3 OR XID IN (HEXTORAW('0100020003000000'), HEXTORAW('0200010001000000')))",
+			wantArgs: []any{int64(10), int64(20), int64(15), "0100020003000000", "0200010001000000"},
+			wantPred: " AND (SCN > :3 OR XID IN (HEXTORAW(:4), HEXTORAW(:5)))",
 		},
 		{
 			name: "replay with unparseable id falls back",
@@ -173,23 +174,41 @@ func TestPlanLOBReplay(t *testing.T) {
 	ctx := t.Context()
 	locator := `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`
 
-	t.Run("no LOB state", func(t *testing.T) {
-		lm, _, cache := newLOBReplayMiner(t)
-		require.NoError(t, cache.StartTransaction(ctx, "plain", 10))
+	t.Run("nothing open", func(t *testing.T) {
+		lm, _, _ := newLOBReplayMiner(t)
+		lm.currentSCN = 100
 		replay, err := lm.planLOBReplay(ctx)
 		require.NoError(t, err)
 		assert.Nil(t, replay)
-		txn, err := cache.GetTransaction(ctx, "plain")
-		require.NoError(t, err)
-		assert.NotNil(t, txn)
 	})
 
-	t.Run("selects and resets LOB transactions", func(t *testing.T) {
+	t.Run("open transaction with events and no LOB state is replayed", func(t *testing.T) {
+		lm, _, cache := newLOBReplayMiner(t)
+		lm.currentSCN = 100
+		require.NoError(t, cache.StartTransaction(ctx, "plain", 10))
+		require.NoError(t, cache.AddEvent(ctx, "plain", 10, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
+		replay, err := lm.planLOBReplay(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, replay)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.txns)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.nonLOB)
+		assert.Empty(t, replay.rowless)
+		assert.Equal(t, 1, replay.withEventsCount())
+		assert.Zero(t, replay.lobTxnCount())
+		assert.Equal(t, uint64(10), replay.fromSCN)
+		assert.Equal(t, uint64(100), replay.processedSCN)
+		txn, err := cache.GetTransaction(ctx, "plain")
+		require.NoError(t, err)
+		assert.Nil(t, txn, "it is reset so that it is rebuilt from its START")
+	})
+
+	t.Run("selects and resets LOB transactions and transactions with events", func(t *testing.T) {
 		lm, _, cache := newLOBReplayMiner(t)
 		lm.currentSCN = 100
 		for id, scn := range map[sqlredo.TransactionID]uint64{"withState": 30, "pendingOnly": 20, "plain": 5} {
 			require.NoError(t, cache.StartTransaction(ctx, id, scn))
 		}
+		require.NoError(t, cache.AddEvent(ctx, "plain", 5, &sqlredo.DMLEvent{Operation: sqlredo.OpInsert, Table: "T"}))
 		require.NoError(t, lm.processRedoEvent(ctx, lobEv(31, "withState", sqlredo.OpSelectLobLocator, locator)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(32, "withState", "abc", 1)))
 		require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(21, "pendingOnly", "xyz", 1)))
@@ -199,21 +218,20 @@ func TestPlanLOBReplay(t *testing.T) {
 		replay, err := lm.planLOBReplay(ctx)
 		require.NoError(t, err)
 		require.NotNil(t, replay)
-		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"withState": {}, "pendingOnly": {}}, replay.txns)
-		assert.Equal(t, uint64(20), replay.fromSCN)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"withState": {}, "pendingOnly": {}, "plain": {}}, replay.txns)
+		assert.Equal(t, map[sqlredo.TransactionID]struct{}{"plain": {}}, replay.nonLOB, "only plain is not a LOB transaction")
+		assert.Equal(t, 2, replay.lobTxnCount())
+		assert.Equal(t, uint64(5), replay.fromSCN, "the oldest START of the set")
+		assert.Equal(t, uint64(20), replay.lobFromSCN, "the long-running LOB warning tracks the oldest LOB START")
 		assert.Equal(t, uint64(100), replay.processedSCN)
 
-		for _, id := range []sqlredo.TransactionID{"withState", "pendingOnly"} {
+		for _, id := range []sqlredo.TransactionID{"withState", "pendingOnly", "plain"} {
 			txn, err := cache.GetTransaction(ctx, id)
 			require.NoError(t, err)
 			assert.Nil(t, txn, id)
 		}
 		assert.Empty(t, lm.lobStates)
 		assert.Empty(t, lm.pendingLOBWrites)
-
-		txn, err := cache.GetTransaction(ctx, "plain")
-		require.NoError(t, err)
-		assert.NotNil(t, txn, "transaction without LOB state must be untouched")
 	})
 
 	t.Run("candidate missing from cache is not selected", func(t *testing.T) {
@@ -618,4 +636,313 @@ func (c *failingRollbackCache) RollbackTransaction(ctx context.Context, id sqlre
 		return fmt.Errorf("injected rollback failure for %s", id)
 	}
 	return c.TransactionCache.RollbackTransaction(ctx, id)
+}
+
+// recoveredRowLine is the debug line a replay writes for a row the first pass
+// missed. Measurements count it, so the wording is stable.
+const recoveredRowLine = "Re-read recovered a row the first pass missed"
+
+// metricsRig returns the rig options with a metrics recorder wired in.
+func metricsRig(t *testing.T, o rigOpts) (rigOpts, *servicetest.MetricsRecorder) {
+	t.Helper()
+	res, rec := servicetest.NewMetricsResources(t, service.NewEnvironment(), nil)
+	o.metrics = res.Metrics()
+	return o, rec
+}
+
+// recoveredCount reads the recovered rows counter of table S.T for one kind
+// of transaction.
+func recoveredCount(rec *servicetest.MetricsRecorder, kind string) int64 {
+	return rec.Counter(recoveredRowsMetricName, kind, "S.T")
+}
+
+func recoveredLines(r *cycleRig) []string {
+	return r.logs.lines(slog.LevelDebug, recoveredRowLine)
+}
+
+// TestRecoveredRowLog checks that a replay logs a row as recovered only when
+// it adds the row at or below its starting position.
+func TestRecoveredRowLog(t *testing.T) {
+	scenarios := []struct {
+		name string
+		rows []scriptRow
+		tips []uint64
+		want []any
+		// logged is the expected log lines.
+		logged []string
+		// eventless and withRows are the expected counter values.
+		eventless, withRows int64
+	}{
+		{
+			name: "eventless transaction whose first row is withheld",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 1,
+		},
+		{
+			name: "eventless transaction whose first row has no RS_ID",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 1,
+		},
+		{
+			name: "eventless transaction whose row is withheld for two windows",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(3), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 1,
+		},
+		{
+			name: "eventless transaction whose first row has no RS_ID and is withheld for two windows",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(3), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 1,
+		},
+		{
+			name: "eventless transaction with two rows withheld",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(2), rsRow(1030, xidT, "B").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
+		},
+		{
+			name: "eventless transaction with two rows without RS_ID withheld",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(2), rowInsert(1030, xidT, "B").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1100 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
+		},
+		{
+			name: "eventless transaction with two rows without RS_ID withheld for two windows",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A").withheldUntil(3), rowInsert(1030, xidT, "B").withheldUntil(3), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1020, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 0 buffered row(s) before this re-read)",
+			},
+			eventless: 2,
+		},
+		{
+			name: "second row withheld",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B").withheldUntil(3), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+			logged: []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 1 buffered row(s) before this re-read)",
+			},
+			withRows: 1,
+		},
+		{
+			name: "every re-mined row was buffered",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B"), rsRow(1040, xidT, "C"), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A", "B", "C"},
+		},
+		{
+			name: "new redo for an eventless transaction",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1150, xidT, "A"), rsRow(1250, xidT, "B"), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A", "B"},
+		},
+		{
+			name: "new redo for a merging transaction",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1250, xidT, "B"), rsRow(1350, xidT, "C"), rowCommit(1450, xidT)),
+			tips: tipsN(5),
+			want: []any{"A", "B", "C"},
+		},
+		{
+			name: "reset with buffered rows",
+			rows: rowsOf(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B").withheldUntil(2), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+		},
+		{
+			name: "transaction reset in every window",
+			rows: rowsOf(rowStart(1010, xidT), rowInsert(1020, xidT, "A"), rowInsert(1030, xidT, "B").withheldUntil(3), rowCommit(1350, xidT)),
+			tips: tipsN(4),
+			want: []any{"A", "B"},
+		},
+	}
+	for _, sc := range scenarios {
+		for _, o := range allVariants() {
+			t.Run(sc.name+"/"+o.name(), func(t *testing.T) {
+				o, rec := metricsRig(t, o)
+				r := o.newRig(t)
+				r.script(sc.rows...)
+				for _, tip := range sc.tips {
+					r.mustCycle(tip)
+				}
+				assert.Equal(t, sc.want, r.ids())
+				assert.Equal(t, sc.logged, recoveredLines(r))
+				assert.Equal(t, sc.eventless, recoveredCount(rec, recoveredInEventless))
+				assert.Equal(t, sc.withRows, recoveredCount(rec, recoveredInWithRows))
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestRecoveredRowLogAfterRestart checks that the rows a restarted reader
+// rebuilds are not logged: it re-mines from the checkpoint, so they lie above
+// its position.
+func TestRecoveredRowLogAfterRestart(t *testing.T) {
+	for _, o := range rigVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			o, rec := metricsRig(t, o)
+			r := o.newRig(t)
+			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(3), rowCommit(1350, xidT))
+			r.mustCycle(1100)
+			r.mustCycle(1200)
+			require.Empty(t, recoveredLines(r))
+			checkpoint := r.checkpoint()
+			require.Equal(t, uint64(1009), checkpoint)
+
+			// A new reader over the same cache and metrics, resuming from the
+			// checkpoint.
+			restarted := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, r.pub, r.lm.cfg, r.lm.txnCache, o.metrics, r.logs.logger())
+			restarted.lobColTypes = r.lm.lobColTypes
+			restarted.currentSCN = checkpoint
+			t.Cleanup(func() { _ = restarted.Close() })
+			r.lm = restarted
+
+			r.mustCycle(1300)
+			r.mustCycle(1400)
+			assert.Equal(t, []any{"A"}, r.ids())
+			assert.Empty(t, recoveredLines(r))
+			assert.Zero(t, recoveredCount(rec, recoveredInEventless)+recoveredCount(rec, recoveredInWithRows))
+		})
+	}
+}
+
+// TestRecoveredRowLogCarriedOver checks that a replay retried after a failed
+// window does not log a recovered row twice.
+func TestRecoveredRowLogCarriedOver(t *testing.T) {
+	for _, o := range rigVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			o, rec := metricsRig(t, o)
+			r := o.newRig(t)
+			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A").withheldUntil(2), rowCommit(1350, xidT))
+			// The second contents query fails once it served the START and A.
+			r.fail(2, 2, errBoom)
+			r.mustCycle(1100)
+			require.ErrorIs(t, r.cycle(1200), errBoom)
+			for _, tip := range []uint64{1200, 1300, 1400} {
+				r.mustCycle(tip)
+			}
+			assert.Equal(t, []any{"A"}, r.ids())
+			assert.Len(t, recoveredLines(r), 1, "the row is logged by the window that recovered it only")
+			assert.Equal(t, int64(1), recoveredCount(rec, recoveredInEventless))
+			assert.Zero(t, recoveredCount(rec, recoveredInWithRows))
+		})
+	}
+}
+
+// TestRecoveredRowLogRetriedRebuild checks that the retry of a window that
+// failed while rebuilding a transaction does not count the rows the first
+// pass had seen, and that a later replay still counts a row it recovers.
+func TestRecoveredRowLogRetriedRebuild(t *testing.T) {
+	for _, o := range rigVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			o, rec := metricsRig(t, o)
+			r := o.newRig(t)
+			r.script(rowStart(1010, xidT), rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B").withheldUntil(4), rowCommit(1350, xidT))
+			// The second contents query fails once it served the START,
+			// after the replay reset the transaction and before it re-mined A.
+			r.fail(2, 1, errBoom)
+			r.mustCycle(1100)
+			require.ErrorIs(t, r.cycle(1200), errBoom)
+			r.mustCycle(1200)
+			assert.Empty(t, recoveredLines(r), "A was seen by the first pass")
+			for _, tip := range []uint64{1300, 1400} {
+				r.mustCycle(tip)
+			}
+			assert.Equal(t, []any{"A", "B"}, r.ids())
+			assert.Equal(t, []string{
+				"Re-read recovered a row the first pass missed: transaction 1.1.1, insert on S.T at SCN 1030, at or below read position 1200 (transaction had 1 buffered row(s) before this re-read)",
+			}, recoveredLines(r))
+			assert.Zero(t, recoveredCount(rec, recoveredInEventless))
+			assert.Equal(t, int64(1), recoveredCount(rec, recoveredInWithRows))
+		})
+	}
+}
+
+// TestRecoveredRowLogRollbackFailure checks that a row is counted once when
+// resetting its transaction for the replay fails and the window is retried.
+func TestRecoveredRowLogRollbackFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		row  scriptRow
+		// run fails the reset of the transaction at some point of the replay.
+		run func(t *testing.T, r *cycleRig, cache *failingRollbackCache)
+	}{
+		{
+			name: "reset fails before the row is recovered",
+			row:  rsRow(1020, xidT, "A"),
+			run: func(t *testing.T, r *cycleRig, cache *failingRollbackCache) {
+				cache.fail = true
+				require.ErrorContains(t, r.cycle(1200), "injected rollback failure")
+				cache.fail = false
+			},
+		},
+		{
+			name: "reset fails on the retry of a window that recovered the row",
+			// A row with no RS_ID gets its transaction reset in every replay.
+			row: rowInsert(1020, xidT, "A"),
+			run: func(t *testing.T, r *cycleRig, cache *failingRollbackCache) {
+				// The contents query fails once it served the START and A.
+				r.fail(2, 2, errBoom)
+				require.ErrorIs(t, r.cycle(1200), errBoom)
+				cache.fail = true
+				require.ErrorContains(t, r.cycle(1200), "injected rollback failure")
+				cache.fail = false
+			},
+		},
+	}
+	for _, tc := range tests {
+		for _, o := range rigVariants() {
+			t.Run(tc.name+"/"+o.name(), func(t *testing.T) {
+				cache := &failingRollbackCache{failID: xidT}
+				o.wrap = func(inner TransactionCache) TransactionCache {
+					cache.TransactionCache = inner
+					return cache
+				}
+				o, rec := metricsRig(t, o)
+				r := o.newRig(t)
+				r.script(rowStart(1010, xidT), tc.row.withheldUntil(2), rowCommit(1350, xidT))
+				r.mustCycle(1100)
+				tc.run(t, r, cache)
+				for _, tip := range []uint64{1200, 1300, 1400} {
+					r.mustCycle(tip)
+				}
+				assert.Equal(t, []any{"A"}, r.ids())
+				assert.Len(t, recoveredLines(r), 1)
+				assert.Equal(t, int64(1), recoveredCount(rec, recoveredInEventless))
+				assert.Zero(t, recoveredCount(rec, recoveredInWithRows))
+			})
+		}
+	}
 }

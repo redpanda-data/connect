@@ -327,6 +327,62 @@ func TestIntegrationMongoCDCIncrementalSnapshotShardedCluster(t *testing.T) {
 	t.Logf("snapshot read %d of %d documents across the shards, %d at the end", got.readByColl["foo"], initial, len(want))
 }
 
+// TestIntegrationMongoCDCStreamSnapshotShardedOperationTime shows that the
+// blocking snapshot labels its reads with a time on a sharded cluster, where
+// the hello reply of mongos has no majority optime. All reads must have the
+// same non-zero operation_time: the stream start. So no change streamed after
+// the snapshot may be older than it, and the first one must follow it closely.
+func TestIntegrationMongoCDCStreamSnapshotShardedOperationTime(t *testing.T) {
+	integration.CheckSkip(t)
+	t.Parallel()
+	uri := startShardedCluster(t)
+	client := connectTo(t, uri)
+
+	h := newIncrementalHarnessOn(t, uri, client)
+	h.db.CreateShardedCollection(t, "foo")
+	const n = 50
+	docs := make([]any, 0, n)
+	for i := range n {
+		docs = append(docs, bson.M{"_id": i, "v": 0})
+	}
+	h.db.InsertMany(t, "foo", docs...)
+	h.db.CreateCollection(t, "markers")
+
+	stream := h.stream(`
+mongodb_cdc:
+  url: '$URI'
+  database: '$DATABASE'
+  checkpoint_cache: '$CACHE'
+  json_marshal_mode: relaxed
+  stream_snapshot: true
+  collections:
+    - 'foo'
+    - 'markers'
+`)
+	wait := stream.RunAsync(t)
+	h.waitReads("foo", n)
+	h.waitStreamed("after-snapshot")
+	stream.Stop(t)
+	wait()
+
+	got := replayChecked(t, h.output)
+	assert.Equal(t, n, got.readByColl["foo"])
+
+	// replayChecked accepts any non-zero time that is not after the stream,
+	// such as a constant. The stream start is a cluster time of the run, and
+	// the periodic no-op writes of the shards keep it within seconds of now,
+	// so the first streamed change follows it closely.
+	const maxStreamStartLagSeconds = 60
+	require.Len(t, got.readTimes, 1, "the reads have more than one operation_time")
+	require.False(t, got.firstStreamedTime.IsZero(), "no change was streamed")
+	for readTime := range got.readTimes {
+		// replayChecked rejected a streamed change older than the reads, so
+		// the unsigned difference cannot underflow.
+		lag := got.firstStreamedTime.T - readTime.T
+		assert.LessOrEqual(t, lag, uint32(maxStreamStartLagSeconds), "the reads at %v are long before the first streamed change at %v", readTime, got.firstStreamedTime)
+	}
+}
+
 // startTwoNodeReplicaSet starts a primary and a secondary that accepts
 // failpoints, returning both.
 func startTwoNodeReplicaSet(t *testing.T) (primary, secondary *mongoNode) {

@@ -192,7 +192,8 @@ type amqp09Writer struct {
 
 func amqp09WriterFromParsed(conf *service.ParsedConfig, mgr *service.Resources) (*amqp09Writer, error) {
 	a := amqp09Writer{
-		log: mgr.Logger(),
+		log:                 mgr.Logger(),
+		exchangeDeclareArgs: amqp.Table{},
 	}
 
 	urlStrs, err := conf.FieldStringList(urlsField)

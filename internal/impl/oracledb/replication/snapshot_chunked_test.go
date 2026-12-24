@@ -517,7 +517,7 @@ func newChunkedSnapshot(t *testing.T, connStr, pdbName string, tables ...replica
 	log := slog.New(slog.NewTextHandler(logs, nil))
 	publisher := &publisherStub{}
 
-	snapshot, err := replication.NewSnapshot(t.Context(), connStr, tables, nil, publisher, false, pdbName, nil, service.NewLoggerFromSlog(log), service.MockResources().Metrics())
+	snapshot, err := replication.NewSnapshot(t.Context(), connStr, tables, nil, publisher, false, replication.UnboundedNumberPrecise, pdbName, nil, service.NewLoggerFromSlog(log), service.MockResources().Metrics())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = snapshot.Close() })
 	return snapshot, publisher, logs

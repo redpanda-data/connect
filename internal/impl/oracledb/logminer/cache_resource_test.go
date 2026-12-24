@@ -68,3 +68,25 @@ func TestConnectCacheResourceRestartReplaysOpenTransaction(t *testing.T) {
 	assert.Equal(t, uint64(100), txn.SCN)
 	assert.Equal(t, []*sqlredo.DMLEvent{rowA, rowB}, txn.Events)
 }
+
+// TestConnectCacheResourceRestartDeleteFailure checks that a START fails if the
+// keys of an earlier run cannot be deleted, and that a retry starts clean.
+func TestConnectCacheResourceRestartDeleteFailure(t *testing.T) {
+	env := newFaultEnv(t)
+	before := env.newCache(0)
+	require.NoError(t, before.StartTransaction(t.Context(), "a", 100))
+	require.NoError(t, before.AddEvent(t.Context(), "a", 101, testDML))
+	require.NoError(t, before.AddEvent(t.Context(), "a", 102, testDML))
+
+	after := env.newCache(0)
+	env.cache.failDelete("oracledb_cdc:evt:a:1", 1)
+	require.ErrorContains(t, after.StartTransaction(t.Context(), "a", 100), "deleting keys left by an earlier run")
+	assert.Empty(t, eventlessOf(after))
+
+	require.NoError(t, after.StartTransaction(t.Context(), "a", 100))
+	assert.Equal(t, []string{"oracledb_cdc:meta:a"}, env.keysOf("a"))
+	txn, err := after.GetTransaction(t.Context(), "a")
+	require.NoError(t, err)
+	require.NotNil(t, txn)
+	assert.Empty(t, txn.Events)
+}

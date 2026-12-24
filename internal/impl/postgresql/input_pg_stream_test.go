@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -503,6 +504,80 @@ func TestFlushBatchAcksTheStampNotTheRowLSN(t *testing.T) {
 	require.Equal(t, []string{"0/15"}, acker.acked(), "the commit record is confirmed, not the row below it")
 }
 
+// TestFlushBatchAcksCanReachTheStreamOutOfOrder: two acknowledgements run at
+// the same time. The first resolves 0/10 but is held before it calls AckLSN.
+// The second then resolves 0/20 and calls AckLSN first. The input does not
+// order these calls, so the stream gets 0/20 and then 0/10, and it must not
+// go back. FuzzConfirmedLSN in pglogicalstream depends on this: its ack
+// schedule delivers positions to AckLSN in any order.
+func TestFlushBatchAcksCanReachTheStreamOutOfOrder(t *testing.T) {
+	p := newTestInput(t, 2)
+	cp := newCheckpointTracker(10, &p.checkpointSeq)
+	acker := newFirstAckHeldBack()
+
+	for _, lsn := range []string{"0/10", "0/20"} {
+		msg, stamp := streamRow(lsn, lsn)
+		require.NoError(t, p.flushBatch(t.Context(), acker, cp, service.MessageBatch{msg}, stamp, nil, false))
+	}
+	first, second := <-p.msgChan, <-p.msgChan
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first.ackFn(t.Context(), nil) }()
+	select {
+	case <-acker.held:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the first acknowledgement did not reach AckLSN")
+	}
+	// If AckLSN calls were ordered, the second call would wait for the held
+	// first one, so it runs on its own goroutine with a timeout.
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second.ackFn(t.Context(), nil) }()
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		close(acker.release)
+		require.FailNow(t, "the second acknowledgement waited for the held first one")
+	}
+	close(acker.release)
+	select {
+	case err := <-firstDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the first acknowledgement did not return")
+	}
+
+	require.Equal(t, []string{"0/20", "0/10"}, acker.acked(), "the lower position reaches the stream last")
+}
+
+// firstAckHeldBack is an lsnAcker that holds the first AckLSN call before it
+// records the position, until the test closes release. It closes held when
+// that call arrives. Later calls are recorded at once. It stands for a
+// goroutine that resolved its checkpoint and then was descheduled before it
+// reached the stream.
+type firstAckHeldBack struct {
+	ackRecorder
+	held    chan struct{}
+	release chan struct{}
+	calls   atomic.Int64
+}
+
+func newFirstAckHeldBack() *firstAckHeldBack {
+	return &firstAckHeldBack{held: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (a *firstAckHeldBack) AckLSN(ctx context.Context, lsn string) error {
+	if a.calls.Add(1) == 1 {
+		close(a.held)
+		select {
+		case <-a.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return a.ackRecorder.AckLSN(ctx, lsn)
+}
+
 // TestFlushBatcherAcksTheLastRowAddedUnderABatchingPolicy: the reviewer's
 // scenario. With a batching policy the batcher holds rows before they are
 // tracked, so an output batch can be acked long after the reader has moved
@@ -685,4 +760,54 @@ tables:
 
 	_, err = newPgStreamInput(pConf, mgr)
 	require.NoError(t, err)
+}
+
+func TestWithoutInfiniteTimes(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name string
+		row  any
+		want any
+	}{
+		{
+			name: "infinite values become nil",
+			row: map[string]any{
+				"id":       1,
+				"valid_to": pglogicalstream.PositiveInfinity,
+				"valid_on": pglogicalstream.NegativeInfinity,
+			},
+			want: map[string]any{
+				"id":       1,
+				"valid_to": nil,
+				"valid_on": nil,
+			},
+		},
+		{
+			name: "finite values and strings are kept",
+			row: map[string]any{
+				"valid_to": ts,
+				"note":     "infinity",
+			},
+			want: map[string]any{
+				"valid_to": ts,
+				"note":     "infinity",
+			},
+		},
+		{
+			name: "nil row is kept",
+			row:  nil,
+			want: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, withoutInfiniteTimes(tt.row))
+		})
+	}
+
+	t.Run("the input row is not changed", func(t *testing.T) {
+		row := map[string]any{"valid_to": pglogicalstream.PositiveInfinity}
+		withoutInfiniteTimes(row)
+		require.Equal(t, map[string]any{"valid_to": pglogicalstream.PositiveInfinity}, row)
+	})
 }

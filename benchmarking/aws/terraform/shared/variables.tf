@@ -24,7 +24,9 @@ variable "load_gen_instance_type" {
   # rows/s that looks like a checkpoint or log-growth stall.
   #
   # Kept at c8g.large so every bench isn't paying 8x for a box that measurably
-  # buys nothing. Raise it only if a specific scenario proves it client-bound.
+  # buys nothing. Raise it only if a specific scenario proves it client-bound:
+  # a scenario sets infra.load_gen.instance_type, and the CDC writers log
+  # "workload: achieved_rows_per_sec=..." so a run shows whether they kept up.
   default = "c8g.large"
 }
 
@@ -49,4 +51,10 @@ variable "redpanda_broker_ips" {
   description = "Static private IPs for Redpanda brokers (must fall inside the public subnets' CIDRs — brokers run in public subnets for outbound install access; the broker SG still gates inbound)."
   type        = list(string)
   default     = ["10.42.0.10", "10.42.1.10", "10.42.0.11"]
+}
+
+variable "sink_secrets_enabled" {
+  description = "Attach the runner host role's read grant on the e2e sink credential secrets. The runner sets it only for e2e runs whose sink needs one; soaks and every other run leave it false."
+  type        = bool
+  default     = false
 }

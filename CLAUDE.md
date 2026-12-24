@@ -107,6 +107,16 @@ go run ./cmd/redpanda-connect --config ./config.yaml
 rpk connect run ./config.yaml
 ```
 
+### Benchmarks
+```bash
+task bench:list                   # Every connector benchmark suite, what it needs, its scenarios
+task bench:start SUITE=aws_dynamodb_cdc   # Run a whole benchmark, writes target/bench/.../result.json
+task bench:start SUITE=postgres_cdc SCENARIO=snapshot-narrow ROWS=10000
+task bench:check                  # Suites follow the suite contract
+```
+
+Every suite with a `bench.yaml` is run this way. The suite contract and the result schema are in `cmd/tools/bench/README.md`; how to write a suite is in `docs/benchmarking.md`. Check `status` and `messages` in `result.json` before reading a throughput number. Enterprise connectors need `REDPANDA_LICENSE_FILEPATH`.
+
 ### Other Commands
 ```bash
 task deps                         # Tidy Go modules
@@ -174,3 +184,4 @@ Component registration, config specs, license headers, and certification standar
 - **External dependencies:** Components requiring C libraries (like ZMQ) are excluded by default. Use `TAGS=x_benthos_extra task build:all`.
 - **Template tests are slow:** They build and run actual binaries. Run only changed tests during development.
 - **License headers matter:** CI fails if headers don't match the component's distribution classification. See `godev` skill/agent for header formats.
+- **Action lockfile:** `.github/workflows/actions.lock` pins every action, including transitive ones. After you change a workflow's `uses:` line, run `gh actions-lock` and commit the lockfile. See CONTRIBUTING.md §3.3.4.

@@ -73,7 +73,7 @@ func snowpipeStreamingPipeOutputConfig() *service.ConfigSpec {
 		Description(`
 Ingest data into Snowflake using Snowpipe Streaming, writing through a Snowflake pipe rather than directly into a table.
 
-Unlike `+"`snowflake_streaming`"+`, which opens channels on a table, this output opens them on a pipe, so any transformation defined in the pipe's `+"`COPY INTO`"+` (stream-static join enrichment, `+"`WHERE`"+` filtering) runs before rows land. If you don't need those, `+"`snowflake_streaming`"+` is the simpler choice: it creates its table for you and needs no pipe.
+This is the recommended output for streaming data into Snowflake. It uses the https://docs.snowflake.com/en/user-guide/snowpipe-streaming/data-load-snowpipe-streaming-overview[Snowpipe Streaming high-performance architecture^], which Snowflake designed for high throughput. Because it opens channels on a pipe rather than a table, any transformation defined in the pipe's `+"`COPY INTO`"+` (stream-static join enrichment, `+"`WHERE`"+` filtering) runs before rows land.
 
 ifndef::env-cloud[]
 This is an Enterprise feature and requires a valid Redpanda Enterprise Edition license that includes Connect. See xref:get-started:licensing.adoc[Redpanda Connect licensing].

@@ -11,16 +11,23 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/replication"
+	gomysqlschema "github.com/go-mysql-org/go-mysql/schema"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -380,7 +387,8 @@ func TestIntegrationMySQLCDCAllTypes(t *testing.T) {
     mediumint_col MEDIUMINT,
     int_col INT,
     bigint_col BIGINT,
-    decimal_col DECIMAL(38, 2),
+    -- UNSIGNED: the driver gives the snapshot one digit too few (CON-714).
+    decimal_col DECIMAL(38, 2) UNSIGNED,
     numeric_col NUMERIC(10, 2),
     float_col FLOAT,
     double_col DOUBLE,
@@ -661,6 +669,584 @@ memory: {}
   "set_col": ["b", "c"],
   "json_col": {"foo":-1,"bar":[3,2,1]}
 }`, outBatches[1])
+}
+
+// The binlog decoder gives some DATE and DATETIME values as strings, not as
+// time.Time: every DATETIME before 1970, and zero values. The stream must give
+// the same pre-1970 value as the snapshot, and a zero DATE must not stop it.
+func TestIntegrationMySQLCDCBinlogDateStrings(t *testing.T) {
+	dsn, db := setupTestWithMySQLVersion(t, "8.0")
+	db.Exec(`
+    CREATE TABLE old_dates (
+        id INT PRIMARY KEY,
+        d DATE,
+        dt DATETIME,
+        dt6 DATETIME(6)
+    )
+`)
+	db.Exec(`INSERT INTO old_dates VALUES (1, '1965-03-04', '1965-03-04 10:00:00', '1969-12-31 23:59:59.123456')`)
+
+	template := fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s
+  stream_snapshot: true
+  checkpoint_cache: memcache
+  tables:
+    - old_dates
+`, dsn)
+
+	streamOutBuilder := service.NewStreamBuilder()
+	require.NoError(t, streamOutBuilder.SetLoggerYAML(`level: DEBUG`))
+	require.NoError(t, streamOutBuilder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+	require.NoError(t, streamOutBuilder.AddInputYAML(template))
+
+	var outBatches []string
+	var outBatchMut sync.Mutex
+	require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+		for _, msg := range mb {
+			msgBytes, err := msg.AsBytes()
+			require.NoError(t, err)
+			outBatchMut.Lock()
+			outBatches = append(outBatches, string(msgBytes))
+			outBatchMut.Unlock()
+		}
+		return nil
+	}))
+
+	streamOut, err := streamOutBuilder.Build()
+	require.NoError(t, err)
+	license.InjectTestService(streamOut.Resources())
+
+	go func() {
+		if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, streamOut.StopWithin(10*time.Second))
+	})
+
+	require.Eventually(t, func() bool {
+		outBatchMut.Lock()
+		defer outBatchMut.Unlock()
+		return len(outBatches) == 1
+	}, time.Minute, 100*time.Millisecond)
+
+	db.Exec(`INSERT INTO old_dates VALUES (2, '1965-03-04', '1965-03-04 10:00:00', '1969-12-31 23:59:59.123456')`)
+	// The default SQL mode rejects zero dates. multiStatements keeps both
+	// statements on one connection.
+	db.Exec(`SET SESSION sql_mode = ''; INSERT INTO old_dates VALUES (3, '0000-00-00', '0000-00-00 00:00:00', NULL)`)
+	// ALLOW_INVALID_DATES stores dates that do not exist, such as
+	// 2024-02-30.
+	db.Exec(`SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; INSERT INTO old_dates VALUES (4, '2024-02-30', '1965-02-30 10:00:00', NULL)`)
+
+	require.Eventually(t, func() bool {
+		outBatchMut.Lock()
+		defer outBatchMut.Unlock()
+		return len(outBatches) == 4
+	}, 30*time.Second, 100*time.Millisecond)
+
+	outBatchMut.Lock()
+	defer outBatchMut.Unlock()
+	require.JSONEq(t, `{"id": 1, "d": "1965-03-04T00:00:00Z", "dt": "1965-03-04T10:00:00Z", "dt6": "1969-12-31T23:59:59.123456Z"}`, outBatches[0])
+	require.JSONEq(t, `{"id": 2, "d": "1965-03-04T00:00:00Z", "dt": "1965-03-04T10:00:00Z", "dt6": "1969-12-31T23:59:59.123456Z"}`, outBatches[1])
+	require.JSONEq(t, `{"id": 3, "d": null, "dt": null, "dt6": null}`, outBatches[2])
+	require.JSONEq(t, `{"id": 4, "d": null, "dt": null, "dt6": null}`, outBatches[3])
+}
+
+// The parseBinlogTime comment says when go-mysql gives a string for a DATE or
+// DATETIME value. This test reads the binlog with go-mysql directly, so it
+// fails if that rule is wrong or if a go-mysql upgrade changes it. It then
+// gives each raw value to mapMessageColumn, as the input does.
+func TestIntegrationMySQLBinlogDateDecoding(t *testing.T) {
+	dsn, db := setupTestWithMySQLVersion(t, "8.0")
+	db.Exec(`CREATE TABLE raw_dates (id INT PRIMARY KEY, dt DATETIME, d DATE)`)
+
+	tests := []struct {
+		name       string
+		column     string
+		value      string
+		wantString bool
+		want       any
+	}{
+		{
+			name:       "earliest datetime",
+			column:     "dt",
+			value:      "1000-01-01 00:00:00",
+			wantString: true,
+			want:       time.Date(1000, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "datetime one second before 1970",
+			column:     "dt",
+			value:      "1969-12-31 23:59:59",
+			wantString: true,
+			want:       time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC),
+		},
+		{
+			name:       "datetime at 1970",
+			column:     "dt",
+			value:      "1970-01-01 00:00:00",
+			wantString: false,
+			want:       time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "datetime after 1970",
+			column:     "dt",
+			value:      "2024-06-01 12:00:00",
+			wantString: false,
+			want:       time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "zero datetime",
+			column:     "dt",
+			value:      "0000-00-00 00:00:00",
+			wantString: true,
+			want:       nil,
+		},
+		{
+			name:       "partial zero datetime",
+			column:     "dt",
+			value:      "2024-00-15 10:00:00",
+			wantString: true,
+			want:       nil,
+		},
+		{
+			name:       "invalid datetime after 1970",
+			column:     "dt",
+			value:      "2024-02-30 10:00:00",
+			wantString: false,
+			want:       time.Date(2024, 3, 1, 10, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "date before 1970",
+			column:     "d",
+			value:      "1965-03-04",
+			wantString: true,
+			want:       time.Date(1965, 3, 4, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "date after 1970",
+			column:     "d",
+			value:      "2024-06-01",
+			wantString: true,
+			want:       time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "zero date",
+			column:     "d",
+			value:      "0000-00-00",
+			wantString: true,
+			want:       nil,
+		},
+	}
+	columns := map[string]struct {
+		index int
+		col   gomysqlschema.TableColumn
+	}{
+		"dt": {index: 1, col: gomysqlschema.TableColumn{Name: "dt", Type: gomysqlschema.TYPE_DATETIME}},
+		"d":  {index: 2, col: gomysqlschema.TableColumn{Name: "d", Type: gomysqlschema.TYPE_DATE}},
+	}
+
+	var file, doDB, ignoreDB, gtidSet string
+	var pos uint32
+	require.NoError(t, db.QueryRow("SHOW MASTER STATUS").Scan(&file, &pos, &doDB, &ignoreDB, &gtidSet))
+
+	cfg, err := mysql.ParseDSN(dsn)
+	require.NoError(t, err)
+	host, portStr, err := net.SplitHostPort(cfg.Addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	require.NoError(t, err)
+	syncer := replication.NewBinlogSyncer(replication.BinlogSyncerConfig{
+		ServerID:  100,
+		Flavor:    gomysql.MySQLFlavor,
+		Host:      host,
+		Port:      uint16(port),
+		User:      cfg.User,
+		Password:  cfg.Passwd,
+		ParseTime: true, // The same setting as the mysql_cdc input.
+	})
+	t.Cleanup(syncer.Close)
+	streamer, err := syncer.StartSync(gomysql.Position{Name: file, Pos: pos})
+	require.NoError(t, err)
+
+	// The default SQL mode rejects zero and invalid dates. multiStatements
+	// keeps both statements on one connection.
+	var values []string
+	for i, tt := range tests {
+		if tt.column == "dt" {
+			values = append(values, fmt.Sprintf("(%d, '%s', NULL)", i, tt.value))
+		} else {
+			values = append(values, fmt.Sprintf("(%d, NULL, '%s')", i, tt.value))
+		}
+	}
+	db.Exec(`SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; INSERT INTO raw_dates VALUES ` + strings.Join(values, ", "))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var rows [][]any
+	for len(rows) < len(tests) {
+		ev, err := streamer.GetEvent(ctx)
+		require.NoError(t, err)
+		if re, ok := ev.Event.(*replication.RowsEvent); ok && string(re.Table.Table) == "raw_dates" {
+			rows = append(rows, re.Rows...)
+		}
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := columns[tt.column]
+			raw := rows[i][c.index]
+			_, isString := raw.(string)
+			assert.Equal(t, tt.wantString, isString, "go-mysql gave %T: %v", raw, raw)
+
+			got, err := mapMessageColumn(raw, c.col)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// A zero, partial-zero or invalid date in a primary key must not stop the
+// snapshot or skip a row. The next batch starts after the last key that it
+// read, and that key must be the one in the table, not the date that the
+// snapshot gives for it. A moved cursor for 2024-02-30 would skip 2024-03-01. A
+// composite key with DATETIME(6) values that differ only in the fraction must
+// page without a gap or a repeat. The snapshot gives the same values as the
+// stream for these dates.
+func TestIntegrationMySQLCDCSnapshotZeroDates(t *testing.T) {
+	for _, version := range []string{"8.0", "8.4"} {
+		t.Run(version, func(t *testing.T) {
+			dsn, db := setupTestWithMySQLVersion(t, version)
+			db.Exec(`CREATE TABLE zero_dates (id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL)`)
+			db.Exec(`CREATE TABLE zero_date_keys (d DATE PRIMARY KEY)`)
+			db.Exec(`CREATE TABLE fraction_keys (tenant INT, created_at DATETIME(6), PRIMARY KEY (tenant, created_at))`)
+			// The default SQL mode rejects zero and invalid dates.
+			// multiStatements keeps both statements on one connection.
+			// ts is NULL for valid dates, because the stream gives a
+			// TIMESTAMP in the local time zone of the process, which this
+			// test does not set.
+			db.Exec(`SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; INSERT INTO zero_dates VALUES
+        (1, '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00'),
+        (2, '2024-00-15', '2024-00-15 10:00:00', '2024-00-15 10:00:00'),
+        (3, '2024-12-00', '2024-12-00 10:00:00', '2024-12-00 10:00:00'),
+        (4, '0001-01-01', '0001-01-01 00:00:00', NULL),
+        (5, '2024-02-30', '2024-02-30 10:00:00', NULL),
+        (6, '1965-02-30', '1965-02-30 10:00:00', NULL),
+        (7, '1965-03-04', '1965-03-04 10:00:00', NULL)`)
+			db.Exec(`SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; INSERT INTO zero_date_keys VALUES ('0000-00-00'), ('2024-00-15'), ('2024-02-30'), ('2024-03-01'), ('2024-06-01')`)
+			db.Exec(`INSERT INTO fraction_keys VALUES
+        (1, '2024-06-01 12:00:00.000001'),
+        (1, '2024-06-01 12:00:00.000002'),
+        (1, '2024-06-01 12:00:00.000010'),
+        (2, '2024-06-01 12:00:00.000001')`)
+
+			streamOutBuilder := service.NewStreamBuilder()
+			require.NoError(t, streamOutBuilder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+			require.NoError(t, streamOutBuilder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s
+  stream_snapshot: true
+  snapshot_max_batch_size: 1
+  checkpoint_cache: memcache
+  tables:
+    - zero_dates
+    - zero_date_keys
+    - fraction_keys
+`, dsn)))
+
+			var outBatches []string
+			var outBatchMut sync.Mutex
+			require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+				for _, msg := range mb {
+					msgBytes, err := msg.AsBytes()
+					require.NoError(t, err)
+					outBatchMut.Lock()
+					outBatches = append(outBatches, string(msgBytes))
+					outBatchMut.Unlock()
+				}
+				return nil
+			}))
+
+			streamOut, err := streamOutBuilder.Build()
+			require.NoError(t, err)
+			license.InjectTestService(streamOut.Resources())
+
+			go func() {
+				if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			}()
+			t.Cleanup(func() {
+				require.NoError(t, streamOut.StopWithin(10*time.Second))
+			})
+
+			snapshot := []string{
+				`{"id": 1, "d": null, "dt": null, "ts": null}`,
+				`{"id": 2, "d": null, "dt": null, "ts": null}`,
+				`{"id": 3, "d": null, "dt": null, "ts": null}`,
+				`{"id": 4, "d": "0001-01-01T00:00:00Z", "dt": "0001-01-01T00:00:00Z", "ts": null}`,
+				`{"id": 5, "d": null, "dt": "2024-03-01T10:00:00Z", "ts": null}`,
+				`{"id": 6, "d": null, "dt": null, "ts": null}`,
+				`{"id": 7, "d": "1965-03-04T00:00:00Z", "dt": "1965-03-04T10:00:00Z", "ts": null}`,
+				`{"d": null}`,
+				`{"d": null}`,
+				`{"d": null}`,
+				`{"d": "2024-03-01T00:00:00Z"}`,
+				`{"d": "2024-06-01T00:00:00Z"}`,
+				`{"tenant": 1, "created_at": "2024-06-01T12:00:00.000001Z"}`,
+				`{"tenant": 1, "created_at": "2024-06-01T12:00:00.000002Z"}`,
+				`{"tenant": 1, "created_at": "2024-06-01T12:00:00.00001Z"}`,
+				`{"tenant": 2, "created_at": "2024-06-01T12:00:00.000001Z"}`,
+			}
+			// checkOutput checks that the messages so far match want, in any
+			// order. It fails fast on a repeated row, because the snapshot
+			// then gives more messages than want.
+			checkOutput := func(c *assert.CollectT, want []string) {
+				outBatchMut.Lock()
+				defer outBatchMut.Unlock()
+				require.LessOrEqual(c, len(outBatches), len(want))
+				require.Len(c, outBatches, len(want))
+				var got, wantNorm []any
+				for i := range want {
+					var g, w any
+					require.NoError(c, json.Unmarshal([]byte(outBatches[i]), &g))
+					require.NoError(c, json.Unmarshal([]byte(want[i]), &w))
+					got = append(got, g)
+					wantNorm = append(wantNorm, w)
+				}
+				assert.ElementsMatch(c, wantNorm, got)
+			}
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, snapshot)
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// The input streams only after the snapshot ends. So rows that
+			// are inserted now arrive only if the snapshot ended. The copied
+			// rows have the same stored values, so the stream must give the
+			// same values as the snapshot.
+			db.Exec(`SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; INSERT INTO zero_dates SELECT id + 10, d, dt, ts FROM zero_dates`)
+			streamed := []string{
+				`{"id": 11, "d": null, "dt": null, "ts": null}`,
+				`{"id": 12, "d": null, "dt": null, "ts": null}`,
+				`{"id": 13, "d": null, "dt": null, "ts": null}`,
+				`{"id": 14, "d": "0001-01-01T00:00:00Z", "dt": "0001-01-01T00:00:00Z", "ts": null}`,
+				`{"id": 15, "d": null, "dt": "2024-03-01T10:00:00Z", "ts": null}`,
+				`{"id": 16, "d": null, "dt": null, "ts": null}`,
+				`{"id": 17, "d": "1965-03-04T00:00:00Z", "dt": "1965-03-04T10:00:00Z", "ts": null}`,
+			}
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, append(slices.Clone(snapshot), streamed...))
+			}, 30*time.Second, 100*time.Millisecond)
+		})
+	}
+}
+
+// TestIntegrationMySQLCDCUnsignedDecimal checks that the snapshot and the
+// stream give the same value for full-width DECIMAL and NUMERIC columns,
+// including UNSIGNED and ZEROFILL ones (CON-714). The driver reports one digit
+// too few for an UNSIGNED column, and MySQL pads a ZEROFILL value with zeros
+// in query results but not in the binlog.
+func TestIntegrationMySQLCDCUnsignedDecimal(t *testing.T) {
+	integration.CheckSkip(t)
+	for _, version := range []string{"8.0", "8.4"} {
+		t.Run(version, func(t *testing.T) {
+			dsn, db := setupTestWithMySQLVersion(t, version)
+			db.Exec(`CREATE TABLE unsigned_decimals (
+        id INT PRIMARY KEY,
+        u_3_1 DECIMAL(3,1) UNSIGNED,
+        u_3_0 DECIMAL(3,0) UNSIGNED,
+        u_5_2 NUMERIC(5,2) UNSIGNED,
+        u_38_2 DECIMAL(38,2) UNSIGNED,
+        u_bare DECIMAL UNSIGNED,
+        z_5_2 DECIMAL(5,2) UNSIGNED ZEROFILL,
+        z_3_0 DECIMAL(3,0) ZEROFILL,
+        z_bare DECIMAL ZEROFILL,
+        s_3_1 DECIMAL(3,1),
+        s_3_0 DECIMAL(3)
+      )`)
+			db.Exec(`INSERT INTO unsigned_decimals VALUES
+        (1, 9.5, 5, 1.5, 0, 1, 1.5, 5, 7, 9.5, 5),
+        (2, 15.0, 150, 150.00, 123456789012345678901234567890123456.78, 1234567890, 150.00, 150, 1234567890, 15.0, 150),
+        (3, 99.9, 999, 999.99, 999999999999999999999999999999999999.99, 9999999999, 999.99, 999, 9999999999, -99.9, -999),
+        (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
+
+			streamOutBuilder := service.NewStreamBuilder()
+			require.NoError(t, streamOutBuilder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+			require.NoError(t, streamOutBuilder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - unsigned_decimals
+`, dsn)))
+
+			var outBatches []string
+			var outBatchMut sync.Mutex
+			require.NoError(t, streamOutBuilder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+				for _, msg := range mb {
+					msgBytes, err := msg.AsBytes()
+					require.NoError(t, err)
+					outBatchMut.Lock()
+					outBatches = append(outBatches, string(msgBytes))
+					outBatchMut.Unlock()
+				}
+				return nil
+			}))
+
+			streamOut, err := streamOutBuilder.Build()
+			require.NoError(t, err)
+			license.InjectTestService(streamOut.Resources())
+
+			go func() {
+				if err := streamOut.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			}()
+			t.Cleanup(func() {
+				require.NoError(t, streamOut.StopWithin(10*time.Second))
+			})
+
+			rows := func(idOffset int) []string {
+				return []string{
+					fmt.Sprintf(`{"id": %d, "u_3_1": "9.5", "u_3_0": "5", "u_5_2": "1.50", "u_38_2": "0.00", "u_bare": "1", "z_5_2": "1.50", "z_3_0": "5", "z_bare": "7", "s_3_1": "9.5", "s_3_0": "5"}`, idOffset+1),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "15.0", "u_3_0": "150", "u_5_2": "150.00", "u_38_2": "123456789012345678901234567890123456.78", "u_bare": "1234567890", "z_5_2": "150.00", "z_3_0": "150", "z_bare": "1234567890", "s_3_1": "15.0", "s_3_0": "150"}`, idOffset+2),
+					fmt.Sprintf(`{"id": %d, "u_3_1": "99.9", "u_3_0": "999", "u_5_2": "999.99", "u_38_2": "999999999999999999999999999999999999.99", "u_bare": "9999999999", "z_5_2": "999.99", "z_3_0": "999", "z_bare": "9999999999", "s_3_1": "-99.9", "s_3_0": "-999"}`, idOffset+3),
+					fmt.Sprintf(`{"id": %d, "u_3_1": null, "u_3_0": null, "u_5_2": null, "u_38_2": null, "u_bare": null, "z_5_2": null, "z_3_0": null, "z_bare": null, "s_3_1": null, "s_3_0": null}`, idOffset+4),
+				}
+			}
+			// checkOutput checks the messages so far against want, in any
+			// order. Extra messages fail at once: a snapshot that restarts
+			// repeats rows.
+			checkOutput := func(c *assert.CollectT, want []string) {
+				outBatchMut.Lock()
+				defer outBatchMut.Unlock()
+				require.LessOrEqual(c, len(outBatches), len(want))
+				require.Len(c, outBatches, len(want))
+				var got, wantNorm []any
+				for i := range want {
+					var g, w any
+					require.NoError(c, json.Unmarshal([]byte(outBatches[i]), &g))
+					require.NoError(c, json.Unmarshal([]byte(want[i]), &w))
+					got = append(got, g)
+					wantNorm = append(wantNorm, w)
+				}
+				assert.ElementsMatch(c, wantNorm, got)
+			}
+			snapshot := rows(0)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, snapshot)
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// Streaming starts only after the snapshot ends. The copied rows
+			// hold the same values, so the stream must give what the
+			// snapshot gave.
+			db.Exec(`INSERT INTO unsigned_decimals SELECT id + 10, u_3_1, u_3_0, u_5_2, u_38_2, u_bare, z_5_2, z_3_0, z_bare, s_3_1, s_3_0 FROM unsigned_decimals`)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				checkOutput(c, append(slices.Clone(snapshot), rows(10)...))
+			}, 30*time.Second, 100*time.Millisecond)
+
+			// The snapshot must look up a DECIMAL column's declared type by
+			// the name its own connection gives. With charset=latin1 that
+			// name is in latin1, and the canal's table definition gives it
+			// in UTF-8, so a lookup there would miss.
+			t.Run("latin1 column name", func(t *testing.T) {
+				db.Exec("CREATE TABLE latin1_decimals (id INT PRIMARY KEY, `Ünï` DECIMAL(3,1) UNSIGNED)")
+				// The NULL rows come first: a failure at the first value
+				// would restart the snapshot and repeat them.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (1, NULL), (2, NULL), (3, 15.0)`)
+
+				builder := service.NewStreamBuilder()
+				require.NoError(t, builder.AddCacheYAML(`
+label: memcache
+memory: {}
+`))
+				require.NoError(t, builder.AddInputYAML(fmt.Sprintf(`
+mysql_cdc:
+  dsn: %s&charset=latin1
+  stream_snapshot: true
+  snapshot_max_batch_size: 2
+  checkpoint_cache: memcache
+  tables:
+    - latin1_decimals
+`, dsn)))
+
+				// got holds, for each message, the id and the value of the
+				// DECIMAL column. The column name is not checked: the
+				// snapshot gives it in latin1 and the stream in UTF-8.
+				type row struct {
+					id  any
+					val any
+				}
+				var got []row
+				var gotMut sync.Mutex
+				require.NoError(t, builder.AddBatchConsumerFunc(func(_ context.Context, mb service.MessageBatch) error {
+					for _, msg := range mb {
+						structured, err := msg.AsStructured()
+						require.NoError(t, err)
+						fields, ok := structured.(map[string]any)
+						require.True(t, ok)
+						require.Len(t, fields, 2)
+						r := row{id: fields["id"]}
+						for k, v := range fields {
+							if k != "id" {
+								r.val = v
+							}
+						}
+						gotMut.Lock()
+						got = append(got, r)
+						gotMut.Unlock()
+					}
+					return nil
+				}))
+
+				stream, err := builder.Build()
+				require.NoError(t, err)
+				license.InjectTestService(stream.Resources())
+				go func() {
+					if err := stream.Run(t.Context()); err != nil && !errors.Is(err, context.Canceled) {
+						t.Error(err)
+					}
+				}()
+				t.Cleanup(func() {
+					require.NoError(t, stream.StopWithin(10*time.Second))
+				})
+
+				check := func(c *assert.CollectT, want []row) {
+					gotMut.Lock()
+					defer gotMut.Unlock()
+					require.Len(c, got, len(want))
+					for i := range got {
+						assert.EqualValues(c, want[i].id, got[i].id)
+						assert.Equal(c, want[i].val, got[i].val)
+					}
+				}
+				want := []row{{1, nil}, {2, nil}, {3, "15.0"}}
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+
+				// A row from the stream shows the snapshot ended.
+				db.Exec(`INSERT INTO latin1_decimals VALUES (4, 99.9)`)
+				want = append(want, row{4, "99.9"})
+				assert.EventuallyWithT(t, func(c *assert.CollectT) {
+					check(c, want)
+				}, 30*time.Second, 100*time.Millisecond)
+			})
+		})
+	}
 }
 
 func TestIntegrationMySQLSnapshotConsistency(t *testing.T) {

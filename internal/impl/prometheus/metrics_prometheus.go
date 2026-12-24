@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -211,6 +212,27 @@ func (p *promTiming) Timing(val int64) {
 
 //------------------------------------------------------------------------------
 
+// validLabelValues returns labelValues with every invalid UTF-8 byte sequence
+// replaced by the Unicode replacement character. Label values can come from
+// message data (for example the labels of the metric processor), and the
+// Prometheus client panics when given a value that is not valid UTF-8. The
+// input slice is returned as is when all values are valid, and is never
+// modified.
+func validLabelValues(labelValues []string) []string {
+	for i, v := range labelValues {
+		if utf8.ValidString(v) {
+			continue
+		}
+		sanitized := make([]string, len(labelValues))
+		copy(sanitized, labelValues[:i])
+		for j := i; j < len(labelValues); j++ {
+			sanitized[j] = strings.ToValidUTF8(labelValues[j], string(utf8.RuneError))
+		}
+		return sanitized
+	}
+	return labelValues
+}
+
 type promCounterVec struct {
 	ctr   *prometheus.CounterVec
 	count int
@@ -218,7 +240,7 @@ type promCounterVec struct {
 
 func (p *promCounterVec) With(labelValues ...string) service.MetricsExporterCounter {
 	return &promCounter{
-		ctr: p.ctr.WithLabelValues(labelValues...),
+		ctr: p.ctr.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -229,7 +251,7 @@ type promTimingVec struct {
 
 func (p *promTimingVec) With(labelValues ...string) service.MetricsExporterTimer {
 	return &promTiming{
-		sum: p.sum.WithLabelValues(labelValues...),
+		sum: p.sum.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -241,7 +263,7 @@ type promTimingHistVec struct {
 func (p *promTimingHistVec) With(labelValues ...string) service.MetricsExporterTimer {
 	return &promTiming{
 		asSeconds: true,
-		sum:       p.sum.WithLabelValues(labelValues...),
+		sum:       p.sum.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -252,7 +274,7 @@ type promGaugeVec struct {
 
 func (p *promGaugeVec) With(labelValues ...string) service.MetricsExporterGauge {
 	return &promGauge{
-		ctr: p.ctr.WithLabelValues(labelValues...),
+		ctr: p.ctr.WithLabelValues(validLabelValues(labelValues)...),
 	}
 }
 
@@ -409,7 +431,13 @@ func (p *metrics) NewCounterCtor(path string, labelNames ...string) service.Metr
 			Name: path,
 			Help: "Benthos Counter metric",
 		}, labelNames)
-		p.reg.MustRegister(ctr)
+		if err := p.reg.Register(ctr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("counter", path, err)
+			return func(...string) service.MetricsExporterCounter {
+				return noopStat{}
+			}
+		}
 
 		pv = &promCounterVec{
 			ctr:   ctr,
@@ -452,7 +480,13 @@ func (p *metrics) NewTimerCtor(path string, labelNames ...string) service.Metric
 			Help:       "Benthos Timing metric",
 			Objectives: p.summaryQuantiles,
 		}, labelNames)
-		p.reg.MustRegister(tmr)
+		if err := p.reg.Register(tmr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("timer", path, err)
+			return func(...string) service.MetricsExporterTimer {
+				return noopStat{}
+			}
+		}
 
 		pv = &promTimingVec{
 			sum:   tmr,
@@ -471,6 +505,15 @@ func (p *metrics) NewTimerCtor(path string, labelNames ...string) service.Metric
 	return func(labelValues ...string) service.MetricsExporterTimer {
 		return pv.With(labelValues...)
 	}
+}
+
+// logRegisterError reports a metric that the registry refused, which happens
+// when its name is already taken by a metric of a different type or with
+// different label names (for example a counter and a gauge of the metric
+// processor sharing a name, or a name used by the Go or process collectors).
+// The metric is skipped rather than taking the process down.
+func (p *metrics) logRegisterError(kind, path string, err error) {
+	p.log.Errorf("Ignoring %v metric '%v' as its name is already registered with a different type or labels: %v", kind, path, err)
 }
 
 // histogramTimerName adjusts a timing metric name for histogram mode. Histogram
@@ -503,7 +546,13 @@ func (p *metrics) getTimerHistVec(path string, labelNames ...string) service.Met
 			Help:    "Benthos Timing metric",
 			Buckets: p.histogramBuckets,
 		}, labelNames)
-		p.reg.MustRegister(tmr)
+		if err := p.reg.Register(tmr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("timer", path, err)
+			return func(...string) service.MetricsExporterTimer {
+				return noopStat{}
+			}
+		}
 
 		pv = &promTimingHistVec{
 			sum:   tmr,
@@ -541,7 +590,13 @@ func (p *metrics) NewGaugeCtor(path string, labelNames ...string) service.Metric
 			Name: path,
 			Help: "Benthos Gauge metric",
 		}, labelNames)
-		p.reg.MustRegister(ctr)
+		if err := p.reg.Register(ctr); err != nil {
+			p.mut.Unlock()
+			p.logRegisterError("gauge", path, err)
+			return func(...string) service.MetricsExporterGauge {
+				return noopStat{}
+			}
+		}
 
 		pv = &promGaugeVec{
 			ctr:   ctr,

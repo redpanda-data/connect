@@ -144,11 +144,11 @@ func (m *memcachedCache) Get(ctx context.Context, key string) ([]byte, error) {
 
 	for {
 		item, err := m.mc.Get(m.prefix + key)
-		if err == nil {
+		if res, done := callResult(opGet, err); done {
+			if res != nil {
+				return nil, res
+			}
 			return item.Value, nil
-		}
-		if errors.Is(err, memcache.ErrCacheMiss) {
-			return nil, service.ErrKeyNotFound
 		}
 
 		wait := boff.NextBackOff()
@@ -172,8 +172,8 @@ func (m *memcachedCache) Set(ctx context.Context, key string, value []byte, ttl 
 
 	for {
 		err := m.mc.Set(m.getItemFor(key, value, ttl))
-		if err == nil {
-			return nil
+		if res, done := callResult(opSet, err); done {
+			return res
 		}
 
 		wait := boff.NextBackOff()
@@ -199,11 +199,8 @@ func (m *memcachedCache) Add(ctx context.Context, key string, value []byte, ttl 
 
 	for {
 		err := m.mc.Add(m.getItemFor(key, value, ttl))
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, memcache.ErrNotStored) {
-			return service.ErrKeyAlreadyExists
+		if res, done := callResult(opAdd, err); done {
+			return res
 		}
 
 		wait := boff.NextBackOff()
@@ -228,8 +225,8 @@ func (m *memcachedCache) Delete(ctx context.Context, key string) error {
 
 	for {
 		err := m.mc.Delete(m.prefix + key)
-		if errors.Is(err, memcache.ErrCacheMiss) {
-			return nil
+		if res, done := callResult(opDelete, err); done {
+			return res
 		}
 
 		wait := boff.NextBackOff()
@@ -242,6 +239,34 @@ func (m *memcachedCache) Delete(ctx context.Context, key string) error {
 			return err
 		}
 	}
+}
+
+// cacheOp is one memcached call of the cache.
+type cacheOp string
+
+const (
+	opGet    cacheOp = "get"
+	opSet    cacheOp = "set"
+	opAdd    cacheOp = "add"
+	opDelete cacheOp = "delete"
+)
+
+// callResult maps the error of one call of op. done is true if the cache
+// returns res. Else the cache retries the call after the back off.
+func callResult(op cacheOp, err error) (res error, done bool) {
+	switch {
+	case err == nil:
+		return nil, true
+	case errors.Is(err, memcache.ErrMalformedKey):
+		return err, true
+	case op == opGet && errors.Is(err, memcache.ErrCacheMiss):
+		return service.ErrKeyNotFound, true
+	case op == opAdd && errors.Is(err, memcache.ErrNotStored):
+		return service.ErrKeyAlreadyExists, true
+	case op == opDelete && errors.Is(err, memcache.ErrCacheMiss):
+		return nil, true
+	}
+	return err, false
 }
 
 func (*memcachedCache) Close(context.Context) error {

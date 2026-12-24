@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path"
 	"reflect"
@@ -23,7 +22,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog/rest"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
@@ -190,7 +188,6 @@ func (w *writer) Write(ctx context.Context, batch service.MessageBatch) error {
 			return fmt.Errorf("writing data files: %w", err)
 		}
 		if err := w.committer.Commit(ctx, CommitInput{Files: files, SchemaID: w.table.Schema().ID}); err != nil {
-			w.cleanupFilesAfterCommitErr(ctx, err, files)
 			return fmt.Errorf("committing: %w", err)
 		}
 		// Metrics reflect successfully committed rows, so they are incremented
@@ -229,7 +226,6 @@ func (w *writer) Write(ctx context.Context, batch service.MessageBatch) error {
 		return nil
 	}
 	if err := w.committer.Commit(ctx, CommitInput{Files: files, DeleteFiles: deleteFiles, SchemaID: w.table.Schema().ID}); err != nil {
-		w.cleanupFilesAfterCommitErr(ctx, err, files, deleteFiles)
 		return fmt.Errorf("committing: %w", err)
 	}
 	// Increment only after the commit succeeds, using the post-collapse counts.
@@ -237,61 +233,6 @@ func (w *writer) Write(ctx context.Context, batch service.MessageBatch) error {
 	w.metrics.incrUpserted(counts.upserted)
 	w.metrics.incrDeleted(counts.deleted)
 	return nil
-}
-
-// cleanupFilesAfterCommitErr removes written-but-uncommitted files after a
-// failed commit — unless any attempt's outcome remains ambiguous
-// (rest.ErrCommitStateUnknown, which commitLocked guarantees on every error
-// return while any attempt's outcome is ambiguous — errors are normalised
-// onto the sentinel at classification and re-joined at return): an ambiguous
-// commit may still land server-side, and
-// deleting files a landed snapshot references corrupts the table. Ambiguous
-// leftovers are deferred to Iceberg orphan-file maintenance instead,
-// mirroring commitOverwrite's cleanup gate.
-//
-// It is also the single choke point for the `commit.cleanup_on_failure: false`
-// escape hatch on every writer-side commit path (append, merge-on-read, and
-// copy-on-write's insert-only sub-path), so a disabled cleanup is reported once
-// per commit rather than once per file; copy-on-write's own orphan sweep is
-// gated in commitOverwrite. A nil committer (only possible in tests that drive
-// a writer without one) is treated as cleanup enabled, preserving the default
-// behaviour.
-func (w *writer) cleanupFilesAfterCommitErr(ctx context.Context, commitErr error, groups ...[]iceberg.DataFile) {
-	countFiles := func() int {
-		n := 0
-		for _, group := range groups {
-			n += len(group)
-		}
-		return n
-	}
-	if w.committer != nil && w.committer.cfg.DisableCleanupOnFailure {
-		w.logger.Debugf("Skipping cleanup of %d written files: %s is disabled; leaving them for Iceberg orphan-file maintenance", countFiles(), ioFieldCleanupOnFailure)
-		return
-	}
-	if errors.Is(commitErr, rest.ErrCommitStateUnknown) {
-		w.logger.Warnf("Skipping cleanup of %d written files: the commit outcome is ambiguous and a landed snapshot may reference them; leaving them for Iceberg orphan-file maintenance", countFiles())
-		return
-	}
-	w.cleanupFiles(ctx, groups...)
-}
-
-// cleanupFiles best-effort removes written-but-uncommitted parquet files after a
-// failed commit, to limit orphaned objects in storage. Failures are logged at
-// debug and otherwise ignored (table maintenance / remove_orphan_files remains
-// the backstop).
-func (w *writer) cleanupFiles(ctx context.Context, groups ...[]iceberg.DataFile) {
-	fs, err := w.table.FS(ctx)
-	if err != nil {
-		w.logger.Debugf("Skipping cleanup of uncommitted files: could not obtain table filesystem: %v", err)
-		return
-	}
-	for _, group := range groups {
-		for _, f := range group {
-			if rmErr := fs.Remove(f.FilePath()); rmErr != nil {
-				w.logger.Debugf("Failed to clean up uncommitted file %q: %v", f.FilePath(), rmErr)
-			}
-		}
-	}
 }
 
 // writeDataFiles shreds a batch into parquet data files, writes them to table

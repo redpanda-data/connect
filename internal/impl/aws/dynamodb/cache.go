@@ -286,6 +286,35 @@ func (d *dynamodbCache) SetMulti(ctx context.Context, items ...service.CacheItem
 		})
 	}
 
+	for _, chunk := range cacheBatchChunks(writeReqs, cacheMaxBatchItems) {
+		boff.Reset()
+		if err := d.setChunk(ctx, boff, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cacheMaxBatchItems is the largest count of items of one BatchWriteItem
+// call that DynamoDB takes.
+const cacheMaxBatchItems = 25
+
+// cacheBatchChunks splits reqs into chunks of at most n requests, in order.
+func cacheBatchChunks(reqs []types.WriteRequest, n int) [][]types.WriteRequest {
+	var chunks [][]types.WriteRequest
+	for len(reqs) > n {
+		chunks = append(chunks, reqs[:n])
+		reqs = reqs[n:]
+	}
+	if len(reqs) > 0 {
+		chunks = append(chunks, reqs)
+	}
+	return chunks
+}
+
+// setChunk writes one chunk of at most cacheMaxBatchItems requests, and
+// writes the unprocessed items again until the back off stops.
+func (d *dynamodbCache) setChunk(ctx context.Context, boff backoff.BackOff, writeReqs []types.WriteRequest) error {
 	var err error
 	for len(writeReqs) > 0 {
 		wait := boff.NextBackOff()

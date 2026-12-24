@@ -15,6 +15,7 @@
 package qdrant
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/qdrant/go-client/qdrant"
@@ -87,6 +88,9 @@ func handleDenseOrMultiVector(input []any) (*qdrant.Vector, error) {
 	var vector *qdrant.Vector
 	var err error
 
+	if len(input) == 0 {
+		return nil, errors.New("empty vector")
+	}
 	_, isMultiVector := input[0].([]any)
 	if isMultiVector {
 		// If value is a list of lists of floats

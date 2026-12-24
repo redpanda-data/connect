@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "suite": "mysql_cdc",
+  "component": "mysql_cdc",
+  "scenario": "snapshot",
+  "status": "ok",
+  "connect_version": "v4.121.0-40-gf6eebb77e",
+  "build_sha": "f6eebb77e34cb53e6cdeac63bb659d7864c1d80d",
+  "git_dirty": false,
+  "started_at": "2026-12-08T18:44:03.693071Z",
+  "finished_at": "2026-12-08T18:45:04.953554Z",
+  "duration_seconds": 61.260483,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go_version": "go1.27.4"
+  },
+  "dataset": {
+    "rows": 10000000,
+    "row_bytes": 500
+  },
+  "env": {
+    "gomaxprocs": 14
+  },
+  "vars": {
+    "batch": "1000",
+    "idle_timeout": "30s"
+  },
+  "messages": 10000000,
+  "summary": {
+    "samples": 28,
+    "median_mb_s": 213.51142,
+    "p5_mb_s": 191.840087,
+    "p95_mb_s": 217.7301569,
+    "peak_mb_s": 218.812532,
+    "mean_mb_s": 209.3190781428571,
+    "median_msg_s": 364501.5,
+    "p5_msg_s": 328106.2,
+    "p95_msg_s": 371127.7,
+    "peak_msg_s": 373546,
+    "mean_msg_s": 357142.85714285716
+  },
+  "total": {
+    "msg_per_sec": 173817.09153151332,
+    "mb_per_sec": 101.87305342157717
+  }
+}
