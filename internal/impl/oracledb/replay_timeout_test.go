@@ -22,14 +22,18 @@ import (
 )
 
 // TestReplayTimeoutStreamEnded covers when the socket timeout is raised and when
-// it goes back to the configured value. If it goes back before the reader is past
-// the window that timed out, the same read fails again after each reconnect. If
-// it never goes back, a database that stops responding is noticed later and later.
+// it goes back to the configured value. If it goes back before the reader is
+// past the window that timed out, the same read fails again after each
+// reconnect. If it never goes back, a database that stops responding is noticed
+// later and later.
 func TestReplayTimeoutStreamEnded(t *testing.T) {
 	const connStr = "oracle://u:p@h:1521/svc?TIMEOUT=300"
 	socketTimeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	replayTimeoutAt := func(endSCN uint64) error {
-		return fmt.Errorf("mining logs: %w", &logminer.ReplayTimeoutError{EndSCN: endSCN, Err: socketTimeout})
+		return fmt.Errorf("mining logs: %w", &logminer.WindowTimeoutError{EndSCN: endSCN, Replay: true, Err: socketTimeout})
+	}
+	windowTimeoutAt := func(endSCN uint64) error {
+		return fmt.Errorf("mining logs: %w", &logminer.WindowTimeoutError{EndSCN: endSCN, Err: socketTimeout})
 	}
 	type stream struct {
 		minedSCN    uint64
@@ -49,9 +53,9 @@ func TestReplayTimeoutStreamEnded(t *testing.T) {
 			},
 		},
 		{
-			name: "a timeout of another window does not raise it",
+			name: "a timeout of a window without a re-read does not raise it",
 			streams: []stream{
-				{minedSCN: 100, err: socketTimeout, wantFactor: 0, wantTimeout: "300"},
+				{minedSCN: 100, err: windowTimeoutAt(200), wantFactor: 0, wantTimeout: "300"},
 			},
 		},
 		{
@@ -65,11 +69,19 @@ func TestReplayTimeoutStreamEnded(t *testing.T) {
 		{
 			// After a reconnect no transaction is open yet, so the same long read
 			// can run in a window that is not a re-read.
-			name: "any window that times out before that raises it",
+			name: "a timeout of any window raises it again while it is raised",
 			streams: []stream{
 				{minedSCN: 100, err: replayTimeoutAt(200), wantFactor: 2, wantTimeout: "600"},
-				{minedSCN: 50, err: socketTimeout, wantFactor: 4, wantTimeout: "1200"},
-				{minedSCN: 200, err: socketTimeout, wantFactor: 0, wantTimeout: "300"},
+				{minedSCN: 50, err: windowTimeoutAt(150), wantFactor: 4, wantTimeout: "1200"},
+				{minedSCN: 200, err: windowTimeoutAt(300), wantFactor: 0, wantTimeout: "300"},
+			},
+		},
+		{
+			// It can come from the transaction cache or from a short query.
+			name: "a timeout outside a window does not raise it again",
+			streams: []stream{
+				{minedSCN: 100, err: replayTimeoutAt(200), wantFactor: 2, wantTimeout: "600"},
+				{minedSCN: 100, err: socketTimeout, wantFactor: 0, wantTimeout: "600"},
 			},
 		},
 		{
@@ -147,4 +159,10 @@ func TestReplayTimeoutApply(t *testing.T) {
 			assert.Equal(t, test.want, got)
 		})
 	}
+}
+
+func TestReplayTimeoutApplyInvalid(t *testing.T) {
+	r := replayTimeout{doublings: 1}
+	_, err := r.apply("oracle://u:p@h:1521/svc?TIMEOUT=abc")
+	require.ErrorContains(t, err, "parsing TIMEOUT")
 }

@@ -318,7 +318,8 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}
 }
 
-// MinedSCN returns the end of the last window that was mined. Call it only
+// MinedSCN returns the position that mining has reached. Before the first window
+// is mined, that is the start position. It is not synchronized, so call it only
 // after ReadChanges returned.
 func (lm *LogMiner) MinedSCN() uint64 { return lm.currentSCN }
 
@@ -536,9 +537,6 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			}
 			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, queryEnd, lm.currentSCN)
 			return false, nil
-		}
-		if replay != nil && IsSocketTimeout(err) {
-			err = &ReplayTimeoutError{EndSCN: queryEnd, Err: err}
 		}
 		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, queryEnd, err)
 	}
@@ -1578,7 +1576,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	rows, err := stmt.QueryContext(ctx, queryArgs...) //nolint:rowserrcheck
 	if err != nil {
-		return lastSCN, fmt.Errorf("querying logminer: %w", err)
+		return lastSCN, fmt.Errorf("querying logminer: %w", lm.windowTimeout(err, endSCN))
 	}
 
 	// The reader owns rows and closes it before closing batches, so once
@@ -1610,7 +1608,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	// batches is closed, so the reader has finished writing readErr.
 	if readErr != nil {
-		return lastSCN, fmt.Errorf("reading rows from logminer: %w", readErr)
+		return lastSCN, fmt.Errorf("reading rows from logminer: %w", lm.windowTimeout(readErr, endSCN))
 	}
 
 	return lastSCN, nil
