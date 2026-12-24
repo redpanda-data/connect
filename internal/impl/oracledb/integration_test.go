@@ -424,6 +424,8 @@ func TestIntegrationOracleDBCDCResumesFromCheckpoint(t *testing.T) {
 
 	var batch oracledbtest.Batch
 
+	// The period sends the last batch when it has fewer than 500 rows. That
+	// happens when a restart delivers only a part of the first 1000 rows again.
 	cfg := `
 oracledb_cdc:
   connection_string: ` + connStr + `
@@ -435,7 +437,8 @@ oracledb_cdc:
     backoff_interval: 1s
   include: ["` + db.Schema + `.FOO"]
   batching:
-    count: 500`
+    count: 500
+    period: 1s`
 
 	t.Log("Launching component to stream initial data...")
 	{
