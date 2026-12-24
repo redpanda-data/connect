@@ -48,6 +48,10 @@ type ConnectCacheResource struct {
 	// restart is adopted when its START is mined again. Entries are removed on
 	// the first event, commit, rollback or discard.
 	eventless map[sqlredo.TransactionID]uint64
+	// stored holds the metadata this process last wrote or adopted for each
+	// open transaction. The backend can expire or evict the key, and a missing
+	// key alone looks like a transaction that never had rows.
+	stored map[sqlredo.TransactionID]serializedTransactionMetadata
 }
 
 // NewConnectCacheResource creates a ConnectCacheResource backed by the named
@@ -61,6 +65,7 @@ func NewConnectCacheResource(resources *service.Resources, cfg TransactionCacheC
 		discarded:          make(map[sqlredo.TransactionID]struct{}),
 		startSCNs:          make(map[sqlredo.TransactionID]uint64),
 		eventless:          make(map[sqlredo.TransactionID]uint64),
+		stored:             make(map[sqlredo.TransactionID]serializedTransactionMetadata),
 		log:                log,
 		transactionsMetric: metrics.NewGauge("oracledb_cdc_transactions_active"),
 		eventsMetric:       metrics.NewGauge("oracledb_cdc_transactions_events_inflight"),
@@ -78,7 +83,7 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 		existing *serializedTransactionMetadata
 		err      error
 	)
-	if existing, err = c.readMetadata(ctx, txnID); err != nil {
+	if existing, err = c.openMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("checking for existing transaction %s: %w", txnID, err)
 	} else if existing != nil {
 		if _, tracked := c.startSCNs[txnID]; tracked {
@@ -113,6 +118,7 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	if setErr != nil {
 		return fmt.Errorf("storing transaction metadata %s: %w", txnID, setErr)
 	}
+	c.stored[txnID] = *metaData
 	c.eventless[txnID] = scn
 	c.transactionsMetric.Incr(1)
 	return nil
@@ -131,7 +137,7 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 		m   *serializedTransactionMetadata
 		err error
 	)
-	if m, err = c.readMetadata(ctx, txnID); err != nil {
+	if m, err = c.openMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("reading transaction metadata %s: %w", txnID, err)
 	}
 
@@ -192,19 +198,21 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 	if updateErr != nil {
 		return fmt.Errorf("updating metadata for transaction %s: %w", txnID, updateErr)
 	}
+	c.stored[txnID] = *m
 	return nil
 }
 
 // GetTransaction retrieves the transaction with the given ID by reading the
 // metadata key for the event count and then fetching each event key in order.
 // Returns (nil, nil) if the transaction is not found.
-// Returns (nil, err) on a cache backend error or unmarshal failure.
+// Returns (nil, err) on a cache backend error or unmarshal failure, or if the
+// backend lost a key of the transaction.
 func (c *ConnectCacheResource) GetTransaction(ctx context.Context, txnID sqlredo.TransactionID) (*Transaction, error) {
 	var (
 		m   *serializedTransactionMetadata
 		err error
 	)
-	if m, err = c.readMetadata(ctx, txnID); err != nil {
+	if m, err = c.openMetadata(ctx, txnID); err != nil {
 		return nil, fmt.Errorf("reading transaction metadata %s: %w", txnID, err)
 	}
 	if m == nil {
@@ -249,7 +257,7 @@ func (c *ConnectCacheResource) GetTransaction(ctx context.Context, txnID sqlredo
 // then not marked discarded and the in-memory state and gauges are as they
 // were, so a retry deletes the same keys.
 func (c *ConnectCacheResource) DiscardTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
-	m, err := c.readMetadata(ctx, txnID)
+	m, _, err := c.lookupMetadata(ctx, txnID)
 	if err != nil {
 		return fmt.Errorf("reading metadata for discarding transaction %s: %w", txnID, err)
 	}
@@ -286,6 +294,7 @@ func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.Transa
 	c.eventsMetric.Decr(int64(eventCount))
 	delete(c.startSCNs, txnID)
 	delete(c.eventless, txnID)
+	delete(c.stored, txnID)
 	c.transactionsMetric.Decr(1)
 	c.discarded[txnID] = struct{}{}
 	return nil
@@ -301,11 +310,12 @@ func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlr
 		m   *serializedTransactionMetadata
 		err error
 	)
-	if m, err = c.readMetadata(ctx, txnID); err != nil {
+	if m, _, err = c.lookupMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("reading metadata for committing transaction %s: %w", txnID, err)
 	} else if m == nil {
 		return nil
 	}
+	delete(c.stored, txnID)
 	c.eventsMetric.Decr(int64(m.EventCount))
 	if err := c.deleteTransactionKeys(ctx, txnID, m.EventCount); err != nil {
 		c.log.Errorf("Failed to delete keys of committed transaction %s: %v", txnID, err)
@@ -324,7 +334,7 @@ func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sq
 		meta *serializedTransactionMetadata
 		err  error
 	)
-	if meta, err = c.readMetadata(ctx, txnID); err != nil {
+	if meta, _, err = c.lookupMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("reading metadata for rolling back transaction %s: %w", txnID, err)
 	}
 	if meta != nil {
@@ -337,6 +347,7 @@ func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sq
 	delete(c.discarded, txnID)
 	delete(c.startSCNs, txnID)
 	delete(c.eventless, txnID)
+	delete(c.stored, txnID)
 	return nil
 }
 
@@ -377,7 +388,7 @@ func (c *ConnectCacheResource) IncludeInLowWatermark(ctx context.Context, txnID 
 	if _, tracked := c.startSCNs[txnID]; tracked {
 		return nil
 	}
-	m, err := c.readMetadata(ctx, txnID)
+	m, err := c.openMetadata(ctx, txnID)
 	if err != nil {
 		return fmt.Errorf("reading transaction metadata %s: %w", txnID, err)
 	}
@@ -420,6 +431,39 @@ func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.T
 		return nil, getErr
 	}
 	return meta, nil
+}
+
+// lookupMetadata is readMetadata that falls back to the stored metadata when
+// the backend lost the key, and reports that as lost. A caller that ends the
+// transaction can ignore lost: its rows are not needed, and the count says
+// which event keys and gauge values to remove.
+func (c *ConnectCacheResource) lookupMetadata(ctx context.Context, txnID sqlredo.TransactionID) (m *serializedTransactionMetadata, lost bool, err error) {
+	if m, err = c.readMetadata(ctx, txnID); err != nil || m != nil {
+		return m, false, err
+	}
+	if stored, open := c.stored[txnID]; open {
+		return &stored, true, nil
+	}
+	return nil, false, nil
+}
+
+// openMetadata returns the metadata of a transaction whose rows are still
+// needed. If the backend lost the key and rows were buffered, it returns an
+// error. The input then restarts from its checkpoint, which is below the START
+// of every open transaction, and reads the rows again. Without buffered rows,
+// nothing is lost and the stored metadata is used.
+func (c *ConnectCacheResource) openMetadata(ctx context.Context, txnID sqlredo.TransactionID) (*serializedTransactionMetadata, error) {
+	m, lost, err := c.lookupMetadata(ctx, txnID)
+	if err != nil || m == nil {
+		return nil, err
+	}
+	if lost && m.EventCount > 0 {
+		return nil, fmt.Errorf("transaction %s with %d buffered event(s) is missing from the transaction cache %q: "+
+			"the cache must not expire or evict keys while a transaction is open, check its TTL and memory limit",
+			txnID, m.EventCount, c.cacheName)
+	}
+	c.stored[txnID] = *m
+	return m, nil
 }
 
 // deleteTransactionKeys deletes the event keys 0..eventCount plus the metadata

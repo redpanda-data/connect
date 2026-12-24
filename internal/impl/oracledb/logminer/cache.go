@@ -22,6 +22,9 @@ import (
 type TransactionCache interface {
 	StartTransaction(ctx context.Context, txnID sqlredo.TransactionID, scn uint64) error
 	AddEvent(ctx context.Context, txnID sqlredo.TransactionID, scn uint64, event *sqlredo.DMLEvent) error
+	// GetTransaction returns (nil, nil) only for a transaction that is not open.
+	// If the rows of an open transaction are lost, it returns an error, because
+	// the COMMIT publishes nothing for a nil transaction.
 	GetTransaction(ctx context.Context, txnID sqlredo.TransactionID) (*Transaction, error)
 	CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
 	RollbackTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
