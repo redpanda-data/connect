@@ -225,32 +225,6 @@ func (lm *LogMiner) endTxn(id sqlredo.TransactionID) {
 	lm.lobReplay.end(id)
 }
 
-// rowlessMin accumulates the lowest START SCN of the open row-less
-// transactions. Its visit method value is bound once, so the per-commit
-// checkpoint path does not allocate.
-type rowlessMin struct {
-	exclude sqlredo.TransactionID
-	low     uint64
-}
-
-func (m *rowlessMin) visit(id sqlredo.TransactionID, scn uint64) {
-	if id != m.exclude {
-		m.low = min(m.low, scn)
-	}
-}
-
-// minRowlessSCN returns the lowest START SCN of the open row-less transactions
-// other than excludeTxnID, or math.MaxUint64 if there are none.
-func (lm *LogMiner) minRowlessSCN(excludeTxnID sqlredo.TransactionID) uint64 {
-	if lm.rowlessAcc == nil {
-		lm.rowlessAcc = new(rowlessMin)
-		lm.rowlessVisit = lm.rowlessAcc.visit
-	}
-	lm.rowlessAcc.exclude, lm.rowlessAcc.low = excludeTxnID, math.MaxUint64
-	lm.txnCache.RangeEventless(lm.rowlessVisit)
-	return lm.rowlessAcc.low
-}
-
 // deferral decides which open transactions a window does not re-mine.
 //
 // LogMiner can withhold a row until later redo is in the mined range, but not
@@ -290,24 +264,23 @@ type deferral struct {
 }
 
 // plan selects the transactions to defer in a window that starts at position.
-// open has the START SCNs of the open transactions, and replayFrom is the SCN
-// a carried-over replay starts from, or math.MaxUint64.
+// replayFrom is the SCN a carried-over replay starts from, or math.MaxUint64.
 //
 // A window that re-mines from some SCN reads the redo of every transaction that
 // started after it, so those are replayed too. This lets one window deliver
 // several due transactions.
-func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.TransactionID]uint64) {
+func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.TransactionID]OpenTransaction) {
 	if position != d.planned {
 		d.recentFrom, d.previous, d.planned = d.previous, d.planned, position
 	}
-	for id, scn := range open {
-		if scn > d.recentFrom || d.isDue(id) {
-			replayFrom = min(replayFrom, scn)
+	for id, txn := range open {
+		if txn.StartSCN > d.recentFrom || d.isDue(id) {
+			replayFrom = min(replayFrom, txn.StartSCN)
 		}
 	}
 	d.txns = make(map[sqlredo.TransactionID]struct{})
-	for id, scn := range open {
-		if scn < replayFrom {
+	for id, txn := range open {
+		if txn.StartSCN < replayFrom {
 			d.txns[id] = struct{}{}
 		}
 	}
@@ -481,17 +454,14 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 		lobFromSCN:   math.MaxUint64,
 		processedSCN: lm.currentSCN,
 	}
-	// A replay left over from a failed attempt already rolled back its
-	// transactions, so they may be absent from the cache until their rows are
-	// re-mined. They must stay in the set or their rows would be skipped.
+	// A replay left over from a failed attempt already reset its transactions,
+	// so what they held before is only known from it.
 	if prev := lm.lobReplay; prev != nil {
 		for id := range prev.txns {
 			replay.txns[id] = struct{}{}
 			_, wasNonLOB := prev.nonLOB[id]
 			_, wasRowless := prev.rowless[id]
-			_, hasLOB := lm.lobStates[id]
-			_, hasPending := lm.pendingLOBWrites[id]
-			if wasNonLOB && !hasLOB && !hasPending {
+			if wasNonLOB && !lm.hasLOBState(id) {
 				replay.markNonLOB(id, wasRowless)
 			} else if wasNonLOB {
 				// Its first row was re-mined and it has LOB state now.
@@ -510,62 +480,21 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	}
 
 	open := lm.txnCache.OpenTransactions()
-	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) { open[id] = scn })
 	lm.deferral.plan(lm.currentSCN, replay.fromSCN, open)
-	// planned reports whether the transaction is deferred or in the replay.
-	planned := func(id sqlredo.TransactionID) bool {
-		_, deferred := lm.deferral.txns[id]
-		return deferred || replay.contains(id)
-	}
-
-	candidates := make(map[sqlredo.TransactionID]struct{}, len(lm.lobStates)+len(lm.pendingLOBWrites))
-	for id := range lm.lobStates {
-		candidates[id] = struct{}{}
-	}
-	for id := range lm.pendingLOBWrites {
-		candidates[id] = struct{}{}
-	}
-	for id := range candidates {
-		if planned(id) {
+	for id, txn := range open {
+		if _, deferred := lm.deferral.txns[id]; deferred || replay.contains(id) {
 			continue
 		}
-		txn, err := lm.txnCache.GetTransaction(ctx, id)
-		if err != nil {
-			return nil, fmt.Errorf("getting transaction %s for replay: %w", id, err)
-		}
-		// Missing or discarded transactions have their events dropped at commit.
-		if txn == nil {
-			continue
-		}
+		hasLOB := lm.hasLOBState(id)
 		replay.txns[id] = struct{}{}
-		replay.fromSCN = min(replay.fromSCN, txn.SCN)
-		replay.lobFromSCN = min(replay.lobFromSCN, txn.SCN)
-		lm.log.Debugf("LOB transaction %s started at SCN %d is still open at the window boundary (SCN %d); re-mining it from its start", id, txn.SCN, replay.processedSCN)
+		replay.fromSCN = min(replay.fromSCN, txn.StartSCN)
+		if hasLOB {
+			replay.lobFromSCN = min(replay.lobFromSCN, txn.StartSCN)
+		} else {
+			replay.markNonLOB(id, !txn.HasEvents)
+		}
+		lm.log.Debugf("Transaction %s started at SCN %d is open at the window boundary (SCN %d); re-mining it from its start (LOB changes: %t, events: %t)", id, txn.StartSCN, replay.processedSCN, hasLOB, txn.HasEvents)
 	}
-	// Open transactions with events and no LOB state.
-	for id, scn := range lm.txnCache.OpenTransactions() {
-		if planned(id) {
-			continue
-		}
-		replay.txns[id] = struct{}{}
-		replay.markNonLOB(id, false)
-		replay.fromSCN = min(replay.fromSCN, scn)
-		lm.log.Debugf("Transaction %s started at SCN %d is open with events at the window boundary (SCN %d); re-mining it from its start", id, scn, replay.processedSCN)
-	}
-	// Row-less transactions.
-	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
-		if planned(id) {
-			return
-		}
-		// A transaction with LOB state is handled above.
-		if _, hasLOB := lm.lobStates[id]; hasLOB {
-			return
-		}
-		replay.txns[id] = struct{}{}
-		replay.markNonLOB(id, true)
-		replay.fromSCN = min(replay.fromSCN, scn)
-		lm.log.Debugf("Transaction %s started at SCN %d has no events at the window boundary (SCN %d); re-mining it from its start in case LogMiner withheld a row", id, scn, replay.processedSCN)
-	})
 	if len(replay.txns) == 0 {
 		return nil, nil
 	}
@@ -581,6 +510,13 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	return replay, nil
 }
 
+// hasLOBState reports whether the reader holds LOB changes of the transaction.
+func (lm *LogMiner) hasLOBState(id sqlredo.TransactionID) bool {
+	_, hasState := lm.lobStates[id]
+	_, hasPending := lm.pendingLOBWrites[id]
+	return hasState || hasPending
+}
+
 // prepareReplayedTxn readies one replayed transaction for the window. It
 // either keeps the buffered rows and starts a merge from the first one, or
 // resets the transaction so redo rebuilds it.
@@ -591,12 +527,10 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 // it still mirrors the cache.
 func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, id sqlredo.TransactionID) error {
 	var (
-		st            = lm.txnState(id)
-		_, nonLOB     = replay.nonLOB[id]
-		_, hasLOB     = lm.lobStates[id]
-		_, hasPending = lm.pendingLOBWrites[id]
-		plainTxn      = nonLOB && !hasLOB && !hasPending
-		_, rowless    = replay.rowless[id]
+		st         = lm.txnState(id)
+		_, nonLOB  = replay.nonLOB[id]
+		plainTxn   = nonLOB && !lm.hasLOBState(id)
+		_, rowless = replay.rowless[id]
 	)
 	if plainTxn && st.indexed && !st.noIndex {
 		st.keep, st.cursor, st.logged, st.recovering = true, 0, false, !st.rebuilding
@@ -615,7 +549,7 @@ func (lm *LogMiner) prepareReplayedTxn(ctx context.Context, replay *lobReplay, i
 	// that fails part way gets the transaction reset on the next attempt.
 	st.indexed, st.keep, st.reordered = false, false, false
 	st.rows, st.cursor = st.rows[:0], 0
-	if err := lm.txnCache.RollbackTransaction(ctx, id); err != nil {
+	if err := lm.txnCache.ResetTransaction(ctx, id); err != nil {
 		return fmt.Errorf("resetting transaction %s for replay: %w", id, err)
 	}
 	delete(lm.lobStates, id)
@@ -738,46 +672,6 @@ func (r *lobReplay) rowlessSet() map[sqlredo.TransactionID]struct{} {
 		return nil
 	}
 	return r.rowless
-}
-
-// lowWatermarkSCN is the SCN that a checkpoint must stay at or below so that it
-// does not move past an open transaction. Both checkpoint paths use it.
-//
-// txnCache.LowWatermarkSCN alone is not enough. planLOBReplay takes the
-// replayed transactions out of txnCache until their rows are mined again. If
-// ORA-01368 stops the cycle in that gap, lm.lobReplay stays set and is the only
-// record that they are open. A row-less transaction has no events, so
-// txnCache.LowWatermarkSCN ignores it, yet LogMiner may have withheld its first
-// row. So the result is the minimum of:
-//
-//   - txnCache.LowWatermarkSCN, for the transactions in the cache.
-//   - lm.lobReplay.fromSCN, for the transactions of an open replay.
-//   - the START of every open row-less transaction, for its whole life. The
-//     read at its COMMIT starts there, so the checkpoint must stay below it.
-//
-// Both values ignore excludeTxnID, so that a committing transaction does not
-// hold back its own checkpoint.
-func (lm *LogMiner) lowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64 {
-	low := lm.txnCache.LowWatermarkSCN(excludeTxnID)
-	// fromSCN can be too low: it does not go up when a replayed transaction
-	// ends. This only delays the checkpoint, which is safe.
-	if lm.lobReplay.hasOpenOtherThan(excludeTxnID) {
-		low = min(low, lm.lobReplay.fromSCN)
-	}
-	return min(low, lm.minRowlessSCN(excludeTxnID))
-}
-
-// hasOpenOtherThan reports whether the replay has an open transaction other
-// than id.
-func (r *lobReplay) hasOpenOtherThan(id sqlredo.TransactionID) bool {
-	if r == nil {
-		return false
-	}
-	others := len(r.txns)
-	if _, exists := r.txns[id]; exists {
-		others--
-	}
-	return others > 0
 }
 
 // end removes a committed or rolled back transaction from the replay, so a
@@ -904,41 +798,6 @@ func (lm *LogMiner) transactionAge(id sqlredo.TransactionID) (time.Duration, boo
 	return max(lm.minedAt.Sub(st.startedAt), 0), true
 }
 
-// replayedOrHeldTransactions returns the open transactions that are replayed
-// or hold the checkpoint, with their START SCNs where the cache or the reader
-// knows them. Row-less transactions are included.
-func (lm *LogMiner) replayedOrHeldTransactions() map[sqlredo.TransactionID]uint64 {
-	res := lm.txnCache.OpenTransactions()
-	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
-		res[id] = scn
-	})
-	for id := range lm.lobStates {
-		if _, exists := res[id]; !exists {
-			res[id] = lm.openTxns[id].startSCNOrZero()
-		}
-	}
-	for id := range lm.pendingLOBWrites {
-		if _, exists := res[id]; !exists {
-			res[id] = lm.openTxns[id].startSCNOrZero()
-		}
-	}
-	if lm.lobReplay != nil {
-		for id := range lm.lobReplay.txns {
-			if _, exists := res[id]; !exists {
-				res[id] = lm.openTxns[id].startSCNOrZero()
-			}
-		}
-	}
-	return res
-}
-
-func (st *openTxn) startSCNOrZero() uint64 {
-	if st == nil {
-		return 0
-	}
-	return st.startSCN
-}
-
 // discardOverAgeTransactions discards every open transaction older than
 // max_transaction_age, measured in redo time. Transactions with an unknown
 // start time are never discarded. That includes a row-less transaction whose
@@ -949,8 +808,7 @@ func (lm *LogMiner) discardOverAgeTransactions(ctx context.Context) error {
 	if maxAge <= 0 {
 		return nil
 	}
-	inCache := lm.txnCache.OpenTransactions()
-	for id, scn := range lm.replayedOrHeldTransactions() {
+	for id, txn := range lm.txnCache.OpenTransactions() {
 		age, known := lm.transactionAge(id)
 		if !known || age <= maxAge {
 			continue
@@ -959,23 +817,11 @@ func (lm *LogMiner) discardOverAgeTransactions(ctx context.Context) error {
 		if lm.deferral.isDue(id) {
 			continue
 		}
-		// LOB state can outlive the cache entry of a discarded transaction.
-		// Don't discard and log it again.
-		if _, counted := inCache[id]; !counted {
-			txn, err := lm.txnCache.GetTransaction(ctx, id)
-			if err != nil {
-				return fmt.Errorf("getting transaction %s to discard it: %w", id, err)
-			}
-			if txn == nil {
-				continue
-			}
-			scn = txn.SCN
-		}
 		if err := lm.txnCache.DiscardTransaction(ctx, id); err != nil {
 			return fmt.Errorf("discarding transaction %s over %s: %w", id, maxTransactionAgeField, err)
 		}
 		lm.log.Warnf("Transaction %s started at SCN %d has been open for %s of redo time, over %s of %s. It is discarded",
-			id, scn, age.Round(time.Second), maxTransactionAgeField, maxAge)
+			id, txn.StartSCN, age.Round(time.Second), maxTransactionAgeField, maxAge)
 		lm.dropTxnState(id)
 	}
 	return nil
@@ -1002,19 +848,7 @@ func (lm *LogMiner) oldestTransactionAge() time.Duration {
 // any such transaction has a known age, which discardOverAgeTransactions needs
 // to act on one.
 func (lm *LogMiner) oldestKnownTransactionAge() (oldest time.Duration, known bool) {
-	// Count only what the cache holds or the open replay covers, so stale
-	// state of a discarded transaction cannot inflate the gauge. Row-less
-	// transactions hold the checkpoint, so they count.
-	inCache := lm.txnCache.OpenTransactions()
-	lm.txnCache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) {
-		inCache[id] = scn
-	})
-	for id := range lm.replayedOrHeldTransactions() {
-		_, held := inCache[id]
-		replayed := lm.lobReplay.contains(id)
-		if !held && !replayed {
-			continue
-		}
+	for id := range lm.txnCache.OpenTransactions() {
 		if age, ok := lm.transactionAge(id); ok {
 			oldest, known = max(oldest, age), true
 		}

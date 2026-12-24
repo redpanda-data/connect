@@ -32,8 +32,8 @@ import (
 // countingCache counts the calls that write to the cache it wraps.
 type countingCache struct {
 	TransactionCache
-	adds      int
-	rollbacks int
+	adds   int
+	resets int
 }
 
 func (c *countingCache) wrap(inner TransactionCache) TransactionCache {
@@ -46,9 +46,9 @@ func (c *countingCache) AddEvent(ctx context.Context, id sqlredo.TransactionID, 
 	return c.TransactionCache.AddEvent(ctx, id, scn, ev)
 }
 
-func (c *countingCache) RollbackTransaction(ctx context.Context, id sqlredo.TransactionID) error {
-	c.rollbacks++
-	return c.TransactionCache.RollbackTransaction(ctx, id)
+func (c *countingCache) ResetTransaction(ctx context.Context, id sqlredo.TransactionID) error {
+	c.resets++
+	return c.TransactionCache.ResetTransaction(ctx, id)
 }
 
 // allVariants runs under both caches, with LOB handling on and off.
@@ -173,11 +173,11 @@ func TestKeepSkipsBufferedRows(t *testing.T) {
 
 			r.mustCycle(1100)
 			assert.Equal(t, n, cc.adds, "mined once")
-			assert.Zero(t, cc.rollbacks)
+			assert.Zero(t, cc.resets)
 
 			r.mustCycle(1200)
 			assert.Equal(t, 2*n, cc.adds, "the first replay resets and rebuilds")
-			assert.Equal(t, 1, cc.rollbacks)
+			assert.Equal(t, 1, cc.resets)
 
 			for i := range 5 {
 				r.mustCycle(1300 + uint64(i)*100)
@@ -190,7 +190,7 @@ func TestKeepSkipsBufferedRows(t *testing.T) {
 					assert.Empty(t, q.servedSCNs(), "window %d", i)
 				}
 				assert.Equal(t, 2*n, cc.adds, "window %d adds nothing", i)
-				assert.Equal(t, 1, cc.rollbacks, "window %d does not reset", i)
+				assert.Equal(t, 1, cc.resets, "window %d does not reset", i)
 				txn, err := r.lm.txnCache.GetTransaction(t.Context(), xidT)
 				require.NoError(t, err)
 				require.NotNil(t, txn)
@@ -271,7 +271,7 @@ func TestKeepLateRows(t *testing.T) {
 			want: []any{"A", "B", "C"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
 				assert.Equal(t, 2+2+1, cc.adds, "only B is added after the first replay")
-				assert.Equal(t, 1, cc.rollbacks)
+				assert.Equal(t, 1, cc.resets)
 			},
 		},
 		{
@@ -473,7 +473,7 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			want: []any{"A", "B", "C"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
 				// Mined, replayed twice while recent, and once at the COMMIT.
-				assert.Equal(t, 3, cc.rollbacks, "reset in every replay")
+				assert.Equal(t, 3, cc.resets, "reset in every replay")
 				assert.Equal(t, 3*4, cc.adds, "rebuilt in every replay")
 			},
 		},
@@ -487,7 +487,7 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A", "B", "C"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
-				assert.Equal(t, 3, cc.rollbacks)
+				assert.Equal(t, 3, cc.resets)
 			},
 		},
 		{
@@ -519,7 +519,7 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
 				// Reset by window 2, kept by window 3, and reset by the read at
 				// the COMMIT.
-				assert.Equal(t, 2, cc.rollbacks)
+				assert.Equal(t, 2, cc.resets)
 			},
 		},
 	})
@@ -544,7 +544,7 @@ func TestKeepLOBTransactions(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A", "42"},
 			check: func(t *testing.T, r *cycleRig, cc *countingCache) {
-				assert.Equal(t, 3, cc.rollbacks, "reset in every replay: two while recent, one at the COMMIT")
+				assert.Equal(t, 3, cc.resets, "reset in every replay: two while recent, one at the COMMIT")
 				assert.Equal(t, "helloworld", r.pub.messages[1].Data.(map[string]any)["DOC"])
 			},
 		},
@@ -576,7 +576,7 @@ func TestKeepLOBTransactions(t *testing.T) {
 			check: func(t *testing.T, r *cycleRig, cc *countingCache) {
 				// Reset by window 2, kept by window 3, where it gains LOB state,
 				// and reset by the read at the COMMIT.
-				assert.Equal(t, 2, cc.rollbacks)
+				assert.Equal(t, 2, cc.resets)
 				assert.Equal(t, "hello", r.pub.messages[2].Data.(map[string]any)["DOC"])
 			},
 		},
@@ -740,7 +740,7 @@ func TestKeepMaxTransactionAge(t *testing.T) {
 			r.mustCycle(1100)
 			r.mustCycle(1200)
 			r.mustCycle(1300) // keep
-			assert.Equal(t, 1, cc.rollbacks)
+			assert.Equal(t, 1, cc.resets)
 			assert.Empty(t, r.logs.discardWarnings())
 			r.mustCycle(1400)
 			r.mustCycle(1550) // the clock is ten minutes ahead
@@ -828,14 +828,14 @@ func TestKeepRestart(t *testing.T) {
 	// Its START is mined again, which adopts what the old process buffered, and
 	// the rows are appended to it.
 	r.mustCycle(1100)
-	assert.Zero(t, cc.rollbacks)
+	assert.Zero(t, cc.resets)
 	txn, err := r.lm.txnCache.GetTransaction(t.Context(), xidT)
 	require.NoError(t, err)
 	require.NotNil(t, txn)
 	assert.Len(t, txn.Events, 4, "the new process does not know the old one's rows are there yet")
 
 	r.mustCycle(1200)
-	assert.Equal(t, 1, cc.rollbacks, "the first replay of the new process resets the transaction")
+	assert.Equal(t, 1, cc.resets, "the first replay of the new process resets the transaction")
 	txn, err = r.lm.txnCache.GetTransaction(t.Context(), xidT)
 	require.NoError(t, err)
 	require.NotNil(t, txn)
@@ -844,7 +844,7 @@ func TestKeepRestart(t *testing.T) {
 	for i := range 2 {
 		r.mustCycle(1300 + uint64(i)*100)
 	}
-	assert.Equal(t, 1, cc.rollbacks)
+	assert.Equal(t, 1, cc.resets)
 	assert.Equal(t, adds, cc.adds, "later windows keep it")
 	assert.Empty(t, r.pub.messages)
 	r.mustCycle(1500)

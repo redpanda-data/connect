@@ -299,7 +299,8 @@ func TestReadAtCommitFails(t *testing.T) {
 // TestReadAtCommitTimesOut covers a read at COMMIT that takes longer than the
 // socket timeout. The same read runs again after a reconnect, so the caller
 // must be able to tell it from a database that does not respond, and allow
-// more time. A timeout of any other window is not reported that way.
+// more time. The window that reaches the COMMIT does not re-read the
+// transaction, so its timeout is not reported that way.
 func TestReadAtCommitTimesOut(t *testing.T) {
 	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	tests := []struct {
@@ -319,7 +320,11 @@ func TestReadAtCommitTimesOut(t *testing.T) {
 				r.fail(len(r.calls)+test.call, 0, timeout)
 				err := r.cycle(1900)
 				require.True(t, IsSocketTimeout(err), "got %v", err)
-				assert.Equal(t, test.want, errors.Is(err, ErrReadAtCommitTimeout))
+				var replayErr *ReplayTimeoutError
+				require.Equal(t, test.want, errors.As(err, &replayErr))
+				if test.want {
+					assert.Equal(t, uint64(1900), replayErr.EndSCN)
+				}
 			})
 		}
 	}

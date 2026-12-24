@@ -154,7 +154,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		LintRule(`root = if this <= 0 { [ "` + ociFieldPrefetchRows + ` must be greater than 0" ] }`),
 	).
 	Field(service.NewIntField(ociFieldSocketTimeout).
-		Description("The maximum number of seconds to wait for each network read from or write to the database, on every connection the input opens, during both snapshot and streaming. It restarts with each read or write, so it does not limit how long a whole query takes. When it's exceeded, the query fails and the input reconnects, resuming from its last checkpoint. When a long transaction ends, the input re-reads redo from its start. If that read times out, the input doubles the value for the next connection, and again after each further timeout. It uses the configured value again after it reconnects for another reason. This prevents the input from hanging indefinitely if the database stops responding without closing the connection. It must exceed the longest time Oracle takes to return the first rows of any query, such as a snapshot query against a large table. Set to `0` to disable. A `TIMEOUT`, `READ TIMEOUT` or `SOCKET TIMEOUT` query parameter in `connection_string`, matched case-insensitively, takes precedence.").
+		Description("The maximum number of seconds to wait for each network read from or write to the database, on every connection the input opens, during both snapshot and streaming. It restarts with each read or write, so it does not limit how long a whole query takes. When it's exceeded, the query fails and the input reconnects, resuming from its last checkpoint. If the query re-read redo from the start of an open transaction, the next connection uses twice the value. It doubles again each time that read times out. The configured value applies again on the first reconnect after that read succeeds. This prevents the input from hanging indefinitely if the database stops responding without closing the connection. It must exceed the longest time Oracle takes to return the first rows of any query, such as a snapshot query against a large table. Set to `0` to disable. A `TIMEOUT`, `READ TIMEOUT` or `SOCKET TIMEOUT` query parameter in `connection_string`, matched case-insensitively, takes precedence.").
 		ShortDescription("Maximum seconds to wait for each network read or write to Oracle before failing and reconnecting. Set to 0 to disable it.").
 		Default(defaultSocketTimeout).
 		LintRule(`root = if this < 0 { [ "` + ociFieldSocketTimeout + ` must be greater than or equal to 0" ] }`).
@@ -255,7 +255,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxTransactionAge+` must be 0 or greater" ] }`).
 			Advanced(),
 		service.NewBoolField(ociFieldLOBEnabled).
-			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. LogMiner can only rebuild a LOB from a session that starts before it, so a mining window can start at the beginning of an open transaction and read more redo than the scn_window_size and redo_volume settings imply. This happens in the first windows after the transaction starts, and again when it commits.").Version("4.84.1").
+			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. LogMiner can only rebuild a LOB from a session that starts before it. Because of this, a mining window can start at the beginning of an open transaction and read more redo than the `scn_window_size` and `redo_volume` settings imply. This happens in the first windows after the transaction starts, and again when it commits.").Version("4.84.1").
 			ShortDescription("Include large object (CLOB, BLOB) columns in snapshot and change events. They are empty when disabled.").
 			Default(logminer.DefaultLOBEnabled),
 		service.NewStringField(ociFieldTransactionCache).
@@ -381,14 +381,9 @@ type oracleDBCDCInput struct {
 	persistMu        sync.Mutex
 	lastPersistedSCN replication.SCN
 
-	// commitReadTimeouts counts the reads at the COMMIT of a long transaction
-	// that timed out in a row (see logminer.ErrReadAtCommitTimeout), and the
-	// timeouts of other windows after the first (see nextCommitReadTimeouts). The
-	// connector resumes below the START of that transaction and has to do the
-	// same read again, so each reconnect doubles the socket timeout. With a
-	// fixed timeout it would repeat forever. There is no upper limit: each step
-	// comes after a wait of the full timeout.
-	commitReadTimeouts atomic.Int32
+	// replayTimeout raises the socket timeout of the next streaming connection
+	// after a long re-read timed out.
+	replayTimeout replayTimeout
 
 	// poolCloses tracks connection pools Connect is closing in the background,
 	// so Close can wait for them.
@@ -611,17 +606,6 @@ func (o *oracleDBCDCInput) rebuildPublisherIfPoisoned() (*batchPublisher, error)
 	return publisher, nil
 }
 
-// nextCommitReadTimeouts returns the new commitReadTimeouts after streaming
-// ended with err. After a first timeout at COMMIT, a timeout of any window
-// counts: the transaction is recent again after the reconnect, so the same long
-// read can run in a window that does not know about the COMMIT yet.
-func nextCommitReadTimeouts(n int32, err error) int32 {
-	if errors.Is(err, logminer.ErrReadAtCommitTimeout) || (n > 0 && logminer.IsSocketTimeout(err)) {
-		return n + 1
-	}
-	return 0
-}
-
 func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	var (
 		userTables    []replication.UserTable
@@ -652,9 +636,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		o.db = nil
 	}
 
-	streamConnString, err := extendSocketTimeout(o.cfg.ConnectionString, int(o.commitReadTimeouts.Load()))
+	streamConnString, err := o.replayTimeout.apply(o.cfg.ConnectionString)
 	if err != nil {
-		return fmt.Errorf("extending %s: %w", ociFieldSocketTimeout, err)
+		return fmt.Errorf("raising %s: %w", ociFieldSocketTimeout, err)
 	}
 	if o.db, err = sqlredact.Open("oracle", streamConnString); err != nil {
 		return fmt.Errorf("connecting to oracle database: %w", err)
@@ -787,6 +771,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	type streamProcessor interface {
 		FindStartPos(ctx context.Context) (replication.SCN, error)
 		ReadChanges(ctx context.Context, startPos replication.SCN) error
+		MinedSCN() uint64
 	}
 	var (
 		snapshotter *replication.Snapshot
@@ -898,10 +883,8 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		wg, _ := errgroup.WithContext(softCtx)
 		wg.Go(func() error {
 			err := streaming.ReadChanges(softCtx, startSCN)
-			n := nextCommitReadTimeouts(o.commitReadTimeouts.Load(), err)
-			o.commitReadTimeouts.Store(n)
-			if n > 0 {
-				o.log.Warnf("Re-reading redo from the start of a long transaction took longer than %s. Retrying with %d times the configured value", ociFieldSocketTimeout, 1<<n)
+			if factor := o.replayTimeout.streamEnded(streaming.MinedSCN(), err); factor > 0 {
+				o.log.Warnf("Re-reading redo from the start of an open transaction took longer than the socket timeout. The next connection uses %d times the value of %s", factor, ociFieldSocketTimeout)
 			}
 			if err != nil {
 				return fmt.Errorf("streaming from logminer: %w", err)

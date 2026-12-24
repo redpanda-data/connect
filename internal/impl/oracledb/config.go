@@ -11,7 +11,6 @@ package oracledb
 import (
 	"fmt"
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -185,34 +184,6 @@ func parseSocketTimeoutConfig(conf *service.ParsedConfig, overrides map[string]s
 
 	overrides[socketTimeoutKey] = strconv.Itoa(socketTimeout)
 	return nil
-}
-
-// extendSocketTimeout returns connStr with its socket timeout doubled the given
-// number of times. It changes nothing if connStr sets no timeout, or sets 0,
-// which disables it.
-func extendSocketTimeout(connStr string, doublings int) (string, error) {
-	if doublings == 0 {
-		return connStr, nil
-	}
-	u, err := redact.ParseURL(connStr)
-	if err != nil {
-		return "", fmt.Errorf("parsing url: %w", err)
-	}
-	opts := u.Query()
-	for key, vals := range opts {
-		if !slices.ContainsFunc(socketTimeoutKeys, func(name string) bool { return strings.EqualFold(key, name) }) {
-			continue
-		}
-		for i, val := range vals {
-			seconds, err := strconv.Atoi(val)
-			if err != nil {
-				return "", fmt.Errorf("parsing %s: %w", key, err)
-			}
-			vals[i] = strconv.Itoa(seconds << doublings)
-		}
-	}
-	u.RawQuery = opts.Encode()
-	return u.String(), nil
 }
 
 // SnapshotMode controls whether and how an initial table snapshot is taken before streaming begins.

@@ -11,17 +11,29 @@ package logminer
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 
 	go_ora "github.com/sijms/go-ora/v2"
 )
 
-// ErrReadAtCommitTimeout is returned with the socket timeout of a window that
-// re-mines a transaction because it reached its end (see deferral). Oracle
-// sends nothing while it reads redo without matching rows, so a healthy database
-// can take longer than the socket timeout. The window is mined again after a
-// reconnect, and fails again unless the caller allows more time.
-var ErrReadAtCommitTimeout = errors.New("re-reading redo from the start of a committed transaction took too long")
+// ReplayTimeoutError is the socket timeout of a window that re-mined open
+// transactions. Oracle sends nothing while it reads redo without matching rows,
+// so a healthy database can take longer than the socket timeout. The window is
+// mined again after a reconnect, and fails again unless the caller allows more
+// time.
+type ReplayTimeoutError struct {
+	// EndSCN is the end of the window. The read is done once a later
+	// connection has mined up to it (see LogMiner.MinedSCN).
+	EndSCN uint64
+	Err    error
+}
+
+func (e *ReplayTimeoutError) Error() string {
+	return fmt.Sprintf("re-reading redo from the start of an open transaction, up to SCN %d: %v", e.EndSCN, e.Err)
+}
+
+func (e *ReplayTimeoutError) Unwrap() error { return e.Err }
 
 // IsSocketTimeout reports whether err comes from a network read or write that
 // timed out, meaning the database has stopped responding on that connection
