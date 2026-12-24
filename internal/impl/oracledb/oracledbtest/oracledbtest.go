@@ -663,13 +663,17 @@ func startContainer(ctx context.Context) (cfg containerCfg, err error) {
 	// for it. Oracle looks for spfileFREE.ora first and then for initFREE.ora,
 	// so rename the first (a binary file) and include it from the second. The
 	// image keeps these files in tmp_oradata, and its start script moves them to
-	// oradata and unpacks them.
+	// ORACLE_HOME/dbs and unpacks them.
+	//
+	// The last line is the default command of the image. Images from before
+	// October 2026 do not set SCRIPT_BASE_DIR, and have the start script in
+	// ORACLE_BASE.
 	const startWithProcessLimit = `set -e
-cd /opt/oracle/tmp_oradata/dbconfig/FREE/dbs
-mv spfileFREE.ora.gz spfileBase.ora.gz
-echo "spfile=/opt/oracle/oradata/dbconfig/FREE/dbs/spfileBase.ora" > initFREE.ora
-echo "processes=500" >> initFREE.ora
-exec /opt/oracle/runOracle_lite.sh`
+cd "$ORACLE_BASE/tmp_oradata/dbconfig/$ORACLE_SID/dbs"
+mv "spfile$ORACLE_SID.ora.gz" spfileBase.ora.gz
+echo "spfile=$ORACLE_HOME/dbs/spfileBase.ora" > "init$ORACLE_SID.ora"
+echo "processes=500" >> "init$ORACLE_SID.ora"
+exec "${SCRIPT_BASE_DIR:-$ORACLE_BASE}/$RUN_FILE"`
 
 	container, err := testcontainers.Run(ctx, "container-registry.oracle.com/database/free:latest-lite",
 		testcontainers.WithCmd("bash", "-c", startWithProcessLimit),
