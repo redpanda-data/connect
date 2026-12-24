@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/logminer/sqlredo"
 )
 
 // undoneInsertRows is a transaction that inserts the rows 1, 2 and 3 and undoes
@@ -46,7 +48,6 @@ func TestUndoneChangeIsNotDelivered(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(opts.name()+"/"+tc.name, func(t *testing.T) {
 				r := opts.newRig(t)
-				r.lm.lobColTypes = nil
 				r.script(undoneInsertRows()...)
 				for _, tip := range tc.tips {
 					r.mustCycle(tip)
@@ -57,14 +58,20 @@ func TestUndoneChangeIsNotDelivered(t *testing.T) {
 	}
 }
 
-// TestUndoneChangeOfLOBTable checks that a transaction with a change to a table
-// with a LOB column is delivered with its undone changes. They are not matched
-// yet for such a table.
-func TestUndoneChangeOfLOBTable(t *testing.T) {
-	r := rigVariants()[0].newRig(t)
-	r.script(undoneInsertRows()...)
-	r.mustCycle(1100)
-	assert.Equal(t, []any{"1", "2", nil, "3"}, r.ids())
+// TestUndoneLOBWriteWithoutRow covers an undone LOB_WRITE that cannot be
+// assigned to a row. Its undo row must not remove the committed write to the
+// same column of another row.
+func TestUndoneLOBWriteWithoutRow(t *testing.T) {
+	undo := lobAt(lobTx(sqlredo.OpUpdate, `update "TESTDB"."T" set "DOC" = EMPTY_CLOB();`), lobRS(3, 5, 0x10), 0)
+	undo.Rollback.Int64 = 1
+	msgs := lobValuesAllMsgs(t,
+		// LogMiner can return the rows of a LOB change out of redo order.
+		lobAt(lobWriteEv(0, "tx", "undone", 1), lobRS(3, 4, 0x10), 0),
+		lobAt(lobTx(sqlredo.OpSelectLobLocator, lobValuesLocatorFor("10")), lobRS(3, 1, 0x10), 0),
+		lobAt(lobWriteEv(0, "tx", "kept", 1), lobRS(3, 2, 0x10), 0),
+		undo,
+	)
+	assert.Equal(t, map[string][]lobValuesMsg{"10": {{"update", "kept", true}}}, msgs)
 }
 
 // TestUndoneChangeIsNotDeliveredAfterRestart covers a restart while the
@@ -86,12 +93,10 @@ func TestUndoneChangeIsNotDeliveredAfterRestart(t *testing.T) {
 				res, _ := newFlakyCacheResources(t)
 				opts.newCache = func(int) TransactionCache { return newConnectCacheOver(res) }
 				before := opts.newRig(t)
-				before.lm.lobColTypes = nil
 				before.script(undoneInsertRows()...)
 				before.mustCycle(tc.tip)
 
 				after := opts.newRig(t)
-				after.lm.lobColTypes = nil
 				after.script(undoneInsertRows()...)
 				after.lm.currentSCN = before.checkpoint()
 				after.mustCycle(1100)

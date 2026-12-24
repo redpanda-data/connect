@@ -203,7 +203,7 @@ type DMLEvent struct {
 	// inserted later in the transaction can have the same address.
 	RowID string
 	// Undo is set when the event is not a change that a statement made, but
-	// the undo of an earlier change of the transaction (see DropUndone).
+	// the undo of an earlier change of the transaction (see UndoResolver).
 	Undo bool
 }
 
