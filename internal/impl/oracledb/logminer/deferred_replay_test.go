@@ -11,8 +11,10 @@ package logminer
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -419,6 +421,128 @@ func TestRecentTransactionBehindACommit(t *testing.T) {
 			assert.Empty(t, r.logs.discardWarnings())
 			assertClean(t, r)
 		})
+	}
+}
+
+// TestMaxTransactionAgeRandomised covers max_transaction_age with random
+// transactions. Old and recent ones end close together, while the redo time
+// moves by minutes, so that many of them end in one window. A transaction that
+// commits within the limit must be delivered whole, once and in commit order.
+// One that passes the limit can be discarded, but never in part.
+func TestMaxTransactionAgeRandomised(t *testing.T) {
+	const (
+		seeds = 100
+		limit = 5 * time.Minute
+		busy  = 700 // the offset from rigBase where the transactions start to end
+		last  = 900 // the offset of the last row
+	)
+	type plan struct {
+		xid      string
+		ids      []any
+		commit   uint64
+		age      time.Duration
+		rollback bool
+	}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"no error", nil},
+		{"ORA-01368", ora01368()},
+	}
+	run := func(t *testing.T, o rigOpts, seed int64, fault error) {
+		rng := rand.New(rand.NewSource(seed))
+		// The redo time stands still until the transactions start to end.
+		var clock [last + 1]time.Duration
+		for i := busy; i <= last; i++ {
+			clock[i] = clock[i-1]
+			if rng.Intn(40) == 0 {
+				clock[i] += time.Duration(1+rng.Intn(3)) * time.Minute
+			}
+		}
+		used := map[int]bool{}
+		// pick returns an unused offset in [lo, hi).
+		pick := func(lo, hi int) int {
+			for {
+				if n := lo + rng.Intn(hi-lo); !used[n] {
+					used[n] = true
+					return n
+				}
+			}
+		}
+
+		r := o.newRig(t)
+		r.lm.cfg.MaxTransactionAge = limit
+		r.slotXIDs = rng.Intn(2) == 0
+		var plans []plan
+		old := 2 + rng.Intn(3)
+		for i := range old + 1 + rng.Intn(3) {
+			start, end := pick(1, 200), pick(busy, last)
+			if i >= old {
+				start = pick(busy-50, last-50)
+				end = pick(start+1, last+1)
+			}
+			p := plan{
+				xid: fmt.Sprintf("3.%d.7", i+1), commit: rigBase + uint64(end),
+				age: clock[end] - clock[start], rollback: rng.Intn(5) == 0,
+			}
+			r.script(rowStart(rigBase+uint64(start), p.xid).at(clock[start]))
+			// The rows can share their SCN with rows of other transactions.
+			offsets := make([]int, 1+rng.Intn(3))
+			for j := range offsets {
+				offsets[j] = start + rng.Intn(end-start)
+			}
+			slices.Sort(offsets)
+			for j, n := range offsets {
+				id := fmt.Sprintf("%s/%d", p.xid, j)
+				row := rsRow(rigBase+uint64(n), p.xid, id).at(clock[n])
+				if rng.Intn(4) == 0 {
+					row = row.withheldUntil(2 + rng.Intn(10))
+					row.end = p.commit
+				}
+				r.script(row)
+				p.ids = append(p.ids, id)
+			}
+			endRow := rowCommit(p.commit, p.xid)
+			if p.rollback {
+				endRow = rowRollback(p.commit, p.xid)
+			}
+			r.script(endRow.at(clock[end]))
+			plans = append(plans, p)
+		}
+		if fault != nil {
+			r.fail(2+rng.Intn(12), rng.Intn(10), fault)
+		}
+
+		const final = rigBase + last + 100
+		for tip := rigBase; r.lm.currentSCN < final; {
+			// A window that fails with ORA-01368 leaves the position where it was.
+			if r.lm.currentSCN == tip {
+				tip = min(tip+50+uint64(rng.Intn(250)), final)
+			}
+			r.mustCycle(tip)
+		}
+
+		slices.SortFunc(plans, func(a, b plan) int { return int(a.commit) - int(b.commit) })
+		got := r.ids()
+		var want []any
+		for _, p := range plans {
+			delivered := slices.ContainsFunc(p.ids, func(id any) bool { return slices.Contains(got, id) })
+			if !p.rollback && (p.age <= limit || delivered) {
+				want = append(want, p.ids...)
+			}
+		}
+		assert.Equal(t, want, got)
+		assertClean(t, r)
+	}
+	for _, test := range tests {
+		for _, o := range allVariants() {
+			for seed := range int64(seeds) {
+				t.Run(fmt.Sprintf("%s/%s/seed=%d", test.name, o.name(), seed), func(t *testing.T) {
+					run(t, o, seed, test.err)
+				})
+			}
+		}
 	}
 }
 
