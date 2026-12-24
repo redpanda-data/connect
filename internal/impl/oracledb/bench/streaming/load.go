@@ -13,9 +13,23 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
+	// warmUp is how long the load runs before the measurement starts.
+	warmUp = 3 * time.Second
+	// tail is how long the load goes on after the scenario, so that the cost
+	// of the end of a held transaction shows in the latency.
+	tail = 12 * time.Second
+	// drainTimeout is how long to wait for the last rows. A row that has not
+	// arrived by then is counted as lost.
+	drainTimeout = 4 * time.Minute
+	// settle is how long to go on after the last row, so that duplicates can
+	// arrive and the benchmark processor logs its sample of the last second.
+	settle = 2 * time.Second
+
 	// commitEvery is the pace of the single-row commits that sample the latency.
 	commitEvery = 10 * time.Millisecond
 	// redoPerStatementMB is about how much redo one statement of writeRedo writes.
@@ -24,17 +38,31 @@ const (
 	truncateEvery = 400
 )
 
-// scenarios are the loads by name. Each one runs for about hold, on top of the
-// single-row commits and the redo that every scenario writes.
-var scenarios = map[string]func(ctx context.Context, l *load, hold time.Duration) error{
+// scenario runs for about hold, on top of the single-row commits and the redo
+// that every scenario writes.
+type scenario func(ctx context.Context, l *load, hold time.Duration) error
+
+var scenarios = map[string]scenario{
 	"stream-steady": func(ctx context.Context, _ *load, hold time.Duration) error {
 		return sleep(ctx, hold)
 	},
 	"stream-held-commit": func(ctx context.Context, l *load, hold time.Duration) error {
-		return l.holdTransaction(ctx, hold, true)
+		tx, ids, err := l.holdTransaction(ctx, hold)
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("held transaction: %w", err)
+		}
+		l.led.commit(held, ids...)
+		return nil
 	},
 	"stream-held-rollback": func(ctx context.Context, l *load, hold time.Duration) error {
-		return l.holdTransaction(ctx, hold, false)
+		tx, _, err := l.holdTransaction(ctx, hold)
+		if err != nil {
+			return err
+		}
+		return tx.Rollback()
 	},
 }
 
@@ -43,9 +71,40 @@ var scenarios = map[string]func(ctx context.Context, l *load, hold time.Duration
 // Its statements do not take the context: a COMMIT that is cancelled may or
 // may not have happened, and the ledger could then not say what to expect.
 type load struct {
-	db       *sql.DB
+	db *sql.DB
+	// root is the root container, which has the redo statistics.
+	root     *sql.DB
 	led      *ledger
 	redoMBps float64
+}
+
+// run writes the load around the scenario, and returns the redo position at the
+// start and at the end of the measured period.
+func (l *load) run(ctx context.Context, scenario scenario, hold time.Duration) (before, after redoPosition, err error) {
+	ctx, stopWriters := context.WithCancel(ctx)
+	defer stopWriters()
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return l.commitRows(ctx) })
+	g.Go(func() error { return l.writeRedo(ctx) })
+	g.Go(func() error {
+		defer stopWriters()
+		if err := sleep(ctx, warmUp); err != nil {
+			return err
+		}
+		if before, err = readRedoPosition(ctx, l.root); err != nil {
+			return err
+		}
+		if err := scenario(ctx, l, hold); err != nil {
+			return err
+		}
+		if err := sleep(ctx, tail); err != nil {
+			return err
+		}
+		after, err = readRedoPosition(ctx, l.root)
+		return err
+	})
+	err = g.Wait()
+	return before, after, err
 }
 
 // commitRows commits one captured row at a time until ctx is done.
@@ -58,11 +117,11 @@ func (l *load) commitRows(ctx context.Context) error {
 			return nil
 		case <-t.C:
 		}
-		r := l.led.newRow(groupSingle)
-		if _, err := l.db.Exec(insertRow, r.id, r.pad); err != nil {
+		id := l.led.newID()
+		if _, err := l.db.Exec(insertRow, id, padFor(id)); err != nil {
 			return fmt.Errorf("committing a row: %w", err)
 		}
-		l.led.commit(r)
+		l.led.commit(single, id)
 	}
 }
 
@@ -93,48 +152,41 @@ func (l *load) writeRedo(ctx context.Context) error {
 }
 
 // holdTransaction keeps a transaction open for hold, with one captured row at
-// its start and one at its end.
-func (l *load) holdTransaction(ctx context.Context, hold time.Duration, commit bool) error {
-	tx, err := l.db.Begin()
+// its start and one at its end. The caller ends it.
+func (l *load) holdTransaction(ctx context.Context, hold time.Duration) (tx *sql.Tx, ids []int64, err error) {
+	tx, err = l.db.Begin()
 	if err != nil {
+		return nil, nil, err
+	}
+	insert := func() error {
+		id := l.led.newID()
+		ids = append(ids, id)
+		_, err := tx.Exec(insertRow, id, padFor(id))
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
-	first, last := l.led.newRow(groupHeld), l.led.newRow(groupHeld)
-	if _, err := tx.Exec(insertRow, first.id, first.pad); err != nil {
-		return fmt.Errorf("held transaction: %w", err)
+	err = insert()
+	if err == nil {
+		err = sleep(ctx, hold)
 	}
-	if err := sleep(ctx, hold); err != nil {
-		return err
+	if err == nil {
+		err = insert()
 	}
-	if _, err := tx.Exec(insertRow, last.id, last.pad); err != nil {
-		return fmt.Errorf("held transaction: %w", err)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, fmt.Errorf("held transaction: %w", err)
 	}
-	if !commit {
-		return tx.Rollback()
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("held transaction: %w", err)
-	}
-	l.led.commit(first, last)
-	return nil
+	return tx, ids, nil
 }
 
-// drain waits until every committed row has arrived, or until timeout, and
-// then for settle. It commits to a table that is not captured, because the
-// connector waits for min_scn_window_size SCNs before it reads the last ones.
-func (l *load) drain(ctx context.Context, timeout time.Duration) error {
-	// settle lets duplicates arrive, and lets the benchmark processor log its
-	// sample of the last second.
-	const settle = 2 * time.Second
-	deadline := time.Now().Add(timeout)
-	var arrived time.Time
-	for time.Now().Before(deadline) {
-		if arrived.IsZero() && l.led.pending() == 0 {
-			arrived = time.Now()
-		}
-		if !arrived.IsZero() && time.Since(arrived) > settle {
-			break
+// drain waits until every committed row has arrived, or until drainTimeout. It
+// commits to a table that is not captured, because the connector waits for
+// min_scn_window_size SCNs before it reads the last ones.
+func (l *load) drain(ctx context.Context) error {
+	end := time.Now().Add(drainTimeout)
+	for arrived := false; time.Now().Before(end); {
+		if !arrived && l.led.pending() == 0 {
+			arrived = true
+			end = time.Now().Add(settle)
 		}
 		if err := sleep(ctx, 3*time.Millisecond); err != nil {
 			return err

@@ -19,28 +19,36 @@ import (
 func TestLedgerCountsEveryKindOfError(t *testing.T) {
 	l := newLedger()
 	from := time.Now()
-	line := func(r row, pad, op string) []byte {
-		return fmt.Appendf(nil, `{"id":"%d","pad":%q,"op":%q}`, r.id, pad, op)
+	line := func(id int64, pad, op string) []byte {
+		return fmt.Appendf(nil, `{"id":"%d","pad":%q,"op":%q}`, id, pad, op)
 	}
-
-	good, early, twice, lost := l.newRow(groupSingle), l.newRow(groupHeld), l.newRow(groupSingle), l.newRow(groupSingle)
-	truncated, updated, rolledBack := l.newRow(groupSingle), l.newRow(groupSingle), l.newRow(groupHeld)
+	const (
+		good = iota + 1
+		early
+		twice
+		lost
+		truncated
+		updated
+		rolledBack
+	)
 
 	// A row can arrive before the COMMIT call returns.
-	l.deliver(time.Now(), line(early, early.pad, "insert"))
-	l.commit(good, early, twice, lost, truncated, updated)
+	l.deliver(time.Now(), line(early, padFor(early), "insert"))
+	l.commit(held, early)
+	l.commit(single, good, twice, lost, truncated, updated)
 	assert.Equal(t, 5, l.pending())
 
-	l.deliver(time.Now(), line(good, good.pad, "insert"))
-	l.deliver(time.Now(), line(twice, twice.pad, "insert"))
-	l.deliver(time.Now(), line(twice, twice.pad, "insert"))
+	l.deliver(time.Now(), line(good, padFor(good), "insert"))
+	l.deliver(time.Now(), line(twice, padFor(twice), "insert"))
+	l.deliver(time.Now(), line(twice, padFor(twice), "insert"))
 	l.deliver(time.Now(), line(truncated, "", "insert"))
-	l.deliver(time.Now(), line(updated, updated.pad, "update"))
-	l.deliver(time.Now(), line(rolledBack, rolledBack.pad, "insert"))
+	l.deliver(time.Now(), line(updated, padFor(updated), "update"))
+	l.deliver(time.Now(), line(rolledBack, padFor(rolledBack), "insert"))
 	l.deliver(time.Now(), []byte(`{"id":null}`))
 	assert.Equal(t, 1, l.pending())
 
-	m := l.report(from, time.Now())
+	to := time.Now()
+	m := l.report(from, to)
 	assert.Equal(t, correctness{
 		Committed:    6,
 		Delivered:    5,
@@ -52,4 +60,6 @@ func TestLedgerCountsEveryKindOfError(t *testing.T) {
 	}, m.Correctness)
 	assert.Equal(t, 4, m.Performance.Latency.Rows)
 	assert.Equal(t, 1, m.Performance.HeldLatency.Rows)
+	// The lost row counts in the load that the writer reached.
+	assert.InEpsilon(t, 5/to.Sub(from).Seconds(), m.Performance.Load.RowsPerSec, 1e-9)
 }

@@ -78,7 +78,7 @@ tasks:
     desc: Clear what a run leaves behind, so the next run starts again
     cmds:
       - task: sqlcl:cdb:drop-cache
-      - task: 'reset:{{.MODE}}'
+      - task: reset:stream
 
   bench:run:
     desc: Run the scenario until it is done, and write result.json
@@ -98,15 +98,13 @@ tasks:
       - for: [stream-steady, stream-held-commit, stream-held-rollback]
         # The inner task has to set these for its own scenario, and Task does
         # not replace a variable that is already in the environment.
-        cmd: env -u BENCH_VAR_BATCH -u BENCH_VAR_HOLD -u BENCH_VAR_REDO task bench:rerun SCENARIO={{.ITEM}} BIN={{shellQuote .BIN}} HOLD={{.HOLD}} REDO={{.REDO}} CONTAINER={{.CONTAINER}} PORT={{.PORT}}
-
-  reset:snapshot:
-    internal: true
-    cmd: 'true'
+        cmd: env -u BENCH_VAR_BATCH -u BENCH_VAR_HOLD -u BENCH_VAR_REDO task bench:rerun SCENARIO={{.ITEM}} {{if .BIN}}BIN={{shellQuote .BIN}} {{end}}{{if .CORES}}CORES={{.CORES}} {{end}}HOLD={{.HOLD}} REDO={{.REDO}} CONTAINER={{.CONTAINER}} PORT={{.PORT}}
 
   reset:stream:
     desc: Empty the tables of the stream scenarios and delete the archived redo
     internal: true
+    status:
+      - '[ "{{.MODE}}" != stream ]'
     cmds:
       - docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB < streaming.sql
       # The next run does not need the redo of before it. The lite image has no

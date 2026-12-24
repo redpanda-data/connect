@@ -19,7 +19,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -29,53 +28,35 @@ import (
 	"time"
 
 	_ "github.com/sijms/go-ora/v2"
-	"golang.org/x/sync/errgroup"
 )
-
-const (
-	// warmUp is how long the load runs before the measurement starts.
-	warmUp = 3 * time.Second
-	// tail is how long the load goes on after the scenario, so that the cost
-	// of the end of a held transaction shows in the latency.
-	tail = 12 * time.Second
-	// drainTimeout is how long to wait for the last rows. A row that has not
-	// arrived by then is counted as lost.
-	drainTimeout = 4 * time.Minute
-)
-
-type options struct {
-	scenario string
-	bin      string
-	config   string
-	out      string
-	hold     time.Duration
-	redoMBps float64
-}
 
 func main() {
-	var o options
-	flag.StringVar(&o.scenario, "scenario", "stream-steady", "stream-steady, stream-held-commit or stream-held-rollback")
-	flag.StringVar(&o.bin, "bin", os.Getenv("BENCH_CONNECT_BIN"), "Redpanda Connect binary under test")
-	flag.StringVar(&o.config, "config", "benchmark_config_streaming.yaml", "pipeline config")
-	flag.StringVar(&o.out, "out", os.Getenv("BENCH_OUT_DIR"), "directory for metrics.json and connect.log")
-	flag.DurationVar(&o.hold, "hold", 45*time.Second, "length of the scenario, and of the held transaction")
-	flag.Float64Var(&o.redoMBps, "redo", 40, "target MB/s of redo from a table that is not captured")
+	name := flag.String("scenario", "", "stream-steady, stream-held-commit or stream-held-rollback")
+	hold := flag.Duration("hold", 0, "length of the scenario, and of the held transaction")
+	redoMBps := flag.Float64("redo", 0, "target MB/s of redo from a table that is not captured")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, o); err != nil {
+	if err := run(ctx, *name, *hold, *redoMBps); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, o options) error {
-	scenario, ok := scenarios[o.scenario]
+func run(ctx context.Context, name string, hold time.Duration, redoMBps float64) error {
+	scenario, ok := scenarios[name]
 	if !ok {
-		return fmt.Errorf("unknown scenario %q", o.scenario)
+		return fmt.Errorf("unknown scenario %q", name)
 	}
-	// The PDB takes the load. The root container has the redo statistics.
+	outDir := os.Getenv("BENCH_OUT_DIR")
+	metricsPath := filepath.Join(outDir, "metrics.json")
+	// The bench helper warns about an empty file. Without it, a run that is
+	// stopped at its maximum duration looks complete.
+	if err := os.WriteFile(metricsPath, nil, 0o644); err != nil {
+		return err
+	}
+
 	pdb, err := sql.Open("oracle", os.Getenv("BENCH_ORACLE_PDB_DSN"))
 	if err != nil {
 		return err
@@ -88,42 +69,18 @@ func run(ctx context.Context, o options) error {
 	defer root.Close()
 
 	led := newLedger()
-	conn, err := startConnect(ctx, o, led)
+	conn, err := startConnect(ctx, outDir, led)
 	if err != nil {
 		return err
 	}
 	defer conn.kill()
 
-	loadCtx, stopLoad := context.WithCancel(ctx)
-	defer stopLoad()
-	l := &load{db: pdb, led: led, redoMBps: o.redoMBps}
-	g, gctx := errgroup.WithContext(loadCtx)
-	g.Go(func() error { return l.commitRows(gctx) })
-	g.Go(func() error { return l.writeRedo(gctx) })
-	if err := sleep(gctx, warmUp); err != nil {
-		return errors.Join(err, g.Wait())
-	}
-
-	before, err := readRedoPosition(ctx, root)
+	l := &load{db: pdb, root: root, led: led, redoMBps: redoMBps}
+	before, after, err := l.run(ctx, scenario, hold)
 	if err != nil {
 		return err
 	}
-	if err := scenario(gctx, l, o.hold); err != nil {
-		return errors.Join(err, g.Wait())
-	}
-	if err := sleep(gctx, tail); err != nil {
-		return errors.Join(err, g.Wait())
-	}
-	after, err := readRedoPosition(ctx, root)
-	if err != nil {
-		return err
-	}
-	stopLoad()
-	if err := g.Wait(); err != nil {
-		return err
-	}
-
-	if err := l.drain(ctx, drainTimeout); err != nil {
+	if err := l.drain(ctx); err != nil {
 		return err
 	}
 	if err := conn.stop(); err != nil {
@@ -137,7 +94,7 @@ func run(ctx context.Context, o options) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(o.out, "metrics.json"), raw, 0o644)
+	return os.WriteFile(metricsPath, raw, 0o644)
 }
 
 // redoPosition is how much redo the database had written at a moment, and the

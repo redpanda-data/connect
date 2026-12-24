@@ -47,44 +47,49 @@ type connect struct {
 	windows []window
 	// streaming is closed when the connector starts to stream changes.
 	streaming chan struct{}
-	// logDone is closed at the end of the log. windows is safe to read then.
-	logDone chan struct{}
-	exited  chan error
+	// exited gets the result of the process after the end of its log. windows
+	// is safe to read then.
+	exited chan error
 }
 
 // startConnect starts the binary and returns once it streams. Rows arrive on a
 // local TCP socket, and led records when each one arrived.
-func startConnect(ctx context.Context, o options, led *ledger) (*connect, error) {
+func startConnect(ctx context.Context, outDir string, led *ledger) (*connect, error) {
 	sink, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	logFile, err := os.Create(filepath.Join(o.out, "connect.log"))
+	logFile, err := os.Create(filepath.Join(outDir, "connect.log"))
 	if err != nil {
 		sink.Close()
 		return nil, err
 	}
+	bin := os.Getenv("BENCH_CONNECT_BIN")
 	c := &connect{
-		cmd:       exec.Command(o.bin, "run", o.config),
+		cmd:       exec.Command(bin, "run", "benchmark_config_streaming.yaml"),
 		sink:      sink,
 		streaming: make(chan struct{}),
-		logDone:   make(chan struct{}),
 		exited:    make(chan error, 1),
 	}
 	c.cmd.Env = append(os.Environ(), "BENCH_SINK="+sink.Addr().String())
-	pr, pw := io.Pipe()
-	c.cmd.Stdout, c.cmd.Stderr = pw, pw
-	go c.receive(led)
-	go c.readLog(pr, logFile)
-	if err := c.cmd.Start(); err != nil {
-		pw.Close()
-		sink.Close()
-		return nil, fmt.Errorf("starting %s: %w", o.bin, err)
+	// CORES limits Connect only, not this process or the database.
+	if cores := os.Getenv("BENCH_CORES"); cores != "" {
+		c.cmd.Env = append(c.cmd.Env, "GOMAXPROCS="+cores)
 	}
+	log, err := c.cmd.StdoutPipe()
+	if err != nil {
+		sink.Close()
+		return nil, err
+	}
+	c.cmd.Stderr = c.cmd.Stdout
+	if err := c.cmd.Start(); err != nil {
+		sink.Close()
+		return nil, fmt.Errorf("starting %s: %w", bin, err)
+	}
+	go c.receive(led)
 	go func() {
-		err := c.cmd.Wait()
-		pw.Close()
-		c.exited <- err
+		c.readLog(log, logFile)
+		c.exited <- c.cmd.Wait()
 	}()
 
 	select {
@@ -122,7 +127,6 @@ func (c *connect) receive(led *ledger) {
 // readLog keeps the whole log in connect.log and prints what is above debug
 // level, which has the stats that the bench helper reads.
 func (c *connect) readLog(r io.Reader, file io.WriteCloser) {
-	defer close(c.logDone)
 	defer file.Close()
 	started := false
 	br := bufio.NewReader(r)
@@ -156,12 +160,11 @@ func (c *connect) stop() error {
 		return fmt.Errorf("connect exited during the run (%v): see connect.log", err)
 	default:
 	}
-	defer c.kill()
 	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
 	select {
-	case <-c.logDone:
+	case <-c.exited: //nolint:errcheck // the exit code after a SIGTERM says nothing about the run
 		return nil
 	case <-time.After(stopTimeout):
 		return errors.New("connect did not stop: see connect.log")

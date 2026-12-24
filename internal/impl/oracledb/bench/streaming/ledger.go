@@ -14,75 +14,80 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// padBytes is the size of the PAD column of a row.
+const padBytes = 200
+
+// group says which latency a row belongs to.
+type group int
+
 const (
-	groupSingle = "single"
-	groupHeld   = "held"
-	// padBytes is the size of the PAD column of a row.
-	padBytes = 200
+	single group = iota // one of the single-row commits
+	held                // a row of the held transaction
 )
 
-// row is one captured row. Its PAD is derived from its ID, so a delivery with
-// wrong content is found.
+// row is what is known of one captured row.
 type row struct {
-	id    int64
-	pad   string
-	group string
-}
-
-type commit struct {
-	row
-	at time.Time // when COMMIT returned
-}
-
-type delivery struct {
-	at time.Time
-	ok bool // an insert with the content that was written
+	group group
+	// committed is when COMMIT returned. It is zero for a row that was not
+	// committed.
+	committed time.Time
+	// arrived is when the first delivery came.
+	arrived    time.Time
+	deliveries int
+	// wrong is set when a delivery is not an insert with the content that was
+	// written.
+	wrong bool
 }
 
 // ledger matches the rows that were committed with the ones that arrived.
 type ledger struct {
+	lastID atomic.Int64
+
 	mu         sync.Mutex
-	lastID     int64
-	commits    map[int64]commit
-	deliveries map[int64][]delivery
-	// undelivered is how many commits have no delivery yet.
-	undelivered int
-	unreadable  int
+	rows       map[int64]*row
+	unreadable int
 }
 
 func newLedger() *ledger {
-	return &ledger{commits: map[int64]commit{}, deliveries: map[int64][]delivery{}}
+	return &ledger{rows: map[int64]*row{}}
 }
 
+func (l *ledger) newID() int64 { return l.lastID.Add(1) }
+
+// padFor returns the PAD of a row. It is derived from the ID, so a delivery
+// with wrong content is found.
 func padFor(id int64) string {
 	s := strconv.FormatInt(id, 10)
 	return s + strings.Repeat("x", padBytes-len(s))
 }
 
-func (l *ledger) newRow(group string) row {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.lastID++
-	return row{id: l.lastID, pad: padFor(l.lastID), group: group}
+// row returns the record of a row, which a commit or a delivery can create: a
+// row can arrive before its COMMIT returns. The caller holds mu.
+func (l *ledger) row(id int64) *row {
+	r, ok := l.rows[id]
+	if !ok {
+		r = &row{}
+		l.rows[id] = r
+	}
+	return r
 }
 
-// commit records rows of one transaction whose COMMIT has just returned.
-func (l *ledger) commit(rows ...row) {
+// commit records the rows of a transaction whose COMMIT has just returned.
+func (l *ledger) commit(g group, ids ...int64) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, r := range rows {
-		l.commits[r.id] = commit{row: r, at: now}
-		if len(l.deliveries[r.id]) == 0 {
-			l.undelivered++
-		}
+	for _, id := range ids {
+		r := l.row(id)
+		r.group, r.committed = g, now
 	}
 }
 
-// deliver records one line of the output, see benchmark_config.yaml.
+// deliver records one line of the output, see benchmark_config_streaming.yaml.
 func (l *ledger) deliver(at time.Time, line []byte) {
 	var m struct {
 		ID  string `json:"id"`
@@ -100,17 +105,25 @@ func (l *ledger) deliver(at time.Time, line []byte) {
 		l.unreadable++
 		return
 	}
-	if _, ok := l.commits[id]; ok && len(l.deliveries[id]) == 0 {
-		l.undelivered--
+	r := l.row(id)
+	if r.deliveries == 0 {
+		r.arrived = at
 	}
-	l.deliveries[id] = append(l.deliveries[id], delivery{at: at, ok: m.Op == "insert" && m.Pad == padFor(id)})
+	r.deliveries++
+	r.wrong = r.wrong || m.Op != "insert" || m.Pad != padFor(id)
 }
 
 // pending returns how many committed rows have not arrived.
 func (l *ledger) pending() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.undelivered
+	n := 0
+	for _, r := range l.rows {
+		if !r.committed.IsZero() && r.deliveries == 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // metrics is what a run measured. It is the metrics field of result.json.
@@ -124,7 +137,7 @@ type performance struct {
 	// single-row commits of the measured period.
 	Latency latency `json:"latency_seconds"`
 	// HeldLatency is the same for the rows of the held transaction.
-	HeldLatency *latency `json:"held_latency_seconds,omitempty"`
+	HeldLatency latency `json:"held_latency_seconds,omitzero"`
 	// Series is the p99 of Latency for each 5 seconds of the run.
 	Series []float64   `json:"latency_p99_per_5s"`
 	Load   loadStats   `json:"load"`
@@ -168,49 +181,49 @@ func (l *ledger) report(from, to time.Time) metrics {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var (
-		perf         performance
-		single, held []float64
-		series       = map[int][]float64{}
+		perf   performance
+		corr   = correctness{Unreadable: l.unreadable}
+		times  = map[group][]float64{}
+		series = map[int][]float64{}
+		// written is the single rows of the period, lost ones too.
+		written int
 	)
-	corr := correctness{Committed: len(l.commits), Unreadable: l.unreadable}
-	for id, c := range l.commits {
-		d := l.deliveries[id]
-		if len(d) == 0 {
+	for _, r := range l.rows {
+		corr.Duplicates += max(r.deliveries-1, 0)
+		if r.wrong {
+			corr.Wrong++
+		}
+		if r.committed.IsZero() {
+			corr.NotCommitted++
+			continue
+		}
+		corr.Committed++
+		measured := !r.committed.Before(from) && !r.committed.After(to)
+		if measured && r.group == single {
+			written++
+		}
+		if r.deliveries == 0 {
 			corr.Lost++
 			continue
 		}
 		corr.Delivered++
-		if c.at.Before(from) || c.at.After(to) {
+		if !measured {
 			continue
 		}
-		seconds := d[0].at.Sub(c.at).Seconds()
-		if c.group == groupHeld {
-			held = append(held, seconds)
-			continue
-		}
-		single = append(single, seconds)
-		i := int(c.at.Sub(from) / seriesStep)
-		series[i] = append(series[i], seconds)
-	}
-	for id, d := range l.deliveries {
-		corr.Duplicates += len(d) - 1
-		if _, ok := l.commits[id]; !ok {
-			corr.NotCommitted++
-		}
-		if slices.ContainsFunc(d, func(d delivery) bool { return !d.ok }) {
-			corr.Wrong++
+		seconds := r.arrived.Sub(r.committed).Seconds()
+		times[r.group] = append(times[r.group], seconds)
+		if r.group == single {
+			i := int(r.committed.Sub(from) / seriesStep)
+			series[i] = append(series[i], seconds)
 		}
 	}
 
-	perf.Latency = latencyOf(single)
-	if len(held) > 0 {
-		h := latencyOf(held)
-		perf.HeldLatency = &h
-	}
+	perf.Latency = latencyOf(times[single])
+	perf.HeldLatency = latencyOf(times[held])
 	for i := range int(to.Sub(from)/seriesStep) + 1 {
 		perf.Series = append(perf.Series, latencyOf(series[i]).P99)
 	}
-	perf.Load.RowsPerSec = float64(len(single)) / to.Sub(from).Seconds()
+	perf.Load.RowsPerSec = float64(written) / to.Sub(from).Seconds()
 	return metrics{Performance: perf, Correctness: corr}
 }
 
