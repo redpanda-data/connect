@@ -195,7 +195,7 @@ require (
 	github.com/twmb/avro v1.9.0
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.19.0
-	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261013022759-7b6cac30a57a // untagged; same monorepo commit as franz-go v1.22.2
+	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261223013659-3b178667b766 // untagged; same monorepo commit as franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kmsg v1.15.3
 	github.com/twmb/franz-go/pkg/sr v1.8.0
 	github.com/twmb/go-cache v1.4.0
