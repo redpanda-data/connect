@@ -603,6 +603,9 @@ type lvVariant struct {
 	// prefixInsert makes every transaction start with an INSERT of an unrelated
 	// row into the same table (ids from lvPrefixFirstID, never checked).
 	prefixInsert bool
+	// undone makes every transaction run its next steps with other CLOB values
+	// and undo them with ROLLBACK TO SAVEPOINT, before it runs them for real.
+	undone bool
 }
 
 // lvPrefixFirstID is the first id of the unrelated rows of a prefixInsert variant.
@@ -625,6 +628,8 @@ func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB
 		// Every transaction starts with an INSERT of an unrelated row, so the
 		// transaction also holds an INSERT into the table of the rewritten rows.
 		{name: "securefile with an insert in every transaction", table: "LOBVALUES_SECUREFILE_PFX", prefixInsert: true},
+		{name: "securefile with undone changes", table: "LOBVALUES_SECUREFILE_UNDO", undone: true},
+		{name: "basicfile out of row with undone changes", table: "LOBVALUES_BASICFILE_UNDO", ddl: " LOB(clobcol) STORE AS BASICFILE (DISABLE STORAGE IN ROW)", undone: true},
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
@@ -633,8 +638,8 @@ func runLOBValuesScenarios(t *testing.T, connStr string, db *oracledbtest.TestDB
 	}
 	// The same storage variants for a BLOB column.
 	for _, v := range variants {
-		if v.cols != "" || v.prefixInsert {
-			continue // the BLOB table has no extra columns or prefix inserts
+		if v.cols != "" || v.prefixInsert || v.undone {
+			continue // the BLOB runner supports none of these
 		}
 		bv := lvVariant{name: "blob " + v.name, table: strings.Replace(v.table, "LOBVALUES_", "LOBVALUES_BLOB_", 1), ddl: strings.Replace(v.ddl, "LOB(clobcol)", "LOB(blobcol)", 1)}
 		if bv.ddl == "" {
@@ -951,7 +956,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 				require.NoError(t, err)
 				prefixID++
 			}
-			for _, st := range txn {
+			run := func(st lvStep) {
 				var arg any
 				if st.clob != nil {
 					arg = *st.clob
@@ -981,6 +986,22 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 					_, err = tx.ExecContext(ctx, "UPDATE "+full+" SET clobcol = :1 WHERE id = :2", arg, st.id)
 				}
 				require.NoError(t, err)
+			}
+			for i, st := range txn {
+				if v.undone {
+					_, err = tx.ExecContext(ctx, "SAVEPOINT undone")
+					require.NoError(t, err)
+					for _, next := range txn[i:min(i+1+i%4, len(txn))] {
+						if next.clob != nil && next.sql == "" {
+							other := strings.Repeat("U", len(*next.clob))
+							next.clob = &other
+						}
+						run(next)
+					}
+					_, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT undone")
+					require.NoError(t, err)
+				}
+				run(st)
 				switch {
 				case st.moveTo != 0:
 					want[st.moveTo] = want[st.id]
@@ -1156,6 +1177,7 @@ func runLOBValuesVariant(t *testing.T, connStr string, db *oracledbtest.TestDB, 
 
 	mu.Lock()
 	defer mu.Unlock()
+	assert.Empty(t, events[-1], "changes delivered without a key")
 	t.Log("Then: each CLOB scenario delivered its expected value")
 	dump := os.Getenv("LV_DUMP")
 	for _, sc := range scenarios {

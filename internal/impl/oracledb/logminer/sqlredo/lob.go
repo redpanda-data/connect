@@ -53,6 +53,15 @@ type LobFragment struct {
 	// the position is unknown.
 	rsid string
 	ssn  int64
+	// locator is the position of the LOB locator that the write follows.
+	locator redoPosition
+}
+
+// redoPosition is the place of a row in the redo log: its RS_ID and SSN. An
+// empty rsid means the position is unknown.
+type redoPosition struct {
+	rsid string
+	ssn  int64
 }
 
 // lobTrim is a LOB_TRIM. applied is false when n > 0 and nothing was held to
@@ -63,6 +72,7 @@ type lobTrim struct {
 	applied bool
 	rsid    string
 	ssn     int64
+	locator redoPosition
 }
 
 // LobAccumulator collects the writes to one LOB column value in redo order
@@ -98,6 +108,9 @@ type LobAccumulator struct {
 	// LOB_WRITE or LOB_TRIM.
 	lastWriteRSID string
 	lastWriteSSN  int64
+
+	// locator is the position of the latest LOB locator.
+	locator redoPosition
 }
 
 // AddFragment appends a fragment of unknown redo position.
@@ -111,7 +124,7 @@ func (a *LobAccumulator) AddFragment(offset int64, data []byte) {
 
 // AddFragmentAt appends a fragment written at the given redo position.
 func (a *LobAccumulator) AddFragmentAt(offset int64, data []byte, rsid string, ssn int64) {
-	f := LobFragment{Offset: offset, Data: data, rsid: strings.TrimSpace(rsid), ssn: ssn}
+	f := LobFragment{Offset: offset, Data: data, rsid: strings.TrimSpace(rsid), ssn: ssn, locator: a.locator}
 	a.Fragments = append(a.Fragments, f)
 	if a.rawKept {
 		a.raw = append(a.raw, f)
@@ -134,7 +147,7 @@ func (a *LobAccumulator) TrimToAt(n int64, rsid string, ssn int64) bool {
 	}
 	applied := a.trimTo(n)
 	if n >= 0 {
-		a.trims = append(a.trims, lobTrim{n: n, applied: applied, rsid: strings.TrimSpace(rsid), ssn: ssn})
+		a.trims = append(a.trims, lobTrim{n: n, applied: applied, rsid: strings.TrimSpace(rsid), ssn: ssn, locator: a.locator})
 	}
 	return applied
 }
@@ -218,6 +231,12 @@ func (a *LobAccumulator) SetLastWrite(rsid string, ssn int64) {
 		return
 	}
 	a.lastWriteRSID, a.lastWriteSSN = rsid, ssn
+}
+
+// SetLocator records the redo position of a LOB locator. The writes and trims
+// added next belong to it, and an undo row undoes them together.
+func (a *LobAccumulator) SetLocator(rsid string, ssn int64) {
+	a.locator = redoPosition{strings.TrimSpace(rsid), ssn}
 }
 
 // positionBefore reports whether the position (rsid, ssn) is known and strictly
@@ -1016,15 +1035,92 @@ func (a *LobAccumulator) moveSplit(tks []keyTakeover, segment func(string, int64
 	if slices.ContainsFunc(tks, func(tk keyTakeover) bool {
 		return positionBefore(a.lastWriteRSID, a.lastWriteSSN, tk.boundary)
 	}) {
-		a.lastWriteRSID, a.lastWriteSSN = "", 0
-		for _, f := range a.Fragments {
-			a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, f.rsid, f.ssn)
-		}
-		for _, t := range a.trims {
-			a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, t.rsid, t.ssn)
-		}
+		a.resetLastWrite()
 	}
 	return true
+}
+
+// writeGroup returns the position that stands for the change a write or trim at
+// (rsid, ssn) belongs to: the one of its locator. known is false when the write
+// has no locator, or was read before it. The position is then its own.
+func writeGroup(locator redoPosition, rsid string, ssn int64) (group redoPosition, known bool) {
+	if locator.rsid == "" || redoBefore(rsid, ssn, locator.rsid, locator.ssn) {
+		return redoPosition{rsid, ssn}, false
+	}
+	return locator, true
+}
+
+// appendUndoables adds one entry to order for each write and trim, at the
+// position of its writeGroup.
+func (a *LobAccumulator) appendUndoables(order []undoable) []undoable {
+	add := func(locator redoPosition, rsid string, ssn int64) {
+		group, known := writeGroup(locator, rsid, ssn)
+		order = append(order, undoable{redoPosition: group, lob: a, noLocator: !known})
+	}
+	for _, f := range a.uncut() {
+		add(f.locator, f.rsid, f.ssn)
+	}
+	for _, t := range a.trims {
+		add(t.locator, t.rsid, t.ssn)
+	}
+	return order
+}
+
+// uncut returns the fragments as received.
+func (a *LobAccumulator) uncut() []LobFragment {
+	if a.rawKept {
+		return a.raw
+	}
+	return a.Fragments
+}
+
+// keepWrites removes the writes and trims that are not in live, because the
+// transaction undid them. The value is then what the other writes make it.
+// Accumulators left without a write are removed.
+func (s *TxnLOBState) keepWrites(live []undoable) {
+	groups := make(map[redoPosition]struct{})
+	for _, c := range live {
+		if c.lob != nil {
+			groups[c.redoPosition] = struct{}{}
+		}
+	}
+	undone := func(locator redoPosition, rsid string, ssn int64) bool {
+		group, _ := writeGroup(locator, rsid, ssn)
+		_, isLive := groups[group]
+		return !isLive
+	}
+	undoneWrite := func(f LobFragment) bool { return undone(f.locator, f.rsid, f.ssn) }
+	undoneTrim := func(t lobTrim) bool { return undone(t.locator, t.rsid, t.ssn) }
+	for key, acc := range s.Accumulators {
+		if !slices.ContainsFunc(acc.uncut(), undoneWrite) && !slices.ContainsFunc(acc.trims, undoneTrim) {
+			continue
+		}
+		ops := segmentOps{
+			frags: slices.DeleteFunc(slices.Clone(acc.uncut()), undoneWrite),
+			trims: slices.DeleteFunc(slices.Clone(acc.trims), undoneTrim),
+		}
+		if len(ops.frags) == 0 && len(ops.trims) == 0 {
+			delete(s.Accumulators, key)
+			continue
+		}
+		if acc.rawKept {
+			// replay cuts the fragments in place.
+			acc.raw = slices.Clone(ops.frags)
+		}
+		acc.replay(ops)
+		acc.resetLastWrite()
+	}
+}
+
+// resetLastWrite sets the last write to the latest write or trim still held.
+func (a *LobAccumulator) resetLastWrite() {
+	a.lastWriteRSID, a.lastWriteSSN = "", 0
+	for _, f := range a.Fragments {
+		a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, f.rsid, f.ssn)
+	}
+	for _, t := range a.trims {
+		a.lastWriteRSID, a.lastWriteSSN = maxPosition(a.lastWriteRSID, a.lastWriteSSN, t.rsid, t.ssn)
+	}
 }
 
 // releaseRaw drops the uncut fragments, which only splitTakenOver reads.
