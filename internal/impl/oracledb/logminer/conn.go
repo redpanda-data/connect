@@ -11,29 +11,45 @@ package logminer
 import (
 	"database/sql"
 	"errors"
-	"fmt"
 	"net"
+	"os"
 
 	go_ora "github.com/sijms/go-ora/v2"
 )
 
-// ReplayTimeoutError is the socket timeout of a window that re-mined open
-// transactions. Oracle sends nothing while it reads redo without matching rows,
-// so a healthy database can take longer than the socket timeout. The window is
+// WindowTimeoutError reports that reading the rows of a mining window took
+// longer than the socket timeout. Oracle sends nothing while it reads redo
+// without matching rows, so this can happen on a healthy database. The window is
 // mined again after a reconnect, and fails again unless the caller allows more
 // time.
-type ReplayTimeoutError struct {
+type WindowTimeoutError struct {
 	// EndSCN is the end of the window. The read is done once a later
 	// connection has mined up to it (see LogMiner.MinedSCN).
 	EndSCN uint64
+	// Replay is set if the window re-read redo from the START of an open
+	// transaction, so it can be much longer than the window settings allow.
+	Replay bool
 	Err    error
 }
 
-func (e *ReplayTimeoutError) Error() string {
-	return fmt.Sprintf("re-reading redo from the start of an open transaction, up to SCN %d: %v", e.EndSCN, e.Err)
+func (e *WindowTimeoutError) Error() string {
+	if e.Replay {
+		return "re-reading redo from the start of an open transaction: " + e.Err.Error()
+	}
+	return e.Err.Error()
 }
 
-func (e *ReplayTimeoutError) Unwrap() error { return e.Err }
+func (e *WindowTimeoutError) Unwrap() error { return e.Err }
+
+// windowTimeout wraps err in a WindowTimeoutError if the socket deadline
+// expired. Any other error is returned as is, including a connection that the
+// operating system timed out before the deadline.
+func (lm *LogMiner) windowTimeout(err error, endSCN uint64) error {
+	if !IsSocketTimeout(err) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	return &WindowTimeoutError{EndSCN: endSCN, Replay: lm.lobReplay != nil, Err: err}
+}
 
 // IsSocketTimeout reports whether err comes from a network read or write that
 // timed out, meaning the database has stopped responding on that connection
