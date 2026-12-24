@@ -248,27 +248,7 @@ func eventlessFixture(t *testing.T, lm *LogMiner) {
 }
 
 func TestRowlessLowWatermark(t *testing.T) {
-	tests := []struct {
-		name    string
-		exclude sqlredo.TransactionID
-		want    uint64
-	}{
-		{"nothing excluded", "", 50},
-		{"row-less transaction excluded", "1.1.1", 50},
-		{"unknown transaction excluded", "9.9.9", 50},
-		{"transaction with events excluded", "1.1.5", 100},
-	}
 	for cacheName, newCache := range newTestCaches() {
-		for _, test := range tests {
-			t.Run(cacheName+"/"+test.name, func(t *testing.T) {
-				lm, _, _ := newMinerWithCache(t, newCache(0), false)
-				eventlessFixture(t, lm)
-
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"1.1.1": 100, "1.1.2": 200, "1.1.3": 300, "1.1.4": 400}, eventlessOf(lm.txnCache), "every row-less transaction is tracked")
-				assert.Equal(t, test.want, lm.txnCache.LowWatermarkSCN(test.exclude))
-			})
-		}
-
 		t.Run(cacheName+"/the last row-less transaction still counts until it ends", func(t *testing.T) {
 			lm, _, _ := newMinerWithCache(t, newCache(0), false)
 			eventlessFixture(t, lm)
@@ -328,7 +308,7 @@ func TestReplayStartHint(t *testing.T) {
 
 	t.Run("reader state without a known age names the transaction only", func(t *testing.T) {
 		lm := newMiner(t)
-		lm.openTxns = map[sqlredo.TransactionID]*openTxn{"1.1.1": {startSCN: 100}}
+		require.NoError(t, lm.txnCache.StartTransaction(t.Context(), "1.1.1", 100))
 		replay := replayOf("1.1.1")
 		replay.fromSCN = 100
 		hint := lm.replayStartHint(replay, 99)

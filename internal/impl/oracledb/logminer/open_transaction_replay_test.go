@@ -17,6 +17,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -143,7 +144,6 @@ func TestOpenTxnStartedAt(t *testing.T) {
 		lm := newMiner(t)
 		require.NoError(t, lm.processRedoEvent(ctx, stamped(ckptInsert(100, "1.1.1", "1"), 6*time.Minute)))
 		assert.Equal(t, t0.Add(6*time.Minute), lm.openTxns["1.1.1"].startedAt)
-		assert.Equal(t, uint64(100), lm.openTxns["1.1.1"].startSCN)
 		advanceClock(t, lm, 10*time.Minute)
 		age, known := lm.transactionAge("1.1.1")
 		assert.True(t, known)
@@ -408,7 +408,7 @@ func TestRowlessHoldsCheckpointAtEveryPosition(t *testing.T) {
 						replays++
 						for id := range replay.txns {
 							// A completed window re-mines the START of each transaction.
-							feedThroughReplay(t, lm, replay, startEv(lm.openTxns[id].startSCN, id))
+							feedThroughReplay(t, lm, replay, startEv(lm.txnCache.OpenTransactions()[id].StartSCN, id))
 						}
 					}
 					lm.lobReplay = nil
@@ -1433,10 +1433,10 @@ func TestRowlessReplayAfterOra01368(t *testing.T) {
 	}
 }
 
-// TestReplayRollbackFailureIsRetried checks that a cache that cannot delete a
+// TestReplayResetFailureIsRetried checks that a cache that cannot delete a
 // replayed transaction's keys fails the cycle, and the next cycle replays the
 // same set with nothing lost or duplicated at the COMMIT.
-func TestReplayRollbackFailureIsRetried(t *testing.T) {
+func TestReplayResetFailureIsRetried(t *testing.T) {
 	res, fc := newFlakyCacheResources(t)
 	o := rigOpts{
 		cacheName: "connect cache resource", strategy: WindowStrategySCNWindow,
@@ -2006,8 +2006,8 @@ func TestMaxTransactionAgeLaterRowsOfDiscarded(t *testing.T) {
 }
 
 // TestMaxTransactionAgeCarriedOverReplay checks an over-age transaction
-// carried over from a failed replay window. It is discarded on the retry, whether
-// or not the failed attempt mined it again.
+// carried over from a failed replay window. It is discarded on the retry,
+// whether or not the failed attempt mined it again.
 func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 	twoTxns := func(t *testing.T, m *ageMiner) *lobReplay {
 		openPlanTxns(t, m.lm,
@@ -2049,7 +2049,7 @@ func TestMaxTransactionAgeCarriedOverReplay(t *testing.T) {
 			requireDiscarded(t, m, "1.1.1")
 			require.Len(t, m.logs.discardWarnings(), 1)
 			assert.Equal(t, ids("1.1.2"), retry.txns, "the discarded transaction is not re-mined")
-			assert.Equal(t, uint64(100), retry.fromSCN, "this window still starts at its START, which only delays the checkpoint")
+			assert.Equal(t, uint64(100), retry.fromSCN, "this window still starts at its START, which only re-reads more redo")
 		})
 	})
 
@@ -2666,19 +2666,21 @@ func TestReadChangesClearsClockSample(t *testing.T) {
 	assert.Nil(t, lm.clockSample, "the unknown database time takes no new sample")
 }
 
-// TestReplayTimesOut covers a window that takes longer than the socket timeout.
+// TestWindowTimesOut covers a window that takes longer than the socket timeout.
 // If it re-reads open transactions, the same read runs again after a reconnect,
 // so the caller must be able to tell it from a database that does not respond,
 // and allow more time.
-func TestReplayTimesOut(t *testing.T) {
-	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+func TestWindowTimesOut(t *testing.T) {
 	tests := []struct {
-		name   string
-		openAt uint64 // START of a transaction that stays open
-		want   bool
+		name       string
+		openAt     uint64 // START of a transaction that stays open
+		cause      error
+		wantReplay bool
+		wantWindow bool
 	}{
-		{name: "window that re-reads an open transaction", openAt: 1010, want: true},
-		{name: "window without an open transaction", openAt: 1110, want: false},
+		{name: "window that re-reads an open transaction", openAt: 1010, cause: os.ErrDeadlineExceeded, wantWindow: true, wantReplay: true},
+		{name: "window without an open transaction", openAt: 1110, cause: os.ErrDeadlineExceeded, wantWindow: true},
+		{name: "connection lost before the deadline", openAt: 1010, cause: os.NewSyscallError("read", syscall.ETIMEDOUT)},
 	}
 	for _, test := range tests {
 		for _, o := range allVariants() {
@@ -2687,17 +2689,43 @@ func TestReplayTimesOut(t *testing.T) {
 				r.script(rowStart(test.openAt, xidT))
 				r.mustCycle(1100)
 				mined := r.lm.MinedSCN()
-				r.fail(len(r.calls)+1, 0, timeout)
+				r.fail(len(r.calls)+1, 0, &net.OpError{Op: "read", Net: "tcp", Err: test.cause})
 
 				err := r.cycle(1200)
 				require.True(t, IsSocketTimeout(err), "got %v", err)
-				var replayErr *ReplayTimeoutError
-				require.Equal(t, test.want, errors.As(err, &replayErr))
-				if test.want {
-					assert.Equal(t, uint64(1200), replayErr.EndSCN)
+				windowErr, ok := errors.AsType[*WindowTimeoutError](err)
+				require.Equal(t, test.wantWindow, ok)
+				if ok {
+					assert.Equal(t, uint64(1200), windowErr.EndSCN)
+					assert.Equal(t, test.wantReplay, windowErr.Replay)
 				}
 				assert.Equal(t, mined, r.lm.MinedSCN(), "the window is not mined")
 			})
 		}
+	}
+}
+
+// timeoutCache fails AddEvent with a network timeout, as a remote cache can.
+type timeoutCache struct{ TransactionCache }
+
+func (*timeoutCache) AddEvent(context.Context, sqlredo.TransactionID, uint64, *sqlredo.DMLEvent) error {
+	return &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+}
+
+// TestCacheTimeoutIsNotWindowTimeout checks that a timeout of the transaction
+// cache during a re-read is not taken for a slow read of redo.
+func TestCacheTimeoutIsNotWindowTimeout(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.script(rowStart(1010, xidT), rsRow(1150, xidT, "A"))
+			r.mustCycle(1100)
+			r.lm.txnCache = &timeoutCache{r.lm.txnCache}
+
+			err := r.cycle(1200)
+			require.True(t, IsSocketTimeout(err), "got %v", err)
+			_, ok := errors.AsType[*WindowTimeoutError](err)
+			assert.False(t, ok, "got %v", err)
+		})
 	}
 }

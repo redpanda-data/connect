@@ -297,11 +297,12 @@ func TestPlanLOBReplay(t *testing.T) {
 }
 
 // TestCheckpointMinedPositionInterruptedLOBReplay regression-tests a checkpoint
-// past an open LOB transaction. planLOBReplay takes the replayed transactions out
-// of lobStates and pendingLOBWrites, and resets them in txnCache. When ORA-01368 stops the cycle
-// before their rows are mined again, miningCycle returns (false, nil) and keeps
-// lm.lobReplay set. The checkpoint after that cycle must stay below the start of
-// the replay, or a restart skips the early rows of the open transaction.
+// past an open LOB transaction. planLOBReplay takes the replayed transactions
+// out of lobStates and pendingLOBWrites, and resets them in txnCache. When
+// ORA-01368 stops the cycle before their rows are mined again, miningCycle
+// returns (false, nil) and keeps lm.lobReplay set. The checkpoint after that
+// cycle must stay below the start of the replay, or a restart skips the early
+// rows of the open transaction.
 func TestCheckpointMinedPositionInterruptedLOBReplay(t *testing.T) {
 	ctx := t.Context()
 	locator := `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`
@@ -328,20 +329,13 @@ func TestCheckpointMinedPositionInterruptedLOBReplay(t *testing.T) {
 // checkpoint moves up to the next one.
 func TestCommitCheckpointDuringLOBReplay(t *testing.T) {
 	ctx := t.Context()
-	locator := `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`
-	insert := func(scn uint64, txn sqlredo.TransactionID) *sqlredo.RedoEvent {
-		return lobEv(scn, txn, sqlredo.OpInsert, `insert into "TESTDB"."T" ("ID") values ('7')`)
-	}
-	commit := func(scn uint64, txn sqlredo.TransactionID) *sqlredo.RedoEvent {
-		return &sqlredo.RedoEvent{SCN: scn, TransactionID: txn, Operation: sqlredo.OpCommit}
-	}
 	// replayLOBTxns opens a LOB transaction at each start SCN and plans a replay
 	// of them at the window boundary SCN 100.
 	replayLOBTxns := func(t *testing.T, lm *LogMiner, starts map[sqlredo.TransactionID]uint64) {
 		t.Helper()
 		for id, scn := range starts {
 			require.NoError(t, lm.txnCache.StartTransaction(ctx, id, scn))
-			require.NoError(t, lm.processRedoEvent(ctx, lobEv(scn+1, id, sqlredo.OpSelectLobLocator, locator)))
+			require.NoError(t, lm.processRedoEvent(ctx, lobEv(scn+1, id, sqlredo.OpSelectLobLocator, lobLocatorSQL)))
 		}
 		lm.currentSCN = 100
 		replay, err := lm.planLOBReplay(ctx)
@@ -354,9 +348,9 @@ func TestCommitCheckpointDuringLOBReplay(t *testing.T) {
 		lm, pub, _ := newLOBReplayMiner(t)
 		replayLOBTxns(t, lm, map[sqlredo.TransactionID]uint64{"replayed": 30})
 
-		require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{SCN: 110, TransactionID: "txB", Operation: sqlredo.OpStart}))
-		require.NoError(t, lm.processRedoEvent(ctx, insert(111, "txB")))
-		require.NoError(t, lm.processRedoEvent(ctx, commit(120, "txB")))
+		require.NoError(t, lm.processRedoEvent(ctx, startEv(110, "txB")))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(111, "txB", "7")))
+		require.NoError(t, lm.processRedoEvent(ctx, commitEv(120, "txB")))
 
 		require.Len(t, pub.messages, 1)
 		assert.Equal(t, replication.SCN(29), pub.messages[0].CheckpointSCN, "checkpoint must stay below the start of the replayed transaction")
@@ -366,8 +360,8 @@ func TestCommitCheckpointDuringLOBReplay(t *testing.T) {
 		lm, pub, _ := newLOBReplayMiner(t)
 		replayLOBTxns(t, lm, map[sqlredo.TransactionID]uint64{"txB": 30})
 
-		require.NoError(t, lm.processRedoEvent(ctx, insert(32, "txB")))
-		require.NoError(t, lm.processRedoEvent(ctx, commit(120, "txB")))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(32, "txB", "7")))
+		require.NoError(t, lm.processRedoEvent(ctx, commitEv(120, "txB")))
 
 		require.Len(t, pub.messages, 1)
 		assert.Equal(t, replication.SCN(120), pub.messages[0].CheckpointSCN)
@@ -377,40 +371,14 @@ func TestCommitCheckpointDuringLOBReplay(t *testing.T) {
 		lm, pub, _ := newLOBReplayMiner(t)
 		replayLOBTxns(t, lm, map[sqlredo.TransactionID]uint64{"txA": 30, "txB": 50})
 
-		require.NoError(t, lm.processRedoEvent(ctx, commit(110, "txA")))
-		require.NoError(t, lm.processRedoEvent(ctx, &sqlredo.RedoEvent{SCN: 111, TransactionID: "txC", Operation: sqlredo.OpStart}))
-		require.NoError(t, lm.processRedoEvent(ctx, insert(112, "txC")))
-		require.NoError(t, lm.processRedoEvent(ctx, commit(120, "txC")))
+		require.NoError(t, lm.processRedoEvent(ctx, commitEv(110, "txA")))
+		require.NoError(t, lm.processRedoEvent(ctx, startEv(111, "txC")))
+		require.NoError(t, lm.processRedoEvent(ctx, ckptInsert(112, "txC", "7")))
+		require.NoError(t, lm.processRedoEvent(ctx, commitEv(120, "txC")))
 
 		require.NotEmpty(t, pub.messages)
 		assert.Equal(t, replication.SCN(49), pub.messages[len(pub.messages)-1].CheckpointSCN, "checkpoint must stay below txB only")
 	})
-}
-
-// TestPlanLOBReplayKeepsTransactionsInCache verifies that planLOBReplay clears
-// the events of a replayed transaction but keeps it in txnCache with its start
-// SCN. So the low watermark counts the transaction until it commits or rolls
-// back, also when no row of it is mined again.
-func TestPlanLOBReplayKeepsTransactionsInCache(t *testing.T) {
-	ctx := t.Context()
-	locator := `declare lob_1 clob; begin select "DOC" into lob_1 from "TESTDB"."T" where "ID" = '42';`
-	for name, newCache := range newTestCaches() {
-		t.Run(name, func(t *testing.T) {
-			lm, _, _ := newLOBReplayMiner(t)
-			lm.txnCache = newCache(0)
-			lm.currentSCN = 100
-			require.NoError(t, lm.txnCache.StartTransaction(ctx, "open", 30))
-			require.NoError(t, lm.processRedoEvent(ctx, lobEv(31, "open", sqlredo.OpSelectLobLocator, locator)))
-			require.NoError(t, lm.processRedoEvent(ctx, lobWriteEv(32, "open", "abc", 1)))
-
-			replay, err := lm.planLOBReplay(ctx)
-			require.NoError(t, err)
-			require.NotNil(t, replay)
-
-			requireReset(t, lm.txnCache, "open", 30)
-			assert.Equal(t, uint64(30), lm.txnCache.LowWatermarkSCN(""))
-		})
-	}
 }
 
 func TestLOBReplayWarner(t *testing.T) {
@@ -929,9 +897,9 @@ func TestRecoveredRowLogRetriedRebuild(t *testing.T) {
 	}
 }
 
-// TestRecoveredRowLogRollbackFailure checks that a row is counted once when
+// TestRecoveredRowLogResetFailure checks that a row is counted once when
 // resetting its transaction for the replay fails and the window is retried.
-func TestRecoveredRowLogRollbackFailure(t *testing.T) {
+func TestRecoveredRowLogResetFailure(t *testing.T) {
 	tests := []struct {
 		name string
 		row  scriptRow

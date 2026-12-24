@@ -322,7 +322,8 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}
 }
 
-// MinedSCN returns the end of the last window that was mined. Call it only
+// MinedSCN returns the position that mining has reached. Before the first window
+// is mined, that is the start position. It is not synchronized, so call it only
 // after ReadChanges returned.
 func (lm *LogMiner) MinedSCN() uint64 { return lm.currentSCN }
 
@@ -545,9 +546,6 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			}
 			lm.log.Warnf("ORA-01368: redo log sequence recycled mid-query (SCN range %d–%d); retrying from SCN %d — archived log will be used on next cycle", startSCN, queryEnd, lm.currentSCN)
 			return false, nil
-		}
-		if replay != nil && IsSocketTimeout(err) {
-			err = &ReplayTimeoutError{EndSCN: queryEnd, Err: err}
 		}
 		return false, fmt.Errorf("querying logminer contents between %d and %d: %w", lm.currentSCN, queryEnd, err)
 	}
@@ -774,11 +772,10 @@ func capBelowOpenTxn(scn, lowWatermark uint64) uint64 {
 // processRedoEvent buffers emitted events until a commit or rollback event is processed at which
 // point the buffer can be flushed to the Connect pipeline or dropped.
 func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.RedoEvent) error {
-	// AddEvent creates a missing transaction only for a DML event. After a
-	// restart past its START, a transaction with only LOB events is not in the
-	// cache. Then the commit finds no transaction and drops the LOB data. To
-	// prevent this, start the transaction on its first LOB event. If the START was
-	// not mined, the SCN of this event is the start SCN.
+	// AddEvent creates a missing transaction only for a DML event. If the START
+	// was not mined, a transaction with only LOB events is not in the cache. Then
+	// the commit finds no transaction and drops the LOB data. To prevent this,
+	// start the transaction on its first LOB event, at the SCN of that event.
 	// StartTransaction does nothing if the transaction exists or was discarded.
 	// This check is before the switch because each LOB case has early returns,
 	// and it must run before the case creates the LOB state.
@@ -790,8 +787,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		return nil
 	}
 	isLOBEvent := op == sqlredo.OpSelectLobLocator || op == sqlredo.OpLobTrim || op == sqlredo.OpLobWrite
-	_, hasState := lm.lobStates[redoEvent.TransactionID]
-	if lm.cfg.LOBEnabled && isLOBEvent && !hasState && len(lm.pendingLOBWrites[redoEvent.TransactionID]) == 0 {
+	if lm.cfg.LOBEnabled && isLOBEvent && !lm.hasLOBState(redoEvent.TransactionID) {
 		if err := lm.txnCache.StartTransaction(ctx, redoEvent.TransactionID, redoEvent.SCN); err != nil {
 			return fmt.Errorf("starting transaction %s on LOB event: %w", redoEvent.TransactionID, err)
 		}
@@ -1601,7 +1597,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	rows, err := stmt.QueryContext(ctx, queryArgs...) //nolint:rowserrcheck
 	if err != nil {
-		return lastSCN, fmt.Errorf("querying logminer: %w", err)
+		return lastSCN, fmt.Errorf("querying logminer: %w", lm.windowTimeout(err, endSCN))
 	}
 
 	// The reader owns rows and closes it before closing batches, so once
@@ -1633,7 +1629,7 @@ func (lm *LogMiner) queryLogMinerContents(ctx context.Context, conn *sql.Conn, s
 
 	// batches is closed, so the reader has finished writing readErr.
 	if readErr != nil {
-		return lastSCN, fmt.Errorf("reading rows from logminer: %w", readErr)
+		return lastSCN, fmt.Errorf("reading rows from logminer: %w", lm.windowTimeout(readErr, endSCN))
 	}
 
 	return lastSCN, nil

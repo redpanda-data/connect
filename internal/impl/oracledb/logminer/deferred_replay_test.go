@@ -320,11 +320,10 @@ func TestReadAtCommitTimesOut(t *testing.T) {
 				r.fail(len(r.calls)+test.call, 0, timeout)
 				err := r.cycle(1900)
 				require.True(t, IsSocketTimeout(err), "got %v", err)
-				var replayErr *ReplayTimeoutError
-				require.Equal(t, test.want, errors.As(err, &replayErr))
-				if test.want {
-					assert.Equal(t, uint64(1900), replayErr.EndSCN)
-				}
+				windowErr, ok := errors.AsType[*WindowTimeoutError](err)
+				require.True(t, ok, "got %v", err)
+				assert.Equal(t, test.want, windowErr.Replay)
+				assert.Equal(t, uint64(1900), windowErr.EndSCN)
 			})
 		}
 	}
