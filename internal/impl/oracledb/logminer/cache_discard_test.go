@@ -116,7 +116,7 @@ func TestDiscardTransaction(t *testing.T) {
 			assert.False(t, cache.IsDiscarded("b"))
 			requireNoTransactions(t, cache, "a")
 			assert.Equal(t, uint64(20), cache.LowWatermarkSCN(""), "it no longer holds the checkpoint")
-			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 20}, cache.OpenTransactions())
+			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 20}, withEventsOf(cache))
 			b, err := cache.GetTransaction(ctx, "b")
 			require.NoError(t, err)
 			require.NotNil(t, b)
@@ -124,16 +124,15 @@ func TestDiscardTransaction(t *testing.T) {
 
 			require.NoError(t, cache.StartTransaction(ctx, "a", 10))
 			require.NoError(t, cache.AddEvent(ctx, "a", 13, testDML))
-			require.NoError(t, cache.IncludeInLowWatermark(ctx, "a"))
+			require.NoError(t, cache.ResetTransaction(ctx, "a"))
 			requireNoTransactions(t, cache, "a")
 			assert.Equal(t, uint64(20), cache.LowWatermarkSCN(""))
 		})
 	})
 
-	t.Run("transaction without events, including one that holds the checkpoint", func(t *testing.T) {
+	t.Run("transaction without events no longer holds the checkpoint", func(t *testing.T) {
 		forEachCache(t, 0, func(t *testing.T, cache TransactionCache) {
 			require.NoError(t, cache.StartTransaction(ctx, "a", 10))
-			require.NoError(t, cache.IncludeInLowWatermark(ctx, "a"))
 			require.Equal(t, uint64(10), cache.LowWatermarkSCN(""))
 
 			require.NoError(t, cache.DiscardTransaction(ctx, "a"))
@@ -153,7 +152,7 @@ func TestDiscardTransaction(t *testing.T) {
 			require.NoError(t, cache.AddEvent(ctx, "unknown", 31, testDML))
 
 			requireNoTransactions(t, cache, "unknown")
-			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 20}, cache.OpenTransactions())
+			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 20}, withEventsOf(cache))
 		})
 	})
 
@@ -319,17 +318,17 @@ func newConnectCacheOver(res *service.Resources) *ConnectCacheResource {
 func TestConnectCacheRestartAdoption(t *testing.T) {
 	ctx := t.Context()
 	tests := []struct {
-		name         string
-		prior        func(t *testing.T, c TransactionCache)
-		discardFirst bool // the restarted process discards it before the START
-		wantEventles map[sqlredo.TransactionID]uint64
-		wantOpen     map[sqlredo.TransactionID]uint64
+		name           string
+		prior          func(t *testing.T, c TransactionCache)
+		discardFirst   bool // the restarted process discards it before the START
+		wantEventles   map[sqlredo.TransactionID]uint64
+		wantWithEvents map[sqlredo.TransactionID]uint64
 	}{
 		{
-			name:         "no events is replayed from its stored SCN, once",
-			prior:        func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
-			wantEventles: map[sqlredo.TransactionID]uint64{"a": 100},
-			wantOpen:     map[sqlredo.TransactionID]uint64{},
+			name:           "no events is replayed from its stored SCN, once",
+			prior:          func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
+			wantEventles:   map[sqlredo.TransactionID]uint64{"a": 100},
+			wantWithEvents: map[sqlredo.TransactionID]uint64{},
 		},
 		{
 			name: "with events is open, not eventless",
@@ -337,15 +336,15 @@ func TestConnectCacheRestartAdoption(t *testing.T) {
 				require.NoError(t, c.StartTransaction(ctx, "a", 100))
 				require.NoError(t, c.AddEvent(ctx, "a", 101, testDML))
 			},
-			wantEventles: map[sqlredo.TransactionID]uint64{},
-			wantOpen:     map[sqlredo.TransactionID]uint64{"a": 100},
+			wantEventles:   map[sqlredo.TransactionID]uint64{},
+			wantWithEvents: map[sqlredo.TransactionID]uint64{"a": 100},
 		},
 		{
-			name:         "discarded is not adopted",
-			prior:        func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
-			discardFirst: true,
-			wantEventles: map[sqlredo.TransactionID]uint64{},
-			wantOpen:     map[sqlredo.TransactionID]uint64{},
+			name:           "discarded is not adopted",
+			prior:          func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
+			discardFirst:   true,
+			wantEventles:   map[sqlredo.TransactionID]uint64{},
+			wantWithEvents: map[sqlredo.TransactionID]uint64{},
 		},
 	}
 	for _, test := range tests {
@@ -360,15 +359,73 @@ func TestConnectCacheRestartAdoption(t *testing.T) {
 			require.NoError(t, restarted.StartTransaction(ctx, "a", 150))
 			require.NoError(t, restarted.StartTransaction(ctx, "a", 160)) // a repeated START
 			assert.Equal(t, test.wantEventles, eventlessOf(restarted))
-			assert.Equal(t, test.wantOpen, restarted.OpenTransactions())
+			assert.Equal(t, test.wantWithEvents, withEventsOf(restarted))
 
 			if len(test.wantEventles) > 0 {
 				require.NoError(t, restarted.AddEvent(ctx, "a", 101, testDML))
 				assert.Empty(t, eventlessOf(restarted), "the first event ends it")
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100}, restarted.OpenTransactions())
+				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100}, withEventsOf(restarted))
 			}
 		})
 	}
+}
+
+// TestConnectCacheResetFailure checks that a reset that fails leaves the
+// transaction and the gauges as they were, and that a retry clears every event.
+func TestConnectCacheResetFailure(t *testing.T) {
+	targets := []failTarget{evtTarget("first event key", 0), evtTarget("last event key", 2)}
+	for _, target := range targets {
+		t.Run(target.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := newFaultEnv(t)
+			c := env.newCache(0)
+			openForDiscard(t, c)
+			before := env.snapshot(c)
+			env.cache.failDelete(target.key(c, "a"), 1)
+
+			require.ErrorContains(t, c.ResetTransaction(ctx, "a"), "resetting transaction a")
+			after := env.snapshot(c)
+			after.keys = before.keys // the keys before the failed one are gone
+			assert.Equal(t, before, after)
+
+			require.NoError(t, c.ResetTransaction(ctx, "a"))
+			assert.Equal(t, []string{c.toMetaKey("a")}, env.keysOf("a"), "only the metadata is left")
+			assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100, "e": 300}, eventlessOf(c))
+			assert.Equal(t, before.low, c.LowWatermarkSCN(""), "it still holds the checkpoint")
+			assert.Equal(t, before.active, env.activeGauge(), "it is still open")
+			assert.Equal(t, before.events-3, env.eventsGauge())
+		})
+	}
+}
+
+// TestConnectCacheResetExpiredMetadata checks that a transaction whose metadata
+// expired in the cache still holds the checkpoint after a reset. If the window
+// then fails before its START is mined again, nothing else would.
+func TestConnectCacheResetExpiredMetadata(t *testing.T) {
+	ctx := t.Context()
+	env := newFaultEnv(t)
+	c := env.newCache(0)
+	openForDiscard(t, c)
+	require.NoError(t, env.cache.Delete(ctx, c.toMetaKey("a")))
+
+	require.NoError(t, c.ResetTransaction(ctx, "a"))
+	assert.Contains(t, c.OpenTransactions(), sqlredo.TransactionID("a"))
+	assert.Equal(t, uint64(100), c.LowWatermarkSCN(""))
+}
+
+// TestInMemoryCacheResetGauges checks that a reset only removes the events from
+// the gauges, because the transaction is still open.
+func TestInMemoryCacheResetGauges(t *testing.T) {
+	ctx := t.Context()
+	env := newFaultEnv(t)
+	c := NewInMemoryCache(0, env.res.Metrics(), env.logs.logger())
+	require.NoError(t, c.StartTransaction(ctx, "a", 100))
+	require.NoError(t, c.AddEvent(ctx, "a", 101, testDML))
+	require.NoError(t, c.AddEvent(ctx, "a", 102, testDML))
+
+	require.NoError(t, c.ResetTransaction(ctx, "a"))
+	assert.Equal(t, int64(1), env.activeGauge())
+	assert.Zero(t, env.eventsGauge())
 }
 
 // TestConnectCacheDeleteFailure checks that a rollback reports a failed delete
@@ -394,7 +451,7 @@ func TestConnectCacheDeleteFailure(t *testing.T) {
 			require.ErrorContains(t, c.RollbackTransaction(ctx, "a"), "deleting keys for rolling back transaction a")
 			assert.Equal(t, keys, fc.keyCount(), "metadata is kept")
 			if events > 0 {
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100}, c.OpenTransactions())
+				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100}, withEventsOf(c))
 				txn, err := c.GetTransaction(ctx, "a")
 				require.NoError(t, err)
 				require.NotNil(t, txn)

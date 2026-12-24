@@ -25,29 +25,22 @@ type TransactionCache interface {
 	GetTransaction(ctx context.Context, txnID sqlredo.TransactionID) (*Transaction, error)
 	CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
 	RollbackTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
-	// LowWatermarkSCN returns the lowest start SCN of open transactions, excluding
-	// excludeTxnID, or math.MaxUint64 if there are none. The commit checkpoint
-	// stays below it so a restart re-mines those transactions. Only transactions
-	// with DML events, or marked with IncludeInLowWatermark, count, so that
-	// transactions on unmonitored tables don't hold the checkpoint back.
-	// Transactions without events are held back separately, see
-	// LogMiner.lowWatermarkSCN and RangeEventless.
+	// ResetTransaction drops the buffered events of an open transaction and keeps
+	// it open at its start SCN, so that a replay can rebuild it while it still
+	// holds the checkpoint. It does nothing for a missing or discarded
+	// transaction. After an error, the caller can call it again.
+	ResetTransaction(ctx context.Context, txnID sqlredo.TransactionID) error
+	// LowWatermarkSCN returns the lowest start SCN of the open transactions,
+	// excluding excludeTxnID, or math.MaxUint64 if there are none. The checkpoint
+	// stays below it, so that a restart re-mines those transactions. It runs for
+	// every commit, so it must not allocate or do I/O.
 	LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64
-	// OpenTransactions returns the start SCNs of the open transactions that
-	// LowWatermarkSCN counts: those with DML events or marked with
-	// IncludeInLowWatermark. The caller replays them (see LogMiner.planLOBReplay).
-	OpenTransactions() map[sqlredo.TransactionID]uint64
-	// RangeEventless calls fn for each open, non-discarded transaction with no
-	// buffered DML events, without allocating. LogMiner can withhold a row of
-	// a table with a LOB column until later redo is mined, so the caller
-	// replays such a transaction from its START and holds the checkpoint
-	// below it until it ends. fn must not modify the cache.
-	RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64))
-	// IncludeInLowWatermark makes LowWatermarkSCN count an open transaction
-	// without DML events, such as one with only LOB events. LogMiner may not
-	// rebuild LOB operations if mining starts after the transaction's START.
-	// It is idempotent and a no-op for missing or discarded transactions.
-	IncludeInLowWatermark(ctx context.Context, txnID sqlredo.TransactionID) error
+	// OpenTransactions returns every transaction that has not committed, rolled
+	// back or been discarded. That includes one without buffered events: LogMiner
+	// can withhold a row until later redo is mined, so its first row can still
+	// come. The result is a copy, so the caller can change the cache while it
+	// iterates.
+	OpenTransactions() map[sqlredo.TransactionID]OpenTransaction
 	// DiscardTransaction drops the buffered events of a transaction and ignores
 	// its later events until it commits or rolls back. The transaction no
 	// longer counts as open. It is safe to call for a transaction that is not
@@ -61,15 +54,21 @@ type TransactionCache interface {
 	IsDiscarded(txnID sqlredo.TransactionID) bool
 }
 
+// OpenTransaction is what a TransactionCache knows about an open transaction
+// without reading its events.
+type OpenTransaction struct {
+	// StartSCN is the SCN of the START, or of the first event if the START was
+	// not mined.
+	StartSCN uint64
+	// HasEvents is set if DML events are buffered. LOB changes do not count.
+	HasEvents bool
+}
+
 // Transaction buffers events until commit
 type Transaction struct {
 	ID     sqlredo.TransactionID
 	SCN    uint64
 	Events []*sqlredo.DMLEvent
-
-	// holdsWatermark makes LowWatermarkSCN count the transaction even
-	// without DML events.
-	holdsWatermark bool
 }
 
 // InMemoryCache is an in-memory implementation of TransactionCache that stores
@@ -133,9 +132,10 @@ func (tc *InMemoryCache) AddEvent(_ context.Context, txnID sqlredo.TransactionID
 			tc.discard(txnID)
 		}
 	} else {
-		// After a restart, the checkpoint can be past the START of a
-		// transaction with no monitored events yet (LowWatermarkSCN skips
-		// it). All its monitored events are after the checkpoint.
+		// The first run starts at the current SCN, which can be past the START
+		// of an open transaction. After a restart, the checkpoint can be past
+		// the START of a transaction that was discarded, because the discard
+		// is only remembered in memory.
 		tc.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
 		t := &Transaction{
 			ID:     txnID,
@@ -196,39 +196,27 @@ func (tc *InMemoryCache) CommitTransaction(_ context.Context, txnID sqlredo.Tran
 func (tc *InMemoryCache) LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 	lowestOpenSCN := uint64(math.MaxUint64)
 	for id, txn := range tc.transactions {
-		if id != excludeTxnID && (len(txn.Events) > 0 || txn.holdsWatermark) {
+		if id != excludeTxnID {
 			lowestOpenSCN = min(lowestOpenSCN, txn.SCN)
 		}
 	}
 	return lowestOpenSCN
 }
 
-// RangeEventless calls fn for each open transaction with no events.
-func (tc *InMemoryCache) RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64)) {
+// OpenTransactions returns every open transaction.
+func (tc *InMemoryCache) OpenTransactions() map[sqlredo.TransactionID]OpenTransaction {
+	res := make(map[sqlredo.TransactionID]OpenTransaction, len(tc.transactions))
 	for id, txn := range tc.transactions {
-		if len(txn.Events) == 0 {
-			fn(id, txn.SCN)
-		}
-	}
-}
-
-// OpenTransactions returns the start SCNs of the open transactions that
-// LowWatermarkSCN counts.
-func (tc *InMemoryCache) OpenTransactions() map[sqlredo.TransactionID]uint64 {
-	res := make(map[sqlredo.TransactionID]uint64)
-	for id, txn := range tc.transactions {
-		if len(txn.Events) > 0 || txn.holdsWatermark {
-			res[id] = txn.SCN
-		}
+		res[id] = OpenTransaction{StartSCN: txn.SCN, HasEvents: len(txn.Events) > 0}
 	}
 	return res
 }
 
-// IncludeInLowWatermark marks an open transaction so that LowWatermarkSCN
-// counts it even without DML events.
-func (tc *InMemoryCache) IncludeInLowWatermark(_ context.Context, txnID sqlredo.TransactionID) error {
+// ResetTransaction drops the buffered events and keeps the transaction open.
+func (tc *InMemoryCache) ResetTransaction(_ context.Context, txnID sqlredo.TransactionID) error {
 	if txn, exists := tc.transactions[txnID]; exists {
-		txn.holdsWatermark = true
+		tc.eventsMetric.Decr(int64(len(txn.Events)))
+		txn.Events = []*sqlredo.DMLEvent{}
 	}
 	return nil
 }
