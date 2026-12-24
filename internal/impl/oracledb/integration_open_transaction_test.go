@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -131,6 +132,37 @@ func newOpenTxnPDBEnv(t *testing.T) *otEnv {
 	// The default tablespace of this PDB does not accept SecureFile LOBs.
 	e.createTablespace(t, "OPEN_TXN_LOBS", "SIZE 20M REUSE AUTOEXTEND ON")
 	e.createTables(t, "TABLESPACE OPEN_TXN_LOBS")
+	return e
+}
+
+// newOpenTxnPDBUserEnv is newOpenTxnPDBEnv with a connector user that has only
+// the privileges it needs. In the root container, V$ views leave out the rows
+// of a PDB for such a user, without an error.
+func newOpenTxnPDBUserEnv(t *testing.T) *otEnv {
+	t.Helper()
+	e := newOpenTxnPDBEnv(t)
+	root, err := sql.Open("oracle", e.conn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	drop := func(ctx context.Context) {
+		_, err := root.ExecContext(ctx, "DROP USER IF EXISTS C##OPENTXN CASCADE")
+		assert.NoError(t, err)
+	}
+	drop(t.Context())
+	t.Cleanup(func() { drop(context.Background()) })
+	for _, q := range []string{
+		"CREATE USER C##OPENTXN IDENTIFIED BY opentxn123 CONTAINER=ALL",
+		"GRANT CREATE SESSION, SET CONTAINER, LOGMINING, SELECT ANY DICTIONARY, SELECT ANY TABLE TO C##OPENTXN CONTAINER=ALL",
+		"GRANT CREATE ANY TABLE, CREATE ANY INDEX, CREATE ANY PROCEDURE, EXECUTE ANY PROCEDURE, INSERT ANY TABLE, UPDATE ANY TABLE TO C##OPENTXN",
+		"GRANT EXECUTE_CATALOG_ROLE TO C##OPENTXN", // for DBMS_LOGMNR
+	} {
+		_, err := root.ExecContext(t.Context(), q)
+		require.NoError(t, err, q)
+	}
+	u, err := url.Parse(e.conn)
+	require.NoError(t, err)
+	u.User = url.UserPassword("C##OPENTXN", "opentxn123")
+	e.conn = u.String()
 	return e
 }
 
@@ -439,6 +471,51 @@ END;`, strconv.Itoa(i))
 			}
 		})
 	}
+}
+
+// TestIntegrationOracleDBCDCOverlappingTransactions opens several transactions
+// at once and commits them one after the other, each in a later window. A
+// window that stops at such a COMMIT leaves the redo after it to the next one,
+// which reads it a second time. That must not happen for every COMMIT.
+func TestIntegrationOracleDBCDCOverlappingTransactions(t *testing.T) {
+	integration.CheckSkip(t)
+	// Not parallel, see TestIntegrationOracleDBCDCOldOpenTransaction.
+	t.Run("root", func(t *testing.T) { testOverlappingTransactions(t, newOpenTxnEnv(t)) })
+	t.Run("pdb", func(t *testing.T) { testOverlappingTransactions(t, newOpenTxnPDBUserEnv(t)) })
+}
+
+func testOverlappingTransactions(t *testing.T, e *otEnv) {
+	t.Helper()
+	const (
+		txns     = 5
+		maxStops = 1 // Oracle can still show a transaction just after its COMMIT
+	)
+	r := e.start(t, "CKPT_OVERLAP")
+	stopTicks := e.startTicks(t)
+	t.Cleanup(func() { stopTicks() })
+
+	open := make([]*sql.Tx, txns)
+	for i := range open {
+		open[i] = e.begin(t)
+		otExec(t, open[i], "INSERT INTO "+e.db.Schema+".HELD VALUES (:1, 'doc')", i+1)
+	}
+	scn := e.scn(t)
+	r.waitWindows(t, scn, 4) // they are not recent anymore
+	for _, tx := range open {
+		require.NoError(t, tx.Commit())
+		r.waitWindows(t, scn, 1)
+	}
+	ticks := stopTicks()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, len(r.ids("TICK")), int(ticks))
+		assert.GreaterOrEqual(c, len(r.ids("HELD")), txns)
+	}, time.Minute, 100*time.Millisecond)
+	r.stop(t)
+
+	assert.Equal(t, otSeq(txns), r.ids("HELD"), "once and in order")
+	assert.Equal(t, otSeq(ticks), r.ids("TICK"), "once and in order")
+	stops := strings.Count(r.logs.String(), "re-mining it from its start next")
+	assert.LessOrEqual(t, stops, maxStops, "windows that stopped at a COMMIT")
 }
 
 // TestIntegrationOracleDBCDCRestartWithOldOpenTransaction stops the connector
