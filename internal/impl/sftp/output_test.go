@@ -25,6 +25,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/assert"
@@ -194,6 +195,80 @@ func TestSFTPOutputSamePathWrites(t *testing.T) {
 	}
 }
 
+// writeLikeOutput writes msg the way benthos drives an output: on
+// service.ErrNotConnected it reconnects and retries. It returns the error of
+// the last attempt.
+func writeLikeOutput(ctx context.Context, w *sftpWriter, msg *service.Message) error {
+	var err error
+	for range 3 {
+		if err = w.Write(ctx, msg); !errors.Is(err, service.ErrNotConnected) {
+			return err
+		}
+		if err = w.Connect(ctx); err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// After the SFTP server drops the connection, writes used to fail forever with
+// "creating SFTP client: EOF" because the writer kept the dead SSH client and
+// never reconnected.
+func TestSFTPOutputReconnectsAfterConnectionDrop(t *testing.T) {
+	tests := []struct {
+		name string
+		// waitForClose waits until the writer has seen the connection close
+		// before writing, as happens when the server drops an idle
+		// connection. Otherwise the write races the close, as when the
+		// connection fails while a write is starting.
+		waitForClose bool
+	}{
+		{name: "connection closed while idle", waitForClose: true},
+		{name: "connection closed during write"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := startTestSFTPServer(t)
+			w := newTestSFTPWriter(t, srv.address, srv.hostKey, `${! meta("name") }.txt`, "codec: all-bytes")
+			ctx := t.Context()
+
+			msg := func(name, body string) *service.Message {
+				m := service.NewMessage([]byte(body))
+				m.MetaSetMut("name", name)
+				return m
+			}
+
+			require.NoError(t, w.Write(ctx, msg("first", "one")))
+
+			srv.dropConnections()
+			if tt.waitForClose {
+				closed := w.sshClosed
+				require.Eventually(t, func() bool {
+					select {
+					case <-closed:
+						return true
+					default:
+						return false
+					}
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+
+			// The first write after the drop may fail while the writer finds
+			// out the connection is gone, but it must not stick.
+			for i := range 5 {
+				err := writeLikeOutput(ctx, w, msg(fmt.Sprintf("second-%d", i), "two"))
+				if err == nil {
+					break
+				}
+				require.Less(t, i, 4, "writes never recovered after the connection dropped: %v", err)
+			}
+
+			require.NoError(t, writeLikeOutput(ctx, w, msg("third", "three")))
+			assert.Equal(t, "three", srv.readFile(t, "third.txt"))
+		})
+	}
+}
+
 // failingClosePut is an SFTP file writer whose files fail on close. The
 // request server calls Close on a writer that is an io.Closer, and sends the
 // error to the client as the status of the close request.
@@ -333,4 +408,28 @@ func TestSFTPOutputAtomicWritesWithoutPosixRename(t *testing.T) {
 	}
 	require.Equal(t, 1, n)
 	assert.Equal(t, "a.txt", files[0].Name())
+}
+
+// A write to an already open file handle fails when the connection drops.
+// The writer must reconnect rather than keep the dead connection. Only codecs
+// that append keep the handle open between messages.
+func TestSFTPOutputReconnectsAfterConnectionDropWithOpenHandle(t *testing.T) {
+	srv := startTestSFTPServer(t)
+	w := newTestSFTPWriter(t, srv.address, srv.hostKey, "same.txt", "codec: lines")
+	ctx := t.Context()
+
+	require.NoError(t, w.Write(ctx, service.NewMessage([]byte("one"))))
+	require.NotNil(t, w.handle)
+
+	srv.dropConnections()
+
+	var err error
+	for range 5 {
+		if err = writeLikeOutput(ctx, w, service.NewMessage([]byte("two"))); err == nil {
+			break
+		}
+	}
+	require.NoError(t, err)
+	require.NoError(t, w.Close(ctx))
+	assert.Equal(t, "one\ntwo\n", srv.readFile(t, "same.txt"))
 }
