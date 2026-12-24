@@ -15,7 +15,6 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- bench: CDC writer benchmark tests now record and report achieved throughput rates, judge workload limits against actual performance, and allow configurable load generator instance sizing. ([@prakhargarg105](https://github.com/prakhargarg105), [#5434](https://github.com/redpanda-data/connect/pull/5434))
 - iceberg: Iceberg committer now decides file cleanup policy with a landed verdict, allowing failed commits to preserve files and improving consistency across producers and readers. ([@Leward](https://github.com/Leward), [#5419](https://github.com/redpanda-data/connect/pull/5419))
 - oracledb_cdc: Oracle CDC snapshot reads for filtered tables now use a single unordered cursor instead of paging by primary key, dramatically improving performance on large tables. ([@josephwoodward](https://github.com/josephwoodward), [#5459](https://github.com/redpanda-data/connect/pull/5459))
 
