@@ -1,0 +1,64 @@
+The TIMESTAMP of a committed row is updated and then its CLOB is written through a locator, in one transaction.
+
+Values are blocks of 250 characters (see the README). Out-of-row values are about 2100 characters.
+lob-column: BODY CLOB
+record: securefile.keyonly securefile.allcols
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free
+Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, ev_time timestamp, d date, qty number, name varchar2(200), body clob) lob (body) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+{{block_functions}}
+/
+insert into {{table}} (id, ev_time, d, qty, name, body) values (6, to_timestamp('2026-12-14 17:03:29.734480', 'YYYY-MM-DD HH24:MI:SS.FF6'), to_date('2026-12-14 17:03:29', 'YYYY-MM-DD HH24:MI:SS'), 60, 'two stmts', {{schema}}.blk(5, 2100))
+/
+-- steps.sql --
+update {{table}} set ev_time = to_timestamp('2026-12-15 08:09:10.111222', 'YYYY-MM-DD HH24:MI:SS.FF6') where id = 6
+/
+declare l clob;
+begin
+  select body into l from {{table}} where id = 6 for update;
+  dbms_lob.write(l, 2100, 1, {{schema}}.blkv(6, 2100));
+  dbms_lob.trim(l, 2100);
+end;
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"EV_TIME\" = TO_TIMESTAMP('2026-12-15 08:09:10.111222000') where \"ID\" = '6' and \"EV_TIME\" = TO_TIMESTAMP('2026-12-14 17:03:29.734480000');"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"BODY\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '6' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkkkkkkkkkkkkk'; \n  dbms_lob.write(loc_c, 1022, 1, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnoooooooooooooooooooooooooooooooooooooooooooo'; \n  dbms_lob.write(loc_c, 1022, 1023, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'oooooooooooooooooooooooooooooooooooooooooooooooooooooooo'; \n  dbms_lob.write(loc_c, 56, 2045, buf_c);\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"EV_TIME\" = TO_TIMESTAMP('2026-12-15 08:09:10.111222000') where \"ID\" = '6' and \"EV_TIME\" = TO_TIMESTAMP('2026-12-14 17:03:29.734480000') and \"D\" = TO_DATE('2026-12-14 17:03:29', 'YYYY-MM-DD HH24:MI:SS') and \"QTY\" = '60' and \"NAME\" = 'two stmts';"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6210); \n loc_b BLOB; \n buf_b RAW(6210); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6210); \nBEGIN\n select \"BODY\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '6' and \"EV_TIME\" = TO_TIMESTAMP('2026-12-15 08:09:10.111222000') and \"D\" = TO_DATE('2026-12-14 17:03:29', 'YYYY-MM-DD HH24:MI:SS') and \"QTY\" = '60' and \"NAME\" = 'two stmts' for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkkkkkkkkkkkkk'; \n  dbms_lob.write(loc_c, 1022, 1, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnoooooooooooooooooooooooooooooooooooooooooooo'; \n  dbms_lob.write(loc_c, 1022, 1023, buf_c);\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'oooooooooooooooooooooooooooooooooooooooooooooooooooooooo'; \n  dbms_lob.write(loc_c, 56, 2045, buf_c);\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"update","data":{"BODY":"blocks('g', 2100)","EV_TIME":"2026-12-15T08:09:10.111222Z","ID":"6"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"update","data":{"BODY":"blocks('g', 2100)","D":"2026-12-14T17:03:29Z","EV_TIME":"2026-12-15T08:09:10.111222Z","ID":"6","NAME":"two stmts","QTY":"60"}}
+-- ops.keyonly.json --
+{"6": ["update"]}
+-- ops.allcols.json --
+{"6": ["update"]}
+-- want.json --
+{
+ "6": {
+  "value": "blocks('g', 2100)",
+  "final": {
+   "EV_TIME": "2026-12-15 08:09:10.111222"
+  },
+  "final_allcols": {
+   "D": "2026-12-14 17:03:29",
+   "NAME": "two stmts",
+   "QTY": "60"
+  }
+ }
+}

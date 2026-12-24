@@ -1,0 +1,64 @@
+A row is inserted with a small CLOB and the CLOB is replaced by another small value in the same transaction. Both values stay in the row.
+
+Ported from the live-pipeline scenario 10_insert_then_small_inline_update.
+record: securefile.keyonly securefile.allcols basicfile.allcols basicfile_inrow.allcols
+lob-disabled: securefile.keyonly securefile.allcols basicfile.allcols basicfile_inrow.allcols
+recorded-on: Oracle AI Database 26ai Free Release 23.26.1.0.0 - Develop, Learn, and Run for Free Version 23.26.1.0.0
+-- setup.sql --
+create table {{table}} (id number primary key, tag varchar2(32), clobcol clob, n1 varchar2(8), n2 varchar2(8), n3 varchar2(8), n4 varchar2(8){{extra_columns}}) lob (clobcol) {{lob_storage}}
+/
+{{supplemental_logging}}
+/
+-- steps.sql --
+{{prefix_insert}}
+/
+insert into {{table}} (id, tag, clobcol) values (1, 't', 'first')
+/
+update {{table}} set clobcol = 'second' where id = 1
+/
+-- redo.securefile.keyonly.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\",\"N1\",\"N2\",\"N3\",\"N4\") values ('1','t',EMPTY_CLOB(),NULL,NULL,NULL,NULL);"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'first' where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'second' where \"ID\" = '1';"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.securefile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\",\"N1\",\"N2\",\"N3\",\"N4\") values ('1','t',EMPTY_CLOB(),NULL,NULL,NULL,NULL);"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'first' where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'second' where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL;"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.basicfile.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\",\"N1\",\"N2\",\"N3\",\"N4\") values ('1','t',EMPTY_CLOB(),NULL,NULL,NULL,NULL);"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'first'; \n  dbms_lob.write(loc_c, 5, 1, buf_c);\nEND;\n\n"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_write","schema":"SCEN","table":"LOBT","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"\n buf_c := 'second'; \n  dbms_lob.write(loc_c, 6, 1, buf_c);\nEND;\n\n"}
+{"xid":"t1","scn":2,"op":"select_lob_locator","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \n loc_b BLOB; \n buf_b RAW(6156); \n loc_nc NCLOB; \n buf_nc NVARCHAR2(6156); \nBEGIN\n select \"CLOBCOL\" into loc_c from \"SCEN\".\"LOBT\" where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL for update;\n"}
+{"xid":"t1","scn":2,"op":"lob_trim","schema":"SCEN","table":"LOBT","rs_id":" 0x000006.00000000.0000 ","ssn":0,"sql_redo":"\n  dbms_lob.trim(loc_c, 6);\nEND;\n\n"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000007.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- redo.basicfile_inrow.allcols.jsonl --
+{"xid":"t1","scn":1,"op":"start","rs_id":" 0x000001.00000000.0000 ","ssn":0,"sql_redo":"set transaction read write;"}
+{"xid":"t1","scn":2,"op":"insert","schema":"SCEN","table":"LOBT","rs_id":" 0x000002.00000000.0000 ","ssn":0,"sql_redo":"insert into \"SCEN\".\"LOBT\"(\"ID\",\"TAG\",\"CLOBCOL\",\"N1\",\"N2\",\"N3\",\"N4\") values ('1','t',EMPTY_CLOB(),NULL,NULL,NULL,NULL);"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000003.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'first' where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL;"}
+{"xid":"t1","scn":2,"op":"update","schema":"SCEN","table":"LOBT","rs_id":" 0x000004.00000000.0000 ","ssn":0,"sql_redo":"update \"SCEN\".\"LOBT\" set \"CLOBCOL\" = 'second' where \"ID\" = '1' and \"TAG\" = 't' and \"N1\" IS NULL and \"N2\" IS NULL and \"N3\" IS NULL and \"N4\" IS NULL;"}
+{"xid":"t1","scn":3,"op":"commit","rs_id":" 0x000005.00000000.0000 ","ssn":0,"sql_redo":"commit;"}
+-- messages.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"second","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- messages.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"second","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- messages.basicfile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"second","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- messages.basicfile_inrow.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"second","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- nolob.securefile.keyonly.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- nolob.securefile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- nolob.basicfile.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- nolob.basicfile_inrow.allcols.jsonl --
+{"op":"insert","data":{"CLOBCOL":"","ID":"1","N1":null,"N2":null,"N3":null,"N4":null,"TAG":"t"}}
+-- want.json --
+{"1": "second"}
