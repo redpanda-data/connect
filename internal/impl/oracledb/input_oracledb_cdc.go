@@ -40,6 +40,7 @@ const (
 	ociFieldWalletPath                = "wallet_path"
 	ociFieldWalletPassword            = "wallet_password"
 	ociFieldPrefetchRows              = "prefetch_rows"
+	ociFieldSocketTimeout             = "socket_timeout"
 	ociFieldStreamSnapshot            = "stream_snapshot"
 	ociFieldMaxParallelSnapshotTables = "max_parallel_snapshot_tables"
 	ociFieldSnapshotMaxBatchSize      = "snapshot_max_batch_size"
@@ -53,8 +54,7 @@ const (
 	ociFieldBatching                  = "batching"
 	ociFieldPDBName                   = "pdb_name"
 	ociFieldSnapshotMode              = "snapshot_mode"
-
-	shutdownTimeout = 5 * time.Second
+	ociFieldUnboundedNumberHandling   = "unbounded_number_handling"
 
 	//-- logminer specific
 	ociFieldLogMiner             = "logminer"
@@ -65,6 +65,7 @@ const (
 	ociFieldMiningInterval       = "mining_interval"
 	ociFieldMiningStrategy       = "strategy"
 	ociFieldMaxTransactionEvents = "max_transaction_events"
+	ociFieldMaxTransactionAge    = "max_transaction_age"
 	ociFieldLOBEnabled           = "lob_enabled"
 	ociFieldTransactionCache     = "transaction_cache"
 	ociFieldTransactionCacheKey  = "transaction_cache_key"
@@ -75,6 +76,10 @@ const (
 
 	//-- snapshot specific
 	ociFieldSnapshotFilters = "snapshot_filters"
+
+	//-- default values
+	shutdownTimeout      = 5 * time.Second
+	defaultSocketTimeout = 300
 )
 
 func init() {
@@ -96,15 +101,17 @@ This input adds the following metadata fields to each message:
 - ` + "`operation`" + `: Type of operation that generated the message: ` + "`read`" + `, ` + "`delete`" + `, ` + "`insert`" + `, or ` + "`update`" + `. ` + "`read`" + ` is from messages that are read in the initial snapshot phase.
 - ` + "`scn`" + `: The System Change Number in Oracle. Messages published as part of a snapshot will contain Oracle's current SCN captured at time of snapshot.
 - ` + "`transaction_id`" + `: The Oracle transaction ID in ` + "`USN.SLOT.SEQ`" + ` format, identifying the transaction that produced the change. Not present on snapshot (` + "`read`" + `) messages.
-- ` + "`source_ts_ms`" + `: The timestamp of when Oracle wrote the change record into the redo log, expressed as milliseconds since the Unix epoch. This reflects the database server's wall-clock time at the moment the DML executed, not the transaction commit time. Not present on snapshot (` + "`read`" + `) messages.
-- ` + "`commit_ts_ms`" + `: The timestamp of the transaction commit, expressed as milliseconds since the Unix epoch. Sourced from ` + "`V$LOGMNR_CONTENTS.TIMESTAMP`" + ` on the COMMIT redo record: this is Oracle's wall-clock time when the commit was written to the redo log, not a dedicated commit-timestamp column. For snapshot (` + "`read`" + `) messages, this reflects Oracle's ` + "`SYSTIMESTAMP`" + ` at the moment the snapshot SCN was captured, so all snapshot messages share the same value.
+- ` + "`source_ts_ms`" + `: The timestamp of when Oracle wrote the change record into the redo log, expressed as milliseconds since the Unix epoch. This reflects the database server's wall-clock time at the moment the DML executed, not the transaction commit time. The host wall-clock time is converted to UTC using the database's current UTC offset (from ` + "`SYSTIMESTAMP`" + `), refreshed each mining cycle. A change mined after a daylight saving transition that happened after it was written is off by the DST difference (typically one hour). Not present on snapshot (` + "`read`" + `) messages.
+- ` + "`commit_ts_ms`" + `: The timestamp of the transaction commit, expressed as milliseconds since the Unix epoch. Sourced from ` + "`V$LOGMNR_CONTENTS.TIMESTAMP`" + ` on the COMMIT redo record: this is Oracle's wall-clock time when the commit was written to the redo log, not a dedicated commit-timestamp column. The host wall-clock time is converted to UTC using the database's current UTC offset (from ` + "`SYSTIMESTAMP`" + `), refreshed each mining cycle. A change mined after a daylight saving transition that happened after it was written is off by the DST difference (typically one hour). For snapshot (` + "`read`" + `) messages, this reflects Oracle's ` + "`SYSTIMESTAMP`" + ` at the moment the snapshot SCN was captured, so all snapshot messages share the same value.
 - ` + "`username`" + `: The Oracle database username of the session that performed the DML, sourced from ` + "`V$LOGMNR_CONTENTS.USERNAME`" + `. Not present on snapshot (` + "`read`" + `) messages, nor on change messages where Oracle reports a NULL or empty username.
 - ` + "`rs_id`" + `: The LogMiner record set ID from ` + "`V$LOGMNR_CONTENTS.RS_ID`" + `, identifying the redo record that produced the change. Use ` + "`rs_id`" + `, ` + "`ssn`" + ` and ` + "`row_seq`" + ` together to identify one row change and to order the changes of a transaction. Not present on snapshot (` + "`read`" + `) messages, nor on LOB-only synthetic updates.
 - ` + "`ssn`" + `: The SQL sequence number from ` + "`V$LOGMNR_CONTENTS.SSN`" + `. Compare it numerically. Not present whenever ` + "`rs_id`" + ` is not present.
 - ` + "`row_seq`" + `: The position of the row change among the consecutive row changes that report the same ` + "`rs_id`" + ` and ` + "`ssn`" + `. It starts at 0 in redo order. Oracle reports the same ` + "`rs_id`" + ` and ` + "`ssn`" + ` for every row of an array DML redo record, such as a bulk ` + "`DELETE`" + ` of up to 255 rows. This field tells those rows apart. It is 0 for every other change. LogMiner returns the rows of one redo record one after the other, and the connector counts them in that order. Compare it numerically. Not present whenever ` + "`rs_id`" + ` is not present.
-- ` + "`schema`" + `: The table schema, for use with schema-aware downstream processors such as ` + "`schema_registry_encode`" + `. When new columns are detected in CDC events, the schema is automatically refreshed from the Oracle catalog. Dropped columns are reflected after a connector restart.
+- ` + "`schema`" + `: The table schema, for use with schema-aware downstream processors such as ` + "`schema_registry_encode`" + `. When new columns are detected in CDC events, the schema is automatically refreshed from the Oracle catalog. Dropped columns are reflected after a connector restart. ` + "`DATE`" + ` columns are declared as timestamps in milliseconds, and every ` + "`TIMESTAMP`" + ` variant is declared in microseconds.
 
 == Permissions
+
+Streaming reads ` + "`V$THREAD`" + ` to avoid reading past changes the database has not yet written to the redo log. The Connect user must be able to read it. ` + "`SELECT_CATALOG_ROLE`" + ` and ` + "`SELECT ANY DICTIONARY`" + ` both cover it. Otherwise run ` + "`GRANT SELECT ON V_$THREAD TO <user>`" + `.
 
 When using the default Oracle based cache, the Connect user requires permission to create tables and stored procedures, and the ` + "`rpcn`" + ` schema must already exist. Refer to ` + "`" + ociFieldCheckpointCacheTableName + "`" + ` for more information.
 
@@ -116,7 +123,9 @@ Streaming throughput is bounded by the LogMiner session, not by CPU. Each pipeli
 
 Large transactions and driver fetch size: left to itself, the Oracle driver sizes each fetch to roughly 128 KiB based on the declared maximum width of the selected columns. As a result, wide columns such as LogMiner's redo SQL yield only a handful of rows per network round trip. This can make large committed transactions appear minutes late while the database, network and connector all look idle. Each round trip costs a full network exchange, and a large transaction requires thousands of them. The connector therefore fetches ` + "`" + ociFieldPrefetchRows + "`" + ` rows per round trip (500 by default). Raise it for large transactions over high-latency links. A ` + "`PREFETCH_ROWS`" + ` query parameter in ` + "`" + ociFieldConnectionString + "`" + ` takes precedence over the field.
 
-The checkpoint advances about every 10 seconds after every delivered batch is acknowledged, also while the monitored tables are idle. On an idle database it can stay up to ` + "`" + ociFieldLogMiner + "." + ociFieldMinSCNWindowSize + "`" + ` SCNs behind the current SCN, because the input does not mine smaller ranges. It never moves past the start of a transaction that is still open. With ` + "`" + ociFieldBatching + ".count`" + ` and no ` + "`" + ociFieldBatching + ".period`" + `, rows can wait in the batcher until more rows arrive, and the checkpoint does not advance until they flush. Set a ` + "`period`" + ` to prevent this. Keep redo logs for longer than the longest open transaction and the longest pipeline outage. If the checkpointed SCN is no longer available, the input cannot resume and fails with ORA-01291. Alert on a stagnant checkpoint SCN or repeated ORA errors.
+Unresponsive databases: if the database stops responding without closing the connection, a query can wait indefinitely while the input still reports as connected. The connector therefore limits each network read from and write to the database to ` + "`" + ociFieldSocketTimeout + "`" + ` seconds. When it's exceeded, the query fails, and the input reconnects and resumes from its last checkpoint. Recovery can take a few multiples of ` + "`" + ociFieldSocketTimeout + "`" + `, because shutting down the stalled session and each failed reconnect attempt also wait for it. The limit applies to every individual read and write on every connection the input opens, including snapshot queries. It is not a limit on a whole query, because it restarts with each read or write. It must exceed the longest time Oracle takes to return any batch of rows of a query, not only the first. A ` + "`TIMEOUT`" + `, ` + "`READ TIMEOUT`" + ` or ` + "`SOCKET TIMEOUT`" + ` query parameter in ` + "`" + ociFieldConnectionString + "`" + `, matched case-insensitively, takes precedence over the field.
+
+The checkpoint advances about every 10 seconds after every delivered batch is acknowledged, also while the monitored tables are idle. On an idle database it can stay up to ` + "`" + ociFieldLogMiner + "." + ociFieldMinSCNWindowSize + "`" + ` SCNs behind the current SCN, because the input does not mine smaller ranges. It can trail further still, because mining never advances past the point up to which the log writer has written redo. That point can lag slightly behind the current SCN. The checkpoint never moves past the start of a transaction that is still open. With ` + "`" + ociFieldBatching + ".count`" + ` and no ` + "`" + ociFieldBatching + ".period`" + `, rows can wait in the batcher until more rows arrive, and the checkpoint does not advance until they flush. Set a ` + "`period`" + ` to prevent this. Keep redo logs for longer than the longest open transaction and the longest pipeline outage. If the checkpointed SCN is no longer available, the input cannot resume and fails with ORA-01291. Alert on a stagnant checkpoint SCN or repeated ORA errors.
 
 A flashback or point-in-time recovery on the source database followed by ` + "`OPEN RESETLOGS`" + ` permanently invalidates any checkpoint taken before that event. The checkpoint belongs to a prior database incarnation, and no log file from either incarnation covers the gap. This is a different failure from the retention case above, and it surfaces as ORA-01291. Increasing retention will not help, because the problem is incarnation identity rather than log availability. Recovery always requires clearing the connector's checkpoint so it resumes from the database's current SCN. With the default Oracle-based checkpoint cache, the checkpoint row lives in the same database, so the flashback rolls it back rather than clearing it. It must be deleted explicitly. Clearing the checkpoint alone loses any changes committed between the last checkpoint and the restart. To avoid that gap, clear the checkpoint and set ` + "`" + ociFieldSnapshotMode + "`" + ` to ` + "`snapshot_and_stream`" + ` together. Setting ` + "`" + ociFieldSnapshotMode + "`" + ` alone has no effect, since a checkpoint that is still present skips snapshotting entirely.
 		`).
@@ -144,6 +153,13 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		Default(500).
 		LintRule(`root = if this <= 0 { [ "` + ociFieldPrefetchRows + ` must be greater than 0" ] }`),
 	).
+	Field(service.NewIntField(ociFieldSocketTimeout).
+		Description("The maximum number of seconds to wait for each network read from or write to the database, on every connection the input opens, during both snapshot and streaming. It restarts with each read or write, so it does not limit how long a whole query takes. When it's exceeded, the query fails and the input reconnects, resuming from its last checkpoint. This prevents the input from hanging indefinitely if the database stops responding without closing the connection. It must exceed the longest time Oracle takes to return any batch of rows of a query, not only the first. A snapshot query against a large table can take longer to return a later batch than the first. Set to `0` to disable. A `TIMEOUT`, `READ TIMEOUT` or `SOCKET TIMEOUT` query parameter in `connection_string`, matched case-insensitively, takes precedence.").
+		ShortDescription("Maximum seconds to wait for each network read or write to Oracle before failing and reconnecting. Set to 0 to disable it.").
+		Default(defaultSocketTimeout).
+		LintRule(`root = if this < 0 { [ "` + ociFieldSocketTimeout + ` must be greater than or equal to 0" ] }`).
+		Version("4.120.0"),
+	).
 	Field(service.NewBoolField(ociFieldStreamSnapshot).
 		Description("If set to true, the connector will query all the existing data as a part of snapshot process. Otherwise, it will start from the current System Change Number position.").
 		ShortDescription("Query all existing data as a snapshot first. Otherwise streaming starts from the current SCN.").
@@ -155,16 +171,26 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 		string(SnapshotModeNone),
 		string(SnapshotModeSnapshotOnly),
 		string(SnapshotModeSnapshotAndStream)).
-		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming.").
+		Description("Controls snapshot behavior. `none` (default) skips snapshotting and starts streaming from the current SCN. `snapshot_only` performs a full snapshot, persists the SCN checkpoint, then stops without streaming. `snapshot_and_stream` performs a full snapshot then transitions to streaming. Snapshot rows arrive in no guaranteed order.").
 		ShortDescription("Controls snapshot behaviour, from skipping it entirely to a full snapshot before streaming.").
 		Optional().
 		Version("4.99.0"),
+	).
+	Field(service.NewStringAnnotatedEnumField(ociFieldUnboundedNumberHandling, map[string]string{
+		string(replication.UnboundedNumberPrecise): "Emit these columns as arbitrary-precision decimals: schema type `BIG_DECIMAL` and canonical decimal string values. Lossless.",
+		string(replication.UnboundedNumberFloat64): "Emit these columns as `FLOAT64` with float64 values, in both snapshot and streaming. Loses precision beyond roughly 15 to 17 significant digits. Integer values above 2^53 are rounded, so distinct keys can become equal.",
+	}).
+		Description("Controls how `NUMBER` columns with no exact bounded representation are typed and emitted. These are `NUMBER` with no declared precision or scale (which includes `FLOAT`), and `NUMBER` with a negative scale. They also include `NUMBER` with a scale greater than its precision, and `NUMBER` with a precision above the bounded decimal limit. Columns that map to an integer or a bounded decimal are unaffected. Changing this changes the emitted `schema` metadata for the affected columns, so a downstream schema registry subject sees a different type for them.").
+		ShortDescription("Whether unbounded Oracle NUMBER columns are emitted as exact decimals or as float64.").
+		Default(string(replication.UnboundedNumberPrecise)).
+		Advanced().
+		Version("4.122.0"),
 	).
 	Field(cdcreplication.MaxParallelSnapshotTablesField("Each reader reads one table, or one range chunk of a large table. Tables are only split into chunks when this is greater than 1.\n\nA table is not split, and is read by a single reader alongside the other tables, when it has a `" + ociFieldSnapshotFilters + "` entry. The same is true when it has no primary key, or one that isn't enabled and validated, or when it has too few distinct keys to split. It is also true when it has a key that must be sampled (anything other than a single NUMBER, FLOAT, DATE or TIMESTAMP column) but no optimizer statistics.\n\nTables are split into at most one chunk per 10,000 rows, so tables with fewer than 20,000 rows aren't split. The row count comes from the table's optimizer statistics. When those are missing or show fewer than 20,000 rows, for example because they're stale, the connector counts the table's rows instead, stopping once it has counted enough to plan every chunk.\n\nEach parallel reader holds its own database connection, so keep this well below the database's `processes` and `sessions` limits, allowing for the other connections the database serves. If the database runs out of connections, readers wait for one to be released and retry with backoff. The snapshot fails only if no reader can get a connection in time. See `" + ociFieldSnapshotConnBackoff + "`.").
 		LintRule(`root = if this <= 0 { [ "` + ociFieldMaxParallelSnapshotTables + ` must be greater than 0" ] }`),
 	).
 	Field(service.NewIntField(ociFieldSnapshotMaxBatchSize).
-		Description("The maximum number of rows fetched per query when taking a snapshot of a table that is paged by primary key. This applies to tables with a `" + ociFieldSnapshotFilters + "` entry configured. It also applies to tables with a primary key that are split into parallel range chunks, which happens only when `" + ociFieldMaxParallelSnapshotTables + "` is greater than 1. All other tables are streamed through a single unordered cursor, where this value only paces how often a cancellation is checked.").
+		Description("The maximum number of rows fetched per query when taking a snapshot of a table that is paged by primary key. Only tables split into parallel range chunks are paged, which happens only when `" + ociFieldMaxParallelSnapshotTables + "` is greater than 1. All other tables, including those with a `" + ociFieldSnapshotFilters + "` entry, are streamed through a single unordered cursor, where this value only paces how often a cancellation is checked.").
 		Default(1000).
 		LintRule(`root = if this <= 0 { [ "` + ociFieldSnapshotMaxBatchSize + ` must be greater than 0" ] }`),
 	).
@@ -189,7 +215,7 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			Description(`Controls how the SCN range mined per cycle is sized:
 
 - `+"`"+string(logminer.WindowStrategySCNWindow)+"` (default): Grows and shrinks a fixed SCN increment (`"+ociFieldSCNWindowSize+"`) based on its backlog, bounded by `"+ociFieldMinSCNWindowSize+"` and `"+ociFieldMaxSCNWindowSize+"`"+`.
-- `+"`"+string(logminer.WindowStrategyRedoVolume)+"`: Sizes the range by a fixed redo-volume budget calculated by log size (configured by `"+ociFieldRedoVolumeMin+"` and `"+ociFieldRedoVolumeGrowthMax+"`), independent of raw SCN movement. This can be helpful when a database's SCN can advance without matching real transaction volume (for example, a Multitenant Container Database (CDB) shared SCN bumped by another Pluggable Database (PDB)), since `"+string(logminer.WindowStrategySCNWindow)+"` would otherwise burn cycles growing its window over mostly-empty ranges, while `"+string(logminer.WindowStrategyRedoVolume)+"` sizes each cycle by the redo it actually reads. On Real Application Clusters (RAC), the `"+string(logminer.WindowStrategyRedoVolume)+"` budget applies per open thread, so volume mined per cycle scales with the number of open threads.").
+- `+"`"+string(logminer.WindowStrategyRedoVolume)+"`: Sizes the range by a fixed redo-volume budget calculated by log size (configured by `"+ociFieldRedoVolumeMin+"` and `"+ociFieldRedoVolumeGrowthMax+"`), independent of raw SCN movement. This can be helpful when a database's SCN can advance without matching real transaction volume (for example, a Multitenant Container Database (CDB) shared SCN bumped by another Pluggable Database (PDB)), since `"+string(logminer.WindowStrategySCNWindow)+"` would otherwise burn cycles growing its window over mostly-empty ranges, while `"+string(logminer.WindowStrategyRedoVolume)+"` sizes each cycle by the redo it actually reads. On Real Application Clusters (RAC), the `"+string(logminer.WindowStrategyRedoVolume)+"` budget applies per open thread, so volume mined per cycle scales with the number of open threads.\n\nThe input fails at startup if a field that belongs to the other strategy is set to a value other than its default.").
 			ShortDescription("How the mined SCN range per cycle is sized: by a growing/shrinking SCN window, or by a fixed redo-volume budget.").
 			Default(string(logminer.WindowStrategySCNWindow)).
 			Advanced(),
@@ -218,9 +244,16 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			ShortDescription("How LogMiner retrieves data dictionary information. online_catalog performs best but cannot capture DDL.").
 			Default(logminer.DefaultMiningStrategy),
 		service.NewIntField(ociFieldMaxTransactionEvents).
-			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded and its events will not be emitted. Set to 0 to disable the limit.").
+			Description("The maximum number of events that can be buffered for a single transaction. If a transaction exceeds this limit it is discarded. Set to 0 to disable the limit.").
 			ShortDescription("Maximum events buffered for a single transaction. Exceeding it discards the transaction. Set to 0 to disable.").
 			Default(logminer.DefaultMaxTransactionEvents),
+		service.NewDurationField(ociFieldMaxTransactionAge).
+			Description("The longest a transaction may stay open. A transaction open for longer is discarded. The age is measured on the database's clock, not the connector's. Set to 0 to disable. While a transaction is open, the reader re-reads redo from the start of that transaction in every mining cycle. This is because LogMiner can hold back a row of a table with a LOB column until later redo is read. It applies to every open transaction, including one that has not changed a captured table, such as a session left idle in a transaction on another table. Such a transaction also holds back the checkpoint. A long-open transaction on a busy database therefore slows the reader. One that stays open for longer than archived redo logs are retained stops the connector, because the redo from its start is no longer available. Set this below the archived log retention to prevent that.").Version("4.123.0").
+			ShortDescription("Longest a transaction may stay open before it is discarded. Set to 0 to disable.").
+			Default(logminer.DefaultMaxTransactionAge.String()).
+			Example("30m").
+			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxTransactionAge+` must be 0 or greater" ] }`).
+			Advanced(),
 		service.NewBoolField(ociFieldLOBEnabled).
 			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. While a transaction that changed a LOB stays open, every mining window re-reads redo back to the start of that transaction, because LogMiner can only rebuild a LOB from a session that starts before it. Long-running transactions with LOB changes therefore increase mining work, and a window can read more redo than the scn_window_size and redo_volume settings imply.").Version("4.84.1").
 			ShortDescription("Include large object (CLOB, BLOB) columns in snapshot and change events. They are empty when disabled.").
@@ -249,9 +282,9 @@ This cache is designed for low-latency stores with cheap per-operation cost. Red
 	Field(service.NewStringMapField(ociFieldSnapshotFilters).
 		Description(`A map of fully-qualified table names (for example ` + "`" + `SCHEMA.TABLE` + "`" + `) to SQL ` + "`" + `SELECT` + "`" + ` queries that override the default snapshot query for each table. Use this to filter or shape the rows captured during the initial snapshot.
 
-Each query must project every column of the table's primary key (all columns of a composite key), even if it otherwise selects only a subset of columns. During a snapshot, Redpanda Connect pages through a table's rows by filtering and sorting on the full primary key against the query's own result set. If a primary key column isn't projected, the snapshot fails part-way through, after the first batch of rows is read.
+Each query runs once, as written apart from surrounding whitespace and a trailing semicolon, which are removed. Its rows are then streamed through a single cursor in one ` + "`READ ONLY`" + ` transaction. Rows arrive in no guaranteed order. An ` + "`ORDER BY`" + ` in the query still applies, and Oracle may have to sort the result before it returns the first row. The query doesn't need to project the primary key columns, and the table doesn't need a primary key. The time Oracle takes to return each batch of rows, not only the first, must stay under ` + "`" + ociFieldSocketTimeout + "`" + `. Stopping the pipeline does not interrupt a query that is waiting for its next batch of rows. The query runs on until Oracle returns rows or ` + "`" + ociFieldSocketTimeout + "`" + ` expires.
 
-A table with a query here is never split into parallel chunks, whatever ` + "`" + ociFieldMaxParallelSnapshotTables + "`" + ` is set to. A single reader pages through it in one ` + "`READ ONLY`" + ` transaction. It is also read without flashback queries (` + "`AS OF SCN`" + `), so it reflects the table when that transaction starts rather than the SCN captured at the start of the snapshot.`).Version("4.101.0").
+A table with a query here is never split into parallel chunks, whatever ` + "`" + ociFieldMaxParallelSnapshotTables + "`" + ` is set to. It is also read without flashback queries (` + "`AS OF SCN`" + `), so it reflects the table when its transaction starts rather than the SCN captured at the start of the snapshot.`).Version("4.101.0").
 		ShortDescription("A map of fully-qualified table names to SELECT queries, overriding the default snapshot query per table.").
 		Example(map[string]any{
 			"TESTDB.USERS":    "SELECT * FROM TESTDB.USERS",
@@ -260,7 +293,7 @@ A table with a query here is never split into parallel chunks, whatever ` + "`" 
 		Optional(),
 	).
 	Field(service.NewStringListField(ociFieldTablesInclude).
-		Description("Regular expressions for tables to include.").
+		Description("Regular expressions for tables to include. Tables owned by common users, whose names start with `C##`, are never captured, even when a pattern matches them.").
 		Example("SCHEMA.PRODUCTS"),
 	).
 	Field(service.NewStringListField(ociFieldTablesExclude).
@@ -306,6 +339,7 @@ type asyncMessage struct {
 type Config struct {
 	ConnectionString     string
 	SnapshotMode         SnapshotMode
+	UnboundedNumbers     replication.UnboundedNumberMode
 	SnapshotMaxBatchSize int
 	SnapshotMaxWorkers   int
 	SnapshotConnBackoff  *backoff.ExponentialBackOff
@@ -346,12 +380,17 @@ type oracleDBCDCInput struct {
 	// resume position.
 	persistMu        sync.Mutex
 	lastPersistedSCN replication.SCN
+
+	// poolCloses tracks connection pools Connect is closing in the background,
+	// so Close can wait for them.
+	poolCloses sync.WaitGroup
 }
 
 func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resources) (s service.BatchInput, err error) {
 	var (
 		connectionString     string
 		snapshotMode         SnapshotMode
+		unboundedNumbers     replication.UnboundedNumberMode
 		snapshotMaxWorkers   int
 		snapshotMaxBatchSize int
 
@@ -373,6 +412,9 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		return nil, err
 	}
 	if snapshotMode, err = parseSnapshotMode(conf); err != nil {
+		return nil, err
+	}
+	if unboundedNumbers, err = parseUnboundedNumberMode(conf); err != nil {
 		return nil, err
 	}
 	if snapshotMaxWorkers, err = conf.FieldInt(ociFieldMaxParallelSnapshotTables); err != nil {
@@ -471,12 +513,13 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 	if err := parseWalletConfig(conf, overrides); err != nil {
 		return nil, fmt.Errorf("parsing oracle wallet config: %w", err)
 	}
-	effectivePrefetchRows, err := parsePrefetchRowsConfig(conf, overrides, logger)
-	if err != nil {
-		return nil, fmt.Errorf("parsing oracle %s config: %w", ociFieldPrefetchRows, err)
+	if err := parseSocketTimeoutConfig(conf, overrides, logger); err != nil {
+		return nil, fmt.Errorf("parsing oracle %q config: %w", ociFieldSocketTimeout, err)
 	}
-	if lmCfg != nil {
-		lmCfg.PrefetchRows = effectivePrefetchRows
+	if prefetchRows, err := parsePrefetchRowsConfig(conf, overrides, logger); err != nil {
+		return nil, fmt.Errorf("parsing oracle %q config: %w", ociFieldPrefetchRows, err)
+	} else if lmCfg != nil {
+		lmCfg.PrefetchRows = prefetchRows
 	}
 
 	if connectionString, err = buildConnectionString(connectionString, overrides, logger); err != nil {
@@ -487,6 +530,7 @@ func newOracleDBCDCInput(conf *service.ParsedConfig, resources *service.Resource
 		cfg: Config{
 			ConnectionString:     connectionString,
 			SnapshotMode:         snapshotMode,
+			UnboundedNumbers:     unboundedNumbers,
 			SnapshotMaxWorkers:   snapshotMaxWorkers,
 			SnapshotMaxBatchSize: snapshotMaxBatchSize,
 			SnapshotConnBackoff:  snapshotConnBackoff,
@@ -560,10 +604,16 @@ func (o *oracleDBCDCInput) rebuildPublisherIfPoisoned() (*batchPublisher, error)
 
 func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	var (
-		userTables []replication.UserTable
-		cachedSCN  replication.SCN
-		isCDB      bool
+		userTables    []replication.UserTable
+		columnLogging replication.ColumnLogging
+		cachedSCN     replication.SCN
+		isCDB         bool
 	)
+	defer func() {
+		if hint := socketTimeoutHint(resErr); hint != "" {
+			resErr = fmt.Errorf("%w%s", resErr, hint)
+		}
+	}()
 
 	// A failed batch send leaves an unresolvable slot in the ordered tracker
 	// (see sendTracked), and a sealed flush queue refuses every later batch
@@ -578,7 +628,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	}
 
 	if o.db != nil {
-		_ = o.db.Close()
+		o.closeDBInBackground(o.db)
 		o.db = nil
 	}
 
@@ -587,7 +637,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	}
 	defer func() {
 		if resErr != nil {
-			_ = o.db.Close()
+			o.closeDBInBackground(o.db)
 		}
 	}()
 
@@ -606,13 +656,23 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		cpCacheTable = cdbCheckpointTable(cpCacheTable)
 	}
 
-	// no cache specified so use default, internal oracle based cache
-	if o.cfg.SCNCache == "" && o.cpCache == nil {
+	// No cache specified, so use the default internal Oracle-based cache. It is
+	// rebuilt on every connect along with the main pool: go-ora does not mark a
+	// connection bad when a read times out, so the old pool can keep one whose
+	// late reply to the timed-out query would be read as the reply to its next
+	// query. The swap holds persistMu so it never races an in-flight cacheSCN.
+	if o.cfg.SCNCache == "" {
 		c, err := newCheckpointCache(ctx, o.cfg.ConnectionString, cpCacheTable, o.cfg.SCNCacheKey, o.log)
 		if err != nil {
 			return fmt.Errorf("initialising oracle based checkpoint cache: %w", err)
 		}
+		o.persistMu.Lock()
+		prev := o.cpCache
 		o.cpCache = c
+		o.persistMu.Unlock()
+		if prev != nil {
+			o.closeCheckpointCacheInBackground(prev)
+		}
 	}
 
 	// For CDB mode, run VerifyUserTables on a dedicated connection switched to the PDB
@@ -641,6 +701,10 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			if userTables, err = replication.VerifyUserTables(ctx, conn, o.cfg.TablesFilter, o.log); err != nil {
 				return fmt.Errorf("verifying user defined tables: %w", err)
 			}
+			if o.lmCfg.LOBEnabled {
+				columnLogging = replication.DetectColumnLogging(ctx, conn, userTables, o.log)
+				columnLogging.Warn(o.log)
+			}
 
 			return nil
 		}(); err != nil {
@@ -649,6 +713,10 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	} else {
 		if userTables, err = replication.VerifyUserTables(ctx, o.db, o.cfg.TablesFilter, o.log); err != nil {
 			return fmt.Errorf("verifying user defined tables: %w", err)
+		}
+		if o.lmCfg.LOBEnabled {
+			columnLogging = replication.DetectColumnLogging(ctx, o.db, userTables, o.log)
+			columnLogging.Warn(o.log)
 		}
 	}
 
@@ -664,7 +732,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 	if isCDB {
 		pdbNameForCache = o.cfg.PDBName
 	}
-	schemas := newSchemaCache(o.db, pdbNameForCache, o.log)
+	schemas := newSchemaCache(o.db, pdbNameForCache, o.cfg.UnboundedNumbers, o.log)
 	for _, t := range userTables {
 		if _, _, err := schemas.schemaForEvent(ctx, t, nil); err != nil {
 			o.log.Warnf("Failed to pre-fetch schema for %s.%s: %v", t.Schema, t.Name, err)
@@ -703,7 +771,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 
 	// no cached SCN means we're not recovering from a restart
 	if !o.cfg.SnapshotMode.IsSnapshotNone() && cachedSCN == replication.InvalidSCN {
-		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
+		if snapshotter, err = replication.NewSnapshot(ctx, o.cfg.ConnectionString, userTables, o.cfg.SnapshotFilters, publisher, o.lmCfg.LOBEnabled, o.cfg.UnboundedNumbers, pdbNameForCache, o.cfg.SnapshotConnBackoff, o.log, o.metrics); err != nil {
 			return fmt.Errorf("creating database snapshotter: %w", err)
 		}
 		defer func() {
@@ -720,7 +788,9 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 		if o.lmCfg.TransactionCacheConfig.CacheName != "" {
 			txnCache = logminer.NewConnectCacheResource(o.res, o.lmCfg.TransactionCacheConfig, o.metrics, o.log)
 		}
-		streaming = logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner := logminer.NewMiner(o.db, userTables, publisher, o.lmCfg, txnCache, o.metrics, o.log)
+		miner.SetColumnLogging(columnLogging)
+		streaming = miner
 	} else {
 		return errors.New("logminer configuration required for streaming")
 	}
@@ -750,7 +820,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					o.log.Infof("Snapshotting stopped: %s", err)
 				} else {
-					o.log.Errorf("Snapshotting failed: %s", err)
+					o.log.Errorf("Snapshotting failed: %s%s", err, socketTimeoutHint(err))
 				}
 				o.stopSig.TriggerHasStopped()
 				return
@@ -809,7 +879,7 @@ func (o *oracleDBCDCInput) Connect(ctx context.Context) (resErr error) {
 			return nil
 		})
 		if err := wg.Wait(); err != nil && softCtx.Err() == nil && !errors.Is(err, context.Canceled) {
-			o.log.Errorf("Error during Oracle CDC Component: %s", err)
+			o.log.Errorf("Error during Oracle CDC Component: %s%s", err, socketTimeoutHint(err))
 		} else {
 			o.log.Info("Successfully shutdown Oracle CDC Component")
 		}
@@ -952,7 +1022,7 @@ func (o *oracleDBCDCInput) processSnapshot(ctx context.Context, snapshot *replic
 
 func (o *oracleDBCDCInput) Close(ctx context.Context) error {
 	if o.stopSig == nil {
-		return nil // Never connected
+		return o.waitForPoolCloses(ctx) // Never connected
 	}
 	// Mark the publisher as stopping BEFORE any cancellation propagates: the
 	// session's contexts unwind off stopSig, and sendTracked needs the flag
@@ -995,7 +1065,45 @@ func (o *oracleDBCDCInput) Close(ctx context.Context) error {
 			}
 		}
 	}
-	return closeErr
+
+	return errors.Join(closeErr, o.waitForPoolCloses(ctx))
+}
+
+// waitForPoolCloses waits, bounded by ctx, for the pools closeDBInBackground
+// is still closing.
+func (o *oracleDBCDCInput) waitForPoolCloses(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		o.poolCloses.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for previous connection pools to close: %w", ctx.Err())
+	}
+}
+
+// closeDBInBackground closes a discarded pool without blocking the reconnect,
+// since each idle connection's logoff can prolong a socket_timeout.
+func (o *oracleDBCDCInput) closeDBInBackground(db *sql.DB) {
+	o.poolCloses.Go(func() {
+		if err := db.Close(); err != nil {
+			o.log.Debugf("Closing previous Oracle connection pool: %v", err)
+		}
+	})
+}
+
+// closeCheckpointCacheInBackground closes a replaced checkpoint cache, and its
+// connection pool, without blocking the reconnect, for the same reason as
+// closeDBInBackground.
+func (o *oracleDBCDCInput) closeCheckpointCacheInBackground(c service.Cache) {
+	o.poolCloses.Go(func() {
+		if err := c.Close(context.Background()); err != nil {
+			o.log.Debugf("Closing previous Oracle checkpoint cache: %v", err)
+		}
+	})
 }
 
 func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
@@ -1090,6 +1198,12 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 		if cfg.MaxTransactionEvents < 0 {
 			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %d", ociFieldMaxTransactionEvents, cfg.MaxTransactionEvents)
 		}
+		if cfg.MaxTransactionAge, err = lmConf.FieldDuration(ociFieldMaxTransactionAge); err != nil {
+			return nil, err
+		}
+		if cfg.MaxTransactionAge < 0 {
+			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %s", ociFieldMaxTransactionAge, cfg.MaxTransactionAge)
+		}
 		if cfg.LOBEnabled, err = lmConf.FieldBool(ociFieldLOBEnabled); err != nil {
 			return nil, err
 		}
@@ -1114,4 +1228,11 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func socketTimeoutHint(err error) string {
+	if !logminer.IsSocketTimeout(err) {
+		return ""
+	}
+	return fmt.Sprintf(" (the database did not reply within %[1]s: if it was slow rather than unresponsive, consider raising %[1]s)", ociFieldSocketTimeout)
 }

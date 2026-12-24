@@ -232,6 +232,10 @@ func (c *Client) Pull(ctx context.Context, req *PullRequest, fn func(ProgressRes
 	return scanner.Err()
 }
 
+// maxChatLine is the largest line of a chat response: with stream false,
+// the whole answer is one line.
+const maxChatLine = 64 << 20
+
 // Chat sends a chat request to Ollama.
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn func(ChatResponse) error) error {
 	reqURL := c.baseURL.JoinPath("/api/chat")
@@ -257,6 +261,7 @@ func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn func(ChatRespons
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(nil, maxChatLine)
 	for scanner.Scan() {
 		var chatResp ChatResponse
 		if err := json.Unmarshal(scanner.Bytes(), &chatResp); err != nil {

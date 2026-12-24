@@ -118,7 +118,10 @@ func (i *usersInput) Connect(ctx context.Context) error {
 		}
 		err = p.Failure(err)
 		if err != nil {
-			i.channel <- readResult{err: err}
+			select {
+			case i.channel <- readResult{err: err}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 	i.shutSig = shutSig

@@ -1,0 +1,58 @@
+version: '3'
+
+# Repository-level entry points of the connector benchmark suites. Each suite
+# has its own Taskfile with the same bench:* tasks; these find a suite by name
+# and run them. See cmd/tools/bench/README.md.
+
+tasks:
+  list:
+    desc: 'List every benchmark suite, what it needs and its scenarios (JSON: task bench:list -- --json)'
+    cmds:
+      - go run ./cmd/tools/bench list {{.CLI_ARGS}}
+
+  check:
+    desc: Check that the benchmark suites with a bench.yaml follow the suite contract
+    cmds:
+      - go run ./cmd/tools/bench check
+
+  start:
+    desc: 'Run a whole benchmark and tear down: task bench:start SUITE=<name> [SCENARIO= ROWS= ROW_BYTES= CORES= KEEP=1]'
+    requires:
+      vars: [SUITE]
+    cmds:
+      - task: suite
+        vars: {TASK: 'bench:start'}
+
+  rerun:
+    desc: 'Reset and run again on a suite left up with KEEP=1: task bench:rerun SUITE=<name>'
+    requires:
+      vars: [SUITE]
+    cmds:
+      - task: suite
+        vars: {TASK: 'bench:rerun'}
+
+  record:
+    desc: 'Record the latest ok result of a suite under docs/benchmark-results/data: task bench:record SUITE=<name> [SCENARIO=]'
+    requires:
+      vars: [SUITE]
+    cmds:
+      - go run ./cmd/tools/bench save {{if .SCENARIO}}--scenario '{{.SCENARIO}}' {{end}}{{if .ALLOW_DIRTY}}--allow-dirty {{end}}'{{.SUITE}}'
+
+  # Runs TASK in the Taskfile of SUITE. The standard variables are passed on
+  # when they are set. A suite's own knobs go after `--`:
+  #   task bench:start SUITE=postgres_cdc -- BATCH=5000
+  suite:
+    internal: true
+    requires:
+      vars: [SUITE, TASK]
+    cmds:
+      - |
+        dir="$(go run ./cmd/tools/bench dir '{{.SUITE}}')"
+        task -d "$dir" {{.TASK}} \
+          {{if .SCENARIO}}SCENARIO='{{.SCENARIO}}'{{end}} \
+          {{if .ROWS}}ROWS='{{.ROWS}}'{{end}} \
+          {{if .ROW_BYTES}}ROW_BYTES='{{.ROW_BYTES}}'{{end}} \
+          {{if .CORES}}CORES='{{.CORES}}'{{end}} \
+          {{if .IDLE_TIMEOUT}}IDLE_TIMEOUT='{{.IDLE_TIMEOUT}}'{{end}} \
+          {{if .KEEP}}KEEP='{{.KEEP}}'{{end}} \
+          {{.CLI_ARGS}}

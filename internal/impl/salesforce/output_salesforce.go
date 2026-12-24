@@ -893,9 +893,18 @@ func recordsToCSV(records []map[string]any) ([]byte, error) {
 		return nil, nil
 	}
 
+	// The columns are the fields of all the records: a field that only a
+	// later record has must still be written. An empty cell does not change
+	// the field in a bulk job.
+	seen := map[string]struct{}{}
 	headers := make([]string, 0, len(records[0]))
-	for k := range records[0] {
-		headers = append(headers, k)
+	for _, rec := range records {
+		for k := range rec {
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				headers = append(headers, k)
+			}
+		}
 	}
 	sort.Strings(headers)
 

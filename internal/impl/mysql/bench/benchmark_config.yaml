@@ -4,20 +4,30 @@ http:
 cache_resources:
   - label: checkpoint
     file:
-      directory: ${CHECKPOINT_DIR:/tmp/mysql_bench_checkpoint}
+      directory: ${BENCH_MYSQL_CHECKPOINT_DIR:/tmp/mysql_bench_checkpoint}
 
+# The pipeline the snapshot scenario measures: a snapshot of the benchmark
+# tables, into drop, so the number is the read ceiling of mysql_cdc.
 input:
-  mysql_cdc:
-    dsn: ${MYSQL_DSN:root:password@tcp(localhost:3306)/testdb}
-    tables:
-      - users
-      - products
-      - cart
-    checkpoint_cache: checkpoint
-    stream_snapshot: true
-    batching:
-      count: 1000
-      period: 1s
+  # After the snapshot the input streams the binlog and never ends:
+  # read_until closes it once no message has arrived for the idle timeout, so
+  # the run stops by itself and the benchmark processor logs its total. See
+  # cmd/tools/bench/README.md.
+  read_until:
+    idle_timeout: ${BENCH_IDLE_TIMEOUT:30s}
+    input:
+      mysql_cdc:
+        # Set by the Taskfile from PORT.
+        dsn: ${BENCH_MYSQL_DSN:root:password@tcp(localhost:3306)/testdb}
+        tables:
+          - users
+          - products
+          - cart
+        checkpoint_cache: checkpoint
+        stream_snapshot: true
+        batching:
+          count: ${BENCH_VAR_BATCH:1000}
+          period: 1s
 
 output:
   processors:

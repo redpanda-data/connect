@@ -594,6 +594,10 @@ type containerCfg struct {
 	connStr   string
 }
 
+// HostTimezone is the OS time zone of the shared Oracle container. It is not
+// UTC, so tests exercise the database host offset handling.
+const HostTimezone = "Asia/Kolkata"
+
 // shared is the Oracle Free container that all tests in a package use. Oracle
 // Free takes up to three minutes to boot, and a small Docker VM, such as the
 // one on a developer laptop, has memory for one instance only.
@@ -650,10 +654,36 @@ func TerminateShared() error {
 // CDB$ROOT and FREEPDB1, and enables the database-level supplemental logging
 // that CDC needs. On error, it stops the container.
 func startContainer(ctx context.Context) (cfg containerCfg, err error) {
+	// Each connection uses one process. The default limit is 200, and Oracle
+	// uses about 95 itself. The parallel tests can need more than the rest on a
+	// machine with many cores, and the listener then refuses connections with
+	// ORA-12516. Oracle derives the sessions limit from it.
+	//
+	// Oracle reads the limit only when it starts, and the image has no variable
+	// for it. Oracle looks for spfileFREE.ora first and then for initFREE.ora,
+	// so rename the first (a binary file) and include it from the second. The
+	// image keeps these files in tmp_oradata, and its start script moves them to
+	// ORACLE_HOME/dbs and unpacks them.
+	//
+	// The last line is the default command of the image. Images from before
+	// October 2026 do not set SCRIPT_BASE_DIR, and have the start script in
+	// ORACLE_BASE.
+	const startWithProcessLimit = `set -e
+cd "$ORACLE_BASE/tmp_oradata/dbconfig/$ORACLE_SID/dbs"
+mv "spfile$ORACLE_SID.ora.gz" spfileBase.ora.gz
+echo "spfile=$ORACLE_HOME/dbs/spfileBase.ora" > "init$ORACLE_SID.ora"
+echo "processes=500" >> "init$ORACLE_SID.ora"
+exec "${SCRIPT_BASE_DIR:-$ORACLE_BASE}/$RUN_FILE"`
+
 	container, err := testcontainers.Run(ctx, "container-registry.oracle.com/database/free:latest-lite",
+		testcontainers.WithCmd("bash", "-c", startWithProcessLimit),
 		testcontainers.WithExposedPorts("1521/tcp"),
 		testcontainers.WithEnv(map[string]string{
 			"ORACLE_PWD": "YourPassword123",
+			// A host clock that is not UTC, so that every test runs against a
+			// database whose LogMiner timestamps need an offset conversion.
+			// Asia/Kolkata is +05:30 with no DST.
+			"TZ": HostTimezone,
 		}),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("DATABASE IS READY TO USE!").WithStartupTimeout(3*time.Minute),

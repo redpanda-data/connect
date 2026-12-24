@@ -39,6 +39,8 @@ import (
 
 	benthosschema "github.com/redpanda-data/benthos/v4/public/schema"
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 // --- merge_strategy config parsing --------------------------------------------
@@ -79,7 +81,7 @@ namespace: ns
 table: t
 storage:
   aws_s3:
-    bucket: bucket
+    region: us-east-1
 merge_strategy: sideways
 `, nil)
 		require.NoError(t, yamlErr,
@@ -230,7 +232,7 @@ func cowWriter(t testing.TB, tbl *table.Table, idFields ...string) *writer {
 		rowOpCfg: RowOpConfig{
 			// Drive the operation from metadata, as a real change-data-capture
 			// mapping does, so the routing field never leaks into the row body.
-			Operation:        mustInterp(t, `${! metadata("op") }`),
+			Operation:        servicetest.NewInterpolatedString(t, `${! metadata("op") }`),
 			IdentifierFields: idFields,
 			MergeStrategy:    mergeStrategyCOW,
 		},
@@ -1391,6 +1393,60 @@ func TestCommitOverwriteUnknownStateGuardIsStickyAcrossRetries(t *testing.T) {
 	final := cat.snapshot()
 	assert.Equal(t, 1, countSnapshotsWithCommitID(final), "the overwrite must have landed exactly once")
 	assert.Equal(t, map[int64]string{1: "one", 2: "TWO", 3: "three"}, scanRows(t, ctx, final))
+}
+
+// TestCommitOverwriteKeepsFilesOfLandedAttempt covers definitive errors that
+// end a commit after an earlier send of the same commit landed. The orphan
+// sweep must never delete a file that the landed snapshot references.
+func TestCommitOverwriteKeepsFilesOfLandedAttempt(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	cases := []struct {
+		name           string
+		outcomes       []commitOutcome
+		reloadFailures int
+		wantErr        bool
+	}{
+		{
+			name:           "landed then diverged",
+			outcomes:       []commitOutcome{commitLandThenDiverged},
+			reloadFailures: 0,
+			wantErr:        false,
+		},
+		{
+			name:           "landed conflict then conflicts and every reload fails",
+			outcomes:       []commitOutcome{commitLandThenFail, commitConflict, commitConflict},
+			reloadFailures: 3,
+			wantErr:        true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			seedTbl, mem := newCOWTable(t, sc)
+			_ = appendCOWRows(t, ctx, seedTbl, map[int64]string{1: "one", 2: "two", 3: "three"})
+			cat := &scriptedCatalog{memCatalog: mem, outcomes: tc.outcomes}
+			comm, err := NewCommitter(cat.snapshot(), cat, CommitConfig{MaxRetries: 3}, reloadFailingFirst(cat, tc.reloadFailures, errReloadUnavailable), service.MockResources().Logger())
+			require.NoError(t, err)
+			defer comm.Close()
+			w := cowWriter(t, cat.snapshot(), "id")
+			w.committer = comm
+
+			err = w.Write(ctx, service.MessageBatch{cowMsg(t, "upsert", map[string]any{"id": 2, "payload": "TWO"})})
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			// A deleted data file makes the scan fail.
+			final := cat.snapshot()
+			assert.Equal(t, 1, countSnapshotsWithCommitID(final), "the overwrite must have landed exactly once")
+			assert.Equal(t, map[int64]string{1: "one", 2: "TWO", 3: "three"}, scanRows(t, ctx, final))
+		})
+	}
 }
 
 // TestCommitOverwriteCleanupRunsOnDefinitiveFailures is the counterweight to

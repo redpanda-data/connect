@@ -371,15 +371,15 @@ func TestMiningCycleReusesPreparedStatementsAcrossCycles(t *testing.T) {
 	assert.Equal(t, 1, fc.prepareCount("V$LOGMNR_CONTENTS"),
 		"the contents query must be prepared once (first cycle) and reused on every subsequent cycle")
 
-	assert.Equal(t, cycles, fc.queryCount("SELECT CURRENT_SCN FROM V$DATABASE"),
+	assert.Equal(t, cycles, fc.queryCount(currentSCNQuery),
 		"the CURRENT_SCN check must execute once per cycle")
-	assert.Equal(t, 1, fc.prepareCount("SELECT CURRENT_SCN FROM V$DATABASE"),
+	assert.Equal(t, 1, fc.prepareCount(currentSCNQuery),
 		"the CURRENT_SCN check must be prepared once (first cycle) and reused on every subsequent cycle")
 
 	require.NoError(t, lm.Close())
 	assert.Equal(t, 1, fc.closeCount("V$LOGMNR_CONTENTS"),
 		"the cached V$LOGMNR_CONTENTS statement must be closed exactly once")
-	assert.Equal(t, 1, fc.closeCount("SELECT CURRENT_SCN FROM V$DATABASE"),
+	assert.Equal(t, 1, fc.closeCount(currentSCNQuery),
 		"the cached CURRENT_SCN statement must be closed exactly once")
 
 	// A second Close() must be a genuine no-op - not just error-free, but
@@ -387,8 +387,105 @@ func TestMiningCycleReusesPreparedStatementsAcrossCycles(t *testing.T) {
 	require.NoError(t, lm.Close())
 	assert.Equal(t, 1, fc.closeCount("V$LOGMNR_CONTENTS"),
 		"a second Close() must not attempt to close the already-closed V$LOGMNR_CONTENTS statement again")
-	assert.Equal(t, 1, fc.closeCount("SELECT CURRENT_SCN FROM V$DATABASE"),
+	assert.Equal(t, 1, fc.closeCount(currentSCNQuery),
 		"a second Close() must not attempt to close the already-closed CURRENT_SCN statement again")
+}
+
+// TestQueryPositionDBNow checks that the database time is converted with the
+// database offset, like the timestamp of a redo row.
+func TestQueryPositionDBNow(t *testing.T) {
+	lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, &publisherStub{}, NewDefaultConfig(), nil, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+	conn, fc := newFakeSQLConn(t, nil)
+	fc.dbOffsetSecs = 19800 // +05:30
+
+	fc.dbNow = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	pos, err := lm.queryPosition(t.Context(), conn)
+	require.NoError(t, err)
+	redoTS := wallClockIn(fc.dbNow, lm.dbZone.zone)
+	assert.True(t, pos.dbNow.Equal(redoTS), "dbNow = %s, want %s", pos.dbNow, redoTS)
+	assert.True(t, pos.dbNow.Equal(time.Date(2026, 3, 1, 6, 30, 0, 0, time.UTC)))
+
+	fc.dbNow = time.Time{}
+	pos, err = lm.queryPosition(t.Context(), conn)
+	require.NoError(t, err)
+	assert.True(t, pos.dbNow.IsZero(), "NULL leaves it unknown")
+}
+
+func TestMiningCycleDBOffset(t *testing.T) {
+	t.Run("idle cycle stores the offset", func(t *testing.T) {
+		lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, &publisherStub{}, NewDefaultConfig(), nil, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+		conn, fc := newFakeSQLConn(t, nil)
+
+		for _, offsetSecs := range []int64{19800, -18000} {
+			// The database is at currentSCN, so the cycle returns early as caught up.
+			fc.currentSCN = lm.currentSCN
+			fc.dbOffsetSecs = offsetSecs
+
+			caughtUp, err := lm.miningCycle(t.Context(), conn)
+			require.NoError(t, err)
+			require.True(t, caughtUp)
+
+			require.NotNil(t, lm.dbZone.zone)
+			_, got := time.Now().In(lm.dbZone.zone).Zone()
+			assert.Equal(t, int(offsetSecs), got)
+		}
+		assert.Zero(t, fc.queryCount("V$LOGMNR_CONTENTS"), "an idle cycle must not query LogMiner contents")
+	})
+
+	t.Run("mined rows use each cycle's offset", func(t *testing.T) {
+		cfg := NewDefaultConfig()
+		pub := &publisherStub{}
+		lm := NewMiner(nil, []replication.UserTable{{Schema: "S", Name: "T"}}, pub, cfg, nil, service.MockResources().Metrics(), service.NewLoggerFromSlog(slog.Default()))
+
+		files := []*LogFile{{FileName: "redo01.log", FirstSCN: 1, NextSCN: 1_000_000, Sequence: 1, Type: "ONLINE", Thread: 1}}
+		conn, fc := newFakeSQLConn(t, files)
+
+		// LogMiner returns the host wall-clock time, which the driver labels UTC.
+		wallClock := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+		cycles := []struct {
+			offsetSecs int64
+			want       time.Time
+		}{
+			{offsetSecs: 19800, want: time.Date(2026, 3, 1, 6, 30, 0, 0, time.UTC)},  // +05:30
+			{offsetSecs: -18000, want: time.Date(2026, 3, 1, 17, 0, 0, 0, time.UTC)}, // -05:00
+		}
+		for i, c := range cycles {
+			startSCN := lm.currentSCN
+			fc.currentSCN = startSCN + uint64(lm.windowSize) + uint64(cfg.MinSCNWindowSize) + 1
+			fc.dbOffsetSecs = c.offsetSecs
+			xid := []byte(fmt.Sprintf("xid%05d", i))
+			// Operation codes 1 and 7 are LogMiner's INSERT and COMMIT.
+			fc.contentRows = func() driver.Rows {
+				return &staticContentRows{rows: [][]driver.Value{
+					{int64(startSCN + 1), `insert into "S"."T"("ID") values ('1');`, int64(1), "T", "S", wallClock, xid, nil, int64(0), "u", nil, nil},
+					{int64(startSCN + 2), nil, int64(7), nil, nil, wallClock, xid, int64(startSCN + 2), int64(0), "u", nil, nil},
+				}}
+			}
+
+			_, err := lm.miningCycle(t.Context(), conn)
+			require.NoError(t, err)
+
+			require.Len(t, pub.messages, i+1, "cycle %d", i)
+			msg := pub.messages[i]
+			assert.True(t, c.want.Equal(msg.Timestamp), "cycle %d: Timestamp = %s, want %s", i, msg.Timestamp.UTC(), c.want)
+			assert.True(t, c.want.Equal(msg.CommitTimestamp), "cycle %d: CommitTimestamp = %s, want %s", i, msg.CommitTimestamp.UTC(), c.want)
+		}
+	})
+}
+
+// staticContentRows implements driver.Rows over fixed V$LOGMNR_CONTENTS rows.
+type staticContentRows struct {
+	fakeContentRows
+	rows [][]driver.Value
+}
+
+func (r *staticContentRows) Next(dest []driver.Value) error {
+	if len(r.rows) == 0 {
+		return io.EOF
+	}
+	copy(dest, r.rows[0])
+	r.rows = r.rows[1:]
+	return nil
 }
 
 func TestReadChangesReturnsOnCancelDuringBackoff(t *testing.T) {
@@ -407,7 +504,7 @@ func TestReadChangesReturnsOnCancelDuringBackoff(t *testing.T) {
 	go func() { errCh <- lm.ReadChanges(ctx, 100) }()
 
 	require.Eventually(t, func() bool {
-		return fc.queryCount("SELECT CURRENT_SCN FROM V$DATABASE") >= 1
+		return fc.queryCount(currentSCNQuery) >= 1
 	}, 5*time.Second, 10*time.Millisecond, "the first mining cycle did not run")
 
 	cancel()
@@ -441,6 +538,10 @@ func newFakeSQLDB(t *testing.T, files []*LogFile) (*sql.DB, *fakeConn) {
 	return db, fc
 }
 
+// defaultMaxRedoBytes is the online redo log size fakeConn answers when
+// maxRedoBytes is unset.
+const defaultMaxRedoBytes = 100
+
 type fakeConn struct {
 	mu         sync.Mutex
 	logFiles   []*LogFile
@@ -449,10 +550,43 @@ type fakeConn struct {
 	prepares   []string
 	closes     []string
 	currentSCN uint64
+	// dbOffsetSecs is the database UTC offset returned alongside CURRENT_SCN.
+	dbOffsetSecs int64
+	// dbNow is the database time (SYSDATE) answered with CURRENT_SCN, as the
+	// driver returns a DATE: the wall clock labelled UTC. Zero answers NULL.
+	dbNow time.Time
 	// contentRows, when set, serves V$LOGMNR_CONTENTS queries instead of an empty result.
 	contentRows func() driver.Rows
 	// contentCalls records every V$LOGMNR_CONTENTS query with its bound args.
 	contentCalls []contentCall
+	// writtenRedoSCN is the MIN(LAST_REDO_CHANGE#) answered with the current
+	// SCN; 0 means the answered SCN+1, so the written-redo cap does not apply.
+	// writtenRedoNull answers NULL instead.
+	writtenRedoSCN  uint64
+	writtenRedoNull bool
+	// scnSeq, when non-empty, supplies successive CURRENT_SCN results; the
+	// last value repeats once it is exhausted. currentSCN is used otherwise.
+	scnSeq []uint64
+	// scnReads counts CURRENT_SCN queries answered.
+	scnReads int
+	// execCalls records every executed statement with its bound args.
+	execCalls []contentCall
+	// logRangeCalls records the bound args of every log file range query.
+	logRangeCalls [][]any
+	// logFilesFn, when set, supplies the log files of each range query given
+	// the number of CURRENT_SCN reads answered so far, instead of logFiles.
+	logFilesFn func(scnReads int) []*LogFile
+	// filterLogRange makes range queries return only the files overlapping the
+	// bound range, as the real query does.
+	filterLogRange bool
+	// maxRedoBytes answers SELECT MAX(BYTES) FROM V$LOG (0 means
+	// defaultMaxRedoBytes), and openThreads answers the open redo thread query
+	// (nil means thread 1) for the redo_volume window strategy.
+	maxRedoBytes uint64
+	openThreads  []int
+	// execErr, when set, is asked about every executed statement and fails it
+	// with the error it returns.
+	execErr func(query string) error
 }
 
 type contentCall struct {
@@ -527,6 +661,20 @@ func (c *fakeConn) closeCount(substr string) int {
 	return n
 }
 
+func (c *fakeConn) lastContentArgs(t *testing.T) []any {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.NotEmpty(t, c.contentCalls)
+	return c.contentCalls[len(c.contentCalls)-1].args
+}
+
+func (c *fakeConn) contentCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.contentCalls)
+}
+
 func (c *fakeConn) Prepare(query string) (driver.Stmt, error) {
 	c.mu.Lock()
 	c.prepares = append(c.prepares, query)
@@ -559,7 +707,27 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 	}
 	switch {
 	case strings.Contains(query, "CURRENT_SCN"):
-		return &fakeSCNRow{scn: c.currentSCN}, nil
+		scn := c.currentSCN
+		if len(c.scnSeq) > 0 {
+			scn = c.scnSeq[min(c.scnReads, len(c.scnSeq)-1)]
+		}
+		c.scnReads++
+		row := &fakeSCNRow{scn: scn}
+		if strings.Contains(query, "TIMEZONE_HOUR") {
+			row.offsetSecs = &c.dbOffsetSecs
+		}
+		if strings.Contains(query, "LAST_REDO_CHANGE#") {
+			// By default all redo up to the current SCN is written, so the cap
+			// does not apply. Tests script writtenRedoSCN (or its NULL).
+			written := c.writtenRedoSCN
+			if written == 0 {
+				written = scn + 1
+			}
+			row.written = &written
+			row.writtenNull = c.writtenRedoNull
+			row.dbNow = c.dbNow
+		}
+		return row, nil
 	case strings.Contains(query, "V$LOGMNR_CONTENTS"):
 		// By default no redo events are returned - most tests only care about
 		// how many times the query gets prepared/executed, not about the events
@@ -569,15 +737,64 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 			return c.contentRows(), nil
 		}
 		return &fakeContentRows{}, nil
+	case strings.Contains(query, "MAX(BYTES) FROM V$LOG"):
+		// redo_volume strategy: the largest online redo log size.
+		maxBytes := int64(defaultMaxRedoBytes)
+		if c.maxRedoBytes != 0 {
+			maxBytes = int64(c.maxRedoBytes)
+		}
+		return &fakeIntRows{col: "MAX(BYTES)", vals: []int64{maxBytes}}, nil
+	case strings.Contains(query, "THREAD# FROM V$THREAD"):
+		// redo_volume strategy: the open redo threads.
+		threads := c.openThreads
+		if len(threads) == 0 {
+			threads = []int{1}
+		}
+		vals := make([]int64, len(threads))
+		for i, th := range threads {
+			vals[i] = int64(th)
+		}
+		return &fakeIntRows{col: "THREAD#", vals: vals}, nil
 	default:
-		return &fakeRows{files: c.logFiles}, nil
+		files := c.logFiles
+		if c.logFilesFn != nil {
+			files = c.logFilesFn(c.scnReads)
+		}
+		if strings.Contains(query, "V$LOGFILE") {
+			var call []any
+			for _, a := range args {
+				call = append(call, a.Value)
+			}
+			c.logRangeCalls = append(c.logRangeCalls, call)
+			if c.filterLogRange && len(call) == 2 {
+				lo, hi := uint64(call[0].(int64)), uint64(call[1].(int64))
+				var in []*LogFile
+				for _, f := range files {
+					if (f.Status == logStatusCurrent || f.NextSCN >= lo) && f.FirstSCN <= hi {
+						in = append(in, f)
+					}
+				}
+				files = in
+			}
+		}
+		return &fakeRows{files: files}, nil
 	}
 }
 
-func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.execs = append(c.execs, query)
+	if c.execErr != nil {
+		if err := c.execErr(query); err != nil {
+			return nil, err
+		}
+	}
+	call := contentCall{query: query}
+	for _, a := range args {
+		call.args = append(call.args, a.Value)
+	}
+	c.execCalls = append(c.execCalls, call)
 	return driver.ResultNoRows, nil
 }
 
@@ -649,14 +866,47 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// fakeSCNRow implements driver.Rows over a single CURRENT_SCN value, satisfying
-// miningCycle's `SELECT CURRENT_SCN FROM V$DATABASE` query.
-type fakeSCNRow struct {
-	scn  uint64
-	done bool
+// fakeIntRows implements driver.Rows over a single integer column.
+type fakeIntRows struct {
+	col  string
+	vals []int64
+	idx  int
 }
 
-func (*fakeSCNRow) Columns() []string { return []string{"CURRENT_SCN"} }
+func (r *fakeIntRows) Columns() []string { return []string{r.col} }
+
+func (*fakeIntRows) Close() error { return nil }
+
+func (r *fakeIntRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	dest[0] = r.vals[r.idx]
+	r.idx++
+	return nil
+}
+
+// fakeSCNRow implements driver.Rows over a single CURRENT_SCN value and, when
+// offsetSecs is set, the UTC offset column of miningCycle's currentSCNQuery.
+type fakeSCNRow struct {
+	scn        uint64
+	offsetSecs *int64
+	written    *uint64
+	// writtenNull answers the written column with NULL.
+	writtenNull bool
+	dbNow       time.Time
+	done        bool
+}
+
+func (r *fakeSCNRow) Columns() []string {
+	if r.written != nil {
+		return []string{"CURRENT_SCN", "OFFSET", "WRITTEN", "DB_NOW"}
+	}
+	if r.offsetSecs != nil {
+		return []string{"CURRENT_SCN", "OFFSET"}
+	}
+	return []string{"CURRENT_SCN"}
+}
 
 func (*fakeSCNRow) Close() error { return nil }
 
@@ -665,6 +915,19 @@ func (r *fakeSCNRow) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	dest[0] = int64(r.scn)
+	if r.offsetSecs != nil {
+		dest[1] = *r.offsetSecs
+	}
+	if r.written != nil {
+		dest[2] = int64(*r.written)
+		if r.writtenNull {
+			dest[2] = nil
+		}
+		dest[3] = nil
+		if !r.dbNow.IsZero() {
+			dest[3] = r.dbNow
+		}
+	}
 	r.done = true
 	return nil
 }

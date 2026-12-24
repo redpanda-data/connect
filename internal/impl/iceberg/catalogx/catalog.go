@@ -27,15 +27,28 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/syncx"
 )
 
-// Client wraps the iceberg-go REST catalog client.
+// Client gives namespace-scoped access to an iceberg-go catalog. When a call
+// fails with an authorization error, the Client gets a new catalog from its
+// Loader and tries the call again one time.
 type Client struct {
-	url       string
-	opts      []rest.Option
+	load      Loader
 	namespace []string
 	mu        *syncx.RWMutex
 
-	catalog atomic.Pointer[rest.Catalog]
+	catalog atomic.Pointer[loadedCatalog]
 }
+
+// Loader returns the catalog that a Client sends its calls to. The Client calls
+// it one time in NewClient, and again after each authorization error, so a
+// Loader must return a catalog with current credentials on each call.
+// RESTLoader is the production Loader. Tests can use a Loader that returns a
+// local catalog, for example the iceberg-go hadoop catalog on a temporary
+// directory.
+type Loader func(ctx context.Context) (catalog.Catalog, error)
+
+// loadedCatalog boxes the interface value, because atomic.Pointer needs a
+// concrete type.
+type loadedCatalog struct{ catalog.Catalog }
 
 // Config holds the catalog configuration.
 type Config struct {
@@ -68,9 +81,44 @@ type Config struct {
 	TLSSkipVerify bool
 }
 
-// NewCatalogClient creates a new REST catalog client.
+// NewCatalogClient creates a Client for namespace on the REST catalog that cfg
+// describes.
 func NewCatalogClient(ctx context.Context, cfg Config, namespace []string) (*Client, error) {
-	// Build options for REST catalog
+	return NewClient(ctx, RESTLoader(cfg), namespace)
+}
+
+// NewClient creates a Client for namespace on the catalogs that load returns.
+// It calls load one time and returns its error.
+func NewClient(ctx context.Context, load Loader, namespace []string) (*Client, error) {
+	c := &Client{
+		load:      load,
+		namespace: namespace,
+		mu:        syncx.NewRWMutex(),
+	}
+	if err := c.refreshCatalog(ctx); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// RESTLoader returns a Loader that creates a new REST catalog from cfg on each
+// call. A cfg with an unsupported auth type gives a Loader that always fails.
+func RESTLoader(cfg Config) Loader {
+	opts, err := restOptions(cfg)
+	if err != nil {
+		return func(context.Context) (catalog.Catalog, error) { return nil, err }
+	}
+	return func(ctx context.Context) (catalog.Catalog, error) {
+		restCatalog, err := rest.NewCatalog(ctx, "rest", cfg.URL, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("creating REST catalog: %w", redact.Error(err, redact.Conns(cfg.URL)))
+		}
+		return restCatalog, nil
+	}
+}
+
+// restOptions converts cfg to the options of the iceberg-go REST catalog.
+func restOptions(cfg Config) ([]rest.Option, error) {
 	var opts []rest.Option
 
 	// Configure authentication
@@ -123,17 +171,7 @@ func NewCatalogClient(ctx context.Context, cfg Config, namespace []string) (*Cli
 		}))
 	}
 
-	c := &Client{
-		url:       cfg.URL,
-		opts:      opts,
-		namespace: namespace,
-		mu:        syncx.NewRWMutex(),
-	}
-	// Create REST catalog
-	if err := c.refreshCatalog(ctx); err != nil {
-		return nil, err
-	}
-	return c, nil
+	return opts, nil
 }
 
 func isAuthErr(err error) bool {
@@ -302,27 +340,21 @@ func (c *Client) refreshCatalog(ctx context.Context) error {
 		return nil
 	}
 	defer c.mu.Unlock()
-	// Create REST catalog
-	restCatalog, err := rest.NewCatalog(
-		ctx,
-		"rest",
-		c.url,
-		c.opts...,
-	)
+	cat, err := c.load(ctx)
 	if err != nil {
-		return fmt.Errorf("creating REST catalog: %w", redact.Error(err, redact.Conns(c.url)))
+		return err
 	}
-	c.catalog.Store(restCatalog)
+	c.catalog.Store(&loadedCatalog{cat})
 	return nil
 }
 
 func (c *Client) loadCatalog() catalog.Catalog {
-	return c.catalog.Load()
+	return c.catalog.Load().Catalog
 }
 
 // TableIO returns a table.CatalogIO view of the client — the interface a
 // *table.Table binds its commits and refreshes to. It resolves the client's
-// current underlying REST catalog on every call, so the returned value stays
+// current underlying catalog on every call, so the returned value stays
 // valid across the auth-driven catalog refreshes the client performs
 // internally.
 func (c *Client) TableIO() table.CatalogIO {

@@ -43,6 +43,8 @@ type testPackage struct {
 	Timeout    string `json:"timeout,omitempty"`
 	Skip       bool   `json:"skip,omitempty"`
 	SkipReason string `json:"skip_reason,omitempty"`
+	// CGO must match the field in cmd/tools/integration, so that generate keeps it when it rewrites packages.json.
+	CGO bool `json:"cgo,omitempty"`
 }
 
 func main() {
@@ -141,8 +143,13 @@ func loadExisting() (map[string]testPackage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Unknown keys are an error: a key that testPackage does not know (a typo,
+	// or a field added only to TestPackage in cmd/tools/integration) would be
+	// dropped from packages.json by generate without a warning.
 	var pkgs []testPackage
-	if err := json.Unmarshal(data, &pkgs); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pkgs); err != nil {
 		return nil, err
 	}
 	m := make(map[string]testPackage, len(pkgs))

@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"slices"
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 )
@@ -84,14 +83,9 @@ func registerWithSchemaRegistryHeader() {
 				return nil, fmt.Errorf("schema ID must be a number, got %T", v)
 			}
 
-			n := len(messageBytes)
-			messageBytes = slices.Grow(messageBytes, 5)
-			messageBytes = append(messageBytes, 0, 0, 0, 0, 0)
-			copy(messageBytes[5:n+5], messageBytes[0:n])
-			messageBytes[0] = 0
-			binary.BigEndian.PutUint32(messageBytes[1:5], schemaID)
-
-			return messageBytes, nil
+			out := make([]byte, 5, 5+len(messageBytes))
+			binary.BigEndian.PutUint32(out[1:5], schemaID)
+			return append(out, messageBytes...), nil
 		}, nil
 	})
 }

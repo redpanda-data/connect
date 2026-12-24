@@ -141,3 +141,55 @@ BenchmarkStreamMessages-14    200000    2022 ns/op    574.61 MB/s    10224 B/op 
 - With no `batching` policy and `batch_transactions` off (the default), the input's consumer still emits one message per row, so end-to-end throughput in that configuration is bounded by the consumer stage rather than the reader.
 
 **Pending (real-endpoint phase):** the Docker harness in [`internal/impl/postgresql/bench/`](../../internal/impl/postgresql/bench/) (cart table, GOMAXPROCS 1/2/4/8) for the default configuration, `batch_transactions: true`, and `batching.count: 1000`, plus a rerun of the AWS orders-cdc scenario. Both need an enterprise license on the bench host; results will be appended here as a further dated section when run.
+
+---
+
+## CDC / Snapshot: suite contract, and how a run stops (2026-12-02, CON-649)
+
+**What changed in the suite:**
+- It now follows the benchmark suite contract (`cmd/tools/bench/README.md`). `task bench:start SUITE=postgres_cdc` runs the whole benchmark and writes a `result.json`. The `bench:users` and `bench:cart` tasks are replaced by the scenarios `snapshot-wide` and `snapshot-narrow`.
+- `benchmark_config.yaml` measures the blocking snapshot again (`stream_snapshot: true`, no mapping, `benchmark` processor plus `drop`), which is what the tables above measured. The incremental-snapshot setup it held since #5145 is now `benchmark_config_incremental.yaml`. With that setup in the measured config, the two snapshot tasks passed `stream_snapshot=true` to a config with incremental snapshot enabled, a combination the input rejects.
+- The input is wrapped in `read_until` with an idle timeout so that the run stops by itself. Results from this date on are measured with that wrap.
+- The data scripts take the row count and the size of the text column as `psql` variables (`ROWS`, `ROW_BYTES`). The defaults are the old sizes: 150,000 rows of about 650 KB for `users`, 10,000,000 rows of about 520 B for `cart`.
+
+**Environment:** Apple M4 Pro, 14 cores, macOS, Go 1.27.4; PostgreSQL 16 in Docker Desktop (14 CPUs, 7.75 GiB). This is a different machine from the tables above, so the numbers are not comparable with them.
+
+**Default-size run of `snapshot-narrow`** (10,000,000 rows, `batching.count: 1000`, all cores, first run after the load), recorded in [`data/postgres_cdc/2026-12-02-snapshot-narrow.json`](data/postgres_cdc/2026-12-02-snapshot-narrow.json):
+
+| Metric | Value |
+|---|---|
+| Messages | 10,000,000 of 10,000,000 |
+| Median throughput | 452,304 msg/sec, 274 MB/sec |
+| Peak | 593,000 msg/sec |
+| Active window | 24 one-second samples |
+
+**Default-size run of `snapshot-wide`** (150,000 rows of 650,000 characters of text, `batching.count: 1000`, all cores, first run after the load), recorded in [`data/postgres_cdc/2026-12-02-snapshot-wide.json`](data/postgres_cdc/2026-12-02-snapshot-wide.json):
+
+| Metric | Value |
+|---|---|
+| Messages | 150,000 of 150,000 |
+| Median throughput | 1,000 msg/sec, 650 MB/sec |
+| Mean throughput | 1,456 msg/sec, 947 MB/sec |
+| Peak | 3,000 msg/sec, 1,951 MB/sec |
+| Active window | 103 one-second samples |
+
+- Every sample is a whole number of batches: 1,000, 2,000 or 3,000 rows in a second, because a batch is 1,000 rows (650 MB). That is why the median is exactly 1,000. With batches this coarse the mean describes the run better than the median; a smaller `BATCH` gives a finer reading.
+- The `users` table holds 91 GB of text and takes 1.2 GB on disk. The text of each row repeats one short pattern, so PostgreSQL stores it compressed. The snapshot reads and emits the full 91 GB, but the disk it reads from is small: this scenario measures decompression and transfer, not disk I/O.
+
+**Does the wrap change the numbers?** The same comparison as on the DynamoDB suite (`dynamodb-cdc.md`, same date), here with a window of about 20 samples: the 10M-row `cart` table loaded once, then `task bench:rerun` alternating between the suite's config and a copy without the `read_until` layer, which the helper interrupts after five samples without a message. The figure is `summary.median_msg_s` of each run.
+
+| Run | Wrapped (msg/s) | Unwrapped (msg/s) |
+|---|---|---|
+| 1 | 453,000 | 589,000 |
+| 2 | 576,000 | 482,000 |
+| 3 | 571,764 | 522,000 |
+| 4 | 566,000 | 566,000 |
+| **Median** | **568,882** | **544,000** |
+
+Every run, wrapped or not, ended with status `ok`, logged its `total stats` line, and counted exactly 10,000,000 messages.
+
+- The wrapped median is 104.6% of the unwrapped one. The wrap has no measurable cost: the difference between the two columns is smaller than the spread inside each (453,000 to 576,000 wrapped, 482,000 to 589,000 unwrapped).
+- The first wrapped run was the first run on freshly loaded data, like the recorded run above, and both sit near 453,000 msg/sec. Later runs are faster with either config. PostgreSQL had not cached the table yet: compare runs taken after a first one.
+- With this spread, a difference between two builds of less than about 10% cannot be read from one run each. Take several.
+
+**Still pending from the 2026-09-17 section:** the `GOMAXPROCS` 1/2/4/8 sweep for the default configuration and `batch_transactions: true`, and the rerun of the AWS orders-cdc scenario. The suite can now do the sweep with `task bench:rerun SUITE=postgres_cdc SCENARIO=snapshot-narrow CORES=<n>`.

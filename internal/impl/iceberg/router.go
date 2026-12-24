@@ -42,10 +42,13 @@ type SchemaEvolutionConfig struct {
 	// PartitionSpec is an interpolated string that produces a partition spec expression
 	// when evaluated against the first message (e.g., "(year(ts), bucket(16, id))").
 	PartitionSpec *service.InterpolatedString
-	// TableLocation is a prefix used to derive table locations when the catalog
-	// does not automatically assign them (e.g., AWS Glue). When set, new table
-	// locations are derived as {prefix}{namespace}/{table}.
-	TableLocation string
+	// TableLocation is an interpolated prefix used to derive table locations
+	// when the catalog does not automatically assign them (e.g., AWS Glue).
+	// Nil means the catalog assigns the location. createTable resolves it
+	// against the first message of the batch that creates the table, and
+	// derives the location as {prefix}/{namespace}/{table}. It is not read
+	// again for an existing table.
+	TableLocation *service.InterpolatedString
 	// SchemaMetadata is the name of a message metadata field containing a schema.Common
 	// definition for determining column types during schema evolution.
 	SchemaMetadata string
@@ -99,6 +102,10 @@ type tableEntry struct {
 	// commit per generation. Created lazily in createWriter under mu; the set
 	// carries its own lock, so committers share it race-safely.
 	prohibitedProps *prohibitedKeySet
+	// maintenance persists, for the same reason, the table's maintenance
+	// record: the pass interval and the once-per-table warnings (see
+	// CommitConfig.Maintenance).
+	maintenance *tableMaintenanceState
 }
 
 // cachedProbeErr returns the negative-cached probe-bound error when it was
@@ -135,7 +142,11 @@ func (e *tableEntry) noteProbeErr(tbl *table.Table, err error) bool {
 
 // Router routes message batches to per-table writers.
 type Router struct {
-	catalogCfg    catalogx.Config
+	// loadCatalog gives the catalog of each catalog client the router
+	// creates. NewRouter sets the REST loader. Tests in this package set a
+	// local catalog, so the recovery paths of writeWithRetry run without a
+	// catalog server.
+	loadCatalog   catalogx.Loader
 	namespaceStr  *service.InterpolatedString
 	tableStr      *service.InterpolatedString
 	caseSensitive bool
@@ -183,7 +194,7 @@ func NewRouter(
 	logger *service.Logger,
 ) *Router {
 	return &Router{
-		catalogCfg:    catalogCfg,
+		loadCatalog:   catalogx.RESTLoader(catalogCfg),
 		namespaceStr:  namespaceStr,
 		tableStr:      tableStr,
 		caseSensitive: caseSensitive,
@@ -216,8 +227,17 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 	}
 
-	// Group messages by table key
-	groups := make(map[tableKey]service.MessageBatch)
+	// Group messages by table key. A group keeps the index in batch of each of
+	// its messages, so that an error marks only the messages of its group.
+	// groups is in the order of the first message of each table, so the
+	// write order does not change from one run to the next.
+	type group struct {
+		key     tableKey
+		batch   service.MessageBatch
+		indexes []int
+	}
+	var groups []*group
+	byKey := make(map[tableKey]*group)
 
 	nsExec := batch.InterpolationExecutor(r.namespaceStr)
 	tableExec := batch.InterpolationExecutor(r.tableStr)
@@ -233,17 +253,47 @@ func (r *Router) Route(ctx context.Context, batch service.MessageBatch) error {
 		}
 
 		key := tableKey{namespace: ns, table: tbl}
-		groups[key] = append(groups[key], msg)
+		g, exists := byKey[key]
+		if !exists {
+			g = &group{key: key}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.batch = append(g.batch, msg)
+		g.indexes = append(g.indexes, i)
 	}
 
-	// Write each group to its writer with retry loop
-	for key, groupBatch := range groups {
-		if err := r.writeWithRetry(ctx, key, groupBatch); err != nil {
-			return err
+	// Each group is a separate commit to a separate table, so a group can
+	// commit when another group fails. Thus write every group, and mark only
+	// the messages of the failed groups. If the error marks the whole batch,
+	// the input sends the whole batch again, and the groups that committed
+	// write their rows a second time.
+	//
+	// After the context is done, the Router fails the other groups without a
+	// write: a failed write closes the cached writer of its table.
+	var errs []error
+	failed := make(map[int]error)
+	for _, g := range groups {
+		err := ctx.Err()
+		if err == nil {
+			err = r.writeWithRetry(ctx, g.key, g.batch)
+		}
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for _, i := range g.indexes {
+			failed[i] = err
 		}
 	}
-
-	return nil
+	if len(errs) == 0 {
+		return nil
+	}
+	batchErr := service.NewBatchError(batch, errors.Join(errs...))
+	for i, err := range failed {
+		batchErr.Failed(i, err)
+	}
+	return batchErr
 }
 
 // writeWithRetry writes a batch to a table with retry loop for schema evolution.
@@ -360,7 +410,7 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -385,13 +435,80 @@ func (r *Router) createNamespace(ctx context.Context, key tableKey, entry *table
 	return nil
 }
 
+// resolveTableLocation returns the location to pass to CreateTable for a new
+// table. The result is one of:
+//   - "": the catalog assigns the location. table_location is unset, or the
+//     first message resolves it to an empty prefix.
+//   - {prefix}/{namespace}/{table}: the output sets the location.
+//   - An error: the prefix does not resolve, or the location is unsafe (see
+//     checkTableLocation).
+func (r *Router) resolveTableLocation(batch service.MessageBatch, nsParts []string, table string) (string, error) {
+	// Case: table_location is unset. The catalog assigns the location.
+	if r.schemaEvoCfg.TableLocation == nil {
+		return "", nil
+	}
+
+	// The table location is the path where the catalog, this writer and every
+	// engine that reads the table expect the data and metadata files of the
+	// table. The output sets it one time, in CreateTable, and never changes
+	// it. So the first message of the batch that creates the table sets the
+	// prefix for the life of the table, and later messages that resolve to a
+	// different prefix still go to this location. Route groups the batch by
+	// table before this call, so the first message belongs to this table.
+	prefix, err := batch.TryInterpolatedString(0, r.schemaEvoCfg.TableLocation)
+	if err != nil {
+		return "", fmt.Errorf("interpolating table location: %w", err)
+	}
+
+	// Case: the prefix is empty. The catalog assigns the location, the same as
+	// when table_location is unset. The location never changes later, so warn
+	// when interpolation gives the empty prefix: it is likely a config mistake
+	// such as `.or("")` on a missing metadata key. A static empty prefix is a
+	// choice and does not warn.
+	if prefix == "" {
+		if _, static := r.schemaEvoCfg.TableLocation.Static(); !static {
+			r.logger.Warnf("schema_evolution.table_location resolved to an empty prefix for table %s.%s, the catalog assigns the location", strings.Join(nsParts, "."), table)
+		}
+		return "", nil
+	}
+
+	// Case: the output sets the location. Check the full location, because
+	// the namespace and the table can come from message data too.
+	location := tableLocationFor(prefix, nsParts, table)
+	if err := checkTableLocation(location); err != nil {
+		return "", err
+	}
+	return location, nil
+}
+
+// checkTableLocation rejects a table location that splits the table across
+// two paths. The catalog stores the location as given, but the iceberg-go
+// location provider builds data file paths with a URL round trip. That round
+// trip escapes characters such as a space or "|" and removes empty, "." and
+// ".." segments, so the data files go to a different path than the catalog
+// location. The check asks the location provider of the writer, and not a list
+// of characters, so it agrees with the writer. createTable does not enable the
+// object storage layout, so the default provider applies and nil properties
+// select it.
+func checkTableLocation(location string) error {
+	provider, err := table.LoadLocationProvider(location, nil)
+	if err != nil {
+		return fmt.Errorf("parsing table location: %w", err)
+	}
+	// An empty file name gives the data directory itself.
+	if dataPath := provider.NewDataLocation(""); dataPath != location+"/data" {
+		return fmt.Errorf("table location %q is unsafe: the writer would put data files under %q", location, dataPath)
+	}
+	return nil
+}
+
 // createTable creates a new table with schema inferred from the first message.
 func (r *Router) createTable(ctx context.Context, key tableKey, batch service.MessageBatch, entry *tableEntry) error {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -452,16 +569,25 @@ func (r *Router) createTable(ctx context.Context, key tableKey, batch service.Me
 	if partitionSpec != nil {
 		createOpts = append(createOpts, catalog.WithPartitionSpec(partitionSpec))
 	}
-	if r.schemaEvoCfg.TableLocation != "" {
-		location := tableLocationFor(r.schemaEvoCfg.TableLocation, nsParts, key.table)
+	// Resolve the location after the existence check above. A batch that
+	// lost the create race must not fail on a location that is never used.
+	location, err := r.resolveTableLocation(batch, nsParts, key.table)
+	if err != nil {
+		return err
+	}
+	if location != "" {
 		createOpts = append(createOpts, catalog.WithLocation(location))
 	}
 	// Pin the timestamp encoding at birth: tables created by this connector
 	// are spec-encoded from their first file, so the footer-probe bootstrap
 	// (resolveTimestampEncoding) never has to run for them.
-	createOpts = append(createOpts, catalog.WithProperties(iceberg.Properties{
+	// The table_properties keys go in the same call. A catalog that refuses
+	// one fails the create, and its error names the key.
+	props := iceberg.Properties{
 		icebergx.TimestampEncodingProperty: icebergx.TimestampEncodingSpec.String(),
-	}))
+	}
+	maps.Copy(props, r.commitCfg.TableProperties)
+	createOpts = append(createOpts, catalog.WithProperties(props))
 
 	// Create the table
 	_, err = client.CreateTable(ctx, key.table, schema, createOpts...)
@@ -674,7 +800,7 @@ func (r *Router) evolveSchema(ctx context.Context, key tableKey, schemaErr *Batc
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -763,7 +889,7 @@ func (r *Router) makeColumnOptional(ctx context.Context, key tableKey, reqNullEr
 	defer entry.mu.Unlock()
 
 	nsParts := strings.Split(key.namespace, ".")
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -857,7 +983,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	nsParts := strings.Split(key.namespace, ".")
 
 	// Create catalog client for this namespace
-	client, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+	client, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 	if err != nil {
 		return nil, fmt.Errorf("creating catalog client: %w", err)
 	}
@@ -888,7 +1014,7 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 	// reloadTable creates a fresh catalog client and reloads the table,
 	// allowing the committer to recover from stale metadata or auth errors.
 	reloadTable := func(ctx context.Context) (*table.Table, error) {
-		rc, err := catalogx.NewCatalogClient(ctx, r.catalogCfg, nsParts)
+		rc, err := catalogx.NewClient(ctx, r.loadCatalog, nsParts)
 		if err != nil {
 			return nil, fmt.Errorf("creating catalog client for table reload: %w", err)
 		}
@@ -945,6 +1071,10 @@ func (r *Router) createWriter(ctx context.Context, key tableKey, entry *tableEnt
 		entry.prohibitedProps = newProhibitedKeySet()
 	}
 	commitCfg.ProhibitedKeys = entry.prohibitedProps
+	if entry.maintenance == nil {
+		entry.maintenance = newTableMaintenanceState()
+	}
+	commitCfg.Maintenance = entry.maintenance
 	comm, err := NewCommitter(committerTbl, client.TableIO(), commitCfg, reloadTable, r.logger)
 	if err != nil {
 		return nil, fmt.Errorf("creating committer: %w", err)

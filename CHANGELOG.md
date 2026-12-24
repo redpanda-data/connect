@@ -3,6 +3,163 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.124.0 - 2026-12-17
+
+### Added
+
+- iceberg: Added iceberg_commits_total counter with outcome labels (success, conflict, rejected, stage_failed, unknown_state) to track commit transaction results and failure rates. ([@Leward](https://github.com/Leward), [#5375](https://github.com/redpanda-data/connect/pull/5375))
+- iceberg: Added table_properties configuration to set Iceberg table properties on new tables, with startup validation for connector and reserved keys. ([@Leward](https://github.com/Leward), [#5380](https://github.com/redpanda-data/connect/pull/5380))
+- iceberg: Extended table_properties to apply to existing Iceberg tables through a maintenance pass that stages new properties in separate commits. ([@Leward](https://github.com/Leward), [#5381](https://github.com/redpanda-data/connect/pull/5381))
+- 
+### Fixed
+
+- beanstalkd: Fixed beanstalkd input to reject invalid job body sizes instead of crashing, and improved job ack handling to match replies with commands. ([@squiidz](https://github.com/squiidz), [#5401](https://github.com/redpanda-data/connect/pull/5401))
+- javascript: Fixed null argument parsing to return an error instead of panicking. ([@squiidz](https://github.com/squiidz), [#5399](https://github.com/redpanda-data/connect/pull/5399))
+- kafka: Fixed checkpointer registration of unordered reader batches to register them in flush order instead of read order. ([@squiidz](https://github.com/squiidz), [#5390](https://github.com/redpanda-data/connect/pull/5390))
+- oracledb_cdc: Improved golden file testing for Oracle CDC schema types to properly validate timestamp conversions and ensure all published columns are present in the schema. ([@josephwoodward](https://github.com/josephwoodward), [#5047](https://github.com/redpanda-data/connect/pull/5047))
+- oracledb_cdc: Fixed corruption of multibyte CLOBs and NCLOBs spanning multiple LOB_WRITE chunks by assembling fragments using character offsets instead of UTF-8 byte offsets. ([@josephwoodward](https://github.com/josephwoodward), [#5208](https://github.com/redpanda-data/connect/pull/5208))
+- oracledb_cdc: Fixed LOB value delivery to ensure the last value written to a row is delivered instead of stale or incorrect values when LOBs are rewritten, trimmed, or moved between rows in a transaction. ([@josephwoodward](https://github.com/josephwoodward), [#5360](https://github.com/redpanda-data/connect/pull/5360))
+- oracledb_cdc: Fixed discard log matching in streaming tests to match by transaction ID instead of any discard message, preventing false matches from other transactions. ([@josephwoodward](https://github.com/josephwoodward), [#5392](https://github.com/redpanda-data/connect/pull/5392))
+- postgres_cdc: Fixed WAL position confirmation to stamp and confirm each change's WALStart instead of WALStart plus payload length, preventing transaction skips on restart. ([@Leward](https://github.com/Leward), [#5403](https://github.com/redpanda-data/connect/pull/5403))
+- prometheus: Fixed metric label value handling to replace invalid UTF-8 instead of panicking. ([@squiidz](https://github.com/squiidz), [#5398](https://github.com/redpanda-data/connect/pull/5398))
+- prometheus: Fixed metric registration to skip metrics with conflicting types instead of panicking when a _ns timer conflicts with an existing _seconds metric. ([@squiidz](https://github.com/squiidz), [#5409](https://github.com/redpanda-data/connect/pull/5409))
+- salesforce_cdc: Fixed snapshot cursor handling to remain on the current page until the last row is flushed before advancing. ([@squiidz](https://github.com/squiidz), [#5388](https://github.com/redpanda-data/connect/pull/5388))
+- salesforce_cdc: Fixed checkpoint handling to prevent late acknowledgements from erasing replay IDs when executors are replaced. ([@squiidz](https://github.com/squiidz), [#5389](https://github.com/redpanda-data/connect/pull/5389))
+- salesforce_cdc: Fixed snapshot cursor resumption to track by sObject name instead of list position, and handle sObjects that disappear or fail during describe. ([@squiidz](https://github.com/squiidz), [#5395](https://github.com/redpanda-data/connect/pull/5395))
+- snowflake_streaming: Fixed schema evolution to properly quote column names when dropping NOT NULL constraints. ([@squiidz](https://github.com/squiidz), [#5387](https://github.com/redpanda-data/connect/pull/5387))
+- mysql_cdc: Take snapshot DECIMAL precision from the declared column type. ([@josephwoodward](https://github.com/josephwoodward), [#5421](https://github.com/redpanda-data/connect/pull/5421))
+
+### Changed
+
+- aws_dynamodb_cdc: Added Enterprise licence requirement check to AWS DynamoDB CDC input to enforce licensing at component creation. ([@josephwoodward](https://github.com/josephwoodward), [#5405](https://github.com/redpanda-data/connect/pull/5405))
+- mongodb_cdc: Simplified MongoDB CDC stream start logic by having loadIncSnapshotState return only progress instead of also returning the resume token. ([@Leward](https://github.com/Leward), [#5376](https://github.com/redpanda-data/connect/pull/5376))
+- mongodb_cdc: Consolidated MongoDB CDC stream start decision into a single planStreamStart function to make the stream position logic more explicit and testable. ([@Leward](https://github.com/Leward), [#5378](https://github.com/redpanda-data/connect/pull/5378))
+- postgres_cdc: Refactored PostgreSQL CDC WAL position confirmation logic into a single confirmLedger to centralize the confirmation rule. ([@Leward](https://github.com/Leward), [#5402](https://github.com/redpanda-data/connect/pull/5402))
+
+## 4.123.0 - 2026-12-11
+
+### Added
+
+- otlp: Added root_cas and root_cas_file options to OTLP output TLS configuration to support collectors with certificates signed by private authorities. ([@Jeffail](https://github.com/Jeffail), [#5374](https://github.com/redpanda-data/connect/pull/5374))
+- sftp: Added atomic_writes option to SFTP output to safely write messages by using temporary files and atomic rename operations, preventing readers from accessing incomplete files. ([@Leward](https://github.com/Leward), [#5175](https://github.com/redpanda-data/connect/pull/5175))
+
+### Fixed
+
+- iceberg: Fixed batch writes to multiple Iceberg tables so that only messages from failed tables are retried, preventing duplicate writes to successful tables. ([@Leward](https://github.com/Leward), [#5358](https://github.com/redpanda-data/connect/pull/5358))
+- mongodb_cdc: Fixed MongoDB CDC snapshot reads on sharded clusters to report non-zero operation times by using the resume token's cluster time when mongos lacks majority optime. ([@Leward](https://github.com/Leward), [#5377](https://github.com/redpanda-data/connect/pull/5377))
+
+### Changed
+
+- oracledb_cdc: Enhanced Oracle CDC to replay open transactions from their start to prevent losing rows that LogMiner returns late, with new max_transaction_age setting and oldest transaction age monitoring. ([@josephwoodward](https://github.com/josephwoodward), [#5373](https://github.com/redpanda-data/connect/pull/5373))
+- sftp: Changed SFTP output with all-bytes codec to close and replace the target file after each message instead of appending, matching documented behavior. ([@Leward](https://github.com/Leward), [#5383](https://github.com/redpanda-data/connect/pull/5383))
+
+## 4.122.0 - 2026-12-08
+
+### Added
+
+- general: Added gzip compression support and proper partial success handling to OTLP/HTTP trace exports with per-span error handling. ([@Jeffail](https://github.com/Jeffail), [#5361](https://github.com/redpanda-data/connect/pull/5361))
+- kafka: Added timestamp-based start offset support allowing Kafka inputs to start consumption from a specific RFC 3339 timestamp. ([@alenkacz](https://github.com/alenkacz), [#5343](https://github.com/redpanda-data/connect/pull/5343))
+- mongodb_cdc: Added merged change stream from collection-level streams with configurable credit-based flow control and deterministic ordering. ([@Leward](https://github.com/Leward), [#5310](https://github.com/redpanda-data/connect/pull/5310))
+- mongodb_cdc: Added stream_scope configuration option to open one change stream per collection for improved least-privilege security. ([@Leward](https://github.com/Leward), [#5312](https://github.com/redpanda-data/connect/pull/5312))
+- mongodb_cdc: Added mergeOrder to correctly order events from multiple collection-level change streams matching database-level stream behavior. ([@Leward](https://github.com/Leward), [#5328](https://github.com/redpanda-data/connect/pull/5328))
+- oracledb_cdc: Added unbounded_number_handling option to emit Oracle NUMBER columns with unlimited precision as float64 values for performance. ([@josephwoodward](https://github.com/josephwoodward), [#5348](https://github.com/redpanda-data/connect/pull/5348))
+- otlp: Added interpolate_header_values option to OTLP outputs to control whether header values are interpolated as expressions. ([@Jeffail](https://github.com/Jeffail), [#5337](https://github.com/redpanda-data/connect/pull/5337))
+- otlp: Added partial_success handling and drop_on_status option to OTLP outputs to properly handle partial rejections from collectors. ([@Jeffail](https://github.com/Jeffail), [#5345](https://github.com/redpanda-data/connect/pull/5345))
+- otlp: Added gzip compression support to otlp_http output and input to reduce bandwidth and comply with OTLP specification. ([@Jeffail](https://github.com/Jeffail), [#5346](https://github.com/redpanda-data/connect/pull/5346))
+
+### Fixed
+
+- confluent: Fixed Debezium Year and MicroTimestamp type decoding to correctly handle dates and timestamps across the full range. ([@Leward](https://github.com/Leward), [#5296](https://github.com/redpanda-data/connect/pull/5296))
+- oracledb_cdc: Do not mine past redo the log writer has not written. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
+
+### Changed
+
+- general: Upgraded Benthos to v4.86.0 with significant error handling improvements for strict mode and batch message processing. ([@Jeffail](https://github.com/Jeffail), [#5349](https://github.com/redpanda-data/connect/pull/5349))
+- mongodb_cdc: Change streams now use a stream interface internally, enabling future optimizations for collection-level streams. ([@Leward](https://github.com/Leward), [#5309](https://github.com/redpanda-data/connect/pull/5309))
+- mongodb_cdc: Change streams now report their own idle position, enabling accurate resumption for merged collection-level streams. ([@Leward](https://github.com/Leward), [#5351](https://github.com/redpanda-data/connect/pull/5351))
+- mongodb_cdc: Centralized position storage through positionStore to ensure consistent ordering of progress and resume token writes to cache. ([@Leward](https://github.com/Leward), [#5353](https://github.com/redpanda-data/connect/pull/5353))
+- mongodb_cdc: Read loop now accepts an open stream from watchStream, enabling testability without requiring a database server. ([@Leward](https://github.com/Leward), [#5354](https://github.com/redpanda-data/connect/pull/5354))
+- mongodb_cdc: Fixed transaction event release in collection-scoped streams to prevent events from being held indefinitely on quiet databases. ([@Leward](https://github.com/Leward), [#5356](https://github.com/redpanda-data/connect/pull/5356))
+- snowflake: Updated snowflake_streaming_pipe connector description to emphasize its high-performance architecture. ([@prakhargarg105](https://github.com/prakhargarg105), [#5355](https://github.com/redpanda-data/connect/pull/5355))
+
+## 4.121.0 - 2026-12-04
+
+### Added
+
+- exports: Added audit log export configuration with improved batching, decoding efficiency, and benchmarking. ([@Jeffail](https://github.com/Jeffail), [#5187](https://github.com/redpanda-data/connect/pull/5187))
+- exports: Added OpenTelemetry trace export configuration with support for OTLP/HTTP and S3 destinations with configurable resource attributes. ([@Jeffail](https://github.com/Jeffail), [#5317](https://github.com/redpanda-data/connect/pull/5317))
+
+### Fixed
+
+- kafka: Fixed pending record count for uncommitted partitions to count from the input's start offset instead of the log start, preventing false backlog reports. ([@alenkacz](https://github.com/alenkacz), [#5331](https://github.com/redpanda-data/connect/pull/5331))
+- oracledb_cdc: Fixed timestamp conversion for LogMiner to correctly use the database host's UTC offset, resolving source and commit timestamp accuracy issues. ([@josephwoodward](https://github.com/josephwoodward), [#5293](https://github.com/redpanda-data/connect/pull/5293))
+- otlp: Fixed OTLP/HTTP response handling to decode responses using their own Content-Type instead of the request encoding. ([@Jeffail](https://github.com/Jeffail), [#5323](https://github.com/redpanda-data/connect/pull/5323))
+- otlp: Fixed panic in OTLP outputs when messages have no scope and improved JSON parsing to drop unknown fields. ([@Jeffail](https://github.com/Jeffail), [#5332](https://github.com/redpanda-data/connect/pull/5332))
+
+### Changed
+
+- exports: Hardened audit log export with date-based batch splitting, improved error handling, and reduced JSON serialization overhead for better performance. ([@Jeffail](https://github.com/Jeffail), [#5187](https://github.com/redpanda-data/connect/pull/5187))
+- iceberg: Optimized commit retries to read only new manifests and skip expired snapshots, significantly reducing retry time on large tables. ([@Leward](https://github.com/Leward), [#5307](https://github.com/redpanda-data/connect/pull/5307))
+- oracledb_cdc: Enhanced mining window cap to prevent delivery of incomplete transactions by not mining past redo the log writer has not written. ([@josephwoodward](https://github.com/josephwoodward), [#5293](https://github.com/redpanda-data/connect/pull/5293))
+- oracledb_cdc: Improved mining window management to cap at the lowest written redo position and warn when the cap stops advancing. ([@josephwoodward](https://github.com/josephwoodward), [#5320](https://github.com/redpanda-data/connect/pull/5320))
+- otlp: Enhanced OTLP/HTTP error messages to include decoded response bodies and improved error diagnostics. ([@alenkacz](https://github.com/alenkacz), [#5330](https://github.com/redpanda-data/connect/pull/5330))
+- otlp: Optimized OTLP output batches to split by signal type, with per-request timeouts for better error isolation and handling. ([@Jeffail](https://github.com/Jeffail), [#5332](https://github.com/redpanda-data/connect/pull/5332))
+- postgres_cdc: Improved IAM authentication handling by refreshing tokens for new connections and reusing tokens with periodic refresh. ([@squiidz](https://github.com/squiidz), [#5289](https://github.com/redpanda-data/connect/pull/5289))
+- postgres_cdc: Added testing support for PostgreSQL 18 and 19 while dropping end-of-life versions 12 and 13. ([@josephwoodward](https://github.com/josephwoodward), [#5292](https://github.com/redpanda-data/connect/pull/5292))
+- snowflake_streaming: Optimized Parquet encoding to write single row groups per BDEC file and parallelize column encoding for better performance. ([@squiidz](https://github.com/squiidz), [#5281](https://github.com/redpanda-data/connect/pull/5281))
+
+## 4.120.0 - 2026-11-27
+
+### Added
+
+- aerospike: Added new Aerospike output connector supporting write, replace, delete operations with batching, TTL, generation checks, and multiple authentication methods. ([@abhilashmandaliya](https://github.com/abhilashmandaliya), [#5020](https://github.com/redpanda-data/connect/pull/5020))
+
+### Fixed
+
+- mysql_cdc: Fixed MySQL CDC to properly parse DATE and DATETIME strings from the binlog for pre-1970 dates and zero values instead of losing them or causing restart loops. ([@Leward](https://github.com/Leward), [#5095](https://github.com/redpanda-data/connect/pull/5095))
+- mysql_cdc: Fixed MySQL CDC snapshot to give the same date values as the stream for zero and invalid dates, and fixed primary key paging that was stuck on partial-zero dates. ([@Leward](https://github.com/Leward), [#5105](https://github.com/redpanda-data/connect/pull/5105))
+- oracledb_cdc: Fixed Oracle CDC nil map panic when merging LOBs into DELETE events and improved LOB matching to UPDATE events by their post-image values. ([@josephwoodward](https://github.com/josephwoodward), [#5274](https://github.com/redpanda-data/connect/pull/5274))
+
+### Changed
+
+- dynamodb_cdc: Added 1-minute clock skew tolerance to DynamoDB CDC snapshot deduplication to handle cases where host clock runs ahead of AWS servers. ([@Leward](https://github.com/Leward), [#5285](https://github.com/redpanda-data/connect/pull/5285))
+- iceberg: Made Iceberg output's schema_evolution.table_location an interpolated field to support dynamic table locations based on message content. ([@Leward](https://github.com/Leward), [#5235](https://github.com/redpanda-data/connect/pull/5235))
+- iceberg: Reorganized Iceberg documentation to move catalog notes out of commit.max_snapshot_age field description into dedicated catalog integration section. ([@Leward](https://github.com/Leward), [#5256](https://github.com/redpanda-data/connect/pull/5256))
+- iceberg: Deprecated optional aws_s3 and gcp_cloud_storage bucket fields in Iceberg output since table location determines data file placement. ([@Leward](https://github.com/Leward), [#5268](https://github.com/redpanda-data/connect/pull/5268))
+- iceberg: Added validation to reject Iceberg output configs that specify multiple storage backends (aws_s3, gcp_cloud_storage, azure_blob_storage) simultaneously. ([@Leward](https://github.com/Leward), [#5278](https://github.com/redpanda-data/connect/pull/5278))
+- kafka: Improved Redpanda output throughput by writing batches concurrently using a read-write mutex, allowing max_in_flight to control parallel produce requests instead of serializing them. ([@glennib](https://github.com/glennib), [#5073](https://github.com/redpanda-data/connect/pull/5073))
+- oracledb_cdc: Added configurable socket timeout for Oracle CDC connections with a default of 5 minutes to prevent indefinite hangs on network issues. ([@josephwoodward](https://github.com/josephwoodward), [#4898](https://github.com/redpanda-data/connect/pull/4898))
+- postgres_cdc: Changed PostgreSQL CDC to emit infinite dates and timestamps as strings in the stream instead of null, matching the snapshot behavior and preserving exact values for type-safe sinks. ([@Leward](https://github.com/Leward), [#5065](https://github.com/redpanda-data/connect/pull/5065))
+- postgres_cdc: Changed PostgreSQL CDC stream to emit intervals and time ranges as PostgreSQL text format, matching the snapshot behavior and fixing PostgreSQL 17 infinity decode failures. ([@Leward](https://github.com/Leward), [#5098](https://github.com/redpanda-data/connect/pull/5098))
+- postgres_cdc: Optimized PostgreSQL CDC snapshots to start single-task tables before chunked ones and added warnings about connection usage in parallel snapshots. ([@josephwoodward](https://github.com/josephwoodward), [#5262](https://github.com/redpanda-data/connect/pull/5262))
+- postgres_cdc: Added helpful hints for PostgreSQL CDC when tables don't stream with FOR ALL TABLES publications, including guidance on using the EXCEPT clause. ([@Leward](https://github.com/Leward), [#5270](https://github.com/redpanda-data/connect/pull/5270))
+- postgres_cdc: Added support for interval, bit string, and range type primary keys in PostgreSQL CDC incremental snapshots by ensuring consistent encoding between snapshot and stream paths. Note: `bit/varbit` types now emitted as their correct bit strings as opposed to encoded type ([@josephwoodward](https://github.com/josephwoodward), [#5287](https://github.com/redpanda-data/connect/pull/5287))
+
+## 4.119.0 - 2026-11-20
+
+### Added
+
+- bloblang: Added native prune_empty method to remove null values, empty arrays, and empty objects from documents, with 16x performance improvement over recursive map implementations. ([@Leward](https://github.com/Leward), [#5238](https://github.com/redpanda-data/connect/pull/5238))
+- iceberg: Iceberg now automatically expires old snapshots based on commit.max_snapshot_age to prevent metadata file bloat and catalog size limit breaches. ([@Jeffail](https://github.com/Jeffail), [#5218](https://github.com/redpanda-data/connect/pull/5218))
+- iceberg: Iceberg now enables manifest merging on tables when commit.manifest_merge_enabled is configured, reducing metadata overhead. ([@Jeffail](https://github.com/Jeffail), [#5219](https://github.com/redpanda-data/connect/pull/5219))
+- kafka: Kafka output now warns and counts when the broker rejects messages, with configurable warning intervals. ([@squiidz](https://github.com/squiidz), [#5186](https://github.com/redpanda-data/connect/pull/5186))
+- telemetry: Telemetry now reports container CPU and memory limits in millicores and bytes, enabling accurate compute unit tracking for cloud deployments. ([@prakhargarg105](https://github.com/prakhargarg105), [#5244](https://github.com/redpanda-data/connect/pull/5244))
+
+### Fixed
+
+- aws_dynamodb: DynamoDB output now continues writing the rest of the batch when individual messages fail to build. ([@squiidz](https://github.com/squiidz), [#5189](https://github.com/redpanda-data/connect/pull/5189))
+- aws_kinesis: Kinesis shard discovery now properly follows ListShards pagination to discover all shards. ([@squiidz](https://github.com/squiidz), [#5190](https://github.com/redpanda-data/connect/pull/5190))
+- general: Credentials in connection strings, URLs, and configuration are now redacted from error messages and logs across all connectors and components. ([@Jeffail](https://github.com/Jeffail), [#4975](https://github.com/redpanda-data/connect/pull/4975))
+- iceberg: Iceberg prohibited-key retry now runs correctly when max_retries is 1 instead of never executing. ([@Jeffail](https://github.com/Jeffail), [#5217](https://github.com/redpanda-data/connect/pull/5217))
+- influxdb: InfluxDB metrics output now properly applies the timeout field to write operations, preventing indefinite hangs. ([@Leward](https://github.com/Leward), [#5210](https://github.com/redpanda-data/connect/pull/5210))
+- kafka: Kafka output now correctly sends empty or null output keys as null instead of serialized values. ([@squiidz](https://github.com/squiidz), [#5191](https://github.com/redpanda-data/connect/pull/5191))
+- oracledb_cdc: Concurrent pipeline starts on the same table no longer fail when both attempt to create the checkpoint cache table simultaneously. ([@Leward](https://github.com/Leward), [#4887](https://github.com/redpanda-data/connect/pull/4887))
+
+### Changed
+
+- azure_queue_storage: Rejected messages are now redelivered instead of deleted, with a configurable visibility timeout reset option. ([@squiidz](https://github.com/squiidz), [#5188](https://github.com/redpanda-data/connect/pull/5188))
+- cli: CLI dry-run help text now better explains what it does and which files it reads. ([@JakeSCahill](https://github.com/JakeSCahill), [#5194](https://github.com/redpanda-data/connect/pull/5194))
+
 ## 4.118.0 - 2026-11-13
 
 ### Added

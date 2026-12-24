@@ -123,7 +123,7 @@ func getOutputSocketFromType(t string) (mangos.Socket, error) {
 	return nil, errors.New("invalid Scalability Protocols socket type")
 }
 
-func (s *nanomsgWriter) Connect(context.Context) error {
+func (s *nanomsgWriter) Connect(context.Context) (err error) {
 	s.sockMut.Lock()
 	defer s.sockMut.Unlock()
 
@@ -135,6 +135,11 @@ func (s *nanomsgWriter) Connect(context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			socket.Close()
+		}
+	}()
 
 	// Set timeout to prevent endless lock.
 	if s.socketType == "PUSH" {

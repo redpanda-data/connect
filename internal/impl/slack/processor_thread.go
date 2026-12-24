@@ -95,6 +95,8 @@ func (t *threadProcessor) Process(ctx context.Context, m *service.Message) (serv
 			return nil, fmt.Errorf("getting conversation replies: %w", err)
 		}
 		thread = append(thread, msgs...)
+		// An empty next cursor asks for the first page again: stop.
+		hasMore = hasMore && cursor != ""
 	}
 	msg := m.Copy()
 	b, err := json.Marshal(thread)

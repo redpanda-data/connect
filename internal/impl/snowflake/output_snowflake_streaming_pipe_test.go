@@ -26,14 +26,12 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
-
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	v2 "github.com/redpanda-data/connect/v4/internal/impl/snowflake/streamingv2"
 	"github.com/redpanda-data/connect/v4/internal/license"
 	"github.com/redpanda-data/connect/v4/internal/pool"
+	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
 
 type fakeChannel struct {
@@ -150,21 +148,13 @@ func renderChannelName(expr *service.InterpolatedString, batch service.MessageBa
 // defaultChannelNameExpr builds the constant default channel_name.
 func defaultChannelNameExpr(t *testing.T, db, schema, pipe string) *service.InterpolatedString {
 	t.Helper()
-	expr, err := service.NewInterpolatedString(defaultChannelName(db, schema, pipe))
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
-	return expr
+	return servicetest.NewInterpolatedString(t, defaultChannelName(db, schema, pipe))
 }
 
 // kafkaOffsetTokenExpr builds "${! @kafka_offset }".
 func kafkaOffsetTokenExpr(t *testing.T) *service.InterpolatedString {
 	t.Helper()
-	expr, err := service.NewInterpolatedString("${! @kafka_offset }")
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
-	return expr
+	return servicetest.NewInterpolatedString(t, "${! @kafka_offset }")
 }
 
 // partitionedBatch builds a single-message batch tagged with kafka_partition,
@@ -229,10 +219,7 @@ func testOutputMultiChannel(t *testing.T) (*snowpipeIndexedOutputPipe, map[strin
 	var mu sync.Mutex
 	channels := map[string]*fakeChannel{}
 
-	channelNameExpr, err := service.NewInterpolatedString(`${! meta("channel") }`)
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
+	channelNameExpr := servicetest.NewInterpolatedString(t, `${! meta("channel") }`)
 
 	o := &snowpipeIndexedOutputPipe{
 		db:            "DB",
@@ -290,10 +277,7 @@ func TestChannelNameDefaultsToSingleConstantChannel(t *testing.T) {
 // TestChannelNamePerPartitionInterpolation: the documented per-partition
 // channel_name pattern resolves against a @kafka_partition-tagged message.
 func TestChannelNamePerPartitionInterpolation(t *testing.T) {
-	expr, err := service.NewInterpolatedString("prefix-p${! @kafka_partition }")
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
+	expr := servicetest.NewInterpolatedString(t, "prefix-p${! @kafka_partition }")
 	name, err := renderChannelName(expr, partitionedBatch(t, 3))
 	if err != nil {
 		t.Fatalf("renderChannelName: %v", err)
@@ -343,10 +327,7 @@ func TestExactlyOnceFallsBackToLexicographicForNonNumericTokens(t *testing.T) {
 	// Non-numeric tokens compare as strings: "0/A" < "0/B".
 	ch := &fakeChannel{name: "c", committed: "0/A"}
 	m0 := msg("row")
-	offsetTok, err := service.NewInterpolatedString("${! @custom_offset }")
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
+	offsetTok := servicetest.NewInterpolatedString(t, "${! @custom_offset }")
 	m0.MetaSetMut("custom_offset", "0/A")
 	m1 := msg("row")
 	m1.MetaSetMut("custom_offset", "0/B")
@@ -377,14 +358,11 @@ func TestExactlyOnceFailsLoudOnMissingOffsetMetadata(t *testing.T) {
 func TestExactlyOnceFailsLoudOnEmptyOffsetToken(t *testing.T) {
 	// "" collides with LatestOffsetToken's nothing-committed sentinel.
 	ch := &fakeChannel{name: "c", committed: ""}
-	offsetTok, err := service.NewInterpolatedString("${! @custom_offset }")
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
+	offsetTok := servicetest.NewInterpolatedString(t, "${! @custom_offset }")
 	m := msg("row")
 	m.MetaSetMut("custom_offset", "")
 	batch := service.MessageBatch{m}
-	_, err = preprocessForExactlyOncePipe(t.Context(), ch, offsetTok, batch)
+	_, err := preprocessForExactlyOncePipe(t.Context(), ch, offsetTok, batch)
 	if err == nil {
 		t.Fatal("expected an error when the offset token interpolates to an empty string")
 	}
@@ -469,10 +447,7 @@ func chMsg(channel, payload string, offset int) *service.Message {
 // TestGroupMessagesByChannel: groups come out in first-appearance order and
 // each preserves its messages' relative order.
 func TestGroupMessagesByChannel(t *testing.T) {
-	channelExpr, err := service.NewInterpolatedString(`${! meta("channel") }`)
-	if err != nil {
-		t.Fatalf("NewInterpolatedString: %v", err)
-	}
+	channelExpr := servicetest.NewInterpolatedString(t, `${! meta("channel") }`)
 
 	tests := []struct {
 		name  string
@@ -1427,119 +1402,13 @@ func realAppendError(t *testing.T, appendStatus int, appendBody string) error {
 	return err
 }
 
-// newCountingMetrics builds a *service.Metrics backed by an in-process
-// exporter plugin (the only public route to a readable Metrics is via a
-// ResourceBuilder) plus a reader for a named counter's value. The exporter
-// holds the values itself: benthos re-invokes the counter ctor on every
-// Incr, so a per-handle count would reset each time.
+// newCountingMetrics returns service metrics plus a reader for the total of
+// a named counter without labels.
 func newCountingMetrics(t *testing.T) (*service.Metrics, func(name string) int64) {
 	t.Helper()
-
-	exporter := &countingMetricsExporter{counts: map[string]int64{}}
-
-	env := service.NewEnvironment()
-	const pluginName = "counting_test_exporter"
-	if err := env.RegisterMetricsExporter(pluginName, service.NewConfigSpec(),
-		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
-			return exporter, nil
-		},
-	); err != nil {
-		t.Fatalf("newCountingMetrics: RegisterMetricsExporter: %v", err)
-	}
-
-	// Build needs a "none" tracer provider, normally registered by
-	// internal/impl/pure's init(), which this test binary doesn't import.
-	if err := env.RegisterOtelTracerProvider("none", service.NewConfigSpec(),
-		func(*service.ParsedConfig) (trace.TracerProvider, error) {
-			return noop.NewTracerProvider(), nil
-		},
-	); err != nil {
-		t.Fatalf("newCountingMetrics: RegisterOtelTracerProvider: %v", err)
-	}
-
-	builder := env.NewResourceBuilder()
-	if err := builder.SetMetricsYAML(fmt.Sprintf("%s: {}", pluginName)); err != nil {
-		t.Fatalf("newCountingMetrics: SetMetricsYAML: %v", err)
-	}
-
-	res, closeFn, err := builder.Build()
-	if err != nil {
-		t.Fatalf("newCountingMetrics: Build: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := closeFn(t.Context()); err != nil {
-			t.Errorf("newCountingMetrics: close: %v", err)
-		}
-	})
-
-	return res.Metrics(), exporter.get
+	res, rec := servicetest.NewMetricsResources(t, service.NewEnvironment(), nil)
+	return res.Metrics(), func(name string) int64 { return rec.Counter(name) }
 }
-
-// countingMetricsExporter accumulates counter values by metric name,
-// ignoring labels.
-type countingMetricsExporter struct {
-	mu     sync.Mutex
-	counts map[string]int64
-}
-
-var _ service.MetricsExporter = (*countingMetricsExporter)(nil)
-
-func (e *countingMetricsExporter) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
-	return func(_ ...string) service.MetricsExporterCounter {
-		return &countingMetricsExporterCounter{exporter: e, name: name}
-	}
-}
-
-// NewTimerCtor and NewGaugeCtor are no-ops; only counters are asserted on.
-func (*countingMetricsExporter) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
-	return func(_ ...string) service.MetricsExporterTimer { return noopMetricsExporterTimer{} }
-}
-
-func (*countingMetricsExporter) NewGaugeCtor(string, ...string) service.MetricsExporterGaugeCtor {
-	return func(_ ...string) service.MetricsExporterGauge { return noopMetricsExporterGauge{} }
-}
-
-func (*countingMetricsExporter) Close(context.Context) error { return nil }
-
-func (e *countingMetricsExporter) get(name string) int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.counts[name]
-}
-
-// incr adds count to the named counter, taking the exporter's own lock
-// directly rather than having a caller reach through a chained
-// counter.exporter.mu selector.
-func (e *countingMetricsExporter) incr(name string, count int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.counts[name] += count
-}
-
-// countingMetricsExporterCounter mutates the exporter's shared map on Incr
-// (see newCountingMetrics for why it holds no state).
-type countingMetricsExporterCounter struct {
-	exporter *countingMetricsExporter
-	name     string
-}
-
-var _ service.MetricsExporterCounter = (*countingMetricsExporterCounter)(nil)
-
-func (c *countingMetricsExporterCounter) Incr(count int64) {
-	c.exporter.incr(c.name, count)
-}
-
-type noopMetricsExporterTimer struct{}
-
-var _ service.MetricsExporterTimer = noopMetricsExporterTimer{}
-
-func (noopMetricsExporterTimer) Timing(int64) {}
-
-type noopMetricsExporterGauge struct{}
-
-var _ service.MetricsExporterGauge = noopMetricsExporterGauge{}
-
-func (noopMetricsExporterGauge) Set(int64) {}
 
 // TestWriteBatchReplayAfterCommitTimeoutIsNotRefused: a batch whose commit
 // wait fails must not move the out-of-order mark, so its redelivery -- here

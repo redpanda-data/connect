@@ -15,12 +15,17 @@
 package rpcplugin
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+
+	"github.com/redpanda-data/connect/v4/internal/rpcplugin/runtimepb"
+	"github.com/redpanda-data/connect/v4/internal/rpcplugin/subprocess"
 )
 
 var (
@@ -41,11 +46,31 @@ func exponentialBackoffOpts() []backoff.ExponentialBackOffOpts {
 	}
 }
 
-func newUnixSocketAddr() (string, error) {
-	dir, err := os.MkdirTemp(os.TempDir(), "rpcn_plugin_*")
+// newUnixSocketAddr returns the address of a socket in a new temp dir, and
+// the dir.
+func newUnixSocketAddr() (addr, dir string, err error) {
+	dir, err = os.MkdirTemp(os.TempDir(), "rpcn_plugin_*")
 	if err != nil {
-		return "", fmt.Errorf("unable to create temp dir: %w", err)
+		return "", "", fmt.Errorf("unable to create temp dir: %w", err)
 	}
-	socketPath := filepath.Join(dir, "plugin.sock")
-	return "unix:" + socketPath, nil
+	return "unix:" + filepath.Join(dir, "plugin.sock"), dir, nil
+}
+
+// closePlugin closes proc and removes the socket dir after the Close call of
+// a plugin, which gave callErr or the plugin error of respErr, and joins the
+// errors.
+func closePlugin(ctx context.Context, proc *subprocess.Subprocess, sockDir string, callErr error, respErr func() *runtimepb.Error) error {
+	var err error
+	if callErr != nil {
+		err = fmt.Errorf("unable to close plugin: %w", callErr)
+	} else if perr := runtimepb.ProtoToError(respErr()); perr != nil {
+		err = fmt.Errorf("plugin close error: %w", perr)
+	}
+	if perr := proc.Close(ctx); perr != nil {
+		err = errors.Join(err, fmt.Errorf("unable to close plugin process: %w", perr))
+	}
+	if rerr := os.RemoveAll(sockDir); rerr != nil {
+		err = errors.Join(err, fmt.Errorf("unable to remove plugin socket dir: %w", rerr))
+	}
+	return err
 }

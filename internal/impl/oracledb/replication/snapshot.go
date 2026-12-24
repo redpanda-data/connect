@@ -30,9 +30,6 @@ import (
 )
 
 const (
-	// errCodeInvalidIdentifier (ORA-00904) flags a custom snapshot filter that doesn't
-	// select every primary key column.
-	errCodeInvalidIdentifier = 904
 	// errCodeFlashbackTableChanged (ORA-01466) is a transient AS OF SCN error raised just
 	// after the SCN is captured; see withFlashbackRetry.
 	errCodeFlashbackTableChanged = 1466
@@ -63,6 +60,7 @@ type Snapshot struct {
 	snapshotStatusMetric    *service.MetricGauge
 	snapshotRowsTotalMetric *service.MetricCounter
 	lobEnabled              bool
+	unboundedNumbers        UnboundedNumberMode
 	scn                     SCN       // published as part of snapshot read metadata
 	commitTimestamp         time.Time // Oracle server time at snapshot prepare
 }
@@ -74,6 +72,7 @@ func NewSnapshot(ctx context.Context,
 	filters map[string]string,
 	publisher ChangePublisher,
 	lobEnabled bool,
+	unboundedNumbers UnboundedNumberMode,
 	pdbName string,
 	connBackoff *backoff.ExponentialBackOff,
 	logger *service.Logger,
@@ -89,6 +88,7 @@ func NewSnapshot(ctx context.Context,
 		filters:                 filters,
 		publisher:               publisher,
 		lobEnabled:              lobEnabled,
+		unboundedNumbers:        unboundedNumbers,
 		snapshotStatusMetric:    metrics.NewGauge("oracledb_cdc_snapshot_status", "table"),
 		snapshotRowsTotalMetric: metrics.NewCounter("oracledb_cdc_snapshot_rows_total", "table"),
 		log:                     logger,
@@ -192,24 +192,26 @@ func (t *tableCompletionTracker) done(rowsProcessed int) {
 	}
 }
 
-// planTableTasks returns the tasks that snapshot table: one keyset task for a filtered
-// table, key-range chunks for an enforced primary key that can be split, else one full scan.
+// planTableTasks returns the tasks that snapshot table: one cursor over the filter query of
+// a filtered table, key-range chunks for an enforced primary key that can be split, else one
+// full scan.
 func (s *Snapshot) planTableTasks(ctx context.Context, table UserTable, maxWorkers, maxBatchSize int) ([]func(context.Context) error, error) {
 	tableName := table.FullName()
 	l := s.log.With("src_table", tableName)
 	customQuery, hasFilter := s.filters[tableName]
 
 	if hasFilter {
-		l.Infof("Launching snapshot of table '%s' with snapshot filter", tableName)
+		l.Infof("Launching snapshot of table '%s' with snapshot filter through a single unordered cursor", tableName)
 		tracker := newTableCompletionTracker(s, table, 1)
-		return []func(context.Context) error{s.snapshotTableWithFilterTask(table, maxBatchSize, customQuery, tracker)}, nil
+		return []func(context.Context) error{s.snapshotTableFullScanTask(table, trimFilterQuery(customQuery), maxBatchSize, tracker)}, nil
 	}
 
 	// fullScan is the single-task fallback for tables that can't be chunked (1 worker config, no pks etc)
 	fullScan := func() []func(context.Context) error {
 		l.Infof("Launching snapshot of table '%s'", tableName)
 		tracker := newTableCompletionTracker(s, table, 1)
-		return []func(context.Context) error{s.snapshotTableFullScanTask(table, maxBatchSize, tracker)}
+		query := fmt.Sprintf(`SELECT * FROM "%s"."%s"`, table.Schema, table.Name)
+		return []func(context.Context) error{s.snapshotTableFullScanTask(table, query, maxBatchSize, tracker)}
 	}
 
 	// Skip PK lookup and keyspace sampling entirely for single worker
@@ -476,41 +478,17 @@ func interpolatedBoundsQuery(table UserTable, column string, kt keyType, scn SCN
 	return fmt.Sprintf(q, max(numRanges, 1), column, table.Schema, table.Name, uint64(scn))
 }
 
-// snapshotTableWithFilterTask returns a task that pages through table's custom filter query
-// by primary key in a read-only transaction, without chunking.
-func (s *Snapshot) snapshotTableWithFilterTask(table UserTable, maxBatchSize int, customQuery string, tracker *tableCompletionTracker) func(context.Context) error {
-	tableName := table.FullName()
-	l := s.log.With("src_table", tableName)
-	return func(ctx context.Context) error {
-		var numRowsProcessed int
-		err := s.db.withReadOnlyTxn(ctx, func(tx *sql.Tx) error {
-			tablePks, _, err := getTablePrimaryKeys(ctx, tx, table)
-			if err != nil {
-				return err
-			}
-			l.Debugf("Found primary keys for table '%s': %v", table, tablePks)
-
-			numRowsProcessed, err = s.pageKeyset(ctx, tx, table, tablePks, keysetScan{customQuery: customQuery, scn: InvalidSCN}, maxBatchSize)
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		tracker.done(numRowsProcessed)
-		return nil
-	}
-}
-
-// snapshotTableFullScanTask returns a task that reads an unchunked table in one full scan.
-func (s *Snapshot) snapshotTableFullScanTask(table UserTable, maxBatchSize int, tracker *tableCompletionTracker) func(context.Context) error {
+// snapshotTableFullScanTask returns a task that reads the results of query, table's full
+// scan or snapshot filter, through one cursor in a read-only transaction.
+func (s *Snapshot) snapshotTableFullScanTask(table UserTable, query string, maxBatchSize int, tracker *tableCompletionTracker) func(context.Context) error {
 	return func(ctx context.Context) error {
 		var numRowsProcessed int
 		err := s.db.withReadOnlyTxn(ctx, func(tx *sql.Tx) (err error) {
-			numRowsProcessed, err = s.snapshotTableFullScan(ctx, tx, table, maxBatchSize)
+			numRowsProcessed, err = s.snapshotTableFullScan(ctx, tx, table, query, maxBatchSize)
 			return err
 		})
 		if err != nil {
-			return fmt.Errorf("processing snapshot table scan: %w", err)
+			return fmt.Errorf("processing snapshot table scan of '%s': %w", table.FullName(), err)
 		}
 		tracker.done(numRowsProcessed)
 		return nil
@@ -542,7 +520,6 @@ func (s *Snapshot) scanTableRangeTask(table UserTable, pkCols []string, minExclu
 type keysetScan struct {
 	minExclusive map[string]any // nil starts at the first key
 	maxInclusive map[string]any // nil reads to the last key
-	customQuery  string         // empty reads the base table
 	scn          SCN            // InvalidSCN reads without AS OF SCN
 }
 
@@ -586,7 +563,7 @@ func (s *Snapshot) processBatch(ctx context.Context, db DBQuerier, table UserTab
 		return 0, fmt.Errorf("fetch column types: %w", err)
 	}
 
-	values, mappers := prepSnapshotScannerAndMappers(types)
+	values, mappers := prepSnapshotScannerAndMappers(types, s.unboundedNumbers)
 
 	columns, err := batchRows.Columns()
 	if err != nil {
@@ -650,12 +627,12 @@ func (s *Snapshot) publishRow(ctx context.Context, table UserTable, columns []st
 	return nil
 }
 
-// snapshotTableFullScan publishes every row of table from one unordered scan, which Oracle
-// reads with fast sequential multiblock I/O.
-func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table UserTable, maxBatchSize int) (numRowsProcessed int, err error) {
+// snapshotTableFullScan publishes every row that query returns for table from one cursor,
+// adding no order of its own, so Oracle is free to read an unfiltered table with fast
+// sequential multiblock I/O.
+func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table UserTable, query string, maxBatchSize int) (numRowsProcessed int, err error) {
 	tableName := table.FullName()
-	q := fmt.Sprintf(`SELECT * FROM "%s"."%s"`, table.Schema, table.Name)
-	rows, err := tx.QueryContext(ctx, q)
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("execute snapshot table scan: %w", err)
 	}
@@ -670,7 +647,7 @@ func (s *Snapshot) snapshotTableFullScan(ctx context.Context, tx *sql.Tx, table 
 		return 0, fmt.Errorf("fetch column types: %w", err)
 	}
 
-	values, mappers := prepSnapshotScannerAndMappers(types)
+	values, mappers := prepSnapshotScannerAndMappers(types, s.unboundedNumbers)
 
 	columns, err := rows.Columns()
 	if err != nil {
@@ -816,7 +793,9 @@ func queryKeyspace(ctx context.Context, db DBQuerier, table UserTable, query str
 	if err != nil {
 		return nil, fmt.Errorf("fetching column types of keyspace of table '%s': %w", table.FullName(), err)
 	}
-	values, mappers := prepSnapshotScannerAndMappers(types)
+	// Keyspace values are fed back as range bounds, so they must stay lossless
+	// regardless of the configured mode.
+	values, mappers := prepSnapshotScannerAndMappers(types, UnboundedNumberPrecise)
 
 	columns, err := rows.Columns()
 	if err != nil {
@@ -881,28 +860,21 @@ func buildLexicographicBoundExpr(pk []string, boundVals map[string]any, op strin
 	return sb.String(), args
 }
 
-// querySnapshotTable fetches the next keyset page of scan after the keys in after, reading the
-// base table AS OF scan.scn when it's valid and there is no custom query.
+// querySnapshotTable fetches the next keyset page of scan after the keys in after, reading
+// table AS OF scan.scn when it's valid.
 func querySnapshotTable(ctx context.Context, db DBQuerier, table UserTable, pk []string, scan keysetScan, after map[string]any, limit int) (*sql.Rows, error) {
 	baseTableRef := fmt.Sprintf(`"%s"."%s"`, table.Schema, table.Name)
-	flashback := scan.customQuery == "" && scan.scn != InvalidSCN
+	flashback := scan.scn != InvalidSCN
 	if flashback {
 		baseTableRef = fmt.Sprintf("%s AS OF SCN %d", baseTableRef, scan.scn)
 	}
 
-	q, args := buildKeysetPageQuery(baseTableRef, scan.customQuery, pk, after, scan.maxInclusive, limit)
+	q, args := buildKeysetPageQuery(baseTableRef, pk, after, scan.maxInclusive, limit)
 	rows, err := withFlashbackRetry(ctx, func() (*sql.Rows, error) {
 		return db.QueryContext(ctx, q, args...)
 	})
 	if err == nil {
 		return rows, nil
-	}
-	var oraErr *goora.OracleError
-	if scan.customQuery != "" && errors.As(err, &oraErr) && oraErr.ErrCode == errCodeInvalidIdentifier {
-		return nil, fmt.Errorf("%w\n\nThis usually means the snapshot filter for table '%s' doesn't project all of its primary key columns (%s). "+
-			"Cursor-based pagination filters and sorts on the full primary key against the filter's own result set, "+
-			"so every primary key column must be included in the filter's SELECT list even if it otherwise selects only a subset of columns",
-			err, table.FullName(), strings.Join(pk, ", "))
 	}
 	if flashback {
 		err = withFlashbackPrivilegeHint(err, table)
@@ -910,9 +882,9 @@ func querySnapshotTable(ctx context.Context, db DBQuerier, table UserTable, pk [
 	return nil, err
 }
 
-// buildKeysetPageQuery returns the query and bind args for one keyset page of baseTableRef, or
-// of customQuery when set, after lastSeen and up to maxInclusive, where a nil bound is unbounded.
-func buildKeysetPageQuery(baseTableRef, customQuery string, pk []string, lastSeen, maxInclusive map[string]any, limit int) (string, []any) {
+// buildKeysetPageQuery returns the query and bind args for one keyset page of baseTableRef
+// after lastSeen and up to maxInclusive, where a nil bound is unbounded.
+func buildKeysetPageQuery(baseTableRef string, pk []string, lastSeen, maxInclusive map[string]any, limit int) (string, []any) {
 	var (
 		args     []any
 		paramIdx int
@@ -929,17 +901,7 @@ func buildKeysetPageQuery(baseTableRef, customQuery string, pk []string, lastSee
 		args = append(args, exprArgs...)
 	}
 
-	var parts []string
-	switch {
-	case customQuery == "":
-		parts = append(parts, "SELECT * FROM "+baseTableRef)
-	case len(clauses) == 0:
-		// No bounds, so use the custom query as is rather than wrapping it in a subquery.
-		parts = append(parts, customQuery)
-	default:
-		// Wrap the custom query so the added WHERE doesn't conflict with one it already has.
-		parts = append(parts, fmt.Sprintf("SELECT * FROM (%s) t", customQuery))
-	}
+	parts := []string{"SELECT * FROM " + baseTableRef}
 	if len(clauses) > 0 {
 		parts = append(parts, "WHERE "+strings.Join(clauses, " AND "))
 	}
@@ -948,10 +910,10 @@ func buildKeysetPageQuery(baseTableRef, customQuery string, pk []string, lastSee
 	return strings.Join(parts, " "), args
 }
 
-func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mappers []func(any) (any, error)) {
+func prepSnapshotScannerAndMappers(cols []*sql.ColumnType, mode UnboundedNumberMode) (values []any, mappers []func(any) (any, error)) {
 	for _, col := range cols {
 		precision, scale, ok := col.DecimalSize()
-		val, mapper := SnapshotScanDest(col.DatabaseTypeName(), col.Name(), precision, scale, ok)
+		val, mapper := SnapshotScanDest(col.DatabaseTypeName(), col.Name(), precision, scale, ok, mode)
 		values = append(values, val)
 		mappers = append(mappers, mapper)
 	}
@@ -960,7 +922,7 @@ func prepSnapshotScannerAndMappers(cols []*sql.ColumnType) (values []any, mapper
 
 // SnapshotScanDest returns the scan destination and value mapper for a column of the given
 // go-ora type name, and is exported so tests can check it against the schema mapping.
-func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDecimalSize bool) (val any, mapper func(any) (any, error)) {
+func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDecimalSize bool, mode UnboundedNumberMode) (val any, mapper func(any) (any, error)) {
 	stringMapping := func(mapper func(s string) (any, error)) func(any) (any, error) {
 		return func(v any) (any, error) {
 			s, ok := v.(*sql.NullString)
@@ -995,7 +957,7 @@ func SnapshotScanDest(dbTypeName, colName string, precision, scale int64, hasDec
 		// schema cache uses, so snapshot and streaming agree on whether a
 		// NUMBER is an Int64, a bounded Decimal, or a BigDecimal — and so
 		// the emitted value type matches the schema in both modes.
-		common := NumberToCommon(colName, precision, scale, hasDecimalSize)
+		common := NumberToCommon(colName, precision, scale, hasDecimalSize, mode)
 		if common.Type == schema.Int64 {
 			// Scan integer-width columns natively; go-ora handles the
 			// NUMBER → int64 conversion robustly without a string round-trip.
