@@ -25,6 +25,9 @@ type Parser struct {
 	valueConverter OracleValueConverter
 }
 
+// unknownRowID is what LogMiner returns when it does not know the ROW_ID.
+const unknownRowID = "AAAAAAAAAAAAAAAAAA"
+
 // NewParser creates a new Parser instance for parsing SQL_REDO statements.
 func NewParser() *Parser {
 	return &Parser{
@@ -78,6 +81,10 @@ func (p Parser) RedoEventToDMLEvent(redoEvent *RedoEvent) (DMLEvent, error) {
 	if redoEvent.SSN.Valid {
 		event.SSN = redoEvent.SSN.Int64
 	}
+	if rowID := strings.TrimSpace(redoEvent.RowID.String); rowID != unknownRowID {
+		event.RowID = rowID
+	}
+	event.Undo = redoEvent.Rollback.Int64 == 1
 
 	if strings.TrimSpace(redoEvent.SQLRedo.String) != "" {
 		event.SQLRedo = redoEvent.SQLRedo.String

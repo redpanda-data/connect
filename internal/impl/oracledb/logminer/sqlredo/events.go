@@ -198,6 +198,13 @@ type DMLEvent struct {
 	// rows, synthetic LOB-only updates, or events cached before this field existed.
 	RSID string
 	SSN  int64
+	// RowID is the address of the changed row (V$LOGMNR_CONTENTS.ROW_ID). Empty
+	// means unknown, which includes the changes that also write a LOB. A row
+	// inserted later in the transaction can have the same address.
+	RowID string
+	// Undo is set when the event is not a change that a statement made, but
+	// the undo of an earlier change of the transaction (see DropUndone).
+	Undo bool
 }
 
 // RedoEvent represents a redo log row from V$LOGMNR_CONTENTS
@@ -213,4 +220,7 @@ type RedoEvent struct {
 	Username      sql.NullString
 	RSID          sql.NullString
 	SSN           sql.NullInt64
+	RowID         sql.NullString
+	// Rollback is 1 when a full or partial rollback generated the row.
+	Rollback sql.NullInt64
 }
