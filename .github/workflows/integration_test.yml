@@ -34,6 +34,7 @@ env:
   # test in the package then finds the reaper while Docker removes it, the test waits 60 seconds and fails. In CI, packages
   # were idle for up to 48 seconds between containers.
   # See https://github.com/testcontainers/testcontainers-go/issues/4181.
+  # Remove this when testcontainers-go is above v0.45.0 and includes its PR 3868.
   RYUK_RECONNECTION_TIMEOUT: 90s
 
 jobs:
