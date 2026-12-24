@@ -193,8 +193,10 @@ func TestCommitCancelledAppendFilesFollowOutcome(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Join(tbl.Location(), "data"), 0o755))
 
 			ctx, cancel := context.WithCancel(t.Context())
+			// newAppendInput calls require, so it must run on the test goroutine.
+			input := newAppendInput(t, tbl)
 			errc := make(chan error, 1)
-			go func() { errc <- c.Commit(ctx, newAppendInput(t, tbl)) }()
+			go func() { errc <- c.Commit(ctx, input) }()
 			<-cat.entered
 			cancel()
 			require.ErrorIs(t, <-errc, rest.ErrCommitStateUnknown)
