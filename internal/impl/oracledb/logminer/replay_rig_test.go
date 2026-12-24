@@ -117,6 +117,9 @@ type scriptRow struct {
 	hasRS bool
 	rs    string
 	ssn   int64
+	// rowID is the ROW_ID and rollback the ROLLBACK column.
+	rowID    string
+	rollback int64
 }
 
 const (
@@ -334,7 +337,7 @@ func (r scriptRow) driverValues(t *testing.T) []driver.Value {
 	if r.hasRS {
 		rsID, ssn = r.rs, r.ssn
 	}
-	return []driver.Value{int64(r.scn), sqlText, r.op, table, owner, r.ts, raw, cscn, int64(0), "u", rsID, ssn}
+	return []driver.Value{int64(r.scn), sqlText, r.op, table, owner, r.ts, raw, cscn, int64(0), "u", rsID, ssn, r.rowID, r.rollback}
 }
 
 // scriptedRows serves rows, then fails once failAfter rows were served.
