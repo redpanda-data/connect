@@ -281,7 +281,7 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	lm.currentSCN = uint64(startPos)
 	lm.deferral = deferral{}
 	lm.openTxnReader = &openTxnReader{log: lm.log, query: func(ctx context.Context) (map[sqlredo.TransactionID]struct{}, error) {
-		return queryOpenTxns(ctx, lm.db)
+		return queryOpenTxns(ctx, lm.db, lm.cfg.PDBName)
 	}}
 	// A sample from an earlier connection says nothing about this position.
 	lm.clockSample = nil

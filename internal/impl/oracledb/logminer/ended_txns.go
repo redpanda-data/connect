@@ -28,7 +28,7 @@ const (
 	openTxnsQuery = `SELECT XIDUSN || '.' || XIDSLOT || '.' || XIDSQN FROM GV$TRANSACTION`
 
 	// openTxnsWait is the longest a window waits for openTxnsQuery, which
-	// normally takes about 20 ms. It can take seconds, or fail, when an
+	// normally takes about 10 ms. It can take seconds, or fail, when an
 	// instance of a cluster goes down.
 	openTxnsWait = 500 * time.Millisecond
 	// openTxnsTimeout is when openTxnsQuery is cancelled.
@@ -44,6 +44,8 @@ const (
 	// which GV$TRANSACTION does not tell.
 	endedTxnMaxWindows = 10
 )
+
+var errOpenTxnsLate = fmt.Errorf("no answer within %s", openTxnsWait)
 
 // endedTxnsFrom returns the lowest START of the old transactions that can have
 // their COMMIT in the window from currentSCN to queryEnd, or 0 if there is
@@ -101,6 +103,9 @@ type openTxnReader struct {
 	// off is set if the user may not read the view. A grant needs a new
 	// session to take effect, so the query does not run again.
 	off bool
+	// late is set if the last answer did not come within openTxnsWait. One late
+	// answer is normal: the first query has to log in, which can take a second.
+	late bool
 	// warned is set once a failure was logged as a warning. Later ones, which
 	// can come every few seconds, are logged at debug level.
 	warned bool
@@ -123,7 +128,11 @@ func (r *openTxnReader) read(ctx context.Context) map[sqlredo.TransactionID]stru
 		r.failed(res.err)
 	default:
 	}
-	if r.off || r.running != nil || time.Now().Before(r.retryAt) {
+	if r.off || time.Now().Before(r.retryAt) {
+		return nil
+	}
+	if r.running != nil {
+		r.failed(errOpenTxnsLate)
 		return nil
 	}
 
@@ -138,12 +147,13 @@ func (r *openTxnReader) read(ctx context.Context) map[sqlredo.TransactionID]stru
 	select {
 	case res := <-done:
 		if ctx.Err() == nil {
+			r.late = false
 			r.failed(res.err)
 		}
 		return res.open
 	case <-time.After(openTxnsWait):
 		r.running = done
-		r.failed(fmt.Errorf("no answer within %s", openTxnsWait))
+		r.failed(errOpenTxnsLate)
 	case <-ctx.Done():
 	}
 	return nil
@@ -158,30 +168,46 @@ func (r *openTxnReader) failed(err error) {
 	var oraErr *goora.OracleError
 	if errors.As(err, &oraErr) && (oraErr.ErrCode == errCodeTableOrViewMissing || oraErr.ErrCode == errCodeInsufficientPrivileges) {
 		r.off = true
-		err = fmt.Errorf("the user may not read the view. Run GRANT SELECT ON GV_$TRANSACTION TO <user>, or grant SELECT_CATALOG_ROLE: %w", err)
+		err = fmt.Errorf("the user may not read the view. Run GRANT SELECT ON GV_$TRANSACTION TO <user>, or grant SELECT_CATALOG_ROLE (with CONTAINER=ALL if pdb_name is set): %w", err)
 	}
-	logf := r.log.Warnf
-	if r.warned {
-		logf = r.log.Debugf
+	isLate := errors.Is(err, errOpenTxnsLate)
+	logf := r.log.Debugf
+	if !r.warned && (!isLate || r.late) {
+		logf = r.log.Warnf
+		r.warned = true
 	}
-	r.warned = true
+	r.late = isLate
 	logf("Cannot read which transactions are open, so redo can be read twice when a long one ends. No changes are lost. Reason: %v", err)
 }
 
 // queryOpenTxns runs openTxnsQuery on a connection of the pool. It does not use
 // the LogMiner connection, because a query that is cancelled can break it.
-func queryOpenTxns(ctx context.Context, db *sql.DB) (open map[sqlredo.TransactionID]struct{}, err error) {
+//
+// If pdbName is set, the query runs in that PDB. In the root container, the
+// view leaves out the transactions of a PDB for a user without the
+// CONTAINER_DATA attribute, and gives no error.
+func queryOpenTxns(ctx context.Context, db *sql.DB, pdbName string) (open map[sqlredo.TransactionID]struct{}, err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquiring connection: %w", err)
 	}
 	defer func() {
-		if err != nil {
+		resetErr := err
+		if resetErr == nil && pdbName != "" {
+			_, resetErr = conn.ExecContext(ctx, "ALTER SESSION SET CONTAINER = CDB$ROOT")
+		}
+		if resetErr != nil {
 			// Its state is unknown, so do not return it to the pool.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 		_ = conn.Close()
 	}()
+	if pdbName != "" {
+		// The name cannot be bound. It is validated with the config.
+		if _, err := conn.ExecContext(ctx, "ALTER SESSION SET CONTAINER = "+pdbName); err != nil {
+			return nil, fmt.Errorf("switching session to PDB %s: %w", pdbName, err)
+		}
+	}
 	rows, err := conn.QueryContext(ctx, openTxnsQuery)
 	if err != nil {
 		return nil, fmt.Errorf("querying GV$TRANSACTION: %w", err)

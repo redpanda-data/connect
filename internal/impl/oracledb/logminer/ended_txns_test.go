@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	goora "github.com/sijms/go-ora/v2/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -368,7 +369,7 @@ func TestOpenTransactionsQueryFails(t *testing.T) {
 }
 
 // TestOpenTransactionsQueryRecovers covers a database that answers again after
-// an error. The late answer of an old query must not be used, because a
+// a slow query. The late answer of an old query must not be used, because a
 // transaction that it has as open can have ended since.
 func TestOpenTransactionsQueryRecovers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -387,6 +388,81 @@ func TestOpenTransactionsQueryRecovers(t *testing.T) {
 		assert.Nil(t, reader.read(t.Context()))
 		time.Sleep(2 * time.Minute)
 		assert.Equal(t, txnSet{xidU: {}}, reader.read(t.Context()))
-		assert.Len(t, logs.lines(slog.LevelWarn, ""), 1)
+		assert.Empty(t, logs.lines(slog.LevelWarn, ""), "one late answer is normal")
 	})
+}
+
+// TestQueryOpenTransactions checks where the query runs, and that a session
+// goes back to the pool only in the root container, where the others start.
+func TestQueryOpenTransactions(t *testing.T) {
+	const (
+		toPDB  = "ALTER SESSION SET CONTAINER = MYPDB"
+		toRoot = "ALTER SESSION SET CONTAINER = CDB$ROOT"
+	)
+	tests := []struct {
+		name      string
+		pdbName   string
+		expect    func(m sqlmock.Sqlmock)
+		want      txnSet
+		wantErr   string
+		wantConns int // left in the pool
+	}{
+		{
+			name: "no PDB",
+			expect: func(m sqlmock.Sqlmock) {
+				m.ExpectQuery(openTxnsQuery).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("1.2.3"))
+			},
+			want:      txnSet{"1.2.3": {}},
+			wantConns: 1,
+		},
+		{
+			name:    "PDB",
+			pdbName: "MYPDB",
+			expect: func(m sqlmock.Sqlmock) {
+				m.ExpectExec(toPDB).WillReturnResult(sqlmock.NewResult(0, 0))
+				m.ExpectQuery(openTxnsQuery).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("1.2.3"))
+				m.ExpectExec(toRoot).WillReturnResult(sqlmock.NewResult(0, 0))
+			},
+			want:      txnSet{"1.2.3": {}},
+			wantConns: 1,
+		},
+		{
+			name:    "query fails in the PDB",
+			pdbName: "MYPDB",
+			expect: func(m sqlmock.Sqlmock) {
+				m.ExpectExec(toPDB).WillReturnResult(sqlmock.NewResult(0, 0))
+				m.ExpectQuery(openTxnsQuery).WillReturnError(errors.New("ORA-12805"))
+				m.ExpectClose()
+			},
+			wantErr: "ORA-12805",
+		},
+		{
+			name:    "session stays in the PDB",
+			pdbName: "MYPDB",
+			expect: func(m sqlmock.Sqlmock) {
+				m.ExpectExec(toPDB).WillReturnResult(sqlmock.NewResult(0, 0))
+				m.ExpectQuery(openTxnsQuery).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+				m.ExpectExec(toRoot).WillReturnError(errors.New("ORA-03113"))
+				m.ExpectClose()
+			},
+			want: txnSet{},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			test.expect(mock)
+
+			got, err := queryOpenTxns(t.Context(), db, test.pdbName)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantErr)
+			}
+			assert.Equal(t, test.want, got)
+			assert.Equal(t, test.wantConns, db.Stats().OpenConnections)
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

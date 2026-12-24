@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -131,6 +132,37 @@ func newOpenTxnPDBEnv(t *testing.T) *otEnv {
 	// The default tablespace of this PDB does not accept SecureFile LOBs.
 	e.createTablespace(t, "OPEN_TXN_LOBS", "SIZE 20M REUSE AUTOEXTEND ON")
 	e.createTables(t, "TABLESPACE OPEN_TXN_LOBS")
+	return e
+}
+
+// newOpenTxnPDBUserEnv is newOpenTxnPDBEnv with a connector user that has only
+// the privileges it needs. In the root container, V$ views leave out the rows
+// of a PDB for such a user, without an error.
+func newOpenTxnPDBUserEnv(t *testing.T) *otEnv {
+	t.Helper()
+	e := newOpenTxnPDBEnv(t)
+	root, err := sql.Open("oracle", e.conn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	drop := func(ctx context.Context) {
+		_, err := root.ExecContext(ctx, "DROP USER IF EXISTS C##OPENTXN CASCADE")
+		assert.NoError(t, err)
+	}
+	drop(t.Context())
+	t.Cleanup(func() { drop(context.Background()) })
+	for _, q := range []string{
+		"CREATE USER C##OPENTXN IDENTIFIED BY opentxn123 CONTAINER=ALL",
+		"GRANT CREATE SESSION, SET CONTAINER, LOGMINING, SELECT ANY DICTIONARY, SELECT ANY TABLE TO C##OPENTXN CONTAINER=ALL",
+		"GRANT CREATE ANY TABLE, CREATE ANY INDEX, CREATE ANY PROCEDURE, EXECUTE ANY PROCEDURE, INSERT ANY TABLE, UPDATE ANY TABLE TO C##OPENTXN",
+		"GRANT EXECUTE_CATALOG_ROLE TO C##OPENTXN", // for DBMS_LOGMNR
+	} {
+		_, err := root.ExecContext(t.Context(), q)
+		require.NoError(t, err, q)
+	}
+	u, err := url.Parse(e.conn)
+	require.NoError(t, err)
+	u.User = url.UserPassword("C##OPENTXN", "opentxn123")
+	e.conn = u.String()
 	return e
 }
 
@@ -448,11 +480,16 @@ END;`, strconv.Itoa(i))
 func TestIntegrationOracleDBCDCOverlappingTransactions(t *testing.T) {
 	integration.CheckSkip(t)
 	// Not parallel, see TestIntegrationOracleDBCDCOldOpenTransaction.
+	t.Run("root", func(t *testing.T) { testOverlappingTransactions(t, newOpenTxnEnv(t)) })
+	t.Run("pdb", func(t *testing.T) { testOverlappingTransactions(t, newOpenTxnPDBUserEnv(t)) })
+}
+
+func testOverlappingTransactions(t *testing.T, e *otEnv) {
+	t.Helper()
 	const (
 		txns     = 5
 		maxStops = 1 // Oracle can still show a transaction just after its COMMIT
 	)
-	e := newOpenTxnEnv(t)
 	r := e.start(t, "CKPT_OVERLAP")
 	stopTicks := e.startTicks(t)
 	t.Cleanup(func() { stopTicks() })

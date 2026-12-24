@@ -113,7 +113,7 @@ This input adds the following metadata fields to each message:
 
 Streaming reads ` + "`V$THREAD`" + ` to avoid reading past changes the database has not yet written to the redo log. The Connect user must be able to read it. ` + "`SELECT_CATALOG_ROLE`" + ` and ` + "`SELECT ANY DICTIONARY`" + ` both cover it. Otherwise run ` + "`GRANT SELECT ON V_$THREAD TO <user>`" + `.
 
-Streaming also reads ` + "`GV$TRANSACTION`" + `, to see which long-open transactions have ended. This is optional. If the Connect user cannot read it, the connector logs a warning and loses no changes, but it can read redo twice when a long-open transaction commits. With many of those, changes arrive later. ` + "`SELECT_CATALOG_ROLE`" + ` and ` + "`SELECT ANY DICTIONARY`" + ` both cover it. Otherwise run ` + "`GRANT SELECT ON GV_$TRANSACTION TO <user>`" + `.
+Streaming also reads ` + "`GV$TRANSACTION`" + `, to see which long-open transactions have ended. This is optional. If the Connect user cannot read it, the connector logs a warning and loses no changes, but it can read redo twice when a long-open transaction commits. With many of those, changes arrive later. ` + "`SELECT_CATALOG_ROLE`" + ` and ` + "`SELECT ANY DICTIONARY`" + ` both cover it. Otherwise run ` + "`GRANT SELECT ON GV_$TRANSACTION TO <user>`" + `. If ` + "`" + ociFieldPDBName + "`" + ` is set, the user needs the privilege in that PDB, so add ` + "`CONTAINER=ALL`" + ` to the grant.
 
 When using the default Oracle based cache, the Connect user requires permission to create tables and stored procedures, and the ` + "`rpcn`" + ` schema must already exist. Refer to ` + "`" + ociFieldCheckpointCacheTableName + "`" + ` for more information.
 
