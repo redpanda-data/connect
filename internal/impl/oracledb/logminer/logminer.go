@@ -136,6 +136,13 @@ type LogMiner struct {
 	// openTxnReader asks Oracle which transactions are open. It is nil if the
 	// answer is not used, which is always safe (see endedTxnsFrom).
 	openTxnReader *openTxnReader
+	// newLockChecks returns the lock checks made since the last call (see
+	// lockFilter). It is nil if the check is off, which is always safe.
+	newLockChecks func() []lockCheck
+	// clearBelow has the transactions that a lock check cleared, each with the
+	// CURRENT_SCN of that check. It holds for a window that starts below that
+	// SCN, and for no other (see clearTransactions).
+	clearBelow map[sqlredo.TransactionID]uint64
 	// lobReplay is the in-flight window that re-mines open transactions.
 	// It stays set until the window succeeds, so a retry plans them again.
 	lobReplay *lobReplay
@@ -285,6 +292,15 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	}}
 	// A sample from an earlier connection says nothing about this position.
 	lm.clockSample = nil
+
+	locks := newLockFilter(lm.db, lm.cfg.PDBName, lm.tables, lm.log)
+	lm.newLockChecks, lm.clearBelow = locks.take, nil
+	lockCtx, stopLocks := context.WithCancel(ctx)
+	// Do not wait for the last check to end. It uses its own connection, and on
+	// a socket that stopped responding it would delay the reconnect.
+	defer stopLocks()
+	go locks.run(lockCtx)
+
 	lm.log.Infof("Starting streaming change events for %d table(s) beginning from SCN: %d", len(lm.tables), lm.currentSCN)
 
 	defer func() {
@@ -431,6 +447,8 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 		}
 		return true, nil
 	}
+
+	lm.takeLockChecks()
 
 	var (
 		queryEnd uint64

@@ -596,6 +596,12 @@ type contentCall struct {
 	args  []any
 }
 
+func (c *fakeConn) scn() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentSCN
+}
+
 func newFakeSQLConn(t *testing.T, files []*LogFile) (*sql.Conn, *fakeConn) {
 	t.Helper()
 
