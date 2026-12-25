@@ -60,6 +60,10 @@ var errOpenTxnsLate = fmt.Errorf("no answer within %s", openTxnsWait)
 // count. A reader that is far behind sees only such transactions, and would
 // re-read each of them in every window.
 //
+// A transaction that a lock check cleared does not count either, as long as no
+// window saw a sign of a captured change (see clearTransactions). If the sign
+// is in the same window as the COMMIT, the window stops there.
+//
 // The result can only make a window read more redo. If the answer of Oracle is
 // wrong, late or missing, the window stops at the COMMIT as described above.
 // What is delivered never depends on it.
@@ -72,7 +76,9 @@ func (lm *LogMiner) endedTxnsFrom(ctx context.Context, dbSCN, queryEnd uint64) (
 		return 0
 	}
 	maxReRead := endedTxnMaxWindows * (queryEnd - lm.currentSCN)
-	for id, txn := range lm.txnCache.OpenTransactions() {
+	txns := lm.txnCache.OpenTransactions()
+	cleared := lm.clearTransactions(txns)
+	for id, txn := range txns {
 		st := lm.openTxns[id]
 		if st == nil {
 			continue
@@ -80,6 +86,9 @@ func (lm *LogMiner) endedTxnsFrom(ctx context.Context, dbSCN, queryEnd uint64) (
 		if _, isOpen := open[id]; isOpen {
 			st.openAt = dbSCN
 			continue
+		}
+		if _, isClear := cleared[id]; isClear && !st.rebuilding {
+			continue // it can end without a re-read
 		}
 		mayEndHere := st.openAt != 0 && st.openAt < queryEnd
 		if mayEndHere && txn.StartSCN+maxReRead >= lm.currentSCN && (from == 0 || txn.StartSCN < from) {

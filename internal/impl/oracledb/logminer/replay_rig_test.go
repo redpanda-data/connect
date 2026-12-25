@@ -193,6 +193,12 @@ func (r scriptRow) withheldUntil(call int) scriptRow {
 	return r
 }
 
+// of returns row with the end of r, for rows that are withheld up to it.
+func (r scriptRow) of(row scriptRow) scriptRow {
+	row.end = r.end
+	return row
+}
+
 // misreadMidway makes the row a ROLLBACK to a query without the START.
 func (r scriptRow) misreadMidway() scriptRow {
 	r.misread = true
@@ -259,6 +265,14 @@ type cycleRig struct {
 	// slotXIDs serves the ROLLBACK of a transaction with only its undo slot in
 	// the XID, as Oracle does, to a query that starts after its START.
 	slotXIDs bool
+	// checkEvery is the number of SCNs between two lock checks after useLocks.
+	// The last one is always at the current SCN. The default is one check for
+	// each cycle.
+	checkEvery uint64
+	// unwritten is how far the current SCN is above the redo that is written,
+	// after useLocks.
+	unwritten uint64
+	lastCheck uint64
 	// onQuery runs while the nth contents query is being served, before the
 	// rows are processed.
 	onQuery func(call int)
@@ -277,6 +291,49 @@ func (r *cycleRig) script(rows ...scriptRow) {
 	})
 }
 
+// useLocks turns the lock check on, with the locks that the script implies
+// just before the SCN of each check. An open transaction locks the captured
+// table from its first row on, even if LogMiner withholds the row. It also
+// locks another table all the time. undone gives the SCN from which a
+// transaction has released its lock on the captured table, as after ROLLBACK
+// TO SAVEPOINT.
+func (r *cycleRig) useLocks(undone map[string]uint64) {
+	r.lm.newLockChecks = func() (checks []lockCheck) {
+		now := r.fc.scn()
+		if r.checkEvery > 0 && r.lastCheck > 0 {
+			for s := r.lastCheck + r.checkEvery; s < now; s += r.checkEvery {
+				checks = append(checks, lockCheck{scn: s, clear: r.clearAt(s, undone)})
+			}
+		}
+		r.lastCheck = now
+		return append(checks, lockCheck{scn: now, clear: r.clearAt(now, undone)})
+	}
+}
+
+func (r *cycleRig) clearAt(s uint64, undone map[string]uint64) (cleared []sqlredo.TransactionID) {
+	onlyOthers := map[sqlredo.TransactionID]bool{}
+	for _, row := range r.rows { // in SCN order
+		id := sqlredo.TransactionID(row.xid)
+		switch {
+		case row.scn >= s:
+		case row.op == opStartCode:
+			onlyOthers[id] = true
+		case row.op == opCommitCode || row.op == opRollbackCode:
+			delete(onlyOthers, id)
+		default:
+			if at, ok := undone[row.xid]; !ok || row.scn > at || s <= at {
+				onlyOthers[id] = false
+			}
+		}
+	}
+	for id, isClear := range onlyOthers {
+		if isClear {
+			cleared = append(cleared, id)
+		}
+	}
+	return cleared
+}
+
 func (r *cycleRig) fail(call, after int, err error) {
 	if r.faults == nil {
 		r.faults = make(map[int]queryFault)
@@ -289,7 +346,13 @@ func (r *cycleRig) fail(call, after int, err error) {
 // does, until a window is complete.
 func (r *cycleRig) cycle(tip uint64) error {
 	r.t.Helper()
-	r.fc.setCurrentSCN(tip)
+	if r.lm.newLockChecks == nil {
+		r.fc.setCurrentSCN(tip)
+	} else {
+		// The check of this cycle is above the redo that is written.
+		r.fc.writtenRedoSCN = tip + 1
+		r.fc.setCurrentSCN(tip + 1 + r.unwritten)
+	}
 	for range 10 {
 		// The adaptive window shrinks after an uncapped cycle.
 		r.lm.windowSize = r.lm.cfg.SCNWindowSize

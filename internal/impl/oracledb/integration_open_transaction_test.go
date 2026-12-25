@@ -110,7 +110,7 @@ type otEnv struct {
 	db   *oracledbtest.TestDB
 	conn string
 	// pdb is the pdb_name of the connector. It is empty if the tables are in the
-	// root container.
+	// root container, where the connector does not use table locks.
 	pdb string
 	// ckptSchema holds the checkpoint tables. It is in the root container.
 	ckptSchema string
@@ -124,7 +124,9 @@ func newOpenTxnEnv(t *testing.T) *otEnv {
 	return e
 }
 
-// newOpenTxnPDBEnv is newOpenTxnEnv with the tables in a PDB.
+// newOpenTxnPDBEnv is newOpenTxnEnv with the tables in a PDB, where the
+// connector skips transactions whose table locks show that they have not
+// changed a captured table.
 func newOpenTxnPDBEnv(t *testing.T) *otEnv {
 	t.Helper()
 	connStr, db, pdb := oracledbtest.SetupCDBTestWithPDB(t)
@@ -330,13 +332,17 @@ func TestIntegrationOracleDBCDCOldOpenTransaction(t *testing.T) {
 	// Not parallel: all tests share the redo of one database, so an open
 	// transaction of another test would change which windows read redo again.
 
+	t.Run("without table locks", func(t *testing.T) { testOldOpenTransaction(t, newOpenTxnEnv(t)) })
+	t.Run("with table locks", func(t *testing.T) { testOldOpenTransaction(t, newOpenTxnPDBEnv(t)) })
+}
+
+func testOldOpenTransaction(t *testing.T, e *otEnv) {
 	const (
 		heldWindows = 6
 		// The two windows after the START, plus the one at COMMIT. A tick that was
 		// not committed when a window ended can add one.
 		maxReads = 4
 	)
-	e := newOpenTxnEnv(t)
 	held := e.db.Schema + ".HELD"
 	insert := func(t *testing.T, tx *sql.Tx, id int64) {
 		otExec(t, tx, "INSERT INTO "+held+" VALUES (:1, NULL)", id)
@@ -345,6 +351,10 @@ func TestIntegrationOracleDBCDCOldOpenTransaction(t *testing.T) {
 	tests := []struct {
 		name     string
 		rollback bool
+		// maxReadsCleared replaces maxReads if the connector uses table locks. It
+		// is 0 for a transaction with a captured change from the start. The locks
+		// never clear that one, so the case does not run with them.
+		maxReadsCleared int
 		// run writes the held transaction. wait lets n windows pass, and is
 		// first called after the transaction has started.
 		run  func(t *testing.T, tx *sql.Tx, wait func(n int))
@@ -372,7 +382,7 @@ func TestIntegrationOracleDBCDCOldOpenTransaction(t *testing.T) {
 			want: []int64{},
 		},
 		{
-			name: "idle on a table that is not captured",
+			name: "idle on a table that is not captured", maxReadsCleared: 1,
 			run: func(t *testing.T, tx *sql.Tx, wait func(n int)) {
 				otExec(t, tx, "INSERT INTO "+e.db.Schema+".NOT_CAPTURED VALUES (1)")
 				wait(heldWindows)
@@ -391,7 +401,7 @@ func TestIntegrationOracleDBCDCOldOpenTransaction(t *testing.T) {
 			want: []int64{1, 2, 3, 4, 5},
 		},
 		{
-			name: "the only row is withheld, late in the transaction",
+			name: "the only row is withheld, late in the transaction", maxReadsCleared: 3,
 			run: func(t *testing.T, tx *sql.Tx, wait func(n int)) {
 				otExec(t, tx, "INSERT INTO "+e.db.Schema+".NOT_CAPTURED VALUES (1)")
 				wait(heldWindows)
@@ -415,6 +425,12 @@ END;`, strconv.Itoa(i))
 		},
 	}
 	for i, test := range tests {
+		maxReads := maxReads
+		if e.pdb != "" {
+			if maxReads = test.maxReadsCleared; maxReads == 0 {
+				continue
+			}
+		}
 		t.Run(test.name, func(t *testing.T) {
 			// Before the start, or the connector delivers the deletes.
 			e.db.MustExec("DELETE FROM " + held)
