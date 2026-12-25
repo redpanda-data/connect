@@ -49,7 +49,8 @@ type ConnectCacheResource struct {
 	// wrote it. After a restart, a durable backend (for example Redis) still has
 	// the keys of the previous run, and the connector mines their events again.
 	// readMetadata deletes those keys, so that the commit does not publish the
-	// events two times.
+	// events two times. If a transaction that this instance has open gets
+	// another runID, another running input took over its keys.
 	runID string
 	// eventless tracks the start SCN of each open transaction that has no
 	// events yet, for RangeEventless. After a restart, a transaction is tracked
@@ -301,12 +302,9 @@ func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.Transa
 	return nil
 }
 
-// CommitTransaction removes the committed transaction from the cache.
+// CommitTransaction removes the committed transaction from the cache. If it
+// returns an error, the in-memory state and gauges are as they were.
 func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
-	delete(c.discarded, txnID)
-	delete(c.startSCNs, txnID)
-	delete(c.eventless, txnID)
-
 	var (
 		m   *serializedTransactionMetadata
 		err error
@@ -314,15 +312,24 @@ func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlr
 	if m, err = c.readMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("reading metadata for committing transaction %s: %w", txnID, err)
 	} else if m == nil {
+		c.forget(txnID)
 		return nil
 	}
 	c.eventsMetric.Decr(int64(m.EventCount))
+	c.forget(txnID)
 	if err := c.deleteTransactionKeys(ctx, txnID, m.EventCount); err != nil {
 		c.log.Errorf("Failed to delete keys of committed transaction %s: %v", txnID, err)
 	}
 	c.transactionsMetric.Decr(1)
 
 	return nil
+}
+
+// forget drops the in-memory state of a transaction that ended.
+func (c *ConnectCacheResource) forget(txnID sqlredo.TransactionID) {
+	delete(c.discarded, txnID)
+	delete(c.startSCNs, txnID)
+	delete(c.eventless, txnID)
 }
 
 // RollbackTransaction removes the rolled-back transaction from the cache,
@@ -408,7 +415,8 @@ func (c *ConnectCacheResource) toEventKey(txnID sqlredo.TransactionID, seqno int
 
 // readMetadata fetches and deserializes the metadata key for txnID.
 // Returns (nil, nil) if the key does not exist or an earlier run wrote it (see
-// runID).
+// runID). Returns an error, and deletes nothing, if this instance has the
+// transaction open and another input wrote the key.
 func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.TransactionID) (*serializedTransactionMetadata, error) {
 	var (
 		meta   *serializedTransactionMetadata
@@ -431,6 +439,21 @@ func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.T
 		return nil, getErr
 	}
 	if meta.RunID != c.runID {
+		// This instance deleted its keys when it discarded the transaction and
+		// has written none since, so these belong to another running input.
+		if _, discarded := c.discarded[txnID]; discarded {
+			return nil, nil
+		}
+		// This instance wrote the key when it opened the transaction, so
+		// another input replaced it later. If both continued, each could
+		// delete the events of the other, and no input would publish them. An
+		// error restarts this input from a checkpoint below the START.
+		_, hasEvents := c.startSCNs[txnID]
+		_, isEventless := c.eventless[txnID]
+		if hasEvents || isEventless {
+			return nil, fmt.Errorf("another running oracledb_cdc input uses the same transaction_cache %q and transaction_cache_key %q and replaced the stored data of open transaction %s",
+				c.cacheName, c.keyPrefix, txnID)
+		}
 		// Keys from an earlier run (see runID). Metadata from a version
 		// without RunID has "" and is also dropped.
 		c.log.Debugf("Deleting transaction %s with %d events left in the cache by an earlier run", txnID, meta.EventCount)
