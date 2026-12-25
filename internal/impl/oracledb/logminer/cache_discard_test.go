@@ -314,9 +314,9 @@ func newConnectCacheOver(res *service.Resources) *ConnectCacheResource {
 	return NewConnectCacheResource(res, cfg, service.MockResources().Metrics(), service.MockResources().Logger())
 }
 
-// TestConnectCacheRestartAdoption checks what a START finds in a durable cache
-// left by a previous process.
-func TestConnectCacheRestartAdoption(t *testing.T) {
+// TestConnectCacheRestartStart checks that a START mined after a restart begins
+// a new transaction, whatever a previous process left in a durable cache.
+func TestConnectCacheRestartStart(t *testing.T) {
 	ctx := t.Context()
 	tests := []struct {
 		name         string
@@ -326,22 +326,22 @@ func TestConnectCacheRestartAdoption(t *testing.T) {
 		wantOpen     map[sqlredo.TransactionID]uint64
 	}{
 		{
-			name:         "no events is replayed from its stored SCN, once",
+			name:         "no events is replayed from its START, once",
 			prior:        func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
-			wantEventles: map[sqlredo.TransactionID]uint64{"a": 100},
+			wantEventles: map[sqlredo.TransactionID]uint64{"a": 150},
 			wantOpen:     map[sqlredo.TransactionID]uint64{},
 		},
 		{
-			name: "with events is open, not eventless",
+			name: "with events is eventless until its rows are mined again",
 			prior: func(t *testing.T, c TransactionCache) {
 				require.NoError(t, c.StartTransaction(ctx, "a", 100))
 				require.NoError(t, c.AddEvent(ctx, "a", 101, testDML))
 			},
-			wantEventles: map[sqlredo.TransactionID]uint64{},
-			wantOpen:     map[sqlredo.TransactionID]uint64{"a": 100},
+			wantEventles: map[sqlredo.TransactionID]uint64{"a": 150},
+			wantOpen:     map[sqlredo.TransactionID]uint64{},
 		},
 		{
-			name:         "discarded is not adopted",
+			name:         "discarded is not tracked",
 			prior:        func(t *testing.T, c TransactionCache) { require.NoError(t, c.StartTransaction(ctx, "a", 100)) },
 			discardFirst: true,
 			wantEventles: map[sqlredo.TransactionID]uint64{},
@@ -363,9 +363,12 @@ func TestConnectCacheRestartAdoption(t *testing.T) {
 			assert.Equal(t, test.wantOpen, restarted.OpenTransactions())
 
 			if len(test.wantEventles) > 0 {
-				require.NoError(t, restarted.AddEvent(ctx, "a", 101, testDML))
+				require.NoError(t, restarted.AddEvent(ctx, "a", 151, testDML))
 				assert.Empty(t, eventlessOf(restarted), "the first event ends it")
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 100}, restarted.OpenTransactions())
+				assert.Equal(t, map[sqlredo.TransactionID]uint64{"a": 150}, restarted.OpenTransactions())
+				txn, err := restarted.GetTransaction(ctx, "a")
+				require.NoError(t, err)
+				assert.Len(t, txn.Events, 1, "only the event of the new process")
 			}
 		})
 	}

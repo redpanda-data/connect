@@ -959,8 +959,8 @@ func TestRowlessEnd(t *testing.T) {
 // TestRowlessAfterRestart covers a row-less transaction whose metadata is in a
 // durable cache resource when the process restarts. It is not tracked until its
 // START is mined again, which the checkpoint, held below it, makes happen. Then
-// it is adopted: it holds the checkpoint and is replayed like any other, and
-// its age is that of the START mined by the new process.
+// it holds the checkpoint and is replayed like any other, and its age is that
+// of the START mined by the new process.
 func TestRowlessAfterRestart(t *testing.T) {
 	rows := []scriptRow{
 		rowStart(1010, xidT).at(0),
@@ -995,7 +995,7 @@ func TestRowlessAfterRestart(t *testing.T) {
 		assert.False(t, known, "its age is unknown")
 
 		r.mustCycle(1100)
-		assert.Equal(t, map[sqlredo.TransactionID]uint64{xidT: 1010}, eventlessOf(r.lm.txnCache), "adopted from the stored metadata")
+		assert.Equal(t, map[sqlredo.TransactionID]uint64{xidT: 1010}, eventlessOf(r.lm.txnCache), "tracked from its START")
 		_, known = r.lm.transactionAge(xidT)
 		assert.True(t, known, "its START was mined by this process")
 		assert.Equal(t, uint64(1009), r.checkpoint())
