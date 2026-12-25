@@ -405,6 +405,12 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	lm.applyReachedClockSample()
 	lm.takeClockSample(pos)
 
+	// Forget over-age row-less transactions first: they no longer count in
+	// wouldExpireTransaction below, and the plan of this cycle leaves them out.
+	if err := lm.forgetOverAgeEventlessTransactions(ctx); err != nil {
+		return false, err
+	}
+
 	// Nothing new to mine, or too little to bother. The clock may have just
 	// moved from a reached sample, so a transaction left open in a quiet
 	// database ages and is discarded. Unread redo cannot have moved the clock,
@@ -831,6 +837,9 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if lm.txnCache.IsDiscarded(redoEvent.TransactionID) {
 			lm.dropTxnState(redoEvent.TransactionID)
 			return nil
+		}
+		if st != nil {
+			st.buffered = true
 		}
 		if st != nil && st.indexed {
 			// A row without RS_ID has no identity, so the transaction is
