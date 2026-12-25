@@ -47,12 +47,16 @@ func (r *lockRows) Next(dest []driver.Value) error {
 // lockDB is what the database answers to the queries of a lock check. S.T is
 // the captured table.
 type lockDB struct {
-	serial   []string // the transactions of GV$TRANSACTION with PTX = 'NO'
-	locks    [][]driver.Value
-	threads  int64
-	role     string
-	conID    string
-	disabled [][]driver.Value
+	// scns has INST_ID and CURRENT_SCN for each row of GV$DATABASE.
+	scns [][]driver.Value
+	// serial has the ID and INST_ID of the transactions of GV$TRANSACTION with
+	// PTX = 'NO'.
+	serial    [][]driver.Value
+	locks     [][]driver.Value
+	multinode int64 // the global transactions that can span instances
+	role      string
+	conID     string
+	disabled  [][]driver.Value
 	// failOn makes the query that contains it fail with err.
 	failOn string
 	err    error
@@ -69,7 +73,11 @@ const (
 // newLockDB returns a database where xidT and xidU are open and hold the given
 // locks, and where the locks can be trusted.
 func newLockDB(locks ...[]driver.Value) lockDB {
-	return lockDB{serial: []string{xidT, xidU}, locks: locks, threads: 1, role: "PRIMARY", conID: "0"}
+	return lockDB{
+		scns:   [][]driver.Value{{int64(1), int64(100)}},
+		serial: [][]driver.Value{{xidT, int64(1)}, {xidU, int64(1)}},
+		locks:  locks, role: "PRIMARY", conID: "0",
+	}
 }
 
 func (d lockDB) query(query string) (driver.Rows, error) {
@@ -77,14 +85,10 @@ func (d lockDB) query(query string) (driver.Rows, error) {
 		return nil, d.err
 	}
 	switch {
-	case strings.Contains(query, "SELECT CURRENT_SCN"):
-		return &lockRows{cols: 1, rows: [][]driver.Value{{int64(100)}}}, nil
+	case strings.Contains(query, "FROM GV$DATABASE"):
+		return &lockRows{cols: 2, rows: d.scns}, nil
 	case strings.Contains(query, "GV$TRANSACTION"):
-		rows := &lockRows{cols: 1}
-		for _, id := range d.serial {
-			rows.rows = append(rows.rows, []driver.Value{id})
-		}
-		return rows, nil
+		return &lockRows{cols: 2, rows: d.serial}, nil
 	case strings.Contains(query, "GV$LOCKED_OBJECT"):
 		return &lockRows{cols: 2, rows: d.locks}, nil
 	case strings.Contains(query, "DBA_OBJECTS"):
@@ -92,7 +96,7 @@ func (d lockDB) query(query string) (driver.Rows, error) {
 	case strings.Contains(query, "(OWNER = 'S' AND TABLE_NAME = 'T')"):
 		return &lockRows{cols: 2, rows: d.disabled}, nil
 	case strings.Contains(query, "DATABASE_ROLE"):
-		return &lockRows{cols: 3, rows: [][]driver.Value{{d.threads, d.role, d.conID}}}, nil
+		return &lockRows{cols: 3, rows: [][]driver.Value{{d.multinode, d.role, d.conID}}}, nil
 	}
 	return nil, errors.New("unexpected query: " + query)
 }
@@ -151,6 +155,57 @@ func TestLockCheckClears(t *testing.T) {
 	}
 }
 
+// TestLockCheckOnRAC covers two instances. xidT runs on instance 1 and xidU on
+// instance 2, and each one only locks another table. A transaction can only be
+// cleared if its own instance returned an SCN. The SCN of the check is the
+// lowest one, because the position is compared with changes of all instances.
+func TestLockCheckOnRAC(t *testing.T) {
+	tests := []struct {
+		name    string
+		scns    [][]driver.Value
+		wantSCN uint64
+		want    []sqlredo.TransactionID
+	}{
+		{
+			name:    "instance 1 is behind",
+			scns:    [][]driver.Value{{int64(1), int64(90)}, {int64(2), int64(100)}},
+			wantSCN: 90, want: []sqlredo.TransactionID{xidT, xidU},
+		},
+		{
+			name:    "instance 2 is behind",
+			scns:    [][]driver.Value{{int64(1), int64(100)}, {int64(2), int64(90)}},
+			wantSCN: 90, want: []sqlredo.TransactionID{xidT, xidU},
+		},
+		{
+			name:    "instance 2 is starting",
+			scns:    [][]driver.Value{{int64(1), int64(100)}, {int64(2), nil}},
+			wantSCN: 100, want: []sqlredo.TransactionID{xidT},
+		},
+		{
+			name:    "the PDB is not open on instance 2",
+			scns:    [][]driver.Value{{int64(1), int64(100)}, {int64(2), int64(0)}},
+			wantSCN: 100, want: []sqlredo.TransactionID{xidT},
+		},
+		{
+			name:    "instance 2 has no row, as while it goes down",
+			scns:    [][]driver.Value{{int64(1), int64(100)}},
+			wantSCN: 100, want: []sqlredo.TransactionID{xidT},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			d := newLockDB([]driver.Value{xidT, objOther}, []driver.Value{xidU, objOther})
+			d.scns = test.scns
+			d.serial = [][]driver.Value{{xidT, int64(1)}, {xidU, int64(2)}}
+			f, _, _ := newTestLockFilter(t, "", d)
+			c, err := f.check(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, test.wantSCN, c.scn)
+			assert.ElementsMatch(t, test.want, c.clear)
+		})
+	}
+}
+
 // TestLockCheckClearsNothing covers each case where the locks do not show what
 // a transaction changed, or cannot be read. xidT holds a lock on another table
 // only, so a check that ignores the case would clear it.
@@ -171,9 +226,14 @@ func TestLockCheckClearsNothing(t *testing.T) {
 			wantErr: "table locks are disabled for S.T",
 		},
 		{
-			name:    "more than one open redo thread",
-			db:      with(func(d *lockDB) { d.threads = 2 }),
-			wantErr: "2 open redo threads",
+			name:    "global transaction that can span instances",
+			db:      with(func(d *lockDB) { d.multinode = 1 }),
+			wantErr: "more than one branch",
+		},
+		{
+			name:    "no instance has an SCN",
+			db:      with(func(d *lockDB) { d.scns = [][]driver.Value{{int64(1), nil}, {int64(2), int64(0)}} }),
+			wantErr: "no instance returned a CURRENT_SCN",
 		},
 		{
 			name:    "standby",
@@ -221,7 +281,7 @@ func TestLockFilterRun(t *testing.T) {
 		f, fc, logs = newTestLockFilter(t, "PDB1", lockDB{})
 		checks := -1
 		fc.lockRows = func(query string) (driver.Rows, error) {
-			if query == "SELECT CURRENT_SCN FROM V$DATABASE" {
+			if query == instanceSCNsQuery {
 				checks++
 			}
 			return dbs[checks%len(dbs)].query(query)
@@ -262,7 +322,7 @@ func TestLockFilterRun(t *testing.T) {
 			test: func(t *testing.T) {
 				f, fc, logs := run(t, 10*lockCheckRetryInterval-1, standby)
 				assert.Empty(t, f.take())
-				assert.Equal(t, 10, fc.queryCount("SELECT CURRENT_SCN"))
+				assert.Equal(t, 10, fc.queryCount(instanceSCNsQuery))
 				assert.Len(t, logs.lines(slog.LevelWarn, warning), 1)
 			},
 		},
@@ -277,7 +337,7 @@ func TestLockFilterRun(t *testing.T) {
 			name: "ends if a view is denied",
 			test: func(t *testing.T) {
 				_, fc, logs := run(t, 10*lockCheckRetryInterval, denied)
-				assert.Equal(t, 1, fc.queryCount("SELECT CURRENT_SCN"))
+				assert.Equal(t, 1, fc.queryCount(instanceSCNsQuery))
 				assert.Len(t, logs.lines(slog.LevelWarn, warning), 1)
 			},
 		},

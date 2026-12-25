@@ -28,21 +28,27 @@ import (
 )
 
 const (
+	// instanceSCNsQuery returns no SCN that can be used for an instance that is
+	// not fully open. It is NULL while the instance starts, and 0 if the PDB is
+	// not open there.
+	instanceSCNsQuery = `SELECT INST_ID, CURRENT_SCN FROM GV$DATABASE`
+
 	// serialTxnsQuery leaves out the transactions of parallel servers. They can
 	// change a table without a lock of their own.
 	//
 	// It is not joined with heldLocksQuery in SQL. Oracle has no statistics on
 	// these views and picks a plan that takes seconds from about 30 open
 	// transactions on.
-	serialTxnsQuery = `SELECT XIDUSN || '.' || XIDSLOT || '.' || XIDSQN FROM GV$TRANSACTION WHERE PTX = 'NO'`
+	serialTxnsQuery = `SELECT XIDUSN || '.' || XIDSLOT || '.' || XIDSQN, INST_ID FROM GV$TRANSACTION WHERE PTX = 'NO'`
 	heldLocksQuery  = `SELECT XIDUSN || '.' || XIDSLOT || '.' || XIDSQN, OBJECT_ID FROM GV$LOCKED_OBJECT`
 
 	// lockedNamesQuery is completed with a list of object IDs.
 	lockedNamesQuery = `SELECT OBJECT_ID, OWNER, OBJECT_NAME FROM DBA_OBJECTS WHERE OBJECT_ID IN (`
 
 	// lockScopeQuery returns what decides whether the locks can be trusted.
-	// CON_ID is 1 in the root of a container database.
-	lockScopeQuery = `SELECT (SELECT COUNT(*) FROM V$THREAD WHERE STATUS = 'OPEN'), (SELECT DATABASE_ROLE FROM V$DATABASE), SYS_CONTEXT('USERENV', 'CON_ID') FROM DUAL`
+	// CON_ID is 1 in the root of a container database. The first column counts
+	// the global (XA) transactions that can run on more than one instance.
+	lockScopeQuery = `SELECT (SELECT COUNT(*) FROM GV$GLOBAL_TRANSACTION WHERE BRANCHES > 1 OR STATE LIKE '%MULTINODE%'), (SELECT DATABASE_ROLE FROM V$DATABASE), SYS_CONTEXT('USERENV', 'CON_ID') FROM DUAL`
 
 	// lockCheckTimeout limits one check. The reader does not wait for it.
 	lockCheckTimeout = 10 * time.Second
@@ -75,6 +81,15 @@ const (
 // A transaction is cleared only on evidence: it holds a lock, and each lock is
 // on a table that is known and not captured. If a check fails, or its locks
 // cannot be trusted (see lockScope), it clears nothing.
+//
+// On RAC, an instance can be behind the others with its SCN. So S is the lowest
+// CURRENT_SCN of all instances, and a transaction is only cleared if its own
+// instance returned one. A transaction runs on one instance, apart from
+// parallel and some global ones, which are not cleared. This depends on
+// something that Oracle does not document: a change that an instance makes
+// after it returned its CURRENT_SCN has that SCN or a higher one. If that is
+// ever wrong, a window can start above a captured change of a cleared
+// transaction. The change is then lost and no error shows it.
 type lockFilter struct {
 	db       *sql.DB
 	pdbName  string
@@ -94,7 +109,7 @@ type lockFilter struct {
 
 // lockCheck is the result of one check.
 type lockCheck struct {
-	// scn is a CURRENT_SCN read before the locks.
+	// scn is the lowest CURRENT_SCN of the instances, read before the locks.
 	scn uint64
 	// clear has the open transactions that hold a table lock, but none that can
 	// be on a captured table.
@@ -115,7 +130,7 @@ func newLockFilter(db *sql.DB, pdbName string, tables []replication.UserTable, l
 
 // lockScope is what decides whether the locks of a check can be trusted.
 type lockScope struct {
-	openThreads  int
+	multinode    int // the global transactions that can run on several instances
 	role         string
 	containerID  int
 	lockDisabled []string // the captured tables with TABLE_LOCK = 'DISABLED'
@@ -124,8 +139,8 @@ type lockScope struct {
 // untrusted returns why the locks cannot be used, or nil if they can.
 func (s lockScope) untrusted() error {
 	switch {
-	case s.openThreads != 1:
-		return fmt.Errorf("the database has %d open redo threads, and only one is supported", s.openThreads)
+	case s.multinode > 0:
+		return errors.New("a global (XA) transaction has more than one branch, so it can run on more than one instance")
 	case s.role != "PRIMARY":
 		return fmt.Errorf("the role of the database is %s, and only a primary has the locks", s.role)
 	case s.containerID == 1:
@@ -269,7 +284,7 @@ func (f *lockFilter) check(ctx context.Context) (lockCheck, error) {
 	if err != nil {
 		f.close()
 		if isMissingGrant(err) {
-			err = fmt.Errorf("the user may not read a view. Grant SELECT_CATALOG_ROLE, or SELECT on GV_$LOCKED_OBJECT, GV_$TRANSACTION, V_$THREAD, V_$DATABASE, DBA_OBJECTS and DBA_TABLES (with CONTAINER=ALL if pdb_name is set): %w", err)
+			err = fmt.Errorf("the user may not read a view. Grant SELECT_CATALOG_ROLE, or SELECT on GV_$DATABASE, GV_$TRANSACTION, GV_$LOCKED_OBJECT, GV_$GLOBAL_TRANSACTION, V_$DATABASE, DBA_OBJECTS and DBA_TABLES (with CONTAINER=ALL if pdb_name is set): %w", err)
 		}
 		return lockCheck{}, err
 	}
@@ -283,17 +298,54 @@ func (f *lockFilter) query(ctx context.Context) (c lockCheck, scope lockScope, e
 	if err := f.connect(ctx); err != nil {
 		return c, scope, err
 	}
-	if err := f.conn.QueryRowContext(ctx, "SELECT CURRENT_SCN FROM V$DATABASE").Scan(&c.scn); err != nil {
+	scns := make(map[int]uint64) // by instance
+	err = f.each(ctx, instanceSCNsQuery, nil, func(rows *sql.Rows) error {
+		var (
+			instance int
+			scn      sql.NullInt64
+		)
+		err := rows.Scan(&instance, &scn)
+		if scn.Int64 > 0 {
+			scns[instance] = uint64(scn.Int64)
+		}
+		return err
+	})
+	if err != nil {
 		return c, scope, fmt.Errorf("querying current SCN: %w", err)
+	}
+	if len(scns) == 0 {
+		return c, scope, errors.New("no instance returned a CURRENT_SCN")
+	}
+	c.scn = slices.Min(slices.Collect(maps.Values(scns)))
+
+	// Read the scope after the SCN and before the transactions. A global
+	// transaction that begins on another instance after this made its changes
+	// there after the check. Oracle also has no transaction that changed a table
+	// without a lock and is open while the locks are enabled: ALTER TABLE
+	// ENABLE TABLE LOCK waits for the end of such transactions.
+	if err := f.conn.QueryRowContext(ctx, lockScopeQuery).Scan(&scope.multinode, &scope.role, &scope.containerID); err != nil {
+		return c, scope, fmt.Errorf("querying global transactions and database role: %w", err)
+	}
+	err = f.each(ctx, f.disabledQuery, nil, func(rows *sql.Rows) error {
+		var t replication.UserTable
+		err := rows.Scan(&t.Schema, &t.Name)
+		scope.lockDisabled = append(scope.lockDisabled, t.FullName())
+		return err
+	})
+	if err != nil {
+		return c, scope, fmt.Errorf("querying tables without table locks: %w", err)
 	}
 
 	// Read the transactions before the locks. A transaction that starts in
 	// between has a lock, but is not known to be serial, so it is not cleared.
-	serial := make(map[sqlredo.TransactionID]struct{})
+	serial := make(map[sqlredo.TransactionID]int) // the instance
 	err = f.each(ctx, serialTxnsQuery, nil, func(rows *sql.Rows) error {
-		var id string
-		err := rows.Scan(&id)
-		serial[sqlredo.TransactionID(id)] = struct{}{}
+		var (
+			id       string
+			instance int
+		)
+		err := rows.Scan(&id, &instance)
+		serial[sqlredo.TransactionID(id)] = instance
 		return err
 	})
 	if err != nil {
@@ -341,23 +393,11 @@ func (f *lockFilter) query(ctx context.Context) (c lockCheck, scope lockScope, e
 	}
 
 	for id, objects := range locks {
-		_, isSerial := serial[id]
-		if isSerial && !slices.ContainsFunc(objects, func(object int64) bool { return !other[object] }) {
+		instance, isSerial := serial[id]
+		_, hasSCN := scns[instance]
+		if isSerial && hasSCN && !slices.ContainsFunc(objects, func(object int64) bool { return !other[object] }) {
 			c.clear = append(c.clear, id)
 		}
-	}
-
-	if err := f.conn.QueryRowContext(ctx, lockScopeQuery).Scan(&scope.openThreads, &scope.role, &scope.containerID); err != nil {
-		return c, scope, fmt.Errorf("querying redo threads and database role: %w", err)
-	}
-	err = f.each(ctx, f.disabledQuery, nil, func(rows *sql.Rows) error {
-		var t replication.UserTable
-		err := rows.Scan(&t.Schema, &t.Name)
-		scope.lockDisabled = append(scope.lockDisabled, t.FullName())
-		return err
-	})
-	if err != nil {
-		return c, scope, fmt.Errorf("querying tables without table locks: %w", err)
 	}
 	return c, scope, nil
 }
