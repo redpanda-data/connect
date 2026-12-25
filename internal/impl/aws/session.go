@@ -31,6 +31,9 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/utils/netutil"
 )
 
+// sdkAppID is appended to the User-Agent header of AWS SDK requests.
+const sdkAppID = "redpanda-connect"
+
 // Int32Field extracts an integer field from config and converts it to int32.
 func Int32Field(conf *service.ParsedConfig, path ...string) (int32, error) {
 	i, err := conf.FieldInt(path...)
@@ -84,6 +87,11 @@ func GetSession(ctx context.Context, parsedConf *service.ParsedConfig, opts ...f
 	conf, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return conf, err
+	}
+
+	// Respect an app ID set via AWS_SDK_UA_APP_ID or the shared config file.
+	if conf.AppID == "" {
+		conf.AppID = sdkAppID
 	}
 
 	if endpoint, _ := parsedConf.FieldString("endpoint"); endpoint != "" {
