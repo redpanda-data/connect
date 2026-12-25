@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.115.7-patch.1 - 2026-12-25
+
+### Changed
+
+- oracledb_cdc: Tables with a `snapshot_filters` entry are now snapshotted by running the filter query once and streaming its rows through a single unordered cursor, instead of paging by primary key. Paging re-ran and re-sorted the filtered range for every page, which could be very slow on large tables where no index supplies the primary key order. Rows of filtered tables no longer arrive in primary key order, a filter no longer has to project the primary key columns, the table no longer needs a primary key, and a filter with a trailing semicolon now works. `snapshot_max_batch_size` now only paces cancellation checks. ([@josephwoodward](https://github.com/josephwoodward), [#5459](https://github.com/redpanda-data/connect/pull/5459))
+
 ## 4.115.7 - 2026-12-15
 
 ### Fixed
