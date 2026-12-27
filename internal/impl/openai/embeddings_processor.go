@@ -105,7 +105,18 @@ output:
     index_name: "my_encrypted_index"
     operation: "upsert"
     id: "root = uuid_v4()"
-    vector_mapping: "root = this"`)
+    vector_mapping: "root = this"`).
+		Example(
+			"Use an OpenAI-compatible embeddings service",
+			"Computes embeddings with the https://assetfeed.com/models/embeddings?utm_source=redpanda-data-connect&utm_medium=integration[AssetFeed embeddings model^], which exposes an OpenAI-compatible endpoint, by setting `"+opFieldServerAddress+"`. The `"+oepFieldDims+"` field selects 1024, 512 or 256 dimensions. Create an API key at https://assetfeed.com/api-keys?utm_source=redpanda-data-connect&utm_medium=integration[assetfeed.com/api-keys^].",
+			`pipeline:
+  processors:
+  - openai_embeddings:
+      server_address: https://api.assetfeed.com/api/v1/models
+      model: assetfeed/assetfeed-embed-v1
+      api_key: "${ASSETFEED_API_KEY}"
+      dimensions: 512
+      text_mapping: "root = this.text"`)
 }
 
 func makeEmbeddingsProcessor(conf *service.ParsedConfig, _ *service.Resources) (service.Processor, error) {
