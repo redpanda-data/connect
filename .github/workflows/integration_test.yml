@@ -30,6 +30,12 @@ on:
 # 8 packages are not more stable and are slower. A schedule run has no inputs, so it uses the fallback.
 env:
   PARALLEL: ${{ github.event.inputs.parallel || '16' }}
+  # Ryuk, the testcontainers reaper, exits when no test has a connection to it for 10 seconds (the default). If the next
+  # test in the package then finds the reaper while Docker removes it, the test waits 60 seconds and fails. In CI, packages
+  # were idle for up to 48 seconds between containers.
+  # See https://github.com/testcontainers/testcontainers-go/issues/4181.
+  # Remove this when testcontainers-go is above v0.45.0 and includes its PR 3868.
+  RYUK_RECONNECTION_TIMEOUT: 90s
 
 jobs:
   integration-test:
