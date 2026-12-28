@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -293,4 +294,62 @@ func TestConcurrentRefreshCatalog(t *testing.T) {
 		assert.NoError(t, err, "goroutine %d failed", i)
 	}
 	assert.GreaterOrEqual(t, srv.configCalls.Load(), int32(2), "expected at least one catalog refresh")
+}
+
+// TestRESTLoaderConcurrentClients creates clients at the same time from one
+// Loader, as the Router does when it opens many tables. iceberg-go writes the
+// merged catalog config into the properties it gets, so clients that share one
+// map stop the process with "fatal error: concurrent map writes".
+func TestRESTLoaderConcurrentClients(t *testing.T) {
+	tests := []struct {
+		name           string
+		props          iceberg.Properties
+		serverDefaults map[string]string
+		want           iceberg.Properties
+	}{
+		{
+			name:           "storage properties only",
+			props:          iceberg.Properties{"s3.region": "us-east-1"},
+			serverDefaults: nil,
+			want:           iceberg.Properties{"s3.region": "us-east-1"},
+		},
+		{
+			name:           "catalog defaults only",
+			props:          iceberg.Properties{},
+			serverDefaults: map[string]string{"clients": "4"},
+			want:           iceberg.Properties{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"defaults": tc.serverDefaults})
+			}))
+			defer srv.Close()
+
+			load := RESTLoader(Config{
+				URL:             srv.URL,
+				AuthType:        "none",
+				AdditionalProps: tc.props,
+			})
+
+			// One round does not always overlap the map accesses.
+			const (
+				rounds  = 10
+				clients = 8
+			)
+			for range rounds {
+				var wg sync.WaitGroup
+				for range clients {
+					wg.Go(func() {
+						_, err := NewClient(t.Context(), load, []string{"ns"})
+						assert.NoError(t, err)
+					})
+				}
+				wg.Wait()
+			}
+
+			assert.Equal(t, tc.want, tc.props, "a client changed the shared properties")
+		})
+	}
 }
