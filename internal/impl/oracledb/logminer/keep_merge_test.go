@@ -792,7 +792,8 @@ func TestKeepEnds(t *testing.T) {
 }
 
 // TestKeepRestart checks a durable cache that holds the rows of a previous
-// process: the first replay resets the transaction, nothing is duplicated.
+// process: they are dropped when the START is mined again, nothing is
+// duplicated.
 func TestKeepRestart(t *testing.T) {
 	rows := rowsOf(
 		rowStart(1010, xidT),
@@ -814,14 +815,14 @@ func TestKeepRestart(t *testing.T) {
 	r := o.newRig(t)
 	r.script(rows...)
 	r.lm.currentSCN = 1009 // resumes from the checkpoint
-	// Its START is mined again, which adopts what the old process buffered, and
-	// the rows are appended to it.
+	// Its START is mined again, which drops what the old process buffered, and
+	// the rows are buffered from redo.
 	r.mustCycle(1100)
 	assert.Zero(t, cc.rollbacks)
 	txn, err := r.lm.txnCache.GetTransaction(t.Context(), xidT)
 	require.NoError(t, err)
 	require.NotNil(t, txn)
-	assert.Len(t, txn.Events, 4, "the new process does not know the old one's rows are there yet")
+	assert.Len(t, txn.Events, 2, "only the rows the new process mined")
 
 	r.mustCycle(1200)
 	assert.Equal(t, 1, cc.rollbacks, "the first replay of the new process resets the transaction")
@@ -839,6 +840,36 @@ func TestKeepRestart(t *testing.T) {
 	r.mustCycle(1500)
 	assert.Equal(t, []any{"A", "B", "C"}, r.ids())
 	assertClean(t, r)
+}
+
+// TestKeepRestartCommitInFirstWindow checks a restart with a durable cache when
+// the first window has the COMMIT of a transaction that the previous process
+// had buffered. No replay resets the transaction before it is published, so the
+// rows of the previous process must already be gone.
+func TestKeepRestartCommitInFirstWindow(t *testing.T) {
+	rows := rowsOf(rowStart(1010, xidT), rsRow(1050, xidT, "A"), rowCommit(1080, xidT))
+	for _, lob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lob=%t", lob), func(t *testing.T) {
+			res, _ := newFlakyCacheResources(t)
+			o := rigOpts{
+				cacheName: "connect cache resource", strategy: WindowStrategySCNWindow, lob: lob,
+				newCache: func(int) TransactionCache { return newConnectCacheOver(res) },
+			}
+			before := o.newRig(t)
+			before.script(rows...)
+			before.mustCycle(1060)
+			require.Empty(t, before.pub.messages)
+			require.Equal(t, uint64(1009), before.checkpoint())
+
+			r := o.newRig(t)
+			r.script(rows...)
+			r.lm.currentSCN = 1009 // resumes from the checkpoint
+			r.mustCycle(1100)
+			r.mustCycle(1200)
+			assert.Equal(t, []any{"A"}, r.ids())
+			assertClean(t, r)
+		})
+	}
 }
 
 // TestKeepUnfilteredQuery checks a replay set too big for an XID IN list while
