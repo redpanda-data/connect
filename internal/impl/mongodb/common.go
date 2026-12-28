@@ -16,8 +16,12 @@ package mongodb
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -345,6 +349,20 @@ func clientFields() []*service.ConfigField {
 
 //------------------------------------------------------------------------------
 
+const (
+	fieldPreserveBinary = "preserve_binary"
+)
+
+func compatibilityFields() []*service.ConfigField {
+	return []*service.ConfigField{
+		service.NewBoolField(fieldPreserveBinary).
+			Description("Whether to preserve raw binary fields ([]byte) as native MongoDB BinData. When false, they are encoded as base64 strings.").
+			Version("4.123.0").Default(false),
+	}
+}
+
+//------------------------------------------------------------------------------
+
 // Operation represents the operation that will be performed by MongoDB.
 type Operation string
 
@@ -558,7 +576,20 @@ const (
 func writeMapsFields() []*service.ConfigField {
 	return []*service.ConfigField{
 		service.NewBloblangField(commonFieldDocumentMap).
-			Description("A Bloblang map that represents a document to store in MongoDB, expressed as https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/[extended JSON in canonical form^]. The `document_map` parameter is required for the following database operations: `insert-one`, `replace-one`, `update-one`, and `aggregate`.").
+			Description("A Bloblang map that represents a document to store in MongoDB, expressed as https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/[extended JSON in canonical form^]. The `document_map` parameter is required for the following database operations: `insert-one`, `replace-one`, `update-one`, and `aggregate`." + `
+
+To store binary data as native MongoDB ` + "`BinData`" + ` without enabling ` + "`preserve_binary`" + `, format the field using MongoDB Extended JSON ` + "`$binary`" + ` syntax:
+
+` + "```yaml" + `
+document_map: |
+  root._id = this.id
+  root.payload = {
+    "$binary": {
+      "base64": content().encode("base64"),
+      "subType": "00"
+    }
+  }
+` + "```").
 			ShortDescription("A Bloblang map producing the document to store in MongoDB, as extended JSON in canonical form.").
 			Examples(mapExamples()...).
 			Default(""),
@@ -585,10 +616,11 @@ Define a ` + "`" + `hint_map` + "`" + ` to improve performance when finding docu
 }
 
 type writeMaps struct {
-	filterMap   *bloblang.Executor
-	documentMap *bloblang.Executor
-	hintMap     *bloblang.Executor
-	upsert      bool
+	filterMap      *bloblang.Executor
+	documentMap    *bloblang.Executor
+	hintMap        *bloblang.Executor
+	upsert         bool
+	preserveBinary bool
 }
 
 func writeMapsFromParsed(conf *service.ParsedConfig, operation Operation) (maps writeMaps, err error) {
@@ -608,6 +640,9 @@ func writeMapsFromParsed(conf *service.ParsedConfig, operation Operation) (maps 
 		}
 	}
 	if maps.upsert, err = conf.FieldBool(commonFieldUpsert); err != nil {
+		return
+	}
+	if maps.preserveBinary, err = conf.FieldBool(fieldPreserveBinary); err != nil {
 		return
 	}
 
@@ -645,10 +680,11 @@ func writeMapsFromParsed(conf *service.ParsedConfig, operation Operation) (maps 
 }
 
 type writeMapsExec struct {
-	filterMap   *service.MessageBatchBloblangExecutor
-	documentMap *service.MessageBatchBloblangExecutor
-	hintMap     *service.MessageBatchBloblangExecutor
-	upsert      bool
+	filterMap      *service.MessageBatchBloblangExecutor
+	documentMap    *service.MessageBatchBloblangExecutor
+	hintMap        *service.MessageBatchBloblangExecutor
+	upsert         bool
+	preserveBinary bool
 }
 
 func (w writeMaps) exec(b service.MessageBatch) (e writeMapsExec) {
@@ -662,10 +698,11 @@ func (w writeMaps) exec(b service.MessageBatch) (e writeMapsExec) {
 		e.hintMap = b.BloblangExecutor(w.hintMap)
 	}
 	e.upsert = w.upsert
+	e.preserveBinary = w.preserveBinary
 	return
 }
 
-func extJSONFromMap(i int, m *service.MessageBatchBloblangExecutor) (any, error) {
+func extJSONFromMap(i int, m *service.MessageBatchBloblangExecutor, preserveBinary bool) (any, error) {
 	msg, err := m.Query(i)
 	if err != nil {
 		return nil, err
@@ -674,9 +711,25 @@ func extJSONFromMap(i int, m *service.MessageBatchBloblangExecutor) (any, error)
 		return nil, nil
 	}
 
-	valBytes, err := msg.AsBytes()
-	if err != nil {
-		return nil, err
+	var valBytes []byte
+	if preserveBinary && msg.HasStructured() {
+		structured, err := msg.AsStructured()
+		if err != nil {
+			return nil, err
+		}
+		if wrapped, changed := wrapBinaryFields(structured); changed {
+			valBytes, err = json.Marshal(wrapped)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if valBytes == nil {
+		valBytes, err = msg.AsBytes()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var ejsonVal any
@@ -686,6 +739,53 @@ func extJSONFromMap(i int, m *service.MessageBatchBloblangExecutor) (any, error)
 	return ejsonVal, nil
 }
 
+func wrapBinaryFields(val any) (any, bool) {
+	switch v := val.(type) {
+	case []byte:
+		if v == nil {
+			return v, false
+		}
+		return map[string]any{
+			"$binary": map[string]any{
+				"base64":  base64.StdEncoding.EncodeToString(v),
+				"subType": "00",
+			},
+		}, true
+	case map[string]any:
+		var cloned map[string]any
+		for k, item := range v {
+			wrapped, changed := wrapBinaryFields(item)
+			if changed && cloned == nil {
+				cloned = maps.Clone(v)
+			}
+			if cloned != nil {
+				cloned[k] = wrapped
+			}
+		}
+		if cloned != nil {
+			return cloned, true
+		}
+		return v, false
+	case []any:
+		var cloned []any
+		for i, item := range v {
+			wrapped, changed := wrapBinaryFields(item)
+			if changed && cloned == nil {
+				cloned = slices.Clone(v)
+			}
+			if cloned != nil {
+				cloned[i] = wrapped
+			}
+		}
+		if cloned != nil {
+			return cloned, true
+		}
+		return v, false
+	default:
+		return v, false
+	}
+}
+
 func (w writeMapsExec) extractFromMessage(operation Operation, i int) (
 	docJSON, filterJSON, hintJSON any, err error,
 ) {
@@ -693,21 +793,21 @@ func (w writeMapsExec) extractFromMessage(operation Operation, i int) (
 	documentValWanted := operation.isDocumentAllowed()
 
 	if filterValWanted && w.filterMap != nil {
-		if filterJSON, err = extJSONFromMap(i, w.filterMap); err != nil {
+		if filterJSON, err = extJSONFromMap(i, w.filterMap, w.preserveBinary); err != nil {
 			err = fmt.Errorf("executing filter_map: %v", err)
 			return
 		}
 	}
 
 	if documentValWanted && w.documentMap != nil {
-		if docJSON, err = extJSONFromMap(i, w.documentMap); err != nil {
+		if docJSON, err = extJSONFromMap(i, w.documentMap, w.preserveBinary); err != nil {
 			err = fmt.Errorf("executing document_map: %v", err)
 			return
 		}
 	}
 
 	if w.hintMap != nil {
-		if hintJSON, err = extJSONFromMap(i, w.hintMap); err != nil {
+		if hintJSON, err = extJSONFromMap(i, w.hintMap, w.preserveBinary); err != nil {
 			return
 		}
 	}

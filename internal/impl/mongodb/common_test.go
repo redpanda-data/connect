@@ -16,14 +16,17 @@ package mongodb
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
@@ -417,4 +420,318 @@ aws:
 	input, err := newMongoInput(parsed, service.MockResources().Logger())
 	require.NoError(t, err)
 	require.NoError(t, input.Close(t.Context()))
+}
+
+func TestExtJSONFromMapDontPreserveBinary(t *testing.T) {
+	rawBytes := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+	base64String := base64.StdEncoding.EncodeToString(rawBytes)
+
+	msg := service.NewMessage(nil)
+	msg.SetStructured(map[string]any{"binary_field": rawBytes})
+
+	executor, err := bloblang.Parse(`
+		root.int_val = 5
+		root.float_val = 2.0
+		root.ts_val = "2026-01-01T00:00:00Z".ts_parse("2006-01-02T15:04:05Z")
+		root.uuid_val = {"$uuid": "550e8400-e29b-41d4-a716-446655440000"}
+		root.bin_val = this.binary_field
+	`)
+	require.NoError(t, err)
+
+	batch := service.MessageBatch{msg}
+	mappingExec := batch.BloblangExecutor(executor)
+
+	result, err := extJSONFromMap(0, mappingExec, false)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	doc, ok := result.(bson.D)
+	require.True(t, ok)
+
+	expected := bson.D{
+		{Key: "bin_val", Value: base64String},
+		{Key: "float_val", Value: int32(2)},
+		{Key: "int_val", Value: int32(5)},
+		{Key: "ts_val", Value: "2026-01-01T00:00:00Z"},
+		{Key: "uuid_val", Value: bson.Binary{
+			Subtype: 0x04,
+			Data:    []byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00},
+		}},
+	}
+
+	assert.Equal(t, expected, doc)
+}
+
+func TestExtJSONFromMapPreserveBinary(t *testing.T) {
+	rawBytes := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+
+	msg := service.NewMessage(nil)
+	msg.SetStructured(map[string]any{"binary_field": rawBytes})
+
+	executor, err := bloblang.Parse(`
+		root.int_val = 5
+		root.float_val = 2.0
+		root.ts_val = "2026-01-01T00:00:00Z".ts_parse("2006-01-02T15:04:05Z")
+		root.uuid_val = {"$uuid": "550e8400-e29b-41d4-a716-446655440000"}
+		root.bin_val = this.binary_field
+	`)
+	require.NoError(t, err)
+
+	batch := service.MessageBatch{msg}
+	mappingExec := batch.BloblangExecutor(executor)
+
+	result, err := extJSONFromMap(0, mappingExec, true)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	doc, ok := result.(bson.D)
+	require.True(t, ok)
+
+	expected := bson.D{
+		{Key: "bin_val", Value: bson.Binary{Subtype: 0x00, Data: rawBytes}},
+		{Key: "float_val", Value: int32(2)},
+		{Key: "int_val", Value: int32(5)},
+		{Key: "ts_val", Value: "2026-01-01T00:00:00Z"},
+		{Key: "uuid_val", Value: bson.Binary{
+			Subtype: 0x04,
+			Data:    []byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00},
+		}},
+	}
+
+	assert.Equal(t, expected, doc)
+}
+
+func TestExtJSONFromMapPreservesKeyOrderInSerializedJSONMessage(t *testing.T) {
+	t.Run("raw JSON preserves key order", func(t *testing.T) {
+		msg := service.NewMessage([]byte(`{"z_key":1,"a_key":2}`))
+
+		exec, err := bloblang.Parse("root = content()")
+		require.NoError(t, err)
+
+		require.False(t, msg.HasStructured())
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "z_key", Value: int32(1)},
+			{Key: "a_key", Value: int32(2)},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+
+	t.Run("raw JSON with cached AsStructured still preserves key order", func(t *testing.T) {
+		msg := service.NewMessage([]byte(`{"z_key":1,"a_key":2}`))
+
+		exec, err := bloblang.Parse("root = content()")
+		require.NoError(t, err)
+
+		_, err = msg.AsStructured()
+		require.NoError(t, err)
+		require.True(t, msg.HasStructured())
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "z_key", Value: int32(1)},
+			{Key: "a_key", Value: int32(2)},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+
+	t.Run("bloblang parsing does not preserve key order", func(t *testing.T) {
+		msg := service.NewMessage([]byte(`{"z_key":1,"a_key":2}`))
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		require.False(t, msg.HasStructured())
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "a_key", Value: int32(2)},
+			{Key: "z_key", Value: int32(1)},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+}
+
+func TestExtJSONFromMapPreserveBinaryScenarios(t *testing.T) {
+	rawBytes := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+
+	t.Run("bloblang building object manually with bytes and extJSON", func(t *testing.T) {
+		msg := service.NewMessage(nil)
+		msg.SetStructured(map[string]any{"payload": rawBytes})
+
+		exec, err := bloblang.Parse(`
+			root.data = this.payload
+			root.created_at = {"$date": {"$numberLong": "1793011200000"}}
+		`)
+		require.NoError(t, err)
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "created_at", Value: bson.DateTime(1793011200000)},
+			{Key: "data", Value: bson.Binary{Subtype: 0x00, Data: rawBytes}},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+
+	t.Run("structured object with nested bytes", func(t *testing.T) {
+		orig := map[string]any{
+			"nested": map[string]any{"binary_field": rawBytes},
+			"arr":    []any{rawBytes},
+		}
+		msg := service.NewMessage(nil)
+		msg.SetStructured(orig)
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "arr", Value: bson.A{bson.Binary{Subtype: 0x00, Data: rawBytes}}},
+			{Key: "nested", Value: bson.D{
+				{Key: "binary_field", Value: bson.Binary{Subtype: 0x00, Data: rawBytes}},
+			}},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+}
+
+func TestExtJSONFromMapPreserveBinaryEdgeCases(t *testing.T) {
+	rawBytes := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+
+	t.Run("nil vs empty byte slice", func(t *testing.T) {
+		var nilBytes []byte
+		emptyBytes := []byte{}
+
+		msg := service.NewMessage(nil)
+		msg.SetStructured(map[string]any{
+			"nil_bin":   nilBytes,
+			"empty_bin": emptyBytes,
+		})
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "empty_bin", Value: bson.Binary{Subtype: 0x00, Data: []byte{}}},
+			{Key: "nil_bin", Value: nil},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+
+	t.Run("does not mutate original structured payload", func(t *testing.T) {
+		nestedMap := map[string]any{"bin": rawBytes}
+		nestedSlice := []any{rawBytes}
+		orig := map[string]any{
+			"nested": nestedMap,
+			"arr":    nestedSlice,
+		}
+
+		msg := service.NewMessage(nil)
+		msg.SetStructured(orig)
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		_, err = extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		assert.Equal(t, rawBytes, nestedMap["bin"])
+		assert.Equal(t, rawBytes, nestedSlice[0])
+	})
+
+	t.Run("deeply nested slices and maps", func(t *testing.T) {
+		msg := service.NewMessage(nil)
+		msg.SetStructured(map[string]any{
+			"items": []any{
+				map[string]any{
+					"chunks": []any{[]any{rawBytes}},
+				},
+			},
+		})
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "items", Value: bson.A{
+				bson.D{
+					{Key: "chunks", Value: bson.A{
+						bson.A{bson.Binary{Subtype: 0x00, Data: rawBytes}},
+					}},
+				},
+			}},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
+
+	t.Run("preserves int64 overflow and fractional float64", func(t *testing.T) {
+		msg := service.NewMessage(nil)
+		msg.SetStructured(map[string]any{
+			"bin":      rawBytes,
+			"big_int":  int64(5_000_000_000),
+			"frac_flt": 2.5,
+		})
+
+		exec, err := bloblang.Parse("root = this")
+		require.NoError(t, err)
+
+		res, err := extJSONFromMap(0, service.MessageBatch{msg}.BloblangExecutor(exec), true)
+		require.NoError(t, err)
+
+		doc, ok := res.(bson.D)
+		require.True(t, ok)
+
+		expected := bson.D{
+			{Key: "big_int", Value: int64(5_000_000_000)},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x00, Data: rawBytes}},
+			{Key: "frac_flt", Value: float64(2.5)},
+		}
+
+		assert.Equal(t, expected, doc)
+	})
 }
