@@ -315,7 +315,7 @@ func TestSharedIncludeBuildsConnectBeforeMeasuring(t *testing.T) {
 	require.NoError(t, err)
 	_, connect, ok := strings.Cut(string(raw), "\n  bench:connect:\n")
 	require.True(t, ok, "no bench:connect task in %s", sharedInclude)
-	assert.Contains(t, connect, "go build ")
+	assert.Regexp(t, `(?s)task: bench:build-connect\n.*task: bench:measure\n`, connect)
 	assert.NotContains(t, connect, "go run ")
 }
 

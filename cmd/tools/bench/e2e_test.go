@@ -274,6 +274,43 @@ func TestSharedIncludeSuiteVerify(t *testing.T) {
 	assert.Empty(t, res.Warnings)
 }
 
+// BIN runs a binary that was built elsewhere, so that an old version can be
+// measured. It is passed on from the root tasks too.
+func TestSharedIncludeBin(t *testing.T) {
+	f := newE2EFixture(t, "e2e_bin", fakeOK)
+	path := filepath.Join(f.dir, taskfileName)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	patched := strings.Replace(string(raw), `- task: bench:measure
+        vars: {CMD: sh ./fake.sh}`, `- task: bench:connect
+        vars: {CONFIG: ./benchmark_config.yaml}`, 1)
+	require.NotEqual(t, string(raw), patched)
+	require.NoError(t, os.WriteFile(path, []byte(patched), 0o644))
+
+	bin := writeScript(t, `if [ "$1" = --version ]; then echo "Version: 4.115.7"; exit; fi
+echo "args: $*, binary: $BENCH_CONNECT_BIN"
+`+fakeOK)
+	rel, err := filepath.Rel(f.root, f.dir)
+	require.NoError(t, err)
+	out, err := runTaskIn(t, f.root, "bench:start", "SUITE="+filepath.ToSlash(rel), "ROWS=3000", "BIN="+bin)
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "args: run ./benchmark_config.yaml, binary: "+bin)
+	assert.NotContains(t, out, "go build")
+	res := f.result(t)
+	assert.Equal(t, "v4.115.7", res.ConnectVersion)
+	assert.Empty(t, res.Warnings)
+}
+
+func TestSharedIncludeBadBin(t *testing.T) {
+	f := newE2EFixture(t, "e2e_bad_bin", fakeOK)
+
+	out, err := runTaskIn(t, f.dir, "bench:start", "BIN="+filepath.Join(f.dir, "missing"))
+	require.Error(t, err, out)
+	assert.Contains(t, out, "the binary to measure cannot run")
+	// Nothing was started.
+	assert.Equal(t, "down", f.steps(t))
+}
+
 func TestSharedIncludeInterrupt(t *testing.T) {
 	f := newE2EFixture(t, "e2e_interrupt", fakeForever)
 
