@@ -151,8 +151,9 @@ func lateMiddleRows() []scriptRow {
 }
 
 // TestKeepSkipsBufferedRows checks that once a transaction has been replayed
-// once, later windows read its rows again but write none of them to the cache,
-// and that it is published once, in redo order, at its COMMIT.
+// once, later replays read its rows again but write none of them to the cache,
+// and that it is published once, in redo order, at its COMMIT. Its rows are read
+// again while it is recent and at its COMMIT, not in the windows in between.
 func TestKeepSkipsBufferedRows(t *testing.T) {
 	const n = 6
 	for _, o := range allVariants() {
@@ -181,8 +182,13 @@ func TestKeepSkipsBufferedRows(t *testing.T) {
 			for i := range 5 {
 				r.mustCycle(1300 + uint64(i)*100)
 				q := r.calls[len(r.calls)-1]
-				assert.True(t, q.filtered)
-				assert.Len(t, q.servedSCNs(), n+1, "every row is read again: the START and %d rows", n)
+				if i == 0 {
+					assert.True(t, q.filtered)
+					assert.Len(t, q.servedSCNs(), n+1, "every row is read again: the START and %d rows", n)
+				} else {
+					assert.False(t, q.filtered, "window %d", i)
+					assert.Empty(t, q.servedSCNs(), "window %d", i)
+				}
 				assert.Equal(t, 2*n, cc.adds, "window %d adds nothing", i)
 				assert.Equal(t, 1, cc.resets, "window %d does not reset", i)
 				txn, err := r.lm.txnCache.GetTransaction(t.Context(), xidT)
@@ -193,6 +199,9 @@ func TestKeepSkipsBufferedRows(t *testing.T) {
 			assert.Empty(t, r.pub.messages)
 
 			r.mustCycle(1900)
+			q := r.calls[len(r.calls)-1]
+			assert.Len(t, q.servedSCNs(), n+2, "every row is read again at the COMMIT")
+			assert.Equal(t, 2*n, cc.adds)
 			assert.Equal(t, want, r.ids())
 			assert.Equal(t, []int{0, 0, 0, 0, 0, 0}, rowSeqs(r))
 			ideal := o
@@ -449,7 +458,7 @@ func TestKeepBulkRecordMemberRevealedLate(t *testing.T) {
 }
 
 // TestKeepRowWithoutRSID checks that a transaction with a row that has no
-// RS_ID is reset in every window, and published correctly.
+// RS_ID is reset in every replay, and published correctly.
 func TestKeepRowWithoutRSID(t *testing.T) {
 	blank := func(r scriptRow) scriptRow { return r.withRS("   ", 0) }
 	runKeepScenarios(t, []keepScenario{
@@ -463,8 +472,9 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A", "B", "C"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
-				assert.Equal(t, 5-1, cc.resets, "reset in every replay window")
-				assert.Equal(t, 3*5, cc.adds, "rebuilt in every window")
+				// Mined, replayed twice while recent, and once at the COMMIT.
+				assert.Equal(t, 3, cc.resets, "reset in every replay")
+				assert.Equal(t, 3*4, cc.adds, "rebuilt in every replay")
 			},
 		},
 		{
@@ -477,7 +487,7 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A", "B", "C"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
-				assert.Equal(t, 5-1, cc.resets)
+				assert.Equal(t, 3, cc.resets)
 			},
 		},
 		{
@@ -497,26 +507,27 @@ func TestKeepRowWithoutRSID(t *testing.T) {
 			want: []any{"A", "B", "C"},
 		},
 		{
-			name: "the row without RS_ID arrives late, in keep mode, and later windows rebuild",
+			name: "the row without RS_ID arrives late, in keep mode, and the next replay rebuilds",
 			rows: rowsOf(
 				rowStart(1010, xidT),
-				rsRow(1020, xidT, "A"), rowInsert(1030, xidT, "B").withheldUntil(4), rsRow(1040, xidT, "C"),
+				rsRow(1020, xidT, "A"), rowInsert(1030, xidT, "B").withheldUntil(3), rsRow(1040, xidT, "C"),
 				rsRow(1050, xidT, "D").withheldUntil(5),
 				rowCommit(1650, xidT),
 			),
 			tips: tipsN(7),
 			want: []any{"A", "B", "C", "D"},
 			check: func(t *testing.T, _ *cycleRig, cc *countingCache) {
-				// Windows 5 to 7 reset it.
-				assert.GreaterOrEqual(t, cc.resets, 4)
+				// Reset by window 2, kept by window 3, and reset by the read at
+				// the COMMIT.
+				assert.Equal(t, 2, cc.resets)
 			},
 		},
 	})
 }
 
 // TestKeepLOBTransactions checks that a transaction with LOB state is reset
-// and rebuilt in every window, and that one that gains LOB state while it is
-// kept is reset from the next window on.
+// and rebuilt in every replay, and that one that gains LOB state while it is
+// kept is reset from the next replay on.
 func TestKeepLOBTransactions(t *testing.T) {
 	lobInsert := func(scn uint64) scriptRow {
 		return rowLOBInsert(scn, xidT).withRS(fmt.Sprintf(" 0x000027.%08x.0010 ", scn), 0)
@@ -533,7 +544,7 @@ func TestKeepLOBTransactions(t *testing.T) {
 			tips: tipsN(5),
 			want: []any{"A", "42"},
 			check: func(t *testing.T, r *cycleRig, cc *countingCache) {
-				assert.Equal(t, 4, cc.resets, "reset in every replay window")
+				assert.Equal(t, 3, cc.resets, "reset in every replay: two while recent, one at the COMMIT")
 				assert.Equal(t, "helloworld", r.pub.messages[1].Data.(map[string]any)["DOC"])
 			},
 		},
@@ -557,15 +568,15 @@ func TestKeepLOBTransactions(t *testing.T) {
 			rows: rowsOf(
 				rowStart(1010, xidT),
 				rsRow(1020, xidT, "A"), rsRow(1030, xidT, "B"),
-				lobInsert(1040).withheldUntil(4), rowLocator(1050, xidT).withheldUntil(4), rowLobWrite(1060, xidT, "hello", 1).withheldUntil(4),
+				lobInsert(1040).withheldUntil(3), rowLocator(1050, xidT).withheldUntil(3), rowLobWrite(1060, xidT, "hello", 1).withheldUntil(3),
 				rowCommit(1650, xidT),
 			),
 			tips: tipsN(7),
 			want: []any{"A", "B", "42"},
 			check: func(t *testing.T, r *cycleRig, cc *countingCache) {
-				// Reset by window 2, kept by windows 3 and 4, where it gains LOB
-				// state, and reset by windows 5 to 7.
-				assert.Equal(t, 1+3, cc.resets)
+				// Reset by window 2, kept by window 3, where it gains LOB state,
+				// and reset by the read at the COMMIT.
+				assert.Equal(t, 2, cc.resets)
 				assert.Equal(t, "hello", r.pub.messages[2].Data.(map[string]any)["DOC"])
 			},
 		},
@@ -986,7 +997,7 @@ func TestKeepRandomised(t *testing.T) {
 				var plans []txnPlan
 				var all []scriptRow
 				for i := range 2 + rng.Intn(3) {
-					xid := fmt.Sprintf("3.1.%d", i+1)
+					xid := fmt.Sprintf("3.%d.7", i+1)
 					nrows := 1 + rng.Intn(7)
 					sc := make([]uint64, 0, nrows+2)
 					for range nrows + 2 {
@@ -1027,15 +1038,13 @@ func TestKeepRandomised(t *testing.T) {
 							plan.rows[j].hide = 0
 						}
 					}
-					maxHide := 0
-					for _, row := range plan.rows {
-						maxHide = max(maxHide, row.hide)
+					for j := range plan.rows {
+						plan.rows[j].end = sc[nrows+1]
 					}
 					end := rowCommit(sc[nrows+1], xid)
 					if plan.rollback {
 						end = rowRollback(sc[nrows+1], xid)
 					}
-					end.hide = maxHide
 					plan.rows = append(plan.rows, end)
 					plans = append(plans, plan)
 					all = append(all, plan.rows...)
@@ -1044,6 +1053,7 @@ func TestKeepRandomised(t *testing.T) {
 				cc := &countingCache{}
 				o.wrap = cc.wrap
 				r := o.newRig(t)
+				r.slotXIDs = true
 				r.script(all...)
 				if rng.Intn(2) == 0 {
 					r.fail(2+rng.Intn(5), rng.Intn(10), errBoom)
