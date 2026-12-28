@@ -579,6 +579,8 @@ type serializedDMLEvent struct {
 	Username      string                `json:"username"`
 	RSID          string                `json:"rs_id,omitempty"`
 	SSN           int64                 `json:"ssn,omitempty"`
+	RowID         string                `json:"row_id,omitempty"`
+	Undo          bool                  `json:"undo,omitempty"`
 }
 
 type serializedTransactionMetadata struct {
@@ -608,6 +610,8 @@ func marshalEvent(ev *sqlredo.DMLEvent) ([]byte, error) {
 		Username:      ev.Username,
 		RSID:          ev.RSID,
 		SSN:           ev.SSN,
+		RowID:         ev.RowID,
+		Undo:          ev.Undo,
 	}
 	return json.Marshal(se)
 }
@@ -637,5 +641,7 @@ func unmarshalEvent(data []byte) (*sqlredo.DMLEvent, error) {
 		Username:      se.Username,
 		RSID:          se.RSID,
 		SSN:           se.SSN,
+		RowID:         se.RowID,
+		Undo:          se.Undo,
 	}, nil
 }

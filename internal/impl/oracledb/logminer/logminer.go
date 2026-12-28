@@ -204,7 +204,7 @@ func NewMiner(db *sql.DB, userTables []replication.UserTable, publisher Publishe
 		fmt.Fprintf(&buf, " AND SRC_CON_NAME = '%s'", strings.ReplaceAll(cfg.PDBName, "'", "''"))
 	}
 
-	logMinerQuery := "SELECT SCN, SQL_REDO, OPERATION_CODE, TABLE_NAME, SEG_OWNER, TIMESTAMP, XID, COMMIT_SCN, CSF, USERNAME, RS_ID, SSN FROM V$LOGMNR_CONTENTS" + logMinerRangeClause + buf.String()
+	logMinerQuery := "SELECT SCN, SQL_REDO, OPERATION_CODE, TABLE_NAME, SEG_OWNER, TIMESTAMP, XID, COMMIT_SCN, CSF, USERNAME, RS_ID, SSN, ROW_ID, ROLLBACK FROM V$LOGMNR_CONTENTS" + logMinerRangeClause + buf.String()
 
 	lm := &LogMiner{
 		cfg:                  cfg,
@@ -1008,7 +1008,9 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				if err := lm.replayDeferredLOBWrites(ctx, redoEvent.TransactionID); err != nil {
 					return err
 				}
-
+			}
+			txn = lm.withoutUndoneChanges(txn)
+			if lm.cfg.LOBEnabled {
 				// Merge any accumulated LOB data into DML events before publishing.
 				if state, ok := lm.lobStates[redoEvent.TransactionID]; ok {
 					sqlredo.CoalesceRekeyedLOBs(state, txn.Events)
@@ -1309,6 +1311,43 @@ func (lm *LogMiner) getOrCreateLOBState(txnID sqlredo.TransactionID) *sqlredo.Tx
 	s.SetRowOptions(lm.rowOptions())
 	lm.lobStates[txnID] = s
 	return s
+}
+
+// withoutUndoneChanges returns the committed transaction without the changes
+// that it undid itself. txn is not modified, as it can be the cache's own copy.
+//
+// A transaction that touches a table with a LOB column is returned as it is:
+// LogMiner reports one change of such a table as several rows, which
+// DropUndone does not match.
+func (lm *LogMiner) withoutUndoneChanges(txn *Transaction) *Transaction {
+	if !slices.ContainsFunc(txn.Events, func(ev *sqlredo.DMLEvent) bool { return ev.Undo }) {
+		return txn
+	}
+	_, hasLOBState := lm.lobStates[txn.ID]
+	if hasLOBState || len(lm.pendingLOBWrites[txn.ID]) > 0 || slices.ContainsFunc(txn.Events, lm.hasLOBColumn) {
+		return txn
+	}
+	events, unmatched := sqlredo.DropUndone(txn.Events)
+	if unmatched > 0 {
+		lm.log.Warnf("Transaction %s undid %d change(s) before it committed, by a rollback to a savepoint or a failed statement, that cannot be told apart from its committed changes. They are delivered as changes", txn.ID, unmatched)
+	}
+	res := *txn
+	res.Events = events
+	return &res
+}
+
+// hasLOBColumn reports whether the table of ev has a LOB column.
+func (lm *LogMiner) hasLOBColumn(ev *sqlredo.DMLEvent) bool {
+	if len(lm.lobColTypes) == 0 {
+		return false
+	}
+	prefix := strings.ToUpper(ev.Schema + "." + ev.Table + ".")
+	for col := range lm.lobColTypes {
+		if strings.HasPrefix(col, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLOBOnlyEvent reports whether every column in ev.Data is a known LOB column.
@@ -1691,6 +1730,8 @@ func (lm *LogMiner) readLogMinerRows(ctx context.Context, rows *sql.Rows, batche
 			&event.Username,
 			&event.RSID,
 			&event.SSN,
+			&event.RowID,
+			&event.Rollback,
 		); err != nil {
 			if ferr := flush(); ferr != nil {
 				return ferr
