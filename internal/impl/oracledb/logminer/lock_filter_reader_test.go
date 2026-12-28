@@ -542,3 +542,177 @@ func TestReadChangesDoesNotWaitForLockCheck(t *testing.T) {
 		require.Fail(t, "ReadChanges waits for the lock check")
 	}
 }
+
+// TestClearedTransactionWhileTheReaderLags covers a reader that is behind the
+// database, so that its windows end below the last lock check. The transaction
+// commits before the check of the window that has the COMMIT, so only the check
+// before it saw the transaction. That window must start below it.
+//
+// This works as long as the database moves by less than half a window between
+// two checks. Otherwise the transaction can cost a re-read, which is always safe.
+func TestClearedTransactionWhileTheReaderLags(t *testing.T) {
+	for _, o := range allVariants() {
+		if o.strategy == WindowStrategyRedoVolume {
+			continue // The rig has one log, so nothing caps these windows.
+		}
+		for commit := uint64(1705); commit < 2600; commit += 5 {
+			t.Run(fmt.Sprintf("%s/COMMIT at %d", o.name(), commit), func(t *testing.T) {
+				r := o.newRig(t)
+				r.lm.cfg.SCNWindowSize = 210
+				r.useLocks(nil)
+				r.script(
+					rowStart(1010, xidT), rowCommit(commit, xidT),
+					rowStart(2202, xidU), rsRow(2211, xidU, "s"), rowCommit(2222, xidU),
+				)
+				// The reader starts 490 behind the database, and catches up slowly.
+				for tip := uint64(1700); tip <= 2700; tip += 100 {
+					r.mustCycle(tip)
+				}
+				for range 3 {
+					r.mustCycle(2700)
+				}
+				assert.Zero(t, r.readsFrom(1010), "reads from its START")
+				assert.Equal(t, []any{"s"}, r.ids())
+				assert.Equal(t, uint64(2700), r.checkpoint())
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestClearedTransactionThatEndsInUnwrittenRedo covers a reader that has read
+// all written redo. The database is always some SCNs ahead of that, so the last
+// check is above the window. A transaction that commits between the two must
+// still be cleared, by one of the checks in the window.
+func TestClearedTransactionThatEndsInUnwrittenRedo(t *testing.T) {
+	for _, o := range allVariants() {
+		for commit := uint64(1405); commit < 2300; commit += 5 {
+			t.Run(fmt.Sprintf("%s/COMMIT at %d", o.name(), commit), func(t *testing.T) {
+				r := o.newRig(t)
+				r.useLocks(nil)
+				r.checkEvery, r.unwritten = 17, 40
+				r.script(rowStart(1010, xidT), rowCommit(commit, xidT))
+				for tip := uint64(1100); tip <= 2400; tip += 100 {
+					r.mustCycle(tip)
+				}
+				r.mustCycle(2401)
+				assert.Zero(t, r.readsFrom(1010), "reads from its START")
+				assert.Equal(t, uint64(2401), r.checkpoint())
+				assertClean(t, r)
+			})
+		}
+	}
+}
+
+// TestReaderCatchesUpWithClearedTransactions covers a reader that lags while
+// cleared transactions end one after another. Windows end at a lock check for
+// them, but must still cover several checks, or the reader never catches up.
+func TestReaderCatchesUpWithClearedTransactions(t *testing.T) {
+	for _, o := range allVariants() {
+		if o.strategy == WindowStrategyRedoVolume {
+			continue // The rig has one log, so nothing caps these windows.
+		}
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.useLocks(nil)
+			for i := range uint64(12) {
+				xid := fmt.Sprintf("5.%d.1", i+1)
+				r.script(rowStart(1010+i, xid), rowCommit(1550+i*100, xid))
+			}
+			r.lm.cfg.SCNWindowSize = 50
+			tip := uint64(1300)
+			for ; tip <= 2000; tip += 100 {
+				r.mustCycle(tip)
+			}
+			require.Less(t, r.lm.currentSCN, uint64(1450), "the reader lags")
+
+			r.lm.cfg.SCNWindowSize = 1000
+			r.mustCycle(tip)
+			assert.GreaterOrEqual(t, r.lm.currentSCN, tip-100, "one window covers all checks but the last")
+			r.mustCycle(tip)
+			assert.Equal(t, tip, r.lm.currentSCN)
+			for range 10 {
+				tip += 100
+				r.mustCycle(tip)
+			}
+			assert.Zero(t, r.readsFrom(1010), "reads from the first START")
+			assert.Equal(t, tip, r.checkpoint())
+			assertClean(t, r)
+		})
+	}
+}
+
+// TestQuietDatabaseMakesProgress covers a database where only CURRENT_SCN
+// moves. Windows end below it, and the position and the checkpoint must still
+// follow it.
+func TestQuietDatabaseMakesProgress(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.useLocks(nil)
+			for tip := rigBase + 1; tip <= rigBase+5; tip++ {
+				r.mustCycle(tip)
+				assert.Equal(t, tip, r.checkpoint())
+			}
+			// Redo that is not written yet caps the window lower than the check.
+			r.unwritten = 50
+			r.mustCycle(1050)
+			assert.Equal(t, uint64(1050), r.checkpoint())
+			r.mustCycle(1051)
+			assert.Equal(t, uint64(1051), r.checkpoint())
+		})
+	}
+}
+
+// TestWindowThatEndsAtACheckIsCaughtUp covers a reader that has read up to the
+// tip, apart from the redo above the last lock check. The database has nothing
+// more for it, so it must wait for backoff_interval as without the check.
+func TestWindowThatEndsAtACheckIsCaughtUp(t *testing.T) {
+	for _, o := range allVariants() {
+		t.Run(o.name(), func(t *testing.T) {
+			r := o.newRig(t)
+			r.useLocks(nil)
+			r.script(rowStart(1010, xidT))
+			r.mustCycle(1100)
+			// The only new check is below the tip.
+			r.lm.newLockChecks = func() []lockCheck {
+				return []lockCheck{{scn: 1190, clear: []sqlredo.TransactionID{xidT}}}
+			}
+			r.fc.writtenRedoSCN = 1201
+			r.fc.setCurrentSCN(1300)
+			r.lm.windowSize = r.lm.cfg.SCNWindowSize // as cycle does
+			caughtUp, err := r.lm.miningCycle(t.Context(), r.conn)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(1189), r.lm.currentSCN)
+			assert.True(t, caughtUp)
+		})
+	}
+}
+
+// TestEndAtLastCheck covers where a window from 100 to 200 ends, with a
+// transaction that the check at SCN below cleared.
+func TestEndAtLastCheck(t *testing.T) {
+	tests := []struct {
+		name   string
+		below  uint64
+		checks []uint64
+		want   uint64
+	}{
+		{name: "just below the last check in the window", below: 180, checks: []uint64{160, 180}, want: 179},
+		{name: "the check just above the window did not clear it", below: 180, checks: []uint64{160, 180, 201}, want: 200},
+		{name: "a check above the window cleared it", below: 201, checks: []uint64{180, 201}, want: 200},
+		{name: "the window keeps half of its range", below: 150, checks: []uint64{150}, want: 200},
+		{name: "a check just above the position", below: 101, checks: []uint64{101}, want: 200},
+		{name: "no transaction is clear", checks: []uint64{180}, want: 200},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			lm := newLogMiner(&publisherStub{}, newTestCaches()["in memory"](0))
+			lm.currentSCN = 100
+			require.NoError(t, lm.txnCache.StartTransaction(t.Context(), xidT, 50))
+			lm.clearBelow = map[sqlredo.TransactionID]uint64{xidT: test.below}
+			lm.lockChecks = test.checks
+			assert.Equal(t, test.want, lm.endAtLastCheck(200))
+		})
+	}
+}

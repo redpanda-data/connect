@@ -143,6 +143,9 @@ type LogMiner struct {
 	// CURRENT_SCN of that check. It holds for a window that starts below that
 	// SCN, and for no other (see clearTransactions).
 	clearBelow map[sqlredo.TransactionID]uint64
+	// lockChecks has the CURRENT_SCN of each lock check above the position, in
+	// order (see endAtLastCheck).
+	lockChecks []uint64
 	// lobReplay is the in-flight window that re-mines open transactions.
 	// It stays set until the window succeeds, so a retry plans them again.
 	lobReplay *lobReplay
@@ -294,7 +297,7 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 	lm.clockSample = nil
 
 	locks := newLockFilter(lm.db, lm.cfg.PDBName, lm.tables, lm.log)
-	lm.newLockChecks, lm.clearBelow = locks.take, nil
+	lm.newLockChecks, lm.clearBelow, lm.lockChecks = locks.take, nil, nil
 	lockCtx, stopLocks := context.WithCancel(ctx)
 	// Do not wait for the last check to end. It uses its own connection, and on
 	// a socket that stopped responding it would delay the reconnect.
@@ -411,8 +414,9 @@ func (lm *LogMiner) endExpiredIdleSession(ctx context.Context, conn *sql.Conn) {
 
 // miningCycle mines one window of redo. The contents query covers
 // (currentSCN, queryEnd] and currentSCN advances to queryEnd. The LogMiner
-// session ends at queryEnd too. caughtUp reports that queryEnd reached the tip
-// observed at the start of the cycle (see cappedTip).
+// session ends at queryEnd too. caughtUp reports that the window reached the tip
+// observed at the start of the cycle (see cappedTip), or ended below it only
+// because of endAtLastCheck.
 func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp bool, err error) {
 	defer lm.updateOldestAgeMetric()
 
@@ -476,6 +480,11 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			hitCap = true
 		}
 	}
+
+	// The window can end below the tip at a lock check. The reader is caught up
+	// all the same, so it waits for backoff_interval as without the check.
+	caughtUp = queryEnd >= dbCurrentSCN
+	queryEnd = lm.endAtLastCheck(queryEnd)
 
 	var (
 		sessionStart = lm.currentSCN
@@ -597,7 +606,6 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 	}
 	lm.finishReplay()
 	lm.currentSCN = queryEnd
-	caughtUp = queryEnd >= dbCurrentSCN
 	// Redo up to queryEnd is read, which may complete a sample taken at an
 	// earlier cycle. When queryEnd reached this cycle's CURRENT_SCN (not
 	// capped below it), all redo committed before this cycle's database time
