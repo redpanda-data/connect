@@ -33,9 +33,16 @@ const (
 	socketTimeoutKey  = "TIMEOUT"
 )
 
-// socketTimeoutKeys are the names go-ora accepts for its socket timeout, which
-// bounds each network read and write.
-var socketTimeoutKeys = []string{socketTimeoutKey, "READ TIMEOUT", "SOCKET TIMEOUT"}
+// isSocketTimeoutKey reports whether go-ora reads the option key as its socket
+// timeout, which bounds each network read and write. go-ora matches option names
+// case-insensitively.
+func isSocketTimeoutKey(key string) bool {
+	switch strings.ToUpper(key) {
+	case socketTimeoutKey, "READ TIMEOUT", "SOCKET TIMEOUT":
+		return true
+	}
+	return false
+}
 
 // buildConnectionString parses connStr (oracle://user:password@host:port/service) supporting
 // overriding of of connectio parameters.
@@ -171,12 +178,9 @@ func parseSocketTimeoutConfig(conf *service.ParsedConfig, overrides map[string]s
 		return fmt.Errorf("parsing %s: %w", ociFieldConnectionString, err)
 	}
 	for key, vals := range u.Query() {
-		for _, name := range socketTimeoutKeys {
-			// go-ora matches option names case-insensitively.
-			if strings.EqualFold(key, name) {
-				log.Debugf("Using %s value of %s from %s; %s configuration is ignored", key, vals[0], ociFieldConnectionString, ociFieldSocketTimeout)
-				return nil
-			}
+		if isSocketTimeoutKey(key) {
+			log.Debugf("Using %s value of %s from %s; %s configuration is ignored", key, vals[0], ociFieldConnectionString, ociFieldSocketTimeout)
+			return nil
 		}
 	}
 
