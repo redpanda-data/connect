@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "suite": "oracledb_cdc",
+  "component": "oracledb_cdc",
+  "scenario": "stream-held-rollback",
+  "status": "ok",
+  "connect_version": "v4.115.7",
+  "build_sha": "885f2c60763ec0042a2666f8888367b632039265",
+  "git_dirty": false,
+  "started_at": "2026-12-24T05:06:13.366487Z",
+  "finished_at": "2026-12-24T05:07:19.137638Z",
+  "duration_seconds": 65.771151,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 15,
+    "go_version": "go1.27.5"
+  },
+  "env": {
+    "gomaxprocs": 15
+  },
+  "vars": {
+    "hold": "45",
+    "idle_timeout": "30s",
+    "redo": "40"
+  },
+  "messages": 5990,
+  "metrics": {
+    "performance": {
+      "latency_seconds": {
+        "rows": 5692,
+        "p50": 2.887038375,
+        "p99": 5.080002083,
+        "max": 5.35177225
+      },
+      "latency_p99_per_5s": [
+        5.04938,
+        4.887084458,
+        4.721701458,
+        4.665842208,
+        4.560734334,
+        4.490647625,
+        4.4781400829999995,
+        4.413442041,
+        5.310811334,
+        5.245734208,
+        4.196868958,
+        5.118571334
+      ],
+      "load": {
+        "rows_per_sec": 99.79124944304897,
+        "redo_mb_per_sec": 39.786196038371116
+      },
+      "mining": {
+        "windows": 20,
+        "redo_read_mb": 2316.533700549053,
+        "redo_read_again_mb": 0,
+        "longest_gap_seconds": 3.547071875
+      }
+    },
+    "correctness": {
+      "committed": 5990,
+      "delivered": 5990,
+      "lost": 0,
+      "wrong": 0,
+      "not_committed": 0,
+      "duplicates": 0,
+      "unreadable": 0
+    }
+  },
+  "summary": {
+    "samples": 61,
+    "median_mb_s": 0,
+    "p5_mb_s": 0,
+    "p95_mb_s": 0.093462,
+    "peak_mb_s": 0.094809,
+    "mean_mb_s": 0.02178155737704918,
+    "median_msg_s": 0,
+    "p5_msg_s": 0,
+    "p95_msg_s": 421,
+    "peak_msg_s": 429,
+    "mean_msg_s": 98.19672131147541
+  },
+  "total": {
+    "msg_per_sec": 91.46139119983202,
+    "mb_per_sec": 0.02028755658638344
+  }
+}

@@ -156,6 +156,7 @@ A suite that measures something else, such as latency, writes it as JSON to `met
 The helper copies it into the result as `metrics`, so `bench:record` keeps it.
 A suite can create the file empty when it starts. A run that is stopped before the metrics are written then has a warning.
 The suite owns the shape and describes it in its README.
+See the stream scenarios of the [Oracle suite](../../../internal/impl/oracledb/bench/README.md#streaming) for an example.
 
 The pipeline still needs the `benchmark` processor: a run without samples is not a measurement.
 

@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "suite": "oracledb_cdc",
+  "component": "oracledb_cdc",
+  "scenario": "stream-steady",
+  "status": "ok",
+  "connect_version": "v4.115.7",
+  "build_sha": "885f2c60763ec0042a2666f8888367b632039265",
+  "git_dirty": false,
+  "started_at": "2026-12-24T05:03:58.128068Z",
+  "finished_at": "2026-12-24T05:05:03.897446Z",
+  "duration_seconds": 65.769378,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 15,
+    "go_version": "go1.27.5"
+  },
+  "env": {
+    "gomaxprocs": 15
+  },
+  "vars": {
+    "hold": "45",
+    "idle_timeout": "30s",
+    "redo": "40"
+  },
+  "messages": 5980,
+  "metrics": {
+    "performance": {
+      "latency_seconds": {
+        "rows": 5682,
+        "p50": 2.863053291,
+        "p99": 5.095664708,
+        "max": 5.338490375
+      },
+      "latency_p99_per_5s": [
+        4.702547833,
+        4.57899025,
+        4.506864875,
+        4.336879792,
+        5.297686541,
+        4.819018334,
+        5.155227,
+        5.190761958,
+        5.115157667,
+        5.042837334,
+        5.057026833,
+        4.567423792
+      ],
+      "load": {
+        "rows_per_sec": 99.61368643927851,
+        "redo_mb_per_sec": 39.66766067419063
+      },
+      "mining": {
+        "windows": 19,
+        "redo_read_mb": 2218.6675455594277,
+        "redo_read_again_mb": 0,
+        "longest_gap_seconds": 3.559109917
+      }
+    },
+    "correctness": {
+      "committed": 5980,
+      "delivered": 5980,
+      "lost": 0,
+      "wrong": 0,
+      "not_committed": 0,
+      "duplicates": 0,
+      "unreadable": 0
+    }
+  },
+  "summary": {
+    "samples": 62,
+    "median_mb_s": 0,
+    "p5_mb_s": 0,
+    "p95_mb_s": 0.0936396,
+    "peak_mb_s": 0.094588,
+    "mean_mb_s": 0.02139440322580645,
+    "median_msg_s": 0,
+    "p5_msg_s": 0,
+    "p95_msg_s": 421.8,
+    "peak_msg_s": 428,
+    "mean_msg_s": 96.45161290322581
+  },
+  "total": {
+    "msg_per_sec": 91.87851557636314,
+    "mb_per_sec": 0.020380022177560807
+  }
+}

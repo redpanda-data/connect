@@ -1,0 +1,41 @@
+# The pipeline of every streaming scenario. It has only fields that v4.115.7
+# also has, so that older versions run it. A version uses its own defaults for
+# the rest.
+#
+# There is no read_until: the driver in streaming/ starts this pipeline, and
+# stops it once every row has arrived. It also sets BENCH_SINK.
+http:
+  enabled: false
+
+input:
+  oracledb_cdc:
+    connection_string: ${BENCH_ORACLE_DSN}
+    pdb_name: TESTPDB
+    snapshot_mode: none
+    logminer:
+      # The default of 5s hides the cost of a mining window behind the wait.
+      backoff_interval: 1s
+    include:
+      - TESTDB.BENCH_ROWS
+    batching:
+      count: 1000
+      period: 100ms
+
+output:
+  processors:
+    - benchmark:
+        interval: 1s
+        count_bytes: true
+    - mapping: |
+        root.id = this.ID.string()
+        root.pad = this.PAD
+        root.op = metadata("operation")
+  # The driver takes the time when each line arrives.
+  socket:
+    network: tcp
+    address: ${BENCH_SINK}
+    codec: lines
+
+logger:
+  # The driver reads the mining windows from the debug log.
+  level: DEBUG

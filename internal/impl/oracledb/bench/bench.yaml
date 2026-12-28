@@ -1,7 +1,7 @@
 name: oracledb_cdc
 component: oracledb_cdc
 kind: input
-summary: Snapshot read throughput of oracledb_cdc in CDB mode on Oracle Database Free in Docker
+summary: Snapshot throughput and streaming latency of oracledb_cdc in CDB mode on Oracle Database Free in Docker
 results: docs/benchmark-results/oracledb-cdc.md
 requires:
   tools: [docker, go]
@@ -15,3 +15,12 @@ scenarios:
   - name: snapshot-wide
     description: Snapshot of the cart table, 3M rows of about 1.2 KB (about 2 minutes to load; ROW_BYTES sets the size of its info column, up to 4000)
     max_duration: 5m
+  - name: stream-steady
+    description: Latency of single-row commits next to 40 MB/s of other redo, with no open transaction (HOLD=45 seconds)
+    max_duration: 8m
+  - name: stream-held-commit
+    description: The same while one transaction stays open for HOLD seconds, then commits
+    max_duration: 8m
+  - name: stream-held-rollback
+    description: The same while one transaction stays open for HOLD seconds, then rolls back
+    max_duration: 8m

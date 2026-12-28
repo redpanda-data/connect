@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "suite": "oracledb_cdc",
+  "component": "oracledb_cdc",
+  "scenario": "stream-held-rollback",
+  "status": "ok",
+  "connect_version": "v4.124.0",
+  "build_sha": "1cefe1395c7118bba04315746a23f82253bd0169",
+  "git_dirty": false,
+  "started_at": "2026-12-24T05:09:34.907157Z",
+  "finished_at": "2026-12-24T05:10:39.486731Z",
+  "duration_seconds": 64.579574,
+  "stop_reason": "exited",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 15,
+    "go_version": "go1.27.5"
+  },
+  "env": {
+    "gomaxprocs": 15
+  },
+  "vars": {
+    "hold": "45",
+    "idle_timeout": "30s",
+    "redo": "40"
+  },
+  "messages": 5992,
+  "metrics": {
+    "performance": {
+      "latency_seconds": {
+        "rows": 5694,
+        "p50": 4.911478084,
+        "p99": 11.249536959,
+        "max": 11.807803208
+      },
+      "latency_p99_per_5s": [
+        5.390107041,
+        5.197287208,
+        5.977334917,
+        6.868538084,
+        6.753520709,
+        6.409490459,
+        7.561013833,
+        9.176481291,
+        11.7679465,
+        9.580467875,
+        6.089057959,
+        3.312297708
+      ],
+      "load": {
+        "rows_per_sec": 99.82530739159833,
+        "redo_mb_per_sec": 39.72041449507894
+      },
+      "mining": {
+        "windows": 18,
+        "redo_read_mb": 15372.598458581782,
+        "redo_read_again_mb": 13109.277202383893,
+        "longest_gap_seconds": 5.142852625
+      }
+    },
+    "correctness": {
+      "committed": 5992,
+      "delivered": 5992,
+      "lost": 0,
+      "wrong": 0,
+      "not_committed": 0,
+      "duplicates": 0,
+      "unreadable": 0
+    }
+  },
+  "summary": {
+    "samples": 61,
+    "median_mb_s": 0,
+    "p5_mb_s": 0,
+    "p95_mb_s": 0.0934398,
+    "peak_mb_s": 0.121434,
+    "mean_mb_s": 0.021788836065573775,
+    "median_msg_s": 0,
+    "p5_msg_s": 0,
+    "p95_msg_s": 420.9,
+    "peak_msg_s": 547,
+    "mean_msg_s": 98.22950819672131
+  },
+  "total": {
+    "msg_per_sec": 93.18545017790736,
+    "mb_per_sec": 0.020669985372999005
+  }
+}

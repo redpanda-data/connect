@@ -1,8 +1,8 @@
 # Oracle CDC Benchmark
 
-Snapshot read throughput of the `oracledb_cdc` input on Oracle Database Free in Docker, with an optional Debezium comparison.
+Snapshot throughput and streaming latency of the `oracledb_cdc` input on Oracle Database Free in Docker, with an optional Debezium comparison.
 
-The snapshot benchmarks follow the benchmark suite contract described in [`cmd/tools/bench/README.md`](../../../../cmd/tools/bench/README.md): the same `bench:*` tasks as every other suite, and a `result.json` for each run. See [`docs/benchmark-results/oracledb-cdc.md`](../../../../docs/benchmark-results/oracledb-cdc.md) for past results.
+The benchmarks follow the benchmark suite contract described in [`cmd/tools/bench/README.md`](../../../../cmd/tools/bench/README.md): the same `bench:*` tasks as every other suite, and a `result.json` for each run. See [`docs/benchmark-results/oracledb-cdc.md`](../../../../docs/benchmark-results/oracledb-cdc.md) for past results.
 
 ## Prerequisites
 
@@ -20,6 +20,7 @@ From the repository root:
 ```bash
 task bench:start SUITE=oracledb_cdc                              # users: 10M small rows
 task bench:start SUITE=oracledb_cdc SCENARIO=snapshot-wide       # cart: 3M rows of about 1 KB
+task bench:start SUITE=oracledb_cdc SCENARIO=stream-held-commit  # latency while a transaction stays open
 ```
 
 or from this directory:
@@ -27,6 +28,8 @@ or from this directory:
 ```bash
 task bench:start SCENARIO=snapshot-wide ROWS=500000 ROW_BYTES=4000 CORES=4
 ```
+
+The scenarios that start with `stream` are described in [Streaming](#streaming). The rest of this section is about the snapshot scenarios.
 
 Each run starts Oracle Database Free, enables ARCHIVELOG mode, creates the `TESTPDB` pluggable database with its tables and the CDB common users, loads the scenario's table, snapshots it in CDB mode until the input goes idle, writes the result, and removes the container. Starting Oracle takes about 30 seconds.
 
@@ -75,9 +78,64 @@ The suite connects through the CDB root. To connect to the `TESTPDB` service dir
    task sqlcl:pdb:drop-cache
    ```
 
-## Benchmarking streaming
+## Streaming
 
-To benchmark LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run ROWS=1000000`, then load the data from a second terminal with `task bench:load APPEND=1 ROWS=1000000`, so the inserts are streamed as they are committed. Give both commands the same `ROWS`: the run is labelled with it, and a result whose message count differs from its labelled rows gets a warning and cannot be recorded. LogMiner streams far slower than the snapshot reads, so keep `ROWS` small enough to finish within the scenario's `max_duration` (5 minutes); a run stopped at `max_duration` counts only what it saw. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
+The stream scenarios measure how long a committed row takes to leave the pipeline, and check that every row arrives.
+A driver in `streaming/` writes the load and receives the rows from the pipeline.
+
+```bash
+task bench:stream BIN=/path/to/redpanda-connect
+```
+
+This starts Oracle, runs the three scenarios, and removes Oracle.
+Without `BIN`, it builds and measures this checkout.
+It takes about 5 minutes.
+
+| Scenario | Load |
+|---|---|
+| `stream-steady` | Single-row commits, no open transaction |
+| `stream-held-commit` | The same, with one transaction held open and then committed |
+| `stream-held-rollback` | The same, with one transaction held open and then rolled back |
+
+Every scenario commits up to 100 rows a second to a captured table, and writes 40 MB/s of redo from a table that is not captured.
+
+| Variable | Meaning |
+|---|---|
+| `BIN` | The binary to measure, as an absolute path. It works from v4.115.7. |
+| `HOLD` | Seconds that a scenario runs, and that its transaction stays open. Default 45. |
+| `REDO` | Target MB/s of redo. Default 40. |
+| `KEEP` | With `bench:stream`, `KEEP=1` uses the Oracle that is up, and leaves it up. |
+
+The numbers are in `metrics` in `result.json`. The throughput in `summary` says nothing here, because the load has a fixed rate.
+
+`metrics.performance`:
+
+- `latency_seconds`: the time from the COMMIT of a single row until that row leaves the pipeline.
+- `held_latency_seconds`: the same for the rows of the held transaction.
+- `latency_p99_per_5s`: how the latency changes during the run.
+- `load`: the row rate and the redo rate that the writer reached.
+- `mining`: the LogMiner windows, how much redo they read, and how much of it an earlier window had already read.
+
+`metrics.correctness` counts the rows that were lost, wrong, delivered without a COMMIT, or duplicated.
+Zero lost rows means that this load lost no rows. Some losses need an exact moment, such as a window that ends inside a wide row. Integration tests cover those.
+
+`connect.log`, next to `result.json`, is the full debug log of the binary.
+
+To compare two versions, start Oracle once and run each version several times on it, in alternating order:
+
+```bash
+task bench:stream KEEP=1 BIN=/path/to/old
+task bench:stream KEEP=1 BIN=/path/to/new
+task bench:down
+```
+
+After several stream runs, `bench:load` refuses to load a snapshot scenario into the same database, because Oracle still counts the redo that `bench:reset` deleted. Use `bench:start`, which starts a fresh one.
+
+Check that `load` agrees between the versions. If it does not, the latencies do not compare. Then compare the medians, with the range of the runs next to them.
+
+## Streaming throughput
+
+To benchmark the throughput of LogMiner streaming instead of the snapshot, set `snapshot_mode` in `benchmark_config.yaml` to `none`, start the suite with `task bench:up`, start Redpanda Connect with `task bench:run ROWS=1000000`, then load the data from a second terminal with `task bench:load APPEND=1 ROWS=1000000`, so the inserts are streamed as they are committed. Give both commands the same `ROWS`: the run is labelled with it, and a result whose message count differs from its labelled rows gets a warning and cannot be recorded. LogMiner streams far slower than the snapshot reads, so keep `ROWS` small enough to finish within the scenario's `max_duration` (5 minutes); a run stopped at `max_duration` counts only what it saw. Raise `IDLE_TIMEOUT` if the load takes longer than 30 seconds to start.
 
 ## Debezium comparison
 

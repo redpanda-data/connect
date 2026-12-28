@@ -83,3 +83,35 @@ Both runs: `task bench:start` on a fresh container (up, load, run, down), `snaps
 
 - Earlier runs with the same pipeline config gave 721,972 msg/sec (narrow, a `bench:rerun` on an uncommitted tree with the same config) and 291,539 msg/sec (wide, a `bench:rerun` at `3d09a9d5c`), so a run is repeatable to within a few percent here. One run a side is still not a comparison.
 - The windows are short (11 to 14 samples) because the loads are bounded: Oracle Database Free holds 12 GB of user data and the archived redo of a load has to fit in the recovery area. For heavier rows, raise `ROW_BYTES` and lower `ROWS` together (for example `ROWS=500000 ROW_BYTES=4000`): `info` is an `NCLOB` at 2 bytes a character, so 3M rows of 4,000 characters would not fit.
+
+## Streaming latency: v4.115.7 and v4.124.0 (2026-12-24, CON-1176)
+
+The stream scenarios measure how long a committed row takes to leave the pipeline while a transaction stays open. These runs compare v4.124.0, which has a latency regression, with v4.115.7, which does not.
+
+**Environment:** Apple M5 Pro, 15 cores, macOS; Oracle AI Database 26ai Free 23.26.4 (`container-registry.oracle.com/database/free:latest-lite`, arm64) in Colima (8 CPUs, 11.7 GiB), CDB mode.
+
+**Load:** 45 seconds for each scenario, about 100 single-row commits a second to a captured table, and about 40 MB/s of redo from a table that is not captured. The transaction stays open for the 45 seconds.
+
+Each version ran three times on the same Oracle, in alternating order. The tables have the median of the three runs, with the lowest and the highest in parentheses.
+
+p99 of the time from COMMIT to the arrival of a row:
+
+| Scenario | v4.115.7 | v4.124.0 |
+|---|---|---|
+| `stream-steady` | 5.1 s (5.1 to 5.4) | 5.1 s (5.0 to 5.2) |
+| `stream-held-commit` | 5.1 s (4.9 to 5.2) | 11.3 s (9.7 to 11.7) |
+| `stream-held-rollback` | 5.1 s (4.9 to 5.2) | 11.2 s (10.0 to 13.4) |
+
+Redo that LogMiner read more than once:
+
+| Scenario | v4.115.7 | v4.124.0 |
+|---|---|---|
+| `stream-steady` | 0 GB | 0.001 GB |
+| `stream-held-commit` | 0 GB | 13.1 GB (12.7 to 14.2) |
+| `stream-held-rollback` | 0 GB | 13.1 GB (12.9 to 13.7) |
+
+- Without an open transaction the versions are the same. With one, v4.124.0 reads the redo again from the start of that transaction in each mining window, and every row waits for it.
+- All 107,390 committed rows arrived. No row was wrong, duplicated, or from a transaction that was rolled back.
+- The load was the same for both versions: medians of 39.5 to 39.7 MB/s of redo and 99.5 to 99.8 rows a second.
+- On v4.124.0 the latency grows while the transaction is open. In the recorded `stream-held-commit` run, the p99 of each 5 seconds goes from 5 s to 10 s. So these numbers are for 45 seconds only.
+- The third run of each version is recorded in `data/oracledb_cdc/`. The files without a suffix are v4.115.7, and the files with `-2` are v4.124.0.

@@ -1,9 +1,11 @@
 version: '3'
 
-# The snapshot benchmarks follow the benchmark suite contract, see
+# The benchmarks follow the benchmark suite contract, see
 # cmd/tools/bench/README.md. bench:start and bench:rerun come from the include:
 # - task bench:start                              # up, load, reset, run, down (users table)
 # - task bench:start SCENARIO=snapshot-wide       # the cart table instead of users
+# - task bench:start SCENARIO=stream-held-commit  # stream while a transaction stays open
+# - task bench:stream                             # every stream scenario, one after the other
 # The tasks can also be run one at a time: bench:up, bench:load, bench:reset,
 # bench:run, bench:down.
 #
@@ -21,20 +23,30 @@ includes:
 # task bench:up CONTAINER=oracledb-big PORT=1533.
 vars:
   SCENARIO: '{{.SCENARIO | default "snapshot-narrow"}}'
+  # snapshot or stream: which load, reset and run tasks a scenario uses.
+  MODE: '{{index (splitList "-" (.SCENARIO | default "snapshot-narrow")) 0}}'
   # Rows to load into the scenario's table. users (snapshot-narrow) has no
   # sized column, so ROW_BYTES applies to cart (snapshot-wide) only: it is the
   # length of its info column, at most 4000 (the cap of RPAD in Oracle SQL).
-  ROWS: '{{.ROWS | default (ternary "3000000" "10000000" (eq .SCENARIO "snapshot-wide"))}}'
+  # A stream scenario runs for a time, so it has no number of rows.
+  ROWS: '{{.ROWS | default (get (dict "snapshot-narrow" "10000000" "snapshot-wide" "3000000") .SCENARIO)}}'
   ROW_BYTES: '{{.ROW_BYTES | default (ternary "1000" "" (eq .SCENARIO "snapshot-wide"))}}'
   # snapshot_max_batch_size of the input, recorded with the result.
   BATCH: '{{.BATCH | default "160000"}}'
+  # Seconds that a stream scenario runs, and that its transaction stays open.
+  HOLD: '{{.HOLD | default "45"}}'
+  # Target MB/s of redo that a stream scenario writes.
+  REDO: '{{.REDO | default "40"}}'
   CONTAINER: '{{.CONTAINER | default "oracledb"}}'
   PORT: '{{.PORT | default "1521"}}'
 
 env:
-  # Read by benchmark_config.yaml.
+  # Read by the pipeline configs. The second one is for the stream driver.
   BENCH_ORACLE_DSN: 'oracle://c%23%23testdb:testdb123@localhost:{{.PORT}}/FREE'
-  BENCH_VAR_BATCH: '{{.BATCH}}'
+  BENCH_ORACLE_PDB_DSN: 'oracle://testdb:testdb123@localhost:{{.PORT}}/TESTPDB'
+  BENCH_VAR_BATCH: '{{if eq .MODE "snapshot"}}{{.BATCH}}{{end}}'
+  BENCH_VAR_HOLD: '{{if eq .MODE "stream"}}{{.HOLD}}{{end}}'
+  BENCH_VAR_REDO: '{{if eq .MODE "stream"}}{{.REDO}}{{end}}'
 
 tasks:
 
@@ -54,28 +66,74 @@ tasks:
       - task: cdb:setup
 
   bench:load:
-    desc: Empty the tables and load the scenario's table with ROWS rows (APPEND=1 keeps what is there)
+    desc: Empty the tables and load the scenario's table with ROWS rows (APPEND=1 keeps what is there). A stream scenario loads nothing.
+    status:
+      - '[ "{{.MODE}}" = stream ]'
     cmds:
       - task: oracledb:check-recovery-area
       - task: sqlcl:truncate
       - task: 'load:{{.SCENARIO}}'
 
   bench:reset:
-    desc: Clear what a run leaves behind, so the next run snapshots again
+    desc: Clear what a run leaves behind, so the next run starts again
     cmds:
       - task: sqlcl:cdb:drop-cache
+      - task: reset:stream
 
   bench:run:
-    desc: Run the snapshot benchmark on the loaded data until the snapshot is done, and write result.json
+    desc: Run the scenario until it is done, and write result.json
     cmds:
-      - task: bench:connect
-        vars:
-          CONFIG: ./benchmark_config.yaml
+      - task: 'run:{{.MODE}}'
 
   bench:down:
     desc: Stop and remove the Oracle container
     # Quiet and successful when the container does not exist.
     cmd: docker rm -fv {{.CONTAINER}} >/dev/null 2>&1 || true
+
+  bench:stream:
+    desc: Run every stream scenario on one Oracle, which it starts and removes. KEEP=1 uses an Oracle that is up, and leaves it up.
+    cmds:
+      - defer: {task: bench:teardown}
+      - '{{if .KEEP}}docker exec {{.CONTAINER}} true 2>/dev/null || {{end}}task bench:up CONTAINER={{.CONTAINER}} PORT={{.PORT}}'
+      - for: [stream-steady, stream-held-commit, stream-held-rollback]
+        # The inner task has to set these for its own scenario, and Task does
+        # not replace a variable that is already in the environment.
+        cmd: env -u BENCH_VAR_BATCH -u BENCH_VAR_HOLD -u BENCH_VAR_REDO task bench:rerun SCENARIO={{.ITEM}} {{if .BIN}}BIN={{shellQuote .BIN}} {{end}}{{if .CORES}}CORES={{.CORES}} {{end}}HOLD={{.HOLD}} REDO={{.REDO}} CONTAINER={{.CONTAINER}} PORT={{.PORT}}
+
+  reset:stream:
+    desc: Empty the tables of the stream scenarios and delete the archived redo
+    internal: true
+    status:
+      - '[ "{{.MODE}}" != stream ]'
+    cmds:
+      - docker exec -i {{.CONTAINER}} sqlplus -s testdb/testdb123@localhost:1521/TESTPDB < streaming.sql
+      # The next run does not need the redo of before it. The lite image has no
+      # RMAN, so the files are deleted, but Oracle still counts them: the limit
+      # of the recovery area must be out of reach. Archiving the current log
+      # first means that no file is still being written when it is deleted.
+      - |
+        docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba <<'SQL'
+        WHENEVER SQLERROR EXIT FAILURE
+        ALTER SYSTEM SET DB_RECOVERY_FILE_DEST_SIZE = 900G SCOPE=BOTH;
+        ALTER SYSTEM ARCHIVE LOG CURRENT;
+        SQL
+      - docker exec {{.CONTAINER}} find /opt/oracle/oradata/recovery_area -path '*archivelog*' -type f -delete
+
+  run:snapshot:
+    internal: true
+    cmds:
+      - task: bench:connect
+        vars:
+          CONFIG: ./benchmark_config.yaml
+
+  # The driver in streaming/ writes the load, and starts and stops Connect.
+  run:stream:
+    internal: true
+    cmds:
+      - task: bench:build-connect
+      - task: bench:measure
+        vars:
+          CMD: go run ./streaming -scenario {{.SCENARIO}} -hold {{.HOLD}}s -redo {{.REDO}}
 
   load:snapshot-narrow:
     internal: true
@@ -135,10 +193,11 @@ tasks:
     # stops with ORA-00257 and the load hangs. The lite image has no RMAN to
     # delete the logs, so start a fresh container instead: bench:start always
     # does. A default snapshot-wide load writes about 9.4 GB, 47% of the area, so
-    # a second one in the same container is refused.
+    # a second one in the same container is refused. The stream scenarios raise
+    # the limit of the area, so this does not read it.
     internal: true
     cmd: |
-      used=$(printf "WHENEVER SQLERROR EXIT FAILURE\nSET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / space_limit) FROM v\$recovery_file_dest;\n" \
+      used=$(printf "WHENEVER SQLERROR EXIT FAILURE\nSET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT ROUND(100 * space_used / (20 * POWER(1024, 3))) FROM v\$recovery_file_dest;\n" \
         | docker exec -i {{.CONTAINER}} sqlplus -s / as sysdba | tr -d '[:space:]')
       case "$used" in
         ''|*[!0-9]*) echo "cannot read how full the Oracle recovery area is: $used" >&2; exit 1;;
