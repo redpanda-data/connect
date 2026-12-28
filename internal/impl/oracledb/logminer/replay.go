@@ -116,6 +116,10 @@ type openTxn struct {
 	// replays the transaction completes. The replay re-adds those rows, so
 	// they must not count as recovered.
 	rebuilding bool
+
+	// openAt is the last CURRENT_SCN at which Oracle had the transaction open,
+	// or 0 if unknown. Its COMMIT is above it.
+	openAt uint64
 }
 
 // ambiguous reports whether a row with this key could be one that was already
@@ -241,6 +245,10 @@ func (lm *LogMiner) endTxn(id sqlredo.TransactionID) {
 //   - A ROLLBACK without the sequence number makes it due too. It can be a
 //     change of a transaction that is still open (see unknownXIDSequence).
 //
+// A window that stops at a COMMIT makes the next one read the redo after it
+// again. To avoid that, a window that can have the COMMIT of an old transaction
+// re-mines it at once (see endedTxnsFrom).
+//
 // A deferred transaction stays in the transaction cache, so it holds the
 // checkpoint below its START.
 type deferral struct {
@@ -252,6 +260,9 @@ type deferral struct {
 	// stopSCN is the SCN of the first row that made a transaction due in the
 	// current window, or 0.
 	stopSCN uint64
+	// endedFrom is where the current window starts to re-mine old transactions
+	// that can end in it, or 0. It only adds transactions to the replay.
+	endedFrom uint64
 
 	// planned and previous are the positions the last two windows start at, and
 	// recentFrom is the one before them. A transaction that started after
@@ -269,6 +280,9 @@ type deferral struct {
 func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.TransactionID]OpenTransaction) {
 	if position != d.planned {
 		d.recentFrom, d.previous, d.planned = d.previous, d.planned, position
+	}
+	if d.endedFrom != 0 {
+		replayFrom = min(replayFrom, d.endedFrom)
 	}
 	for id, txn := range open {
 		if txn.StartSCN > d.recentFrom || d.isDue(id) {

@@ -133,6 +133,9 @@ type LogMiner struct {
 	// deferral holds the open transactions that are re-mined at their COMMIT
 	// instead of in every window.
 	deferral deferral
+	// openTxnReader asks Oracle which transactions are open. It is nil if the
+	// answer is not used, which is always safe (see endedTxnsFrom).
+	openTxnReader *openTxnReader
 	// lobReplay is the in-flight window that re-mines open transactions.
 	// It stays set until the window succeeds, so a retry plans them again.
 	lobReplay *lobReplay
@@ -277,6 +280,9 @@ func (lm *LogMiner) ReadChanges(ctx context.Context, startPos replication.SCN) (
 
 	lm.currentSCN = uint64(startPos)
 	lm.deferral = deferral{}
+	lm.openTxnReader = &openTxnReader{log: lm.log, query: func(ctx context.Context) (map[sqlredo.TransactionID]struct{}, error) {
+		return queryOpenTxns(ctx, lm.db, lm.cfg.PDBName)
+	}}
 	// A sample from an earlier connection says nothing about this position.
 	lm.clockSample = nil
 	lm.log.Infof("Starting streaming change events for %d table(s) beginning from SCN: %d", len(lm.tables), lm.currentSCN)
@@ -462,6 +468,7 @@ func (lm *LogMiner) miningCycle(ctx context.Context, conn *sql.Conn) (caughtUp b
 			return lm.processRedoEvent(ctx, ev)
 		}
 	)
+	lm.deferral.endedFrom = lm.endedTxnsFrom(ctx, pos.currentSCN, queryEnd)
 	replay, err := lm.planLOBReplay(ctx)
 	if err != nil {
 		return false, err
