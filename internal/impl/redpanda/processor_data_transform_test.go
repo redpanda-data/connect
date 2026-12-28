@@ -15,6 +15,7 @@
 package redpanda
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tetratelabs/wazero/api"
 
 	"github.com/redpanda-data/connect/v4/internal/servicetest"
 )
@@ -62,6 +64,14 @@ func TestDataTransform(t *testing.T) {
 
 	t.Run("init_timeout", func(t *testing.T) {
 		testDataTransformProcessorInitTimeout(t, outBytes)
+	})
+
+	t.Run("init_timeout_in_host_call", func(t *testing.T) {
+		testDataTransformProcessorInitTimeoutInHostCall(t, outBytes)
+	})
+
+	t.Run("run_timeout_in_host_call", func(t *testing.T) {
+		testDataTransformProcessorRunTimeoutInHostCall(t, outBytes)
 	})
 
 	t.Run("oom", func(t *testing.T) {
@@ -103,6 +113,88 @@ func testDataTransformProcessorInitTimeout(t *testing.T, wasm []byte) {
 	cfg.timeout = time.Nanosecond
 	_, err := newDataTransformProcessor(wasm, cfg, service.MockResources())
 	require.Error(t, err)
+}
+
+// The guest enters read_batch_header at the same time as the init timeout
+// fires. The constructor must return the timeout error, not hang.
+func testDataTransformProcessorInitTimeoutInHostCall(t *testing.T, wasm []byte) {
+	delayReadBatchHeaderUntilClosed(t, 1)
+
+	cfg := defaultConfig()
+	cfg.timeout = 100 * time.Millisecond
+	err := requireReturns(t, func() error {
+		_, err := newDataTransformProcessor(wasm, cfg, service.MockResources())
+		return err
+	})
+	require.ErrorContains(t, err, "did not start within 100ms")
+}
+
+// The guest completes a batch and enters read_batch_header at the same time as
+// the batch timeout fires. Run must return the timeout error, not hang.
+func testDataTransformProcessorRunTimeoutInHostCall(t *testing.T, wasm []byte) {
+	delayReadBatchHeaderUntilClosed(t, 2)
+
+	proc, err := newDataTransformProcessor(wasm, defaultConfig(), service.MockResources())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, proc.Close(t.Context()))
+	})
+	engine, err := proc.newModule()
+	require.NoError(t, err)
+
+	// Only the batch must time out, so shorten the timeout after init.
+	proc.cfg.timeout = 100 * time.Millisecond
+	batch := service.MessageBatch{service.NewMessage([]byte("hello world"))}
+	run := func() error {
+		_, err := engine.Run(t.Context(), batch)
+		return err
+	}
+	require.ErrorContains(t, requireReturns(t, run), "did not process the batch within 100ms")
+	require.ErrorContains(t, requireReturns(t, run), "did not process the batch within 100ms",
+		"the engine must stay failed after a timeout")
+	require.NoError(t, requireReturns(t, func() error { return engine.Close(t.Context()) }))
+}
+
+// delayReadBatchHeaderUntilClosed holds call number n of each guest to
+// read_batch_header until the host closes the module. The guest is then inside
+// the host function when the timeout stops it. Call 1 ends the guest init, and
+// call 2 ends the first batch.
+func delayReadBatchHeaderUntilClosed(t *testing.T, n int) {
+	t.Helper()
+
+	const name = "read_batch_header"
+	type hostFunc = func(ctx context.Context, m api.Module, a, b, c, d, e, f, g, h, i, j uint32) int32
+
+	original := transformHostFunctions[name]
+	t.Cleanup(func() { transformHostFunctions[name] = original })
+	transformHostFunctions[name] = func(r *dataTransformEngine) any {
+		readBatchHeader := original(r).(hostFunc)
+		calls := 0
+		return func(ctx context.Context, m api.Module, a, b, c, d, e, f, g, h, i, j uint32) int32 {
+			calls++
+			if calls == n {
+				for !m.IsClosed() {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			return readBatchHeader(ctx, m, a, b, c, d, e, f, g, h, i, j)
+		}
+	}
+}
+
+// requireReturns fails the test if fn does not return, and gives its error.
+func requireReturns(t *testing.T, fn func() error) error {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the call hangs")
+		return nil
+	}
 }
 
 func testDataTransformProcessorOutOfMemory(t *testing.T, wasm []byte) {

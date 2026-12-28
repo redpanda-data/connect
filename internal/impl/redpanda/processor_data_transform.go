@@ -228,16 +228,19 @@ func newDataTransformProcessor(wasmBinary []byte, cfg dataTransformConfig, mgr *
 func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err error) {
 	ctx := context.Background()
 	r := wazero.NewRuntimeWithConfig(ctx, p.runtimeConfig)
+	guestCtx, cancelGuest := context.WithCancel(ctx)
 	engine = &dataTransformEngine{
-		log:       p.log,
-		cfg:       &p.cfg,
-		runtime:   r,
-		hostChan:  make(chan any),
-		guestChan: make(chan any),
-		procErr:   nil,
+		log:         p.log,
+		cfg:         &p.cfg,
+		runtime:     r,
+		cancelGuest: cancelGuest,
+		hostChan:    make(chan any),
+		guestChan:   make(chan any),
+		procErr:     nil,
 	}
 	defer func() {
 		if err != nil {
+			cancelGuest()
 			engine.runtime.Close(context.Background())
 		}
 	}()
@@ -271,7 +274,7 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 		return
 	}
 	go func() {
-		_, err := start.Call(context.Background())
+		_, err := start.Call(guestCtx)
 		if !engine.mod.IsClosed() {
 			_ = engine.mod.Close(context.Background())
 		}
@@ -286,8 +289,8 @@ func (p *dataTransformEnginePool) newModule() (engine *dataTransformEngine, err 
 	select {
 	case <-engine.hostChan:
 	case <-time.After(p.cfg.timeout):
-		_ = engine.mod.Close(ctx)
-		drainChannel(engine.hostChan) // Wait for goroutine to exit
+		engine.stopGuest()
+		engine.procErr = fmt.Errorf("data transform did not start within %v", p.cfg.timeout)
 	}
 	return engine, engine.procErr
 }
@@ -332,6 +335,9 @@ type dataTransformEngine struct {
 
 	runtime wazero.Runtime
 	mod     api.Module
+	// cancelGuest cancels the context of the guest call. This stops guest code,
+	// and also releases a guest that waits for a batch in read_batch_header.
+	cancelGuest context.CancelFunc
 
 	inputBatch  []transformMessage
 	outputBatch service.MessageBatch
@@ -396,7 +402,7 @@ func (r *dataTransformEngine) reset() {
 	r.outputBatch = nil
 }
 
-func (r *dataTransformEngine) Run(ctx context.Context, batch service.MessageBatch) (service.MessageBatch, error) {
+func (r *dataTransformEngine) Run(_ context.Context, batch service.MessageBatch) (service.MessageBatch, error) {
 	if r.procErr != nil {
 		return nil, r.procErr
 	}
@@ -416,16 +422,25 @@ func (r *dataTransformEngine) Run(ctx context.Context, batch service.MessageBatc
 	select {
 	case <-r.hostChan:
 	case <-time.After(r.cfg.timeout):
-		_ = r.mod.Close(ctx)
-		drainChannel(r.hostChan)
+		r.stopGuest()
+		r.procErr = fmt.Errorf("data transform did not process the batch within %v", r.cfg.timeout)
 	}
 	return r.outputBatch, r.procErr
 }
 
+// stopGuest stops the guest and waits until its goroutine exits. The engine
+// cannot process more batches after this call.
+func (r *dataTransformEngine) stopGuest() {
+	// Do not call mod.Close here. It does not interrupt a host function, and it
+	// frees module resources that the guest goroutine can still use. After a
+	// cancel, wazero frees them on the guest goroutine.
+	r.cancelGuest()
+	drainChannel(r.hostChan)
+}
+
 func (r *dataTransformEngine) Close(ctx context.Context) error {
 	close(r.guestChan)
-	_ = r.mod.Close(ctx)
-	drainChannel(r.hostChan) // Wait for goroutine to exit
+	r.stopGuest()
 	err := r.runtime.Close(ctx)
 	return err
 }
