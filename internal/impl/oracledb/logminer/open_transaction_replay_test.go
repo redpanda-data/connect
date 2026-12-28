@@ -11,6 +11,7 @@ package logminer
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"regexp"
 	"slices"
@@ -2675,4 +2676,70 @@ func TestReadChangesClearsClockSample(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
 	assert.Nil(t, lm.clockSample, "the unknown database time takes no new sample")
+}
+
+// TestMaxEventlessTransactionAge checks that a row-less transaction over
+// max_eventless_transaction_age is forgotten: it stops being replayed and
+// stops holding the checkpoint, it is not discarded, and a row it writes later
+// is delivered at COMMIT. Without the option nothing changes.
+func TestMaxEventlessTransactionAge(t *testing.T) {
+	// T has no row. U moves the newest redo time to ten minutes after T
+	// started. T then writes, and commits.
+	rows := []scriptRow{
+		rowStart(1010, xidT),
+		rowStart(1090, xidU).at(10 * time.Minute), rowCommit(1095, xidU).at(10 * time.Minute),
+		rowInsert(1250, xidT, "late").at(10 * time.Minute),
+		rowCommit(1350, xidT).at(10 * time.Minute),
+	}
+	tests := []struct {
+		name       string
+		eventless  time.Duration
+		maxAge     time.Duration
+		wantForget bool
+		// wantDiscard is set when max_transaction_age discards T first.
+		wantDiscard bool
+		wantIDs     []any
+	}{
+		{name: "disabled", wantIDs: []any{"late"}},
+		{name: "under the limit", eventless: 20 * time.Minute, wantIDs: []any{"late"}},
+		{name: "over the limit", eventless: 5 * time.Minute, wantForget: true, wantIDs: []any{"late"}},
+		{name: "over both limits", eventless: 5 * time.Minute, maxAge: 5 * time.Minute, wantForget: true, wantIDs: []any{"late"}},
+		{name: "max_transaction_age is lower", eventless: 20 * time.Minute, maxAge: 5 * time.Minute, wantDiscard: true},
+	}
+	for _, test := range tests {
+		for _, o := range rigVariants() {
+			t.Run(test.name+"/"+o.name(), func(t *testing.T) {
+				r := o.newRig(t)
+				r.lm.cfg.MaxEventlessTransactionAge = test.eventless
+				r.lm.cfg.MaxTransactionAge = test.maxAge
+				r.script(rows...)
+
+				r.mustCycle(1100)
+				assert.Equal(t, uint64(1009), r.checkpoint(), "T is open")
+				r.mustCycle(1200)
+				assert.Equal(t, !test.wantForget && !test.wantDiscard, r.calls[1].filtered, "T is replayed unless it is forgotten or discarded")
+				if test.wantForget {
+					assert.Len(t, r.logs.lines(slog.LevelDebug, "It is forgotten, not discarded"), 1)
+					assert.Empty(t, r.logs.discardWarnings())
+					assert.Equal(t, r.lm.currentSCN, r.checkpoint(), "T no longer holds the checkpoint")
+					assert.Empty(t, eventlessOf(r.lm.txnCache))
+					assert.NotContains(t, r.lm.openTxns, sqlredo.TransactionID(xidT))
+					assert.False(t, r.lm.txnCache.IsDiscarded(xidT), "T is forgotten, not discarded")
+					assert.Nil(t, r.lm.lobReplay)
+					assert.Zero(t, r.lm.oldestTransactionAge())
+				}
+
+				assert.Equal(t, test.wantDiscard, r.lm.txnCache.IsDiscarded(xidT))
+
+				r.mustCycle(1300) // T writes at 1250
+				if test.wantForget {
+					assert.Equal(t, uint64(1249), r.checkpoint(), "T holds the checkpoint from its first row")
+				}
+				r.mustCycle(1400) // T commits
+				assert.Equal(t, test.wantIDs, r.ids())
+				assert.False(t, r.lm.txnCache.IsDiscarded(xidT), "the COMMIT clears the mark")
+				assertClean(t, r)
+			})
+		}
+	}
 }

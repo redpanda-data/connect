@@ -925,3 +925,42 @@ oracledb_cdc:
 		})
 	}
 }
+
+func TestParseLogMinerConfigMaxEventlessTransactionAge(t *testing.T) {
+	const minimalOracleCDCYAML = `
+connection_string: oracle://user:pass@host:1521/svc
+include:
+  - SCHEMA.TABLE
+logminer:
+`
+	tests := []struct {
+		name    string
+		yaml    string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "default is disabled", yaml: minimalOracleCDCYAML + "  scn_window_size: 20000\n"},
+		{name: "set", yaml: minimalOracleCDCYAML + "  max_eventless_transaction_age: 10m\n", want: 10 * time.Minute},
+		{
+			name:    "negative",
+			yaml:    minimalOracleCDCYAML + "  max_eventless_transaction_age: -1s\n",
+			wantErr: "max_eventless_transaction_age must be greater than or equal to 0",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := oracleDBStreamConfigSpec.ParseYAML(tt.yaml, nil)
+			require.NoError(t, err)
+
+			cfg, err := parseLogMinerConfig(conf)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.MaxEventlessTransactionAge)
+		})
+	}
+
+	assert.Zero(t, logminer.NewDefaultConfig().MaxEventlessTransactionAge, "the default is disabled")
+}

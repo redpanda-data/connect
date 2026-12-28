@@ -36,6 +36,12 @@ var (
 	// maxTransactionAgeField is the name of the config field that sets
 	// Config.MaxTransactionAge, for log and error messages.
 	maxTransactionAgeField = "max_transaction_age"
+	// DefaultMaxEventlessTransactionAge disables forgetting long-open
+	// transactions that have no events.
+	DefaultMaxEventlessTransactionAge = 0 * time.Second
+	// maxEventlessTransactionAgeField is the name of the config field that sets
+	// Config.MaxEventlessTransactionAge, for log and error messages.
+	maxEventlessTransactionAgeField = "max_eventless_transaction_age"
 	// DefaultLOBEnabled controls whether LOB column processing is enabled.
 	DefaultLOBEnabled = true
 	// DefaultTransactionCacheKey is the default prefix used for the transaction buffer cache key.
@@ -104,39 +110,43 @@ type TransactionCacheConfig struct {
 
 // Config holds configuration for LogMiner
 type Config struct {
-	SCNWindowSize          int
-	MinSCNWindowSize       int
-	MaxSCNWindowSize       int
-	MiningBackoffInterval  time.Duration
-	MiningInterval         time.Duration
-	MiningStrategy         MiningStrategy
-	MaxTransactionEvents   int
-	MaxTransactionAge      time.Duration
-	LOBEnabled             bool
-	PDBName                string
-	TransactionCacheConfig TransactionCacheConfig
-	MaxSessionAge          time.Duration
-	WindowStrategy         WindowStrategy
-	RedoVolumeMin          int
-	RedoVolumeGrowthMax    int
-	PrefetchRows           int
+	SCNWindowSize         int
+	MinSCNWindowSize      int
+	MaxSCNWindowSize      int
+	MiningBackoffInterval time.Duration
+	MiningInterval        time.Duration
+	MiningStrategy        MiningStrategy
+	MaxTransactionEvents  int
+	MaxTransactionAge     time.Duration
+	// MaxEventlessTransactionAge is the redo time after which an open
+	// transaction with no events is forgotten instead of re-mined. 0 disables it.
+	MaxEventlessTransactionAge time.Duration
+	LOBEnabled                 bool
+	PDBName                    string
+	TransactionCacheConfig     TransactionCacheConfig
+	MaxSessionAge              time.Duration
+	WindowStrategy             WindowStrategy
+	RedoVolumeMin              int
+	RedoVolumeGrowthMax        int
+	PrefetchRows               int
 }
 
 // NewDefaultConfig returns a Config with default values
 func NewDefaultConfig() *Config {
 	return &Config{
-		SCNWindowSize:         DefaultSCNWindowSize,
-		MinSCNWindowSize:      DefaultMinSCNWindowSize,
-		MaxSCNWindowSize:      DefaultMaxSCNWindowSize,
-		MiningBackoffInterval: DefaultMiningBackoffInterval,
-		MiningInterval:        DefaultMiningInterval,
-		MiningStrategy:        MiningStrategy(DefaultMiningStrategy),
-		MaxTransactionEvents:  DefaultMaxTransactionEvents,
-		MaxTransactionAge:     DefaultMaxTransactionAge,
-		LOBEnabled:            DefaultLOBEnabled,
-		MaxSessionAge:         DefaultMaxSessionAge,
-		WindowStrategy:        WindowStrategySCNWindow,
-		RedoVolumeMin:         DefaultRedoVolumeMin,
-		RedoVolumeGrowthMax:   DefaultRedoVolumeGrowthMax,
+		SCNWindowSize:              DefaultSCNWindowSize,
+		MinSCNWindowSize:           DefaultMinSCNWindowSize,
+		MaxSCNWindowSize:           DefaultMaxSCNWindowSize,
+		MiningBackoffInterval:      DefaultMiningBackoffInterval,
+		MiningInterval:             DefaultMiningInterval,
+		MiningStrategy:             MiningStrategy(DefaultMiningStrategy),
+		MaxTransactionEvents:       DefaultMaxTransactionEvents,
+		MaxTransactionAge:          DefaultMaxTransactionAge,
+		MaxEventlessTransactionAge: DefaultMaxEventlessTransactionAge,
+		LOBEnabled:                 DefaultLOBEnabled,
+		MaxSessionAge:              DefaultMaxSessionAge,
+		WindowStrategy:             WindowStrategySCNWindow,
+		RedoVolumeMin:              DefaultRedoVolumeMin,
+		RedoVolumeGrowthMax:        DefaultRedoVolumeGrowthMax,
 	}
 }

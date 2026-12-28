@@ -66,6 +66,7 @@ const (
 	ociFieldMiningStrategy       = "strategy"
 	ociFieldMaxTransactionEvents = "max_transaction_events"
 	ociFieldMaxTransactionAge    = "max_transaction_age"
+	ociFieldMaxEventlessAge      = "max_eventless_transaction_age"
 	ociFieldLOBEnabled           = "lob_enabled"
 	ociFieldTransactionCache     = "transaction_cache"
 	ociFieldTransactionCacheKey  = "transaction_cache_key"
@@ -253,6 +254,23 @@ A flashback or point-in-time recovery on the source database followed by ` + "`O
 			Default(logminer.DefaultMaxTransactionAge.String()).
 			Example("30m").
 			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxTransactionAge+` must be 0 or greater" ] }`).
+			Advanced(),
+		service.NewDurationField(ociFieldMaxEventlessAge).
+			Description("The longest a transaction with no captured changes is re-read. Such a transaction is one that has not changed a captured table, such as a session left idle in a transaction on another table. "+
+				"A transaction over this age is forgotten. It is not discarded. "+
+				"It stops being re-read and stops holding back the checkpoint. "+
+				"If it later changes a captured table, the change is still captured and delivered when the transaction commits. "+
+				"Set to 0 to disable. "+
+				"The age is measured on the database's clock, not the connector's. "+
+				"Use this instead of `"+ociFieldMaxTransactionAge+"` when you want to bound the cost of idle transactions without discarding them. "+
+				"A value above `"+ociFieldMaxTransactionAge+"` has no effect, because that limit discards the transaction first. "+
+				"Warning: with this set, a row that LogMiner returns late for a forgotten transaction can be lost. "+
+				"That is a statement that writes LOB or XML data and is still running at a mining window boundary. "+
+				"Re-reading protects such a row. This option gives that protection up for the transactions it forgets.").Version("4.125.0").
+			ShortDescription("Longest a transaction with no captured changes is re-read before it is forgotten, not discarded. Set to 0 to disable.").
+			Default(logminer.DefaultMaxEventlessTransactionAge.String()).
+			Example("10m").
+			LintRule(`root = if this.parse_duration().catch(0) < 0 { [ "`+ociFieldMaxEventlessAge+` must be 0 or greater" ] }`).
 			Advanced(),
 		service.NewBoolField(ociFieldLOBEnabled).
 			Description("When enabled, large object (CLOB, BLOB) columns are included in both snapshot and streaming change events. When disabled, these columns are still present but contain no values. Enabling this option introduces additional performance overhead and increases memory requirements. While a transaction that changed a LOB stays open, every mining window re-reads redo back to the start of that transaction, because LogMiner can only rebuild a LOB from a session that starts before it. Long-running transactions with LOB changes therefore increase mining work, and a window can read more redo than the scn_window_size and redo_volume settings imply.").Version("4.84.1").
@@ -1203,6 +1221,12 @@ func parseLogMinerConfig(conf *service.ParsedConfig) (*logminer.Config, error) {
 		}
 		if cfg.MaxTransactionAge < 0 {
 			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %s", ociFieldMaxTransactionAge, cfg.MaxTransactionAge)
+		}
+		if cfg.MaxEventlessTransactionAge, err = lmConf.FieldDuration(ociFieldMaxEventlessAge); err != nil {
+			return nil, err
+		}
+		if cfg.MaxEventlessTransactionAge < 0 {
+			return nil, fmt.Errorf("logminer.%s must be greater than or equal to 0, got %s", ociFieldMaxEventlessAge, cfg.MaxEventlessTransactionAge)
 		}
 		if cfg.LOBEnabled, err = lmConf.FieldBool(ociFieldLOBEnabled); err != nil {
 			return nil, err
