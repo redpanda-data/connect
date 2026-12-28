@@ -24,7 +24,9 @@ variable "load_gen_instance_type" {
   # rows/s that looks like a checkpoint or log-growth stall.
   #
   # Kept at c8g.large so every bench isn't paying 8x for a box that measurably
-  # buys nothing. Raise it only if a specific scenario proves it client-bound.
+  # buys nothing. Raise it only if a specific scenario proves it client-bound:
+  # a scenario sets infra.load_gen.instance_type, and the CDC writers log
+  # "workload: achieved_rows_per_sec=..." so a run shows whether they kept up.
   default = "c8g.large"
 }
 

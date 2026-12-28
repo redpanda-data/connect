@@ -97,10 +97,16 @@ type RPKRunner interface {
 
 // rpkScript runs one rpk command with its output on stdout. The first
 // sink call can reach a freshly booted runner whose cloud-init has not yet
-// installed rpk, so it waits up to 10 minutes for the binary.
+// installed rpk, so it waits up to 10 minutes for the binary. If it never
+// shows up, the script prints rpkMissingLine and exits 127.
 const rpkScript = `for _ in $(seq 120); do [ -x /usr/local/bin/rpk ] && break; sleep 5; done
+[ -x /usr/local/bin/rpk ] || { echo "` + rpkMissingLine + ` /usr/local/bin/rpk"; exit 127; }
 /usr/local/bin/rpk %s -X brokers=%q 2>&1
 `
+
+// rpkMissingLine starts the line rpkScript prints when the runner host has no
+// rpk binary after the wait.
+const rpkMissingLine = "rpk not installed on the runner host:"
 
 // ssmRPK runs rpk on the runner host over SSM. The orchestrator cannot reach
 // the brokers itself; the runner host has rpk and is in their VPC.

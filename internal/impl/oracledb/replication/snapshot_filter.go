@@ -60,10 +60,16 @@ func ValidateSnapshotFilters(filters map[string]string) error {
 	return nil
 }
 
+// trimFilterQuery removes surrounding whitespace and trailing semicolons, which
+// Oracle before 23ai rejects.
+func trimFilterQuery(query string) string {
+	return strings.TrimRight(strings.TrimSpace(query), " \t\n\r;")
+}
+
 // parseFilterTable validates query and returns the uppercased, optionally
 // schema-qualified table name referenced in its FROM clause.
 func parseFilterTable(table, query string) (string, error) {
-	sc := &filterScanner{s: strings.TrimRight(strings.TrimSpace(query), " \t\n\r;")}
+	sc := &filterScanner{s: trimFilterQuery(query)}
 	sc.ws()
 	if !sc.keyword("select") {
 		return "", fmt.Errorf("snapshot filter for table %q must be a SELECT statement", table)

@@ -92,6 +92,9 @@ type PointResult struct {
 	// ProducerRateMsgPerSec is a stack-none point's achieved producer rate:
 	// the source topic's high-watermark growth over the window.
 	ProducerRateMsgPerSec float64 `json:"producer_rate_msg_s,omitempty"`
+	// AchievedWorkloadRatePerSec is the CDC writer's median reported rate
+	// over the window, in rows/s; 0 when it reported none.
+	AchievedWorkloadRatePerSec float64 `json:"achieved_workload_rate_per_sec,omitempty"`
 	// ConsumerLagEnd is a stack-none point's consumer group lag at window
 	// end, in records. Nil for every other scenario.
 	ConsumerLagEnd *int64 `json:"consumer_lag_end,omitempty"`

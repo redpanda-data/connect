@@ -634,6 +634,8 @@ func TestParseMySQLDecimal(t *testing.T) {
 		{raw: "  decimal(18, 4) ", precision: 18, scale: 4, ok: true},
 		{raw: "decimal(10,2) unsigned", precision: 10, scale: 2, ok: true},
 		{raw: "decimal unsigned", precision: 10, scale: 0, ok: true},
+		{raw: "decimal(5,2) unsigned zerofill", precision: 5, scale: 2, ok: true},
+		{raw: "decimal(5,2) zerofill", precision: 5, scale: 2, ok: true},
 		{raw: "varchar(20)", ok: false},
 		{raw: "decimal(", ok: false},
 		{raw: "", ok: false},

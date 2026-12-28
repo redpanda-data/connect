@@ -8,11 +8,12 @@ resource "aws_instance" "broker" {
   iam_instance_profile   = var.iam_instance_profile
 
   user_data = templatefile("${path.module}/user-data.tftpl", {
-    node_id         = count.index
-    self_ip         = var.broker_ips[count.index]
-    seed_servers    = join(",", [for ip in var.broker_ips : "${ip}:33145"])
+    node_id          = count.index
+    redpanda_version = var.redpanda_version
+    self_ip          = var.broker_ips[count.index]
+    seed_servers     = join(",", [for ip in var.broker_ips : "${ip}:33145"])
     advertised_kafka = "${var.broker_ips[count.index]}:9092"
-    advertised_rpc  = "${var.broker_ips[count.index]}:33145"
+    advertised_rpc   = "${var.broker_ips[count.index]}:33145"
   })
 
   root_block_device {

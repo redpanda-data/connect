@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"slices"
@@ -107,7 +108,8 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	} else {
 		run.Pipeline = catalog.BenchSourcePipeline(s.Pipeline)
 	}
-	unverified, retried := false, false
+	unverified, retried, short, unreported := false, false, false, false
+	var mostWritten float64
 	for _, p := range r.Points {
 		rp := catalog.RunPoint{
 			VCPU:        p.VCPU,
@@ -131,8 +133,13 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 				unverified = true
 			case anomalySinkRetried:
 				retried = true
+			case anomalyWorkloadShort:
+				short = true
+			case anomalyWorkloadUnreported:
+				unreported = true
 			}
 		}
+		mostWritten = max(mostWritten, p.AchievedWorkloadRatePerSec)
 		for _, pp := range p.Prom {
 			rp.RSSBytes = append(rp.RSSBytes, pp.RSSBytes)
 		}
@@ -143,6 +150,19 @@ func catalogEntryFromResult(s *Scenario, r *Result, meta catalogMeta) (catalog.E
 	}
 	if retried {
 		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatSinkRetried)
+	}
+	if unreported {
+		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatWorkloadUnreported)
+	}
+	// A writer that fell short offered less than write_rate_per_sec:
+	// publish the most it wrote at any point, not a rate never written.
+	if short {
+		run.Caveats = append(slices.Clone(run.Caveats), catalog.CaveatWorkloadShort)
+		// 0 means "no fixed-rate workload", so a writer that wrote nothing
+		// keeps the scenario's rate (catalogueSweep skips such a run).
+		if mostWritten > 0 {
+			run.OfferedRatePerSec = int(math.Round(mostWritten))
+		}
 	}
 	return catalog.EntryFromRun(run)
 }
@@ -242,6 +262,10 @@ func catalogueSweep(ctx context.Context, opts benchOpts, s *Scenario, r *Result,
 		fmt.Fprintln(warn, "warning: catalogue entry skipped: working tree dirty")
 		return "", nil
 	}
+	if writerWroteNothing(r) {
+		fmt.Fprintln(warn, "warning: catalogue entry skipped: the CDC writer wrote nothing at any point")
+		return "", nil
+	}
 	e, err := catalogEntryFromResult(s, r, catalogMeta{
 		SessionID: sessionID,
 		RunURL:    runURLFromEnv(),
@@ -254,4 +278,18 @@ func catalogueSweep(ctx context.Context, opts benchOpts, s *Scenario, r *Result,
 		return "", err
 	}
 	return e.ID, nil
+}
+
+// writerWroteNothing is true when every point's CDC writer reported a rate
+// of 0 (workload_short with nothing written): such a run measured nothing.
+func writerWroteNothing(r *Result) bool {
+	if len(r.Points) == 0 {
+		return false
+	}
+	for _, p := range r.Points {
+		if p.AchievedWorkloadRatePerSec > 0 || !slices.ContainsFunc(p.Anomalies, func(a Anomaly) bool { return a.Kind == anomalyWorkloadShort }) {
+			return false
+		}
+	}
+	return true
 }

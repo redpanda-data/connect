@@ -658,3 +658,40 @@ func TestE2EWorkloadBoundPoint(t *testing.T) {
 		require.Equal(t, []string{anomalyWorkloadBound}, kinds(p.Anomalies))
 	}
 }
+
+// The CDC writer's rate lines travel from the load host through the matrix
+// to the point: the warmup line is dropped, the median is kept on the
+// point, and a writer short of the target is flagged.
+func TestE2EWorkloadRateFromTheLoadHost(t *testing.T) {
+	ssm := &FakeSSM{Transcripts: map[string][]string{"i-loadgen": {
+		"workload: achieved_rows_per_sec=1000 target_rows_per_sec=150000 elapsed_s=2", // warmup
+		"workload: achieved_rows_per_sec=16000 target_rows_per_sec=150000 elapsed_s=10",
+		"workload: achieved_rows_per_sec=18000 target_rows_per_sec=150000 elapsed_s=20",
+	}}}
+	mr := e2eSinkRunner(t, nil, ssm, 10)
+	mr.SinkDrop = true
+	mr.LoadGenInstance = "i-loadgen"
+	mr.WorkloadRatePerSec = 150000
+	points, err := mr.Run(t.Context(), e2eSinkPlan, 1, 5*time.Second, 5*time.Second, "", "run the writer")
+	require.NoError(t, err)
+	require.Len(t, points, 2)
+	for _, p := range points {
+		require.InDelta(t, 17000, p.AchievedWorkloadRatePerSec, 0, "median of the lines after the warmup")
+		require.Equal(t, []string{anomalyWorkloadShort}, kinds(p.Anomalies))
+	}
+}
+
+// A writer that should report but whose lines never arrived is flagged,
+// not silently judged against the full target.
+func TestE2EWorkloadRateMissingIsFlagged(t *testing.T) {
+	mr := e2eSinkRunner(t, nil, &FakeSSM{}, 10)
+	mr.SinkDrop = true
+	mr.LoadGenInstance = "i-loadgen"
+	mr.WorkloadRatePerSec = 150000
+	points, err := mr.Run(t.Context(), e2eSinkPlan, 1, 5*time.Second, 5*time.Second, "", "run the writer")
+	require.NoError(t, err)
+	require.Len(t, points, 2)
+	for _, p := range points {
+		require.Equal(t, []string{"workload_unreported"}, kinds(p.Anomalies))
+	}
+}
