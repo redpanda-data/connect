@@ -18,8 +18,8 @@ func TestEstimateRun(t *testing.T) {
 	e, err := EstimateRun("postgres", "snowflake", "MEDIUM")
 	require.NoError(t, err)
 	require.InDelta(t, 4.0, e.SaaSUSD, 1e-9)
-	require.InDelta(t, 2.5, e.AWSUSD, 1e-9)
-	require.Equal(t, 25, e.Minutes)
+	require.InDelta(t, 12.0, e.AWSUSD, 1e-9)
+	require.Equal(t, 90, e.Minutes)
 
 	e, err = EstimateRun("postgres", "snowflake", "XLARGE")
 	require.NoError(t, err)

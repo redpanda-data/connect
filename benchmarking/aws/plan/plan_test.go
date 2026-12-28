@@ -510,7 +510,7 @@ func TestBuildRetryAndTryCatchRecursed(t *testing.T) {
 
 func TestBuildEstimate(t *testing.T) {
 	p := build(t, pgToSnowflake())
-	require.Equal(t, catalog.Estimate{AWSUSD: 2.5, SaaSUSD: 1.0, Minutes: 25}, p.Estimate)
+	require.Equal(t, catalog.Estimate{AWSUSD: 12.0, SaaSUSD: 1.0, Minutes: 90}, p.Estimate)
 
 	p = build(t, httpToDrop())
 	want, err := catalog.EstimateRun("none", "drop", "")
@@ -561,7 +561,7 @@ func TestBuildPlanJSONCarriesEstimateAndAdjustable(t *testing.T) {
 	b, err := json.Marshal(build(t, snowflakePut()))
 	require.NoError(t, err)
 	require.Contains(t, string(b), `"sink_size_adjustable":false`)
-	require.Contains(t, string(b), `"estimate":{"aws_usd":2.5,"saas_usd":1,"minutes":25}`)
+	require.Contains(t, string(b), `"estimate":{"aws_usd":12,"saas_usd":1,"minutes":90}`)
 }
 
 // Every source kind's stack and every sink kind a plan can pick has a row in

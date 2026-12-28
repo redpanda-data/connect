@@ -56,7 +56,7 @@ cd benchmarking/aws && task aws:persistent   # builds cleanup-lambda/bootstrap.z
 # validate a scenario (no AWS spend)
 task aws:validate scenario=postgres/orders-cdc
 
-# run a bench (~25 min infra + sweep; ~$2-3)
+# run a bench (~90 min infra + sweep; ~$8-14)
 aws-vault exec <profile> -- env REDPANDA_LICENSE_FILEPATH=<path> \
   task aws:bench scenario=postgres/orders-cdc
 
