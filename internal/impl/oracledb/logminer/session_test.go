@@ -587,6 +587,8 @@ type fakeConn struct {
 	// execErr, when set, is asked about every executed statement and fails it
 	// with the error it returns.
 	execErr func(query string) error
+	// lockRows, when set, answers every query, for tests of the lock check.
+	lockRows func(query string) (driver.Rows, error)
 }
 
 type contentCall struct {
@@ -698,6 +700,9 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.queries = append(c.queries, query)
+	if c.lockRows != nil {
+		return c.lockRows(query)
+	}
 	if strings.Contains(query, "V$LOGMNR_CONTENTS") {
 		call := contentCall{query: query}
 		for _, a := range args {
