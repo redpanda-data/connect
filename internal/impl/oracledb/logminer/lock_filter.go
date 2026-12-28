@@ -136,6 +136,52 @@ func (s lockScope) untrusted() error {
 	return nil
 }
 
+// takeLockChecks stores what the new lock checks cleared, for the window that
+// is about to start.
+func (lm *LogMiner) takeLockChecks() {
+	if lm.newLockChecks == nil {
+		return
+	}
+	// The position does not move back, so an older check is of no use anymore.
+	maps.DeleteFunc(lm.clearBelow, func(_ sqlredo.TransactionID, below uint64) bool { return below <= lm.currentSCN })
+	if lm.clearBelow == nil {
+		lm.clearBelow = make(map[sqlredo.TransactionID]uint64)
+	}
+	for _, c := range lm.newLockChecks() {
+		for _, id := range c.clear {
+			lm.clearBelow[id] = c.scn
+		}
+	}
+}
+
+// clearTransactions returns the open transactions that have no change of a
+// captured table below the position, apart from undone ones. One with buffered
+// rows or LOB state has something to deliver, whatever its locks say.
+//
+// The window starts below the SCN of the check that cleared them, so it reads
+// every change they made after that check. It starts in the middle of the
+// transaction, so LogMiner can return such a change incomplete, or as another
+// operation. So it is never delivered. It is only a sign that the transaction
+// must be replayed from its START at its COMMIT. deferral.deferRow finds two
+// signs: a row of the transaction on a captured table, and a ROLLBACK without
+// the sequence number. Without a sign, the transaction ends without a replay.
+//
+// This depends on something that Oracle does not document: LogMiner returns at
+// least one sign for a transaction that changed a captured table, if its
+// session starts in the middle of it and reads up to its COMMIT. If that is
+// ever wrong, the changes of that transaction are lost and no error shows it.
+// The rest does not depend on it: a check that does not clear a transaction
+// can only cost a replay.
+func (lm *LogMiner) clearTransactions(open map[sqlredo.TransactionID]OpenTransaction) map[sqlredo.TransactionID]struct{} {
+	cleared := make(map[sqlredo.TransactionID]struct{})
+	for id, txn := range open {
+		if lm.clearBelow[id] > lm.currentSCN && !txn.HasEvents && !lm.hasLOBState(id) {
+			cleared[id] = struct{}{}
+		}
+	}
+	return cleared
+}
+
 // run checks the locks until ctx is done or the user may not read them. A
 // grant needs a new session to take effect, so it does not try again.
 func (f *lockFilter) run(ctx context.Context) {

@@ -114,7 +114,9 @@ type openTxn struct {
 	// rebuilding is set when rows the first pass had seen were dropped, by a
 	// reset or because the transaction is deferred, until a window that
 	// replays the transaction completes. The replay re-adds those rows, so
-	// they must not count as recovered.
+	// they must not count as recovered. A transaction with this flag has rows
+	// to deliver that the cache does not hold, so it cannot end without a
+	// replay.
 	rebuilding bool
 
 	// openAt is the last CURRENT_SCN at which Oracle had the transaction open,
@@ -249,11 +251,18 @@ func (lm *LogMiner) endTxn(id sqlredo.TransactionID) {
 // again. To avoid that, a window that can have the COMMIT of an old transaction
 // re-mines it at once (see endedTxnsFrom).
 //
+// A transaction that a lock check cleared is deferred at once, also while it is
+// recent. If it then commits with no sign of a change of a captured table, it
+// has nothing to deliver and ends without a replay (see clearTransactions).
+//
 // A deferred transaction stays in the transaction cache, so it holds the
 // checkpoint below its START.
 type deferral struct {
 	// txns are the open transactions the current window does not re-mine.
 	txns map[sqlredo.TransactionID]struct{}
+	// clear are the open transactions that a lock check cleared for the current
+	// window (see clearTransactions).
+	clear map[sqlredo.TransactionID]struct{}
 	// due are the deferred transactions whose end a window reached, so the next
 	// window must replay them. It is kept until a window processes everything.
 	due map[sqlredo.TransactionID]struct{}
@@ -276,16 +285,18 @@ type deferral struct {
 //
 // A window that re-mines from some SCN reads the redo of every transaction that
 // started after it, so those are replayed too. This lets one window deliver
-// several due transactions.
-func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.TransactionID]OpenTransaction) {
+// several due transactions. cleared is stored for the window (see
+// deferral.clear).
+func (d *deferral) plan(position, replayFrom uint64, open map[sqlredo.TransactionID]OpenTransaction, cleared map[sqlredo.TransactionID]struct{}) {
 	if position != d.planned {
 		d.recentFrom, d.previous, d.planned = d.previous, d.planned, position
 	}
 	if d.endedFrom != 0 {
 		replayFrom = min(replayFrom, d.endedFrom)
 	}
+	d.clear = cleared
 	for id, txn := range open {
-		if txn.StartSCN > d.recentFrom || d.isDue(id) {
+		if (txn.StartSCN > d.recentFrom && !d.isClear(id)) || d.isDue(id) {
 			replayFrom = min(replayFrom, txn.StartSCN)
 		}
 	}
@@ -345,6 +356,10 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 	fullXID := ids[0] == ev.TransactionID
 	switch ev.Operation {
 	case sqlredo.OpCommit:
+		if id := ids[0]; d.isClear(id) && !lm.txnState(id).rebuilding {
+			// It has nothing to deliver, so processRedoEvent forgets it.
+			return d.stopSCN != 0
+		}
 		// It is due, see below.
 	case sqlredo.OpRollback:
 		if fullXID {
@@ -356,7 +371,8 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 		lm.log.Debugf("The ROLLBACK at SCN %d has no sequence number, so open transaction(s) %v may not have ended", ev.SCN, ids)
 	default:
 		// The first pass saw this row, so the replay at the COMMIT does not
-		// recover it.
+		// recover it. It also shows that the transaction needs that replay,
+		// whatever its locks say.
 		for _, id := range ids {
 			lm.txnState(id).rebuilding = true
 		}
@@ -372,6 +388,11 @@ func (lm *LogMiner) deferRow(ev *sqlredo.RedoEvent) bool {
 		d.stopSCN = ev.SCN
 	}
 	return true
+}
+
+func (d *deferral) isClear(id sqlredo.TransactionID) bool {
+	_, isClear := d.clear[id]
+	return isClear
 }
 
 func (d *deferral) isDue(id sqlredo.TransactionID) bool {
@@ -495,7 +516,7 @@ func (lm *LogMiner) planLOBReplay(ctx context.Context) (*lobReplay, error) {
 	}
 
 	open := lm.txnCache.OpenTransactions()
-	lm.deferral.plan(lm.currentSCN, replay.fromSCN, open)
+	lm.deferral.plan(lm.currentSCN, replay.fromSCN, open, lm.clearTransactions(open))
 	for id, txn := range open {
 		if _, deferred := lm.deferral.txns[id]; deferred || replay.contains(id) {
 			continue

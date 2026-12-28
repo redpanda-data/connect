@@ -252,6 +252,11 @@ func TestWrongAnswersLoseNothing(t *testing.T) {
 			return open, nil
 		}
 
+		if rng.Intn(2) == 0 {
+			// The checks clear a transaction until it changes a captured table.
+			r.useLocks(nil)
+		}
+
 		const final = rigBase + last + 100
 		for tip := rigBase; r.lm.currentSCN < final; {
 			if r.lm.currentSCN == tip {
