@@ -9,6 +9,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -81,6 +83,82 @@ func TestCatalogEntryE2EWorkloadBound(t *testing.T) {
 	rec, err := catalog.Recommend(e, 1, cfg)
 	require.NoError(t, err)
 	require.Contains(t, rec.Caveats, catalog.CaveatSourceRateLimited)
+}
+
+// A writer that fell short (the 2026-12-17 run: 150000 asked, ~16200
+// written) must not publish an offered rate that was never written.
+func TestCatalogEntryE2EWorkloadShort(t *testing.T) {
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	r := e2eCapacityResult(t, s.Name,
+		Anomaly{Kind: anomalyWorkloadShort, Note: "x"}, Anomaly{Kind: anomalyWorkloadBound, Note: "x"})
+	r.Points[0].AchievedWorkloadRatePerSec = 16200
+	r.Points = append(r.Points, PointResult{
+		VCPU: 2, Engine: "connect", Summary: Summary{MedianMsgPerSec: 10_000},
+		Anomalies:                  []Anomaly{{Kind: anomalyWorkloadShort, Note: "x"}},
+		AchievedWorkloadRatePerSec: 17900,
+	})
+	e, err := catalogEntryFromResult(s, r, catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.Contains(t, e.Caveats, catalog.CaveatWorkloadShort)
+	require.NotEmpty(t, catalog.KnownCaveats[catalog.CaveatWorkloadShort])
+	require.Equal(t, 17900, e.Workload.OfferedRatePerSec, "the most the writer reached at any point")
+
+	// A writer that kept up leaves both alone.
+	e, err = catalogEntryFromResult(s, e2eCapacityResult(t, s.Name), catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.NotContains(t, e.Caveats, catalog.CaveatWorkloadShort)
+	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
+}
+
+// A point whose writer's rate lines never arrived was judged against the
+// full write rate: the entry must say so.
+func TestCatalogEntryE2EWorkloadUnreported(t *testing.T) {
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	r := e2eCapacityResult(t, s.Name, Anomaly{Kind: anomalyWorkloadUnreported, Note: "x"})
+	e, err := catalogEntryFromResult(s, r, catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.Contains(t, e.Caveats, catalog.CaveatWorkloadUnreported)
+	require.NotEmpty(t, catalog.KnownCaveats[catalog.CaveatWorkloadUnreported])
+	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
+}
+
+// stalledResult is a run whose CDC writer wrote nothing at every point.
+func stalledResult(t *testing.T, name string) *Result {
+	t.Helper()
+	r := e2eCapacityResult(t, name,
+		Anomaly{Kind: anomalyWorkloadShort, Note: "x"}, Anomaly{Kind: anomalyWorkloadBound, Note: "x"})
+	r.Points = append(r.Points, PointResult{
+		VCPU: 2, Engine: "connect", Summary: Summary{MedianMsgPerSec: 0},
+		Anomalies: []Anomaly{{Kind: anomalyWorkloadShort, Note: "x"}, {Kind: anomalyWorkloadBound, Note: "x"}},
+	})
+	return r
+}
+
+// 0 means "no fixed-rate workload", so a writer that wrote nothing keeps
+// the scenario's rate and the caveat instead.
+func TestCatalogEntryE2EWriterStalledEverywhere(t *testing.T) {
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	e, err := catalogEntryFromResult(s, stalledResult(t, s.Name), catalogMeta{SessionID: "bench-1"})
+	require.NoError(t, err)
+	require.Contains(t, e.Caveats, catalog.CaveatWorkloadShort)
+	require.Equal(t, 150000, e.Workload.OfferedRatePerSec)
+}
+
+// A run whose writer wrote nothing measured nothing: it is not catalogued.
+func TestCatalogueSweepSkipsAStalledWriter(t *testing.T) {
+	prevDirty, prevPut := treeDirty, putCatalogEntry
+	defer func() { treeDirty, putCatalogEntry = prevDirty, prevPut }()
+	treeDirty = func(string) (bool, error) { return false, nil }
+	putCatalogEntry = func(context.Context, benchOpts, catalog.Entry) error {
+		t.Fatal("a stalled run must not be written")
+		return nil
+	}
+	_, s := renderedScenario(t, pgToSnowflakeConfig())
+	var warn bytes.Buffer
+	id, err := catalogueSweep(t.Context(), benchOpts{repoRoot: t.TempDir()}, s, stalledResult(t, s.Name), "bench-1", &warn)
+	require.NoError(t, err)
+	require.Empty(t, id)
+	require.Equal(t, "warning: catalogue entry skipped: the CDC writer wrote nothing at any point\n", warn.String())
 }
 
 func TestCatalogEntryE2ESinkUnverifiedCaveat(t *testing.T) {

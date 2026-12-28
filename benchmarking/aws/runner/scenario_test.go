@@ -601,3 +601,18 @@ func TestScenarioMemoryPerVCPUValidate(t *testing.T) {
 	require.Contains(t, err.Error(), "memory_per_vcpu_bytes")
 	require.Contains(t, err.Error(), "4000000000")
 }
+
+func TestValidate_LoadGenInstanceType(t *testing.T) {
+	for it, wantErr := range map[string]string{
+		"":            "",
+		"c8g.2xlarge": "",
+		"c7i.2xlarge": "must be a Graviton c8g type",
+		"m9z.large":   "must be a Graviton c8g type",
+	} {
+		if wantErr != "" {
+			require.ErrorContains(t, validateLoadGen(LoadGenSpec{InstanceType: it}), wantErr, it)
+		} else {
+			require.NoError(t, validateLoadGen(LoadGenSpec{InstanceType: it}), it)
+		}
+	}
+}

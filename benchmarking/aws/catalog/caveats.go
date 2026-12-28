@@ -19,6 +19,8 @@ const (
 	CaveatSchemaEvolutionForced = "schema_evolution_forced"
 	CaveatSinkUnverified        = "sink_unverified"
 	CaveatSinkRetried           = "sink_retried"
+	CaveatWorkloadShort         = "workload_short"
+	CaveatWorkloadUnreported    = "workload_unreported"
 	// CaveatSourceRateLimited is declared in sizing.go.
 )
 
@@ -35,4 +37,6 @@ var KnownCaveats = map[string]string{
 	CaveatSchemaEvolutionForced: "the bench turned on sink schema evolution or table creation the customer config left off",
 	CaveatSinkUnverified:        "at least one point could not check what the sink received (no sink count and no output_sent metric)",
 	CaveatSinkRetried:           "at least one point had write errors on at most 1% of batches sent, so the sink retried writes; capacity includes the retries",
+	CaveatWorkloadShort:         "the CDC writer reached less than the write rate asked for at one or more points; offered_rate_per_sec is the most it actually wrote at any point",
+	CaveatWorkloadUnreported:    "the CDC writer's rate was not reported at one or more points, so whether the source, not the pipeline, capped them is unchecked",
 }
