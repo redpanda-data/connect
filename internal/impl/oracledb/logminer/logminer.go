@@ -874,6 +874,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				IsBinary: lobType == "BLOB",
 			}
 		}
+		state.Accumulators[key].SetLocator(redoEvent.RSID.String, redoEvent.SSN.Int64)
 		state.ActiveKey = &key
 
 	case sqlredo.OpLobTrim:
@@ -1086,7 +1087,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				state := lm.lobStates[redoEvent.TransactionID]
 				var rows *sqlredo.TxnRows
 				for _, dmlEvent := range txn.Events {
-					if dmlEvent.Operation != sqlredo.OpUpdate || !lm.isLOBOnlyEvent(dmlEvent) {
+					if !lm.isLOBOnlyEvent(dmlEvent) {
 						continue
 					}
 					if _, hasInsert := insertTables[dmlEvent.Schema+"."+dmlEvent.Table]; !hasInsert {
@@ -1131,7 +1132,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 				// is ever attempted (mergedIntoInsert stays empty), so this instead
 				// falls back to the table-level check: the LOB values are being
 				// discarded either way, so there is no per-row content to lose.
-				suppress := dmlEvent.Operation == sqlredo.OpUpdate && lm.isLOBOnlyEvent(dmlEvent)
+				suppress := lm.isLOBOnlyEvent(dmlEvent)
 				if suppress {
 					if lm.cfg.LOBEnabled {
 						suppress = mergedIntoInsert[dmlEvent]
@@ -1314,20 +1315,14 @@ func (lm *LogMiner) getOrCreateLOBState(txnID sqlredo.TransactionID) *sqlredo.Tx
 }
 
 // withoutUndoneChanges returns the committed transaction without the changes
-// that it undid itself. txn is not modified, as it can be the cache's own copy.
-//
-// A transaction that touches a table with a LOB column is returned as it is:
-// LogMiner reports one change of such a table as several rows, which
-// DropUndone does not match.
+// that it undid itself, and removes their LOB writes from its LOB state. txn is
+// not modified, as it can be the cache's own copy.
 func (lm *LogMiner) withoutUndoneChanges(txn *Transaction) *Transaction {
-	if !slices.ContainsFunc(txn.Events, func(ev *sqlredo.DMLEvent) bool { return ev.Undo }) {
-		return txn
+	resolver := sqlredo.UndoResolver{
+		IsLOB:         lm.isLOBColumn,
+		LOBWritesRead: lm.cfg.LOBEnabled && len(lm.pendingLOBWrites[txn.ID]) == 0,
 	}
-	_, hasLOBState := lm.lobStates[txn.ID]
-	if hasLOBState || len(lm.pendingLOBWrites[txn.ID]) > 0 || slices.ContainsFunc(txn.Events, lm.hasLOBColumn) {
-		return txn
-	}
-	events, unmatched := sqlredo.DropUndone(txn.Events)
+	events, unmatched := resolver.Resolve(lm.lobStates[txn.ID], txn.Events)
 	if unmatched > 0 {
 		lm.log.Warnf("Transaction %s undid %d change(s) before it committed, by a rollback to a savepoint or a failed statement, that cannot be told apart from its committed changes. They are delivered as changes", txn.ID, unmatched)
 	}
@@ -1336,35 +1331,20 @@ func (lm *LogMiner) withoutUndoneChanges(txn *Transaction) *Transaction {
 	return &res
 }
 
-// hasLOBColumn reports whether the table of ev has a LOB column.
-func (lm *LogMiner) hasLOBColumn(ev *sqlredo.DMLEvent) bool {
+func (lm *LogMiner) isLOBColumn(schema, table, column string) bool {
 	if len(lm.lobColTypes) == 0 {
 		return false
 	}
-	prefix := strings.ToUpper(ev.Schema + "." + ev.Table + ".")
-	for col := range lm.lobColTypes {
-		if strings.HasPrefix(col, prefix) {
-			return true
-		}
-	}
-	return false
+	_, isLOB := lm.lobColTypes[strings.ToUpper(schema+"."+table+"."+column)]
+	return isLOB
 }
 
-// isLOBOnlyEvent reports whether every column in ev.Data is a known LOB column.
+// isLOBOnlyEvent reports whether ev is an UPDATE that sets only known LOB columns.
 // This identifies Oracle's internal LOB-initialisation UPDATE events, which carry
 // only LOB column values and should be suppressed when a matching INSERT already
 // exists in the same transaction.
 func (lm *LogMiner) isLOBOnlyEvent(ev *sqlredo.DMLEvent) bool {
-	if len(ev.Data) == 0 {
-		return false
-	}
-	for col := range ev.Data {
-		key := strings.ToUpper(ev.Schema + "." + ev.Table + "." + col)
-		if _, exists := lm.lobColTypes[key]; !exists {
-			return false
-		}
-	}
-	return true
+	return sqlredo.IsLOBOnlyUpdate(ev, lm.isLOBColumn)
 }
 
 // warnLobWhere logs a partially parsed WHERE clause of a LOB locator. Its row
@@ -1442,13 +1422,13 @@ func (lm *LogMiner) inferLOBLocator(ctx context.Context, event *sqlredo.RedoEven
 
 	for _, ev := range slices.Backward(txn.Events) {
 
-		if ev.Schema != schema || ev.Table != table {
+		if ev.Schema != schema || ev.Table != table || ev.Undo {
 			continue
 		}
 
 		var pkValues map[string]any
 		switch {
-		case ev.Operation == sqlredo.OpUpdate && lm.isLOBOnlyEvent(ev):
+		case lm.isLOBOnlyEvent(ev):
 			pkValues = ev.OldValues
 		case ev.Operation == sqlredo.OpInsert:
 			// Use the INSERT's non-LOB columns as the PK identifier so that

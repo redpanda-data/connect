@@ -38,6 +38,8 @@ func TestIntegrationOracleDBCDCUndoneChanges(t *testing.T) {
 	var (
 		rows = db.Schema + ".UNDOROWS"
 		wide = db.Schema + ".UNDOWIDE"
+		lobs = db.Schema + ".UNDOLOBS"
+		two  = db.Schema + ".UNDOTWOLOBS"
 	)
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), rows,
 		"CREATE TABLE "+rows+" (id NUMBER PRIMARY KEY, v NUMBER CHECK (v < 100))"))
@@ -45,7 +47,19 @@ func TestIntegrationOracleDBCDCUndoneChanges(t *testing.T) {
 	// LogMiner rows.
 	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), wide,
 		"CREATE TABLE "+wide+" (id NUMBER PRIMARY KEY, a VARCHAR2(4000), b VARCHAR2(4000), c VARCHAR2(4000))"))
-	const undoToA = "ROLLBACK TO SAVEPOINT a"
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), lobs,
+		"CREATE TABLE "+lobs+" (id NUMBER PRIMARY KEY, tag VARCHAR2(10), doc CLOB)"))
+	require.NoError(t, db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), two,
+		"CREATE TABLE "+two+" (id NUMBER PRIMARY KEY, d1 CLOB, d2 CLOB)"))
+
+	const (
+		undoToA = "ROLLBACK TO SAVEPOINT a"
+		large   = "RPAD(TO_CLOB('x'), 9000, 'x')"
+	)
+	appendTo := func(id int, text string) string {
+		return fmt.Sprintf("DECLARE l CLOB; BEGIN SELECT doc INTO l FROM $LOBS WHERE id = %d FOR UPDATE; DBMS_LOB.WRITEAPPEND(l, %d, '%s'); END;", id, len(text), text)
+	}
+
 	// Each case is one transaction. A statement that starts with "!" must fail.
 	// Long values are written as x*4000.
 	tests := []struct {
@@ -119,8 +133,52 @@ func TestIntegrationOracleDBCDCUndoneChanges(t *testing.T) {
 				"SAVEPOINT a", "UPDATE $WIDE SET a = 'undone' WHERE id = 11", undoToA,
 			},
 		},
+		{
+			name:  "one of two LOBs",
+			setup: []string{"INSERT INTO $TWO VALUES (1, 'old', 'old')", "INSERT INTO $TWO VALUES (2, NULL, NULL)", "INSERT INTO $TWO VALUES (3, " + large + ", 'old')", "INSERT INTO $TWO VALUES (4, " + large + ", " + large + ")"},
+			txn: []string{
+				"UPDATE $TWO SET d2 = 'kept' WHERE id = 1", "SAVEPOINT a", "UPDATE $TWO SET d1 = 'undone' WHERE id = 1", undoToA,
+				"UPDATE $TWO SET d2 = " + large + " WHERE id = 2", "SAVEPOINT a", "UPDATE $TWO SET d1 = " + large + " WHERE id = 2", undoToA,
+				"UPDATE $TWO SET d2 = " + large + " WHERE id = 3", "SAVEPOINT a", "UPDATE $TWO SET d1 = 'undone', d2 = 'undone' WHERE id = 3", undoToA,
+				"UPDATE $TWO SET d2 = RPAD(TO_CLOB('y'), 9000, 'y') WHERE id = 4", "SAVEPOINT a", "UPDATE $TWO SET d1 = RPAD(TO_CLOB('u'), 12000, 'u') WHERE id = 4", undoToA,
+			},
+			want: []string{"update D1=<nil> D2=kept ID=1", "update D1=<nil> D2=x*9000 ID=2", "update D1=<nil> D2=x*9000 ID=3", "update D1=<nil> D2=y*9000 ID=4"},
+		},
+		{
+			name: "LOB inserts",
+			txn: []string{
+				"INSERT INTO $LOBS VALUES (1, 't', 'small')",
+				"INSERT INTO $LOBS VALUES (2, 't', " + large + ")",
+				"SAVEPOINT a",
+				"INSERT INTO $LOBS VALUES (3, 't', 'undone')",
+				"INSERT INTO $LOBS VALUES (4, 't', " + large + ")",
+				undoToA,
+				"!INSERT INTO $LOBS VALUES (1, 'dup', " + large + ")",
+				"INSERT INTO $LOBS VALUES (3, 't', 'kept')",
+			},
+			want: []string{"insert DOC=small ID=1 TAG=t", "insert DOC=x*9000 ID=2 TAG=t", "insert DOC=kept ID=3 TAG=t"},
+		},
+		{
+			name:  "LOB updates of a row that keeps its other changes",
+			setup: []string{"INSERT INTO $LOBS VALUES (10, 't', 'old')"},
+			txn: []string{
+				"UPDATE $LOBS SET doc = " + large + " WHERE id = 10",
+				"SAVEPOINT a",
+				"UPDATE $LOBS SET doc = 'undone' WHERE id = 10",
+				"UPDATE $LOBS SET tag = 'u', doc = RPAD(TO_CLOB('u'), 12000, 'u') WHERE id = 10",
+				"DELETE FROM $LOBS WHERE id = 10",
+				undoToA,
+			},
+			want: []string{"update DOC=x*9000 ID=10 TAG=t"},
+		},
+		{
+			name:  "DBMS_LOB writes",
+			setup: []string{"INSERT INTO $LOBS VALUES (20, 't', 'old')"},
+			txn:   []string{"UPDATE $LOBS SET doc = " + large + " WHERE id = 20", "SAVEPOINT a", appendTo(20, "undone"), appendTo(20, "undone"), undoToA, appendTo(20, "xxxxx")},
+			want:  []string{"update DOC=x*9005 ID=20 TAG=t"},
+		},
 	}
-	names := strings.NewReplacer("$ROWS", rows, "$WIDE", wide)
+	names := strings.NewReplacer("$ROWS", rows, "$WIDE", wide, "$LOBS", lobs, "$TWO", two)
 	for _, tc := range tests {
 		for _, stmt := range tc.setup {
 			db.MustExec(names.Replace(stmt))
@@ -137,7 +195,7 @@ oracledb_cdc:
     lob_enabled: true
     min_scn_window_size: 0
     backoff_interval: 1s
-  include: ["`+rows+`", "`+wide+`"]`, batch.Consumer())
+  include: ["`+rows+`", "`+wide+`", "`+lobs+`", "`+two+`"]`, batch.Consumer())
 	t.Cleanup(func() {
 		if err := stream.StopWithin(10 * time.Second); err != nil {
 			t.Log(err)
