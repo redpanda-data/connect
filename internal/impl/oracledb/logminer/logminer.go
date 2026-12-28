@@ -136,10 +136,6 @@ type LogMiner struct {
 	// openTxns is what the reader remembers about open transactions (see
 	// openTxn). Entries are removed on commit and rollback.
 	openTxns map[sqlredo.TransactionID]*openTxn
-	// rowlessAcc and rowlessVisit let the checkpoint path scan row-less
-	// transactions without allocating (see minRowlessSCN).
-	rowlessAcc   *rowlessMin
-	rowlessVisit func(sqlredo.TransactionID, uint64)
 	// minedAt is the clock transaction ages are measured against. It only
 	// reaches a time once all redo generated up to that time is read: it
 	// advances to a mined row's redo timestamp, and to a database time only
@@ -721,7 +717,7 @@ func (lm *LogMiner) checkpointMinedPosition(ctx context.Context, now time.Time) 
 	if now.Sub(lm.lastCheckpointRequest) < checkpointRequestInterval {
 		return nil
 	}
-	scn := minedCheckpointSCN(lm.currentSCN, lm.lowWatermarkSCN(""))
+	scn := minedCheckpointSCN(lm.currentSCN, lm.txnCache.LowWatermarkSCN(""))
 	if !scn.IsValid() {
 		// Nothing was requested, so the next cycle tries again.
 		return nil
@@ -733,9 +729,8 @@ func (lm *LogMiner) checkpointMinedPosition(ctx context.Context, now time.Time) 
 // minedCheckpointSCN returns the SCN that is safe to checkpoint after a mining
 // cycle, or InvalidSCN if there is none. It stays below open transactions, as the
 // commit path does. The low watermark also counts transactions with only LOB
-// events (see TransactionCache.IncludeInLowWatermark) and the transactions of an
-// open LOB replay (see LogMiner.lowWatermarkSCN), so LOB state in memory needs
-// no extra check.
+// events, and those that a replay reset, so LOB state in memory needs no extra
+// check.
 func minedCheckpointSCN(currentSCN, lowWatermark uint64) replication.SCN {
 	return replication.SCN(capBelowOpenTxn(currentSCN, lowWatermark))
 }
@@ -754,10 +749,10 @@ func capBelowOpenTxn(scn, lowWatermark uint64) uint64 {
 // processRedoEvent buffers emitted events until a commit or rollback event is processed at which
 // point the buffer can be flushed to the Connect pipeline or dropped.
 func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.RedoEvent) error {
-	// AddEvent creates a missing transaction only for a DML event. After a
-	// restart past its START, a transaction with only LOB events is not in the
-	// cache. Then the commit finds no transaction and drops the LOB data. To
-	// prevent this, start the transaction on its first LOB event.
+	// AddEvent creates a missing transaction only for a DML event. If the START
+	// was not mined, a transaction with only LOB events is not in the cache. Then
+	// the commit finds no transaction and drops the LOB data. To prevent this,
+	// start the transaction on its first LOB event, at the SCN of that event.
 	// StartTransaction does nothing if the transaction exists or was discarded.
 	// This check is before the switch because each LOB case has early returns,
 	// and it must run before the case creates the LOB state.
@@ -769,15 +764,9 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		return nil
 	}
 	isLOBEvent := op == sqlredo.OpSelectLobLocator || op == sqlredo.OpLobTrim || op == sqlredo.OpLobWrite
-	_, hasState := lm.lobStates[redoEvent.TransactionID]
-	if lm.cfg.LOBEnabled && isLOBEvent && !hasState && len(lm.pendingLOBWrites[redoEvent.TransactionID]) == 0 {
+	if lm.cfg.LOBEnabled && isLOBEvent && !lm.hasLOBState(redoEvent.TransactionID) {
 		if err := lm.txnCache.StartTransaction(ctx, redoEvent.TransactionID, redoEvent.SCN); err != nil {
 			return fmt.Errorf("starting transaction %s on LOB event: %w", redoEvent.TransactionID, err)
-		}
-		// Hold the checkpoint below the START of this transaction. If the START
-		// was not mined, StartTransaction used this event SCN as the start SCN.
-		if err := lm.txnCache.IncludeInLowWatermark(ctx, redoEvent.TransactionID); err != nil {
-			return fmt.Errorf("holding checkpoint for transaction %s on LOB event: %w", redoEvent.TransactionID, err)
 		}
 	}
 
@@ -1003,7 +992,7 @@ func (lm *LogMiner) processRedoEvent(ctx context.Context, redoEvent *sqlredo.Red
 		if txn != nil && !discarded {
 			// If other transactions are still open, we must not advance the
 			// checkpoint past their start SCN - 1.
-			safeCheckpointSCN := capBelowOpenTxn(redoEvent.SCN, lm.lowWatermarkSCN(redoEvent.TransactionID))
+			safeCheckpointSCN := capBelowOpenTxn(redoEvent.SCN, lm.txnCache.LowWatermarkSCN(redoEvent.TransactionID))
 
 			if lm.cfg.LOBEnabled {
 				// Replay deferred LOB_WRITEs (BASICFILE DISABLE STORAGE IN ROW) before

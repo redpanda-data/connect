@@ -101,7 +101,7 @@ func feedThroughReplay(t *testing.T, lm *LogMiner, replay *lobReplay, evs ...*sq
 
 // minedCheckpointSCNOf is the checkpoint checkpointMinedPosition would request.
 func minedCheckpointSCNOf(lm *LogMiner) uint64 {
-	return uint64(minedCheckpointSCN(lm.currentSCN, lm.lowWatermarkSCN("")))
+	return uint64(minedCheckpointSCN(lm.currentSCN, lm.txnCache.LowWatermarkSCN("")))
 }
 
 // planTxn is an open transaction to set up for planLOBReplay.
@@ -161,8 +161,21 @@ func ids(s ...sqlredo.TransactionID) map[sqlredo.TransactionID]struct{} {
 
 // eventlessOf collects the cache's row-less transactions.
 func eventlessOf(cache TransactionCache) map[sqlredo.TransactionID]uint64 {
+	return startSCNsOf(cache, false)
+}
+
+// withEventsOf collects the start SCNs of the open transactions with events.
+func withEventsOf(cache TransactionCache) map[sqlredo.TransactionID]uint64 {
+	return startSCNsOf(cache, true)
+}
+
+func startSCNsOf(cache TransactionCache, hasEvents bool) map[sqlredo.TransactionID]uint64 {
 	res := make(map[sqlredo.TransactionID]uint64)
-	cache.RangeEventless(func(id sqlredo.TransactionID, scn uint64) { res[id] = scn })
+	for id, txn := range cache.OpenTransactions() {
+		if txn.HasEvents == hasEvents {
+			res[id] = txn.StartSCN
+		}
+	}
 	return res
 }
 
@@ -174,7 +187,6 @@ func assertClean(t *testing.T, r *cycleRig) {
 	assert.Empty(t, r.lm.lobStates)
 	assert.Empty(t, r.lm.pendingLOBWrites)
 	assert.Empty(t, r.lm.txnCache.OpenTransactions())
-	assert.Empty(t, eventlessOf(r.lm.txnCache))
 	assert.Equal(t, r.lm.currentSCN, r.checkpoint(), "nothing holds the checkpoint")
 }
 
@@ -222,7 +234,18 @@ func requireNoTransactions(t *testing.T, cache TransactionCache, id sqlredo.Tran
 	require.NoError(t, err)
 	assert.Nil(t, txn, "GetTransaction")
 	assert.NotContains(t, cache.OpenTransactions(), id)
-	assert.NotContains(t, eventlessOf(cache), id)
+}
+
+// requireReset checks that a replay reset the transaction: it has no events, but
+// it is still open at its start SCN.
+func requireReset(t *testing.T, cache TransactionCache, id sqlredo.TransactionID, start uint64) {
+	t.Helper()
+	txn, err := cache.GetTransaction(t.Context(), id)
+	require.NoError(t, err)
+	require.NotNil(t, txn, id)
+	assert.Equal(t, start, txn.SCN, id)
+	assert.Empty(t, txn.Events, id)
+	assert.Equal(t, OpenTransaction{StartSCN: start}, cache.OpenTransactions()[id], id)
 }
 
 // requireDiscarded checks that nothing of the transaction is left in the

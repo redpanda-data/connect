@@ -36,18 +36,11 @@ type ConnectCacheResource struct {
 	log                *service.Logger
 	transactionsMetric *service.MetricGauge
 	eventsMetric       *service.MetricGauge
-	// startSCNs tracks the start SCN of each open transaction. It is used by
-	// LowWatermarkSCN to compute a safe checkpoint on commit without scanning
-	// the external cache. Bounded by the number of concurrent open transactions.
-	// Whilst strictly not needed for durable caches like Redis, it saves a little overhead
-	// and is easier to apply to all caches than making them cache specific (given users can
-	// configure in-memory cache as part of a cache_resource).
-	startSCNs map[sqlredo.TransactionID]uint64
-	// eventless tracks the start SCN of each open transaction that has no
-	// events yet, for RangeEventless. A transaction whose metadata survived a
-	// restart is adopted when its START is mined again. Entries are removed on
-	// the first event, commit, rollback or discard.
-	eventless map[sqlredo.TransactionID]uint64
+	// open tracks the open transactions in memory, so that LowWatermarkSCN and
+	// OpenTransactions do not scan the external cache. After a restart with a
+	// durable cache, a transaction is tracked again once its START or an event of
+	// it is mined.
+	open map[sqlredo.TransactionID]OpenTransaction
 }
 
 // NewConnectCacheResource creates a ConnectCacheResource backed by the named
@@ -59,8 +52,7 @@ func NewConnectCacheResource(resources *service.Resources, cfg TransactionCacheC
 		keyPrefix:          cfg.CacheKey,
 		maxEvents:          cfg.MaxEvents,
 		discarded:          make(map[sqlredo.TransactionID]struct{}),
-		startSCNs:          make(map[sqlredo.TransactionID]uint64),
-		eventless:          make(map[sqlredo.TransactionID]uint64),
+		open:               make(map[sqlredo.TransactionID]OpenTransaction),
 		log:                log,
 		transactionsMetric: metrics.NewGauge("oracledb_cdc_transactions_active"),
 		eventsMetric:       metrics.NewGauge("oracledb_cdc_transactions_events_inflight"),
@@ -81,39 +73,24 @@ func (c *ConnectCacheResource) StartTransaction(ctx context.Context, txnID sqlre
 	if existing, err = c.readMetadata(ctx, txnID); err != nil {
 		return fmt.Errorf("checking for existing transaction %s: %w", txnID, err)
 	} else if existing != nil {
-		if _, tracked := c.startSCNs[txnID]; tracked {
-			return nil
-		}
-		if existing.EventCount > 0 {
-			c.startSCNs[txnID] = existing.SCN
+		if _, tracked := c.open[txnID]; tracked {
 			return nil
 		}
 		// Metadata that predates this process, as after a restart with a
 		// durable cache: track it so it is replayed and holds the checkpoint.
-		// The gauge counts it here because the commit or rollback decrements it.
-		if _, tracked := c.eventless[txnID]; !tracked {
-			c.eventless[txnID] = existing.SCN
+		c.open[txnID] = OpenTransaction{StartSCN: existing.SCN, HasEvents: existing.EventCount > 0}
+		if existing.EventCount == 0 {
+			// The gauge counts it here because the commit or rollback
+			// decrements it.
 			c.transactionsMetric.Incr(1)
 		}
 		return nil
 	}
 
-	metaData := &serializedTransactionMetadata{ID: txnID, SCN: scn, EventCount: 0}
-	data, err := json.Marshal(metaData)
-	if err != nil {
-		return fmt.Errorf("serializing transaction metadata %s: %w", txnID, err)
+	if err := c.writeMetadata(ctx, &serializedTransactionMetadata{ID: txnID, SCN: scn, EventCount: 0}); err != nil {
+		return fmt.Errorf("storing transaction metadata %s: %w", txnID, err)
 	}
-
-	var setErr error
-	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
-		setErr = cache.Set(ctx, c.toMetaKey(txnID), data, nil)
-	}); err != nil {
-		return fmt.Errorf("accessing cache for transaction %s: %w", txnID, err)
-	}
-	if setErr != nil {
-		return fmt.Errorf("storing transaction metadata %s: %w", txnID, setErr)
-	}
-	c.eventless[txnID] = scn
+	c.open[txnID] = OpenTransaction{StartSCN: scn}
 	c.transactionsMetric.Incr(1)
 	return nil
 }
@@ -136,15 +113,13 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 	}
 
 	if m == nil {
-		// Expected after a restart (see InMemoryCache.AddEvent).
+		// The START was not mined (see InMemoryCache.AddEvent).
 		c.log.Debugf("Starting transaction %s at SCN %d, its START is before the resume position", txnID, scn)
 		m = &serializedTransactionMetadata{ID: txnID, SCN: scn, EventCount: 0}
-		c.startSCNs[txnID] = scn
+		c.open[txnID] = OpenTransaction{StartSCN: scn}
 		c.transactionsMetric.Incr(1)
-	} else {
-		if _, exists := c.startSCNs[txnID]; !exists {
-			c.startSCNs[txnID] = m.SCN
-		}
+	} else if _, tracked := c.open[txnID]; !tracked {
+		c.open[txnID] = OpenTransaction{StartSCN: m.SCN, HasEvents: m.EventCount > 0}
 	}
 
 	evData, err := marshalEvent(event)
@@ -176,21 +151,10 @@ func (c *ConnectCacheResource) AddEvent(ctx context.Context, txnID sqlredo.Trans
 		return nil
 	}
 	c.eventsMetric.Incr(1)
-	delete(c.eventless, txnID)
+	c.open[txnID] = OpenTransaction{StartSCN: m.SCN, HasEvents: true}
 
-	metaData, err := json.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("serializing updated metadata for transaction %s: %w", txnID, err)
-	}
-
-	var updateErr error
-	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
-		updateErr = cache.Set(ctx, c.toMetaKey(txnID), metaData, nil)
-	}); err != nil {
-		return fmt.Errorf("accessing cache to update metadata for transaction %s: %w", txnID, err)
-	}
-	if updateErr != nil {
-		return fmt.Errorf("updating metadata for transaction %s: %w", txnID, updateErr)
+	if err := c.writeMetadata(ctx, m); err != nil {
+		return fmt.Errorf("updating metadata for transaction %s: %w", txnID, err)
 	}
 	return nil
 }
@@ -254,8 +218,7 @@ func (c *ConnectCacheResource) DiscardTransaction(ctx context.Context, txnID sql
 		return fmt.Errorf("reading metadata for discarding transaction %s: %w", txnID, err)
 	}
 	if m == nil {
-		delete(c.startSCNs, txnID)
-		delete(c.eventless, txnID)
+		delete(c.open, txnID)
 		c.discarded[txnID] = struct{}{}
 		return nil
 	}
@@ -284,8 +247,7 @@ func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.Transa
 		return fmt.Errorf("deleting keys of transaction %s: %w", txnID, err)
 	}
 	c.eventsMetric.Decr(int64(eventCount))
-	delete(c.startSCNs, txnID)
-	delete(c.eventless, txnID)
+	delete(c.open, txnID)
 	c.transactionsMetric.Decr(1)
 	c.discarded[txnID] = struct{}{}
 	return nil
@@ -294,8 +256,7 @@ func (c *ConnectCacheResource) discard(ctx context.Context, txnID sqlredo.Transa
 // CommitTransaction removes the committed transaction from the cache.
 func (c *ConnectCacheResource) CommitTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	delete(c.discarded, txnID)
-	delete(c.startSCNs, txnID)
-	delete(c.eventless, txnID)
+	delete(c.open, txnID)
 
 	var (
 		m   *serializedTransactionMetadata
@@ -335,8 +296,7 @@ func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sq
 		c.transactionsMetric.Decr(1)
 	}
 	delete(c.discarded, txnID)
-	delete(c.startSCNs, txnID)
-	delete(c.eventless, txnID)
+	delete(c.open, txnID)
 	return nil
 }
 
@@ -345,46 +305,49 @@ func (c *ConnectCacheResource) RollbackTransaction(ctx context.Context, txnID sq
 // if no other open transactions exist.
 func (c *ConnectCacheResource) LowWatermarkSCN(excludeTxnID sqlredo.TransactionID) uint64 {
 	lowestOpenSCN := uint64(math.MaxUint64)
-	for id, scn := range c.startSCNs {
+	for id, txn := range c.open {
 		if id != excludeTxnID {
-			lowestOpenSCN = min(lowestOpenSCN, scn)
+			lowestOpenSCN = min(lowestOpenSCN, txn.StartSCN)
 		}
 	}
 	return lowestOpenSCN
 }
 
-// OpenTransactions returns the start SCNs of the transactions that
-// LowWatermarkSCN counts.
-func (c *ConnectCacheResource) OpenTransactions() map[sqlredo.TransactionID]uint64 {
-	return maps.Clone(c.startSCNs)
+// OpenTransactions returns every open transaction. It does no I/O.
+func (c *ConnectCacheResource) OpenTransactions() map[sqlredo.TransactionID]OpenTransaction {
+	return maps.Clone(c.open)
 }
 
-// RangeEventless calls fn for each open transaction with no events. After a
-// restart, a transaction is tracked again once its START is mined, which the
-// checkpoint held below it makes happen.
-func (c *ConnectCacheResource) RangeEventless(fn func(txnID sqlredo.TransactionID, scn uint64)) {
-	for id, scn := range c.eventless {
-		fn(id, scn)
-	}
-}
-
-// IncludeInLowWatermark starts tracking the start SCN of an open transaction
-// so that LowWatermarkSCN counts it even without DML events.
-func (c *ConnectCacheResource) IncludeInLowWatermark(ctx context.Context, txnID sqlredo.TransactionID) error {
-	if _, discarded := c.discarded[txnID]; discarded {
-		return nil
-	}
-	if _, tracked := c.startSCNs[txnID]; tracked {
-		return nil
-	}
+// ResetTransaction deletes the stored events and keeps the metadata, with the
+// event count back at 0. The metadata has the old count until the last write,
+// so after an error a retry deletes the same keys.
+func (c *ConnectCacheResource) ResetTransaction(ctx context.Context, txnID sqlredo.TransactionID) error {
 	m, err := c.readMetadata(ctx, txnID)
 	if err != nil {
-		return fmt.Errorf("reading transaction metadata %s: %w", txnID, err)
+		return fmt.Errorf("reading metadata for resetting transaction %s: %w", txnID, err)
 	}
 	if m == nil {
+		// It is missing or discarded, or its metadata expired in the cache. In
+		// that last case it stays in c.open, so it still holds the checkpoint
+		// until its START is mined again.
 		return nil
 	}
-	c.startSCNs[txnID] = m.SCN
+	var delErr error
+	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
+		delErr = c.deleteEventKeys(ctx, cache, txnID, m.EventCount)
+	}); err != nil {
+		return fmt.Errorf("accessing cache for resetting transaction %s: %w", txnID, err)
+	}
+	if delErr != nil {
+		return fmt.Errorf("resetting transaction %s: %w", txnID, delErr)
+	}
+	events := m.EventCount
+	m.EventCount = 0
+	if err := c.writeMetadata(ctx, m); err != nil {
+		return fmt.Errorf("updating metadata for resetting transaction %s: %w", txnID, err)
+	}
+	c.eventsMetric.Decr(int64(events))
+	c.open[txnID] = OpenTransaction{StartSCN: m.SCN}
 	return nil
 }
 
@@ -422,20 +385,29 @@ func (c *ConnectCacheResource) readMetadata(ctx context.Context, txnID sqlredo.T
 	return meta, nil
 }
 
-// deleteTransactionKeys deletes the event keys 0..eventCount plus the metadata
-// key for txnID in a single AccessCache call. Index eventCount is included
-// because AddEvent writes an event key before it updates the metadata, so a
-// failure in between leaves a key there that no count covers. The metadata key
-// goes last, so after a partial failure a retry still knows the event count. A
-// missing key is not an error.
+// writeMetadata serializes and stores the metadata key of a transaction.
+func (c *ConnectCacheResource) writeMetadata(ctx context.Context, m *serializedTransactionMetadata) error {
+	data, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("marshaling metadata: %w", err)
+	}
+	var setErr error
+	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
+		setErr = cache.Set(ctx, c.toMetaKey(m.ID), data, nil)
+	}); err != nil {
+		return fmt.Errorf("accessing cache: %w", err)
+	}
+	return setErr
+}
+
+// deleteTransactionKeys deletes the event keys and the metadata key for txnID
+// in a single AccessCache call. The metadata key goes last, so after a partial
+// failure a retry still knows the event count. A missing key is not an error.
 func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID sqlredo.TransactionID, eventCount int) error {
 	var delErr error
 	if err := c.resources.AccessCache(ctx, c.cacheName, func(cache service.Cache) {
-		for i := 0; i <= eventCount; i++ {
-			if err := deleteKey(ctx, cache, c.toEventKey(txnID, i)); err != nil {
-				delErr = fmt.Errorf("deleting event key %d: %w", i, err)
-				return
-			}
+		if delErr = c.deleteEventKeys(ctx, cache, txnID, eventCount); delErr != nil {
+			return
 		}
 		if err := deleteKey(ctx, cache, c.toMetaKey(txnID)); err != nil {
 			delErr = fmt.Errorf("deleting metadata key: %w", err)
@@ -444,6 +416,19 @@ func (c *ConnectCacheResource) deleteTransactionKeys(ctx context.Context, txnID 
 		return fmt.Errorf("accessing cache: %w", err)
 	}
 	return delErr
+}
+
+// deleteEventKeys deletes the event keys 0..eventCount of txnID. Index
+// eventCount is included because AddEvent writes an event key before it updates
+// the metadata, so a failure in between leaves a key there that no count
+// covers.
+func (c *ConnectCacheResource) deleteEventKeys(ctx context.Context, cache service.Cache, txnID sqlredo.TransactionID, eventCount int) error {
+	for i := 0; i <= eventCount; i++ {
+		if err := deleteKey(ctx, cache, c.toEventKey(txnID, i)); err != nil {
+			return fmt.Errorf("deleting event key %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // deleteKey deletes key and treats a missing key as success. Caches disagree

@@ -187,22 +187,20 @@ func (e *faultEnv) rigOpts(maxEvents int) rigOpts {
 
 // cacheState is what a failed discard must leave as it was.
 type cacheState struct {
-	open      map[sqlredo.TransactionID]uint64
-	low       uint64
-	eventless map[sqlredo.TransactionID]uint64
-	active    int64
-	events    int64
-	keys      int
+	open   map[sqlredo.TransactionID]OpenTransaction
+	low    uint64
+	active int64
+	events int64
+	keys   int
 }
 
 func (e *faultEnv) snapshot(c TransactionCache) cacheState {
 	return cacheState{
-		open:      c.OpenTransactions(),
-		low:       c.LowWatermarkSCN(""),
-		eventless: eventlessOf(c),
-		active:    e.activeGauge(),
-		events:    e.eventsGauge(),
-		keys:      len(e.cache.allKeys()),
+		open:   c.OpenTransactions(),
+		low:    c.LowWatermarkSCN(""),
+		active: e.activeGauge(),
+		events: e.eventsGauge(),
+		keys:   len(e.cache.allKeys()),
 	}
 }
 
@@ -253,7 +251,6 @@ func TestConnectCacheDiscardDeleteFailure(t *testing.T) {
 					assert.False(t, c.IsDiscarded("a"))
 					assert.Equal(t, before.open, c.OpenTransactions())
 					assert.Equal(t, before.low, c.LowWatermarkSCN(""))
-					assert.Equal(t, before.eventless, eventlessOf(c))
 					assert.Equal(t, before.active, env.activeGauge())
 					assert.Equal(t, before.events, env.eventsGauge())
 				}
@@ -262,9 +259,11 @@ func TestConnectCacheDiscardDeleteFailure(t *testing.T) {
 				assert.True(t, c.IsDiscarded("a"))
 				assert.Empty(t, env.keysOf("a"), "every key of a is deleted")
 				assert.Len(t, env.cache.allKeys(), 3, "the keys of b and e remain: 1 event, 2 metadata")
-				assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 200}, c.OpenTransactions())
+				assert.Equal(t, map[sqlredo.TransactionID]OpenTransaction{
+					"b": {StartSCN: 200, HasEvents: true},
+					"e": {StartSCN: 300},
+				}, c.OpenTransactions())
 				assert.Equal(t, uint64(200), c.LowWatermarkSCN(""))
-				assert.Equal(t, before.eventless, eventlessOf(c))
 				assert.Equal(t, before.active-1, env.activeGauge(), "the gauges move once")
 				assert.Equal(t, before.events-3, env.eventsGauge())
 
@@ -310,7 +309,6 @@ func TestConnectCacheEventLimitDiscardFailure(t *testing.T) {
 			assert.False(t, c.IsDiscarded("a"))
 			assert.Equal(t, before.open, c.OpenTransactions())
 			assert.Equal(t, before.low, c.LowWatermarkSCN(""))
-			assert.Equal(t, before.eventless, eventlessOf(c))
 			assert.Equal(t, before.active, env.activeGauge())
 			assert.Equal(t, before.events, env.eventsGauge())
 			assert.Empty(t, warnings(env), "nothing is logged as discarded yet")
@@ -324,12 +322,12 @@ func TestConnectCacheEventLimitDiscardFailure(t *testing.T) {
 			assert.Empty(t, env.keysOf("a"), "no key is leaked, including the one the failing call wrote")
 			assert.Equal(t, before.active-1, env.activeGauge())
 			assert.Equal(t, before.events-limit, env.eventsGauge())
-			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 200}, c.OpenTransactions())
+			assert.Equal(t, map[sqlredo.TransactionID]uint64{"b": 200}, withEventsOf(c))
 			assert.Len(t, warnings(env), 1, "logged once, after it succeeded")
 		})
 	}
 
-	t.Run("a rollback after the failure, then a rebuild that hits the limit again", func(t *testing.T) {
+	t.Run("a reset after the failure, then a rebuild that hits the limit again", func(t *testing.T) {
 		ctx := t.Context()
 		env := newFaultEnv(t)
 		c := setup(t, env)
@@ -337,9 +335,9 @@ func TestConnectCacheEventLimitDiscardFailure(t *testing.T) {
 		require.Error(t, c.AddEvent(ctx, "a", 150, testDML))
 
 		// What a replay reset does.
-		require.NoError(t, c.RollbackTransaction(ctx, "a"))
-		assert.Equal(t, int64(1), env.activeGauge(), "only b is counted")
-		assert.Equal(t, int64(1), env.eventsGauge())
+		require.NoError(t, c.ResetTransaction(ctx, "a"))
+		assert.Equal(t, int64(2), env.activeGauge(), "a is still open")
+		assert.Equal(t, int64(1), env.eventsGauge(), "only the event of b is counted")
 
 		require.NoError(t, c.StartTransaction(ctx, "a", 100))
 		for i := range limit + 1 {
@@ -404,7 +402,6 @@ func TestConnectCacheDiscardNotInCache(t *testing.T) {
 				c := env.newCache(0)
 				openForDiscard(t, c)
 				before := env.snapshot(c)
-				require.Equal(t, map[sqlredo.TransactionID]uint64{"e": 300}, before.eventless)
 				if withFault {
 					env.cache.failDelete(c.toMetaKey("e"), 1)
 					require.ErrorContains(t, c.DiscardTransaction(ctx, "e"), "discarding transaction e")
@@ -415,10 +412,12 @@ func TestConnectCacheDiscardNotInCache(t *testing.T) {
 				require.NoError(t, c.DiscardTransaction(ctx, "e"))
 				assert.True(t, c.IsDiscarded("e"))
 				assert.Empty(t, env.keysOf("e"))
-				assert.Empty(t, eventlessOf(c))
+				assert.Equal(t, map[sqlredo.TransactionID]OpenTransaction{
+					"a": {StartSCN: 100, HasEvents: true},
+					"b": {StartSCN: 200, HasEvents: true},
+				}, c.OpenTransactions())
 				assert.Equal(t, before.active-1, env.activeGauge())
 				assert.Equal(t, before.events, env.eventsGauge(), "it had no events")
-				assert.Equal(t, before.open, c.OpenTransactions())
 			})
 		}
 	})
@@ -736,7 +735,7 @@ func TestCommitOfDiscardedTransactionWithCacheEntry(t *testing.T) {
 		require.NoError(t, lm.processRedoEvent(t.Context(), stamped(commitEv(400, "1.1.1"), time.Minute)))
 		return commitOutcome{
 			published: len(pub.messages), commits: cache.commits, discarded: cache.IsDiscarded("1.1.1"),
-			lowWater: lm.lowWatermarkSCN(""), checkpoint: minedCheckpointSCNOf(lm), open: cache.OpenTransactions(),
+			lowWater: lm.txnCache.LowWatermarkSCN(""), checkpoint: minedCheckpointSCNOf(lm), open: withEventsOf(cache),
 			openTxns: len(lm.openTxns), lobStates: len(lm.lobStates), pending: len(lm.pendingLOBWrites),
 		}
 	}
