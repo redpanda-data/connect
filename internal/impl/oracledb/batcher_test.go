@@ -852,3 +852,134 @@ func TestPublishRecordIdentityMetadata(t *testing.T) {
 		require.False(t, ok, "row_seq without rs_id is meaningless and must not be set")
 	})
 }
+
+// TestSplitTransactionPersistsLastMessageCheckpointPerBatch checks that each
+// acked batch of a split transaction persists the checkpoint of its last
+// message. It is a batcher contract test with hand-written checkpoints; the
+// logminer TestPerRowCheckpoint* tests cover what the miner emits.
+func TestSplitTransactionPersistsLastMessageCheckpointPerBatch(t *testing.T) {
+	const (
+		startSCN  = replication.SCN(100)
+		commitSCN = replication.SCN(500)
+	)
+	var (
+		rowCheckpoints = []replication.SCN{startSCN - 1, startSCN - 1, commitSCN - 1}
+		txnSplitEvent  = func(scn, checkpoint replication.SCN, row int) *replication.MessageEvent {
+			e := streamingEvent(scn)
+			e.SCN = scn
+			e.CheckpointSCN = checkpoint
+			e.Data = map[string]any{"a": row}
+			return e
+		}
+		publishSplitTxn = func(t *testing.T, publisher *batchPublisher) asyncMessage {
+			t.Helper()
+			ctx := t.Context()
+
+			got := make(chan asyncMessage, 1)
+			go func() { got <- <-publisher.msgs() }()
+			for i, cp := range rowCheckpoints {
+				require.NoError(t, publisher.Publish(ctx, txnSplitEvent(commitSCN, cp, i+1)))
+			}
+
+			var first asyncMessage
+			select {
+			case first = <-got:
+				require.Len(t, first.msg, 2)
+			case <-time.After(5 * time.Second):
+				t.Fatal("first batch was never published")
+			}
+			return first
+		}
+		setup = func(t *testing.T) (*batchPublisher, func() []replication.SCN, asyncMessage) {
+			t.Helper()
+			// Count=2 cuts the 3-row transaction into [r1 r2] and [r3].
+			publisher, cachedSCNs := newTestBatchPublisherWithCount(t, 2)
+			return publisher, cachedSCNs, publishSplitTxn(t, publisher)
+		}
+		requireBelowStart = func(t *testing.T, scns []replication.SCN, state string) {
+			t.Helper()
+			for _, scn := range scns {
+				require.Less(t, scn, startSCN, "persisted SCN %s although row 3 of the transaction is %s; a resume would skip it", scn, state)
+			}
+		}
+	)
+
+	t.Run("remainder still buffered", func(t *testing.T) {
+		publisher, cachedSCNs, first := setup(t)
+		require.NoError(t, first.ackFn(t.Context(), nil))
+		requireBelowStart(t, cachedSCNs(), "unacked (buffered)")
+
+		got := make(chan asyncMessage, 1)
+		go func() { got <- <-publisher.msgs() }()
+		require.NoError(t, publisher.flushCurrent(t.Context()))
+		select {
+		case second := <-got:
+			require.NoError(t, second.ackFn(t.Context(), nil))
+		case <-time.After(5 * time.Second):
+			t.Fatal("remainder batch was never published")
+		}
+		require.Contains(t, cachedSCNs(), commitSCN-1, "acking the whole transaction must persist commit SCN - 1")
+	})
+
+	t.Run("remainder flushed but unacked", func(t *testing.T) {
+		publisher, cachedSCNs, first := setup(t)
+		ctx := t.Context()
+
+		got := make(chan asyncMessage, 1)
+		go func() { got <- <-publisher.msgs() }()
+		require.NoError(t, publisher.flushCurrent(ctx))
+		var second asyncMessage
+		select {
+		case second = <-got:
+			require.Len(t, second.msg, 1)
+		case <-time.After(5 * time.Second):
+			t.Fatal("remainder batch was never published")
+		}
+
+		require.NoError(t, first.ackFn(ctx, nil))
+		requireBelowStart(t, cachedSCNs(), "delivered but unacked")
+
+		require.NoError(t, second.ackFn(ctx, nil))
+		require.Contains(t, cachedSCNs(), commitSCN-1, "acking the whole transaction must persist commit SCN - 1")
+	})
+
+	// cacheSCN never moves backwards: with 299 already persisted, the first
+	// batch's checkpoint (99) is a no-op.
+	t.Run("durable position with the production monotonic guard", func(t *testing.T) {
+		o, cache := newTestInput(t)
+		ctx := t.Context()
+		require.NoError(t, o.cacheSCN(ctx, replication.SCN(299)))
+		durable := func() replication.SCN {
+			t.Helper()
+			sets := cache.recorded()
+			require.NotEmpty(t, sets)
+			scn, err := replication.SCNFromBytes(sets[len(sets)-1])
+			require.NoError(t, err)
+			return scn
+		}
+		require.Equal(t, replication.SCN(299), durable())
+
+		// Count=2 cuts the 3-row transaction into [r1 r2] and [r3].
+		batcher, err := service.BatchPolicy{Count: 2}.NewBatcher(o.res)
+		require.NoError(t, err)
+		publisher := newBatchPublisher(batcher, checkpoint.NewCapped[replication.SCN](100), o.log)
+		t.Cleanup(publisher.Close)
+		publisher.cacheSCN = o.cacheSCN
+
+		first := publishSplitTxn(t, publisher)
+		require.NoError(t, first.ackFn(ctx, nil))
+		require.Equal(t, replication.SCN(299), durable(), "acking the first batch must not regress or advance the durable position")
+
+		got := make(chan asyncMessage, 1)
+		go func() { got <- <-publisher.msgs() }()
+		require.NoError(t, publisher.flushCurrent(ctx))
+		select {
+		case second := <-got:
+			require.Equal(t, replication.SCN(299), durable(), "delivered but unacked row 3 must not advance the durable position")
+			require.NoError(t, second.ackFn(ctx, nil))
+		case <-time.After(5 * time.Second):
+			t.Fatal("remainder batch was never published")
+		}
+		require.Equal(t, commitSCN-1, durable())
+	})
+}
