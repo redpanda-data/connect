@@ -3,6 +3,21 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## 4.125.0 - 2026-12-24
+
+### Added
+
+- oracledb_cdc: Oracle CDC now logs and counts rows recovered during transaction re-reads, providing visibility into how often late-arriving rows are captured. ([@josephwoodward](https://github.com/josephwoodward), [#5451](https://github.com/redpanda-data/connect/pull/5451))
+
+### Fixed
+
+- beanstalkd: Beanstalkd connector now properly maintains a live connection and replaces it when the server becomes unavailable, preventing stale acknowledgments and connection errors. ([@squiidz](https://github.com/squiidz), [#5410](https://github.com/redpanda-data/connect/pull/5410))
+
+### Changed
+
+- iceberg: Iceberg committer now decides file cleanup policy with a landed verdict, allowing failed commits to preserve files and improving consistency across producers and readers. ([@Leward](https://github.com/Leward), [#5419](https://github.com/redpanda-data/connect/pull/5419))
+- oracledb_cdc: Oracle CDC snapshot reads for filtered tables now use a single unordered cursor instead of paging by primary key, dramatically improving performance on large tables. ([@josephwoodward](https://github.com/josephwoodward), [#5459](https://github.com/redpanda-data/connect/pull/5459))
+
 ## 4.124.0 - 2026-12-17
 
 ### Added
