@@ -33,12 +33,13 @@ import (
 	"github.com/redpanda-data/connect/v4/internal/impl/oracledb/oracledbtest"
 )
 
-// otRow is one delivered row: its table, its ID, its DOC column and all its
-// columns.
+// otRow is one delivered row: its table, its ID, its DOC column, the operation
+// and all its columns.
 type otRow struct {
 	table string
 	id    int64
 	doc   string
+	op    string
 	data  map[string]any
 }
 
@@ -200,6 +201,15 @@ BEGIN
 END;`)
 }
 
+// createWide creates the table WIDE. A row with five long values is larger
+// than one block.
+func (e *otEnv) createWide(t *testing.T, options string) {
+	t.Helper()
+	table := e.db.Schema + ".WIDE"
+	require.NoError(t, e.db.CreatePDBTableWithSupplementalLoggingIfNotExists(t.Context(), table,
+		"CREATE TABLE "+table+" (ID NUMBER, A VARCHAR2(4000), B VARCHAR2(4000), C VARCHAR2(4000), D VARCHAR2(4000), E VARCHAR2(4000)) "+options))
+}
+
 func (e *otEnv) start(t *testing.T, ckpt string) *otRun {
 	t.Helper()
 	return e.startWith(t, ckpt, "HELD", "TICK")
@@ -244,8 +254,9 @@ oracledb_cdc:
 				return err
 			}
 			table, _ := msg.MetaGet("table_name")
+			op, _ := msg.MetaGet("operation")
 			doc, _ := row["DOC"].(string)
-			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc, data: row})
+			r.rows = append(r.rows, otRow{table: table, id: lvID(row["ID"]), doc: doc, op: op, data: row})
 		}
 		return nil
 	})
@@ -599,18 +610,22 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 	integration.CheckSkip(t)
 	// Not parallel: the long open transaction would hold back the checkpoint of
 	// every pipeline in a parallel test.
+
+	t.Run("without table locks", func(t *testing.T) { testWideRowInOldTransaction(t, newOpenTxnEnv(t)) })
+	// The locks clear the transaction before it inserts the wide rows.
+	t.Run("with table locks", func(t *testing.T) { testWideRowInOldTransaction(t, newOpenTxnPDBEnv(t)) })
+}
+
+func testWideRowInOldTransaction(t *testing.T, e *otEnv) {
 	const (
 		wantMidRow  = 2
 		maxPauses   = 15
 		columnBytes = 3900
 	)
-
-	e := newOpenTxnEnv(t)
 	wide := e.db.Schema + ".WIDE"
 	sizeKiB := 6144 // Oracle does not accept much less.
 	file := e.createTablespace(t, "OPEN_TXN_WIDE", fmt.Sprintf("SIZE %dK REUSE AUTOEXTEND OFF UNIFORM SIZE 40K", sizeKiB))
-	require.NoError(t, e.db.CreateTableWithSupplementalLoggingIfNotExists(t.Context(), wide,
-		"CREATE TABLE "+wide+" (ID NUMBER, A VARCHAR2(4000), B VARCHAR2(4000), C VARCHAR2(4000), D VARCHAR2(4000), E VARCHAR2(4000)) TABLESPACE OPEN_TXN_WIDE"))
+	e.createWide(t, "TABLESPACE OPEN_TXN_WIDE")
 	r := e.startWith(t, "CKPT", "WIDE", "TICK")
 	stopTicks := e.startTicks(t)
 	defer stopTicks()
@@ -678,6 +693,7 @@ func TestIntegrationOracleDBCDCWideRowInOldTransaction(t *testing.T) {
 	r.stop(t)
 
 	t.Logf("%d rows, %d pauses, %d of them between two pieces of a row", lastID, pauses, midRow)
+	assert.Equal(t, e.pdb != "", lockCheckClearedRe.MatchString(r.logs.String()), "the locks cleared the transaction")
 	assert.Equal(t, otSeq(lastID), r.ids("WIDE"), "once and in order")
 	for _, row := range r.all() {
 		if row.table != "WIDE" {
