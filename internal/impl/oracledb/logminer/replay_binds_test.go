@@ -151,16 +151,18 @@ func TestLogFileQueriesOfReplayWindow(t *testing.T) {
 				lm, fc, run := strategy.new(t)
 				lm.currentSCN = start
 				fc.scnSeq = []uint64{s1}
-				wantLo := start
+				// Files are collected from wantLo. Without a replay the session
+				// starts one past it.
+				wantLo, wantStart := start, start+1
 				if replayed {
 					require.NoError(t, lm.txnCache.StartTransaction(t.Context(), "1.2.3", wantFirst+1))
-					wantLo = wantFirst
+					wantLo, wantStart = wantFirst, wantFirst
 				}
 				require.NoError(t, run())
 				require.Equal(t, s1, lm.currentSCN)
 
-				assert.Equal(t, []any{int64(wantLo), int64(s1)}, fc.startLogMinerArgs(t), "the session ends at the queried end")
-				assert.Equal(t, 1, logRangeCallsFrom(fc, wantLo), "one query from the session start to the queried end")
+				assert.Equal(t, []any{int64(wantStart), int64(s1)}, fc.startLogMinerArgs(t), "the session ends at the queried end")
+				assert.Equal(t, 1, logRangeCallsFrom(fc, wantLo), "one query from the position to the queried end")
 				wantCalls := 1
 				if replayed {
 					wantCalls += strategy.extra // the replay query follows the strategy's own
