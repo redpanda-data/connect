@@ -47,7 +47,7 @@ The `+"`partition_keys`"+` field must resolve to the same value(s) across the en
 		Field(service.NewBoolField(cdbpFieldEnableContentResponseOnWrite).Description("Enable content response on write operations. To save some bandwidth, set this to false if you don't need to receive the updated message(s) from the server, in which case the processor will not modify the content of the messages which are fed into it. Applies to every operation except Read.").
 			ShortDescription("Enable content response on write operations. Disable to save bandwidth when the updated messages are not needed.").Default(true).Advanced()).
 		LintRule("root = []"+cosmosdb.CommonLintRules+cosmosdb.CRUDLintRules).
-		Example("Patch documents", "Query documents from a container and patch them.", `
+		Example("Patch documents in a container", "Query documents from a container and patch them.", `
 input:
   azure_cosmosdb:
     endpoint: http://localhost:8080
@@ -68,7 +68,7 @@ input:
         database: testdb
         container: blobfish
         partition_keys_map: root = json("habitat")
-        item_id: ${! meta("id") }
+        item_id: ${! @id }
         operation: Patch
         patch_operations:
           # Add a new /diet field

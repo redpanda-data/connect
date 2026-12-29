@@ -54,7 +54,7 @@ In order to merge the result into the original message compose this processor wi
 			Example("root = [ this.key ]").
 			Example(`root = [ meta("kafka_key"), this.count ]`)).
 		Fields(retryFields()...).
-		Example("Running a script",
+		Example("Running a script on a sorted set",
 			`The following example will use a script execution to get next element from a sorted set and set its score with timestamp unix nano value.`,
 			`
 pipeline:
@@ -71,7 +71,7 @@ pipeline:
           redis.call("ZADD", "XX", KEYS[1], ARGV[1], value)
 
           return value
-        keys_mapping: 'root = [ meta("key") ]'
+        keys_mapping: 'root = [ metadata("key") ]'
         args_mapping: 'root = [ timestamp_unix_nano() ]'
 `)
 }

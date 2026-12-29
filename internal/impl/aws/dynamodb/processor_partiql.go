@@ -46,7 +46,7 @@ func init() {
 			Description("A xref:guides:bloblang/about.adoc[Bloblang mapping] that, for each message, creates a list of arguments to use with the query.").
 			ShortDescription("Bloblang mapping creating the list of arguments to use with the query, per message.").Default("")).
 		Example(
-			"Insert",
+			"Insert rows into a table",
 			`The following example inserts rows into the table footable with the columns foo, bar and baz populated with values extracted from messages:`,
 			`
 pipeline:
@@ -56,7 +56,7 @@ pipeline:
         args_mapping: |
           root = [
             { "S": this.foo },
-            { "S": meta("kafka_topic") },
+            { "S": metadata("kafka_topic") },
             { "S": this.document.content },
           ]
 `,
